@@ -1,0 +1,422 @@
+<!doctype html><meta charset="utf-8"><title>★ Starred hide/show and phone leave/return never ask a folded note body for geometry — actual editor, viewer and /m page, inert transport</title>
+<style>body{margin:0}#pane{width:1400px;height:930px;border:0}#phone{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual editor and sessions pages, inert transport"></iframe><iframe id="phone" title="Actual phone page, inert transport"></iframe><pre id="results">running…</pre>
+<script>
+// The 20-second Starred hide came from two places, and real frames make both observable: the pane toggle read
+// scrollTop/scrollLeft on every descendant of the mounted ★ list (a scrollTop read inside a closed native details
+// makes Chrome lay its note body out), and the visible-note renderer asked a folded note body for its rectangle
+// before rejecting it. With a few hundred entries whose notes are folded, hide on the desktop and leave on the
+// phone must read no geometry from a note body inside a closed details fold; the browser keeps the mounted list and
+// reader scrolls itself; an opened note's Markdown still paints. The witness wraps Element.prototype's scrollTop,
+// scrollLeft and getBoundingClientRect in each frame before product scripts load and counts only calls whose
+// receiver is inside .opc-stars-note under details.opc-note-fold[open] absent. It is an access count, never a time
+// threshold: the handler and settling times are recorded beside it as evidence, not as a pass condition.
+(async()=>{
+  const checks=[],record=(name,ok,extra={})=>{checks.push({name,passed:!!ok,...extra});return !!ok;},
+    sleep=ms=>new Promise(r=>setTimeout(r,ms)),round=ms=>Math.round(ms*10)/10;
+  const frames=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>requestAnimationFrame(r));await sleep(15);};
+  const until=async(test,what,ms=120000)=>{const end=performance.now()+ms;while(performance.now()<end){const value=await test();if(value)return value;await sleep(25);}throw new Error(what+' did not settle');};
+
+  // ---------------------------------------------------------------- the geometry witness (installed before product scripts)
+  const witness=window.__starredWitness={phase:'setup',frames:{}};
+  const witnessScript=owner=>`(()=>{
+    const top_=window.top, W=window.__witness={owner:${JSON.stringify(owner)},counts:{scrollTop:0,scrollLeft:0,rect:0},byPhase:{},samples:[]};
+    const noteBody=node=>!!(node&&node.nodeType===1&&node.closest&&node.closest('.opc-stars-note'));
+    const foldOf=node=>node&&node.closest?node.closest('details.opc-note-fold'):null;
+    const bucket=()=>{const p=(top_.__starredWitness&&top_.__starredWitness.phase)||'idle';
+      return W.byPhase[p]||(W.byPhase[p]={scrollTop:0,scrollLeft:0,rect:0,samples:[]});};
+    const hit=(node,kind)=>{
+      if(!noteBody(node))return;
+      const fold=foldOf(node);
+      if(!fold||fold.open)return;
+      const b=bucket();
+      b[kind]+=1; W.counts[kind]+=1;
+      if(W.samples.length<12&&b.samples.length<3){
+        const site=String(new Error().stack||'').split('\\n').slice(3,9).map(s=>s.trim()).filter(s=>s&&!s.includes('__witness')).slice(0,3).join(' <- ');
+        const sample={owner:W.owner,phase:(top_.__starredWitness&&top_.__starredWitness.phase)||'idle',kind,
+          tag:node.tagName,className:String(node.className||''),foldOpen:!!fold.open,site};
+        b.samples.push(sample); W.samples.push(sample);
+      }
+    };
+    const P=Element.prototype;
+    const st=Object.getOwnPropertyDescriptor(P,'scrollTop');
+    if(st&&st.get)Object.defineProperty(P,'scrollTop',{configurable:true,enumerable:st.enumerable,
+      get(){const value=st.get.call(this);hit(this,'scrollTop');return value;},set:st.set});
+    const sl=Object.getOwnPropertyDescriptor(P,'scrollLeft');
+    if(sl&&sl.get)Object.defineProperty(P,'scrollLeft',{configurable:true,enumerable:sl.enumerable,
+      get(){const value=sl.get.call(this);hit(this,'scrollLeft');return value;},set:sl.set});
+    const rect=P.getBoundingClientRect;
+    P.getBoundingClientRect=function(){const value=rect.call(this);hit(this,'rect');return value;};
+  })();`;
+  const phaseCounts=(frame,phase)=>{const w=frame.contentWindow?.__witness;const b=w?.byPhase?.[phase];
+    return b?JSON.parse(JSON.stringify(b)):{scrollTop:0,scrollLeft:0,rect:0,samples:[]};};
+  const zeroCounts=b=>b.scrollTop===0&&b.scrollLeft===0&&b.rect===0;
+  const countsText=b=>`scrollTop ${b.scrollTop}, scrollLeft ${b.scrollLeft}, rect ${b.rect}`;
+
+  try{
+    // ---------------------------------------------------------------- static sources, as the real pages load them
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+    const [html,conversationReader,app,defaults,refineCore,refineSettings,refineView,historyHTML,model,viewer,historyCSS,marksJs,itemStars,marked,purify,markdown,seenLatest,toolReading,managerOrder,mhtml,mcss,mapp,editRecords,noteEditor,noteCSS,glareCSS,highlighter,diffView]=await Promise.all([
+      'index.html','conversation-reader.js','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','conversation.js','sessions.js','sessions.css','marks.js','item-stars.js',
+      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','seen-latest.js','tool-reading.js','manager-order.js',
+      'm.html','m.css','m.js','edit-records.js','note-editor.js','note-editor.css','glare.css','vendor/highlight.min.js','diff-view.js'].map(read));
+    const historyJS=model+'\n'+viewer;
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x});
+
+    // ---------------------------------------------------------------- a few hundred entries across many conversations
+    const ENTRIES=320,CONVERSATIONS=40,NOTED=256,ROWS=300,NOTE_CHARS=500;
+    const ref=(c,tag)=>(tag+String(c)).repeat(32).slice(0,32);
+    const sessionUuid=c=>String(c+1).padStart(8,'0')+'-1111-4111-8111-'+String(c+1).padStart(12,'0');
+    const sessionOf=c=>'claude:cc-'+sessionUuid(c),starKey=n=>'item:'+sessionOf(n%CONVERSATIONS)+'@msg_'+n;
+    const noteText=n=>'### Note '+n+'\n\n'+('Kept observations and next steps. '.repeat(40)).slice(0,NOTE_CHARS);
+    const S={stars:{},bodies:{},revision:1};
+    for(let n=0;n<ENTRIES;n++){
+      const c=n%CONVERSATIONS,key=starKey(n);
+      S.stars[key]={session:sessionOf(c),seq:n,pinned_at:1761869000-n,time:1761860000+n,kind:'message',role:'assistant',availability:'full',
+        excerpt:('Saved entry '+n+'. ').repeat(8),...(n<NOTED?{note:noteText(n)}:{}),
+        label:{title:'Manager-Session-'+(300+c),role:'Manager',managerSession:String(300+c),program:'ABC123'}};
+      S.bodies[key]={kind:'message',text:'# The saved copy '+n+'\n\n'+('A complete paragraph in the saved conversation.\n\n'.repeat(40))};
+    }
+    const manager=(c,title)=>{const uuid=sessionUuid(c),scopeRef=ref(c,'M');return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
+      targetRef:ref(c,'T'),storeRef:ref(c,'S'),sessionRef:ref(c,'J'),scopeRef,leafRef:ref(c,'L'),fileEpoch:ref(c,'E'),contextIdentity:ref(c,'C'),
+      scope:'main',leafUuid:null,title,sessionLabel:title,cwd:'fixture only',status:'ready',lifecycle:'live',createdAt:'2026-10-01T00:00:00Z',
+      capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef,label:'main'}]};};
+    const A=manager(0,'Manager-Session-300'),B=manager(1,'Manager-Session-301'),live=[A,B];
+    const events=Array.from({length:ROWS},(_,n)=>({seq:n,recordRef:'r'+n,uuid:'uuid-'+n,kind:n%2?'assistant':'user',status:'stored',
+      text:'row '+n+'\n\n'+('a line of the conversation that wraps with the column. ').repeat(12),calls:[]}));
+    const page=env({...A,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,
+      deltaCursor:ref(9,'D'),targetInfo:A,liveState:{status:'ready',owner:'live'}});
+
+    const ok=data=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
+    const fail=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+    const itemAnswer=(url,init)=>{
+      const u=new URL(url,'http://inert'),q=u.searchParams,marks=u.pathname==='/api/marks/item-favorites',key=q.get('key');
+      if(u.pathname==='/api/item-stars/resolve'){const session=key?key.slice(5,key.indexOf('@')):'';return ok({schemaVersion:1,key,session,seq:null,available:false,complete:false});}
+      if(key&&(!init?.method||init.method==='GET')){const entry=S.stars[key],body=S.bodies[key];
+        return entry?ok({schemaVersion:1,key,starred:true,entry,body}):fail(404,{schemaVersion:1,status:'missing'});}
+      if(q.get('rev')===String(S.revision))return ok({schemaVersion:1,revision:String(S.revision),unchanged:true});
+      const entries={};for(const [k,v] of Object.entries(S.stars))entries[k]={...v,starred:true};
+      return ok(marks?{schemaVersion:1,kind:'item-favorites',revision:String(S.revision),entries,retainedNotes:{},retainedNoted:{}}
+        :{schemaVersion:1,revision:String(S.revision),stars:S.stars,retainedNotes:{},retainedNoted:{}});
+    };
+
+    window.inert={requests:[],unexpected:[],channels:[],stores:{editor:new Map(),viewer:new Map()}};
+    window.deskFetch=async(url,init)=>{
+      url=String(url);inert.requests.push(url);
+      const u=new URL(url,'http://inert'),q=u.searchParams,path=u.pathname;
+      if(url.startsWith('/api/item-stars')||url.startsWith('/api/marks/item-favorites'))return itemAnswer(url,init);
+      if(path.startsWith('/api/marks/'))return ok({schemaVersion:1,kind:path.split('/api/marks/')[1]||'',session:q.get('of')||q.get('session')||'',revision:'0',since:1760500000,reads:{},entries:{}});
+      if(path==='/api/claude/sessions')return ok(env({sessions:live,status:'complete',hasMore:false}));
+      if(path==='/api/pins')return ok({schemaVersion:1,pins:{}});
+      if(path==='/api/tool-selection')return ok({epoch:'mail',revision:0,selection:null});
+      if(path.startsWith('/api/claude/events')||path==='/api/claude/target'){
+        const at=q.has('fromSeq')?Number(q.get('fromSeq')):String(q.get('cursor')||'').startsWith('forward-')?Number(q.get('cursor').slice(8)):Math.max(0,ROWS-100);
+        const end=Math.min(ROWS,at+100),more=end<ROWS;
+        return ok({...page,events:events.slice(at,end),hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:more?'forward-'+end:ref(9,'D')});
+      }
+      if(path==='/api/claude/launch-defaults')return ok(env({name:'Manager-Session-300',model:'claude-opus-5-5',effort:'xhigh'}));
+      if(path==='/api/claude/first-messages')return ok(env({manager:'Hello, Manager.',subSession:'Sub-session.'}));
+      if(path==='/api/active-session')return ok({sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1});
+      if(path==='/oc/api/session/ses_fixture')return ok({data:{title:'CodeNomad',agent:'manager'}});
+      if(!inert.unexpected.includes(url))inert.unexpected.push(url);
+      return ok(env({}));
+    };
+    const mock=owner=>`
+      window.fixture={errors:[],owner:${JSON.stringify(owner)}};
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
+      const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];
+      Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};
+      window.fetch=(url,init)=>top.deskFetch(String(url),init);
+    `;
+
+    // ---------------------------------------------------------------- desktop: the actual editor around the actual sessions page
+    const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[witnessScript('editor'),mock('editor'),defaults,refineCore,refineSettings,refineView,conversationReader,
+        app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();']
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[witnessScript('viewer'),mock('viewer'),shared,preview,marked,purify,markdown,toolReading,marksJs,itemStars,seenLatest,managerOrder,conversationReader,
+        historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    const frame=document.getElementById('pane');
+    frame.srcdoc=editorMarkup;await new Promise(r=>frame.onload=r);await sleep(80);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    if(!d.body.classList.contains('claude-mode'))w.fixture.api.setBackend('claude');
+    const inner=el('claude-sessions-frame');inner.srcdoc=viewerMarkup;await new Promise(r=>inner.onload=r);await sleep(150);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api,state=api.state;
+    const button=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`);
+
+    // ---------------------------------------------------------------- the actual /m page, inert transport
+    const phoneFixture=window.phoneFixture={errors:[],requests:[],unexpected:[],clip:''};
+    const phoneEvents=Array.from({length:90},(_,n)=>({seq:n,recordRef:'p'+n,uuid:'phone-'+n,kind:n%2?'assistant':'user',status:'stored',
+      text:'phone row '+n+'\n\n'+('a line of the chat. ').repeat(6),calls:[],star:undefined}));
+    window.phoneFetch=async(url,init)=>{
+      url=String(url);phoneFixture.requests.push(url);
+      const u=new URL(url,'http://inert'),q=Object.fromEntries(u.searchParams);
+      if(url.startsWith('/api/item-stars')||url.startsWith('/api/marks/item-favorites'))return itemAnswer(url,init);
+      if(u.pathname.startsWith('/api/marks/')){const kind=u.pathname.split('/api/marks/')[1]||'';
+        return ok({schemaVersion:1,kind,session:q.of||q.session||'',revision:'0',since:1760500000,reads:{},entries:{}});}
+      if(u.pathname==='/api/claude/sessions')return ok(env({sessions:live,hasMore:false,status:'complete'}));
+      if(u.pathname.startsWith('/api/claude/events')||u.pathname==='/api/claude/target'){
+        const E=phoneEvents,at=q.cursor?Number(String(q.cursor).split('-').pop()):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90);
+        const end=Math.min(E.length,at+90),more=end<E.length;
+        return ok(env({...A,events:E.slice(at,end),eventUpdates:[],status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'phone-delta'}));
+      }
+      if(u.pathname.startsWith('/api/claude/state'))return ok(env({...A,capabilities:A.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}}));
+      if(u.pathname.startsWith('/api/claude/tool-record'))return ok(env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'make test',output:'all green',status:'stored',inputFinal:true,inputBytes:9,outputBytes:9}));
+      if(u.pathname.startsWith('/api/opencode/events'))return ok({schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc-epoch',events:[],eventUpdates:[],hasMore:false,status:'complete',deltaCursor:'oc-delta',busy:false});
+      if(u.pathname.startsWith('/api/opencode/activity'))return ok({schemaVersion:1,backend:'opencode',status:'complete',observedAt:1,active:[],sessions:[]});
+      if(u.pathname==='/api/pins')return ok({schemaVersion:1,pins:{}});
+      phoneFixture.unexpected.push(url);
+      return ok(env({}));
+    };
+    const phoneMock=`
+      const fixture=parent.phoneFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{fixture.clip=text;}}});
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.fetch=(url,init)=>parent.phoneFetch(String(url),init);
+    `;
+    const phone=document.getElementById('phone');
+    phone.srcdoc=mhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+mcss+noteCSS+glareCSS+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[witnessScript('phone'),phoneMock,marked,purify,markdown,shared,preview,toolReading,highlighter,diffView,defaults,refineCore,refineSettings,refineView,seenLatest,editRecords,noteEditor,marksJs,itemStars,conversationReader,
+        mapp+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>phone.onload=r);await sleep(120);
+    const pw=phone.contentWindow,pd=pw.document;
+
+    // ---------------------------------------------------------------- phone: the actual /m page, leave/return three cycles
+    witness.phase='setup';
+    await until(()=>phoneFixture.api&&pw.opcItemStars?.available,'the phone items and ★ availability '+JSON.stringify({api:typeof phoneFixture.api,itemStars:!!pw.opcItemStars,available:pw.opcItemStars?.available,errors:phoneFixture.errors.slice(-3),unexpected:phoneFixture.unexpected.slice(-5),requests:phoneFixture.requests.slice(-8),scripts:pw.document.scripts.length}));
+    const phoneApi=phoneFixture.api;
+    witness.phase='phone-mount';
+    phoneApi.showView('starred');
+    await until(()=>pd.querySelector('#m-starred .opc-stars-item'),'the phone ★ list');
+    await until(()=>pd.querySelectorAll('#m-starred .opc-stars-item').length===ENTRIES,'all phone entries');
+    witness.phase='setup';
+    const pitems=pd.querySelector('#m-starred .opc-stars-items');
+    const popened=()=>[...pitems.querySelectorAll('.opc-stars-item[data-open="true"]')].map(li=>li.dataset.key);
+    const popenKeys=[];
+    for(const n of [0,40,80]){
+      const key=starKey(n),li=pitems.querySelector('.opc-stars-item[data-key="'+key+'"]');
+      li.querySelector('.opc-stars-head').click();
+      await until(()=>li.querySelector('.opc-stars-reader'),'phone saved reader '+n);
+      popenKeys.push(key);
+    }
+    const preaders=[...pitems.querySelectorAll('.opc-stars-reader')];
+    preaders.forEach((r,i)=>r.scrollTop=[111,222,333][i]);
+    const prows=popenKeys.map(key=>pitems.querySelector('.opc-stars-item[data-key="'+key+'"]'));
+    witness.phase='phone-collapse';
+    const pcollapseAt=performance.now();
+    pd.querySelector('#m-starred [data-note-fold="collapse"]').click();
+    const pcollapseHandler=performance.now()-pcollapseAt;
+    await frames(2);
+    const pcollapseSettle=performance.now()-pcollapseAt;
+    witness.phase='setup';
+    const pcollapse=phaseCounts(phone,'phone-collapse');
+    record('phone Collapse all: the repaint reads no geometry of a folded note body ['+countsText(pcollapse)+'; handler '+round(pcollapseHandler)+' ms, settled '+round(pcollapseSettle)+' ms]',zeroCounts(pcollapse),
+      {phase:'phone-collapse',counts:pcollapse,handlerMs:round(pcollapseHandler),settleMs:round(pcollapseSettle),samples:pcollapse.samples});
+    pitems.scrollTop=Math.round(pitems.scrollHeight*0.45);
+    await frames(3);
+    const plistTop=pitems.scrollTop;
+    record('fixture: the phone ★ list mounted '+pitems.querySelectorAll('.opc-stars-item').length+' entries, '+pd.querySelectorAll('#m-starred .opc-note-fold').length+' with notes, three opened and scrolled, the list at '+plistTop+'px',
+      pitems.querySelectorAll('.opc-stars-item').length===ENTRIES&&pd.querySelectorAll('#m-starred .opc-note-fold').length===NOTED&&preaders.length===3&&plistTop>0);
+    const psame=()=>pitems===pd.querySelector('#m-starred .opc-stars-items')&&prows.every((li,i)=>li.isConnected&&li.querySelector('.opc-stars-reader')===preaders[i]);
+    for(let i=1;i<=3;i++){
+      const before={top:pitems.scrollTop,readers:preaders.map(r=>r.scrollTop),open:popened(),keys:popenKeys};
+      witness.phase='phone-leave-'+i;
+      const leftAt=performance.now();
+      phoneApi.showView('chat');
+      const leftHandler=performance.now()-leftAt;
+      await frames(2);
+      const leftSettle=performance.now()-leftAt;
+      witness.phase='setup';
+      const left=phaseCounts(phone,'phone-leave-'+i);
+      record('phone leave '+i+': zero geometry reads of a note body inside a closed fold ['+countsText(left)+'; handler '+round(leftHandler)+' ms, settled '+round(leftSettle)+' ms]',zeroCounts(left),
+        {phase:'phone-leave-'+i,counts:left,handlerMs:round(leftHandler),settleMs:round(leftSettle),samples:left.samples});
+      witness.phase='phone-return-'+i;
+      const backAt=performance.now();
+      phoneApi.showView('starred');
+      const backHandler=performance.now()-backAt;
+      await frames(3);
+      const backSettle=performance.now()-backAt;
+      witness.phase='setup';
+      const back=phaseCounts(phone,'phone-return-'+i);
+      record('phone return '+i+': zero geometry reads of a note body inside a closed fold ['+countsText(back)+'; handler '+round(backHandler)+' ms, settled '+round(backSettle)+' ms]',zeroCounts(back),
+        {phase:'phone-return-'+i,counts:back,handlerMs:round(backHandler),settleMs:round(backSettle),samples:back.samples});
+      const after={top:pitems.scrollTop,readers:preaders.map(r=>r.scrollTop),open:popened(),keys:popenKeys};
+      record('phone leave/return '+i+': the list at '+after.top+'px and its three readers exactly as they were, the same three open entries and the same row and reader nodes',
+        after.top===before.top&&after.readers.every((v,j)=>v===before.readers[j])&&after.open.join()===before.open.join()&&after.keys.every(key=>after.open.includes(key))&&psame(),
+        {before,after,documentIdentity:psame()});
+    }
+
+    const diag=()=>({entries:hd.querySelectorAll('#stars-pane .opc-stars-item').length,starsOn:hd.documentElement.classList.contains('stars-on'),
+      errors:[...w.fixture.errors,...hw.fixture.errors,...phoneFixture.errors],unexpected:inert.unexpected.slice(-6),
+      recent:inert.requests.filter(u=>/item-stars|marks|sessions|events/.test(u)).slice(-8),phone:phoneFixture.unexpected.slice(-4)});
+
+    // ---------------------------------------------------------------- desktop set-up: long conversation, ★ list, three readers, folded notes
+    await until(()=>api?.state?.inventory?.length===2,'the desktop inventory');
+    await api.browse(api.state.inventory[0]);
+    while(api.state.rows.size<ROWS)await api.loadOlder();
+    await until(()=>api.state.rows.size===ROWS,'the long conversation ('+JSON.stringify(diag())+')');
+    for(const p of ['tool','sidebar'])if(button(p).getAttribute('aria-pressed')==='true')button(p).click();
+    if(button('stars').getAttribute('aria-pressed')!=='true')button('stars').click();
+    await until(()=>he('stars-pane').querySelectorAll('.opc-stars-item').length===ENTRIES,'the desktop ★ list ('+JSON.stringify(diag())+')');
+    const pane=he('stars-pane'),items=pane.querySelector('.opc-stars-items');
+    const opened=()=>[...items.querySelectorAll('.opc-stars-item[data-open="true"]')].map(li=>li.dataset.key);
+    const openKeys=[];
+    for(const n of [0,40,80]){
+      const key=starKey(n),li=items.querySelector('.opc-stars-item[data-key="'+key+'"]');
+      li.querySelector('.opc-stars-head').click();
+      await until(()=>li.querySelector('.opc-stars-reader'),'desktop saved reader '+n+' ('+JSON.stringify(diag())+')');
+      openKeys.push(key);
+    }
+    const readers=[...items.querySelectorAll('.opc-stars-reader')];
+    readers.forEach((r,i)=>r.scrollTop=[111,222,333][i]);
+    const rows=openKeys.map(key=>items.querySelector('.opc-stars-item[data-key="'+key+'"]'));
+    record('fixture: the desktop ★ list mounted '+items.querySelectorAll('.opc-stars-item').length+' entries across '+CONVERSATIONS+' Manager conversations, '+pane.querySelectorAll('.opc-note-fold').length+' with notes, three opened and scrolled, a '+ROWS+'-row conversation',
+      items.querySelectorAll('.opc-stars-item').length===ENTRIES&&pane.querySelectorAll('.opc-note-fold').length===NOTED&&readers.length===3&&readers.every((r,i)=>r.scrollTop===[111,222,333][i]),
+      {entries:ENTRIES,notes:NOTED,readers:readers.length,conversationRows:api.state.rows.size});
+    witness.phase='desktop-collapse';
+    const collapseAt=performance.now();
+    pane.querySelector('[data-note-fold="collapse"]').click();
+    const collapseHandler=performance.now()-collapseAt;
+    await frames(2);
+    const collapseSettle=performance.now()-collapseAt;
+    witness.phase='setup';
+    const collapseCounts=phaseCounts(inner,'desktop-collapse');
+    record('desktop Collapse all: the repaint reads no geometry of a folded note body ['+countsText(collapseCounts)+'; handler '+round(collapseHandler)+' ms, settled '+round(collapseSettle)+' ms]',zeroCounts(collapseCounts),
+      {phase:'desktop-collapse',counts:collapseCounts,handlerMs:round(collapseHandler),settleMs:round(collapseSettle),samples:collapseCounts.samples});
+    record('fixture: every note is folded after Collapse all ('+pane.querySelectorAll('.opc-note-fold:not([open])').length+' closed of '+NOTED+')',
+      pane.querySelectorAll('.opc-note-fold:not([open])').length===NOTED&&pane.querySelectorAll('.opc-note-fold[open]').length===0);
+    items.scrollTop=Math.round(items.scrollHeight*0.45);
+    await frames(3);
+    const listTop=items.scrollTop;
+    record('fixture: the desktop list is scrolled to '+listTop+'px with its three readers at 111/222/333px',listTop>0&&readers.every((r,i)=>r.scrollTop===[111,222,333][i]));
+
+    // ---------------------------------------------------------------- desktop hide/show, three cycles
+    const sameNodes=()=>items===pane.querySelector('.opc-stars-items')&&rows.every((li,i)=>li.isConnected&&li.querySelector('.opc-stars-reader')===readers[i]);
+    for(let i=1;i<=3;i++){
+      const before={top:items.scrollTop,readers:readers.map(r=>r.scrollTop),open:opened(),keys:openKeys};
+      witness.phase='desktop-hide-'+i;
+      const hiddenAt=performance.now();
+      button('stars').click();
+      const hiddenHandler=performance.now()-hiddenAt;
+      await frames(2);
+      const hiddenSettle=performance.now()-hiddenAt;
+      witness.phase='setup';
+      const hidden=phaseCounts(inner,'desktop-hide-'+i);
+      record('desktop hide '+i+': zero geometry reads of a note body inside a closed fold ['+countsText(hidden)+'; handler '+round(hiddenHandler)+' ms, settled '+round(hiddenSettle)+' ms]',zeroCounts(hidden),
+        {phase:'desktop-hide-'+i,counts:hidden,handlerMs:round(hiddenHandler),settleMs:round(hiddenSettle),samples:hidden.samples,hidden:!pane.getClientRects().length});
+      witness.phase='desktop-show-'+i;
+      const shownAt=performance.now();
+      button('stars').click();
+      const shownHandler=performance.now()-shownAt;
+      await frames(3);
+      const shownSettle=performance.now()-shownAt;
+      witness.phase='setup';
+      const shown=phaseCounts(inner,'desktop-show-'+i);
+      record('desktop show '+i+': zero geometry reads of a note body inside a closed fold ['+countsText(shown)+'; handler '+round(shownHandler)+' ms, settled '+round(shownSettle)+' ms]',zeroCounts(shown),
+        {phase:'desktop-show-'+i,counts:shown,handlerMs:round(shownHandler),settleMs:round(shownSettle),samples:shown.samples});
+      const after={top:items.scrollTop,readers:readers.map(r=>r.scrollTop),open:opened(),keys:openKeys};
+      record('desktop hide/show '+i+': the list at '+after.top+'px and its three readers exactly as they were, the same three open entries and the same row and reader nodes',
+        after.top===before.top&&after.readers.every((v,j)=>v===before.readers[j])&&after.open.join()===before.open.join()&&after.keys.every(key=>after.open.includes(key))&&
+        sameNodes()&&pane.getClientRects().length>0,
+        {before,after,documentIdentity:sameNodes()});
+    }
+
+    // ---------------------------------------------------------------- the visible-note predicate on show, and an opened note's Markdown
+    // The conversation's own entries first, so the one opened override below lives near the top of All and its
+    // Markdown can be read on the very repaint that recreates it. Pick a row that is in view and was never rendered,
+    // so "no Markdown while folded" is a fact about this paint, not a leftover from the open mount.
+    pane.querySelector('[data-scope="conversation"]').click();
+    await until(()=>items.querySelectorAll('.opc-stars-item').length===8,'the conversation scope');
+    await frames(2);
+    let visibleRow=[...items.children].find(li=>li.dataset.key&&li.noteFold&&li.querySelector('.opc-stars-note-text')&&
+      !li.noteFold.open&&!li.querySelector('.opc-stars-note-text h3'));
+    if(visibleRow){
+      const box=items.getBoundingClientRect(),foldBox=visibleRow.noteFold.getBoundingClientRect();
+      items.scrollTop+=Math.round(foldBox.top-box.top-40);
+      await frames(3);
+    }
+    if(!visibleRow)record('fixture: a closed, unrendered note to open on the desktop',false,{scope:'conversation',rows:items.querySelectorAll('.opc-stars-item').length});
+    if(!visibleRow)visibleRow=[...items.children].find(li=>li.dataset.key&&li.noteFold&&li.querySelector('.opc-stars-note-text'));
+    const tapKey=visibleRow?.dataset.key,tapFold=visibleRow?.noteFold,tapText=visibleRow?.querySelector('.opc-stars-note-text');
+    const tapSeq=Number((tapKey||'').split('@msg_')[1]);
+    record('desktop on show: a folded note in view ('+(tapKey||'none')+') has no rendered Markdown: the predicate rejects the closed fold before its body is asked for a rectangle',
+      !!visibleRow&&tapFold?.open===false&&!tapText?.querySelector('h3')&&tapText?.dataset.rendering!=='markdown',{key:tapKey,open:tapFold?.open,rendered:!!tapText?.querySelector('h3')});
+    witness.phase='desktop-tap';
+    const tapAt=performance.now();
+    tapFold.querySelector('summary').click();
+    const tapHandler=performance.now()-tapAt;
+    const tapDeadline=performance.now()+12000;
+    while(performance.now()<tapDeadline&&!(tapFold.open&&tapText.querySelector('h3')))await sleep(25);
+    await frames(2);
+    const tapSettle=performance.now()-tapAt;
+    witness.phase='setup';
+    const tapCounts=phaseCounts(inner,'desktop-tap');
+    const tapState={open:tapFold.open,heading:tapText.querySelector('h3')?.textContent,rendering:tapText.dataset.rendering,source:!!tapText._noteSource,
+      rect:Math.round(tapText.getBoundingClientRect().height),connected:tapText.isConnected,
+      scope:[...pane.querySelectorAll('.opc-stars-scopes button')].find(b=>b.getAttribute('aria-checked')==='true')?.dataset.scope,rows:items.querySelectorAll('.opc-stars-item').length};
+    const renderedOnTap=tapFold.open&&tapText.querySelector('h3')?.textContent==='Note '+tapSeq;
+    record('desktop summary tap: zero geometry reads of the other folded note bodies ['+countsText(tapCounts)+'; handler '+round(tapHandler)+' ms, settled '+round(tapSettle)+' ms]',zeroCounts(tapCounts),
+      {phase:'desktop-tap',counts:tapCounts,handlerMs:round(tapHandler),settleMs:round(tapSettle),samples:tapCounts.samples});
+    record('desktop summary tap: the opened note renders its Markdown ('+tapText.querySelector('h3')?.textContent+')',
+      tapFold.open&&tapText.querySelector('h3')?.textContent==='Note '+tapSeq&&tapText.dataset.rendering==='markdown',
+      {key:tapKey,...tapState,renderedOnTap});
+
+    // A repaint that recreates the rows must reapply the saved open override to this one entry and fold the rest.
+    witness.phase='desktop-repaint';
+    pane.querySelector('[data-scope="all"]').click();
+    await until(()=>items.querySelectorAll('.opc-stars-item').length===ENTRIES,'the recreated ★ list');
+    await frames(2);
+    witness.phase='setup';
+    const repaintCounts=phaseCounts(inner,'desktop-repaint');
+    record('desktop repaint (scope there and back): zero geometry reads of folded note bodies ['+countsText(repaintCounts)+']',zeroCounts(repaintCounts),
+      {phase:'desktop-repaint',counts:repaintCounts,samples:repaintCounts.samples});
+    const again=items.querySelector('.opc-stars-item[data-key="'+tapKey+'"]');
+    if(again){
+      const r=again.getBoundingClientRect(),box=items.getBoundingClientRect();
+      if(r.top<box.top||r.bottom>box.bottom){items.scrollTop+=Math.round(r.top-box.top-20);await frames(3);}
+      await until(()=>again.querySelector('.opc-stars-note-text h3'),'the reopened note Markdown');
+    }
+    const againHeading=again?.querySelector('.opc-stars-note-text h3')?.textContent;
+    record('desktop repaint: the saved open override is applied to exactly that entry ('+tapKey+'), its note renders Markdown on that repaint ('+againHeading+'), and the other '+NOTED+' notes stay closed',
+      again?.noteFold?.open===true&&againHeading==='Note '+tapSeq&&pane.querySelectorAll('.opc-note-fold[open]').length===1&&pane.querySelectorAll('.opc-note-fold').length===NOTED,
+      {open:pane.querySelectorAll('.opc-note-fold[open]').length,notes:pane.querySelectorAll('.opc-note-fold').length,heading:againHeading});
+
+    // ---------------------------------------------------------------- the bulk controls still own every fold
+    pane.querySelector('[data-note-fold="expand"]').click();
+    await frames(3);
+    const openFolds=pane.querySelectorAll('.opc-note-fold[open]').length,allFolds=pane.querySelectorAll('.opc-note-fold').length;
+    const openBox=items.getBoundingClientRect();
+    const visibleOpen=[...items.children].find(li=>{if(!li.dataset.key||!li.noteFold?.open||!li.querySelector('.opc-stars-note-text h3'))return false;
+      const r=li.getBoundingClientRect();return r.bottom>openBox.top&&r.top<openBox.bottom;});
+    const openHeading=visibleOpen?.querySelector('.opc-stars-note-text h3')?.textContent;
+    pane.querySelector('[data-note-fold="collapse"]').click();
+    await frames(2);
+    const closedFolds=pane.querySelectorAll('.opc-note-fold:not([open])').length;
+    record('desktop Expand all opens every mounted note ('+openFolds+' of '+allFolds+'), the visible open notes render Markdown ('+(openHeading||'none')+'), and Collapse all closes them again ('+closedFolds+')',
+      openFolds===NOTED&&allFolds===NOTED&&closedFolds===NOTED&&!!visibleOpen&&openHeading==='Note '+Number(visibleOpen.dataset.key.split('@msg_')[1]),
+      {open:openFolds,all:allFolds,closed:closedFolds,heading:openHeading});
+
+    record('the editor, the sessions page and the phone ran without script errors',
+      ![w.fixture.errors,hw.fixture.errors,phoneFixture.errors].some(list=>list.length),
+      {editor:w.fixture.errors,sessions:hw.fixture.errors,phone:phoneFixture.errors,unexpected:inert.unexpected,phoneUnexpected:phoneFixture.unexpected});
+  }catch(e){checks.push({name:'fixture failure: '+String(e.message||e),passed:false,failureKind:'fixture failure',detail:String(e.stack||e)});}
+  const testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks};
+  document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  document.body.dataset.testPassed=String(testResults.failed===0);
+})();
+</script>

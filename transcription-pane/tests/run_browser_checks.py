@@ -44,6 +44,9 @@ MEASUREMENT_SUITES = {f'conversation-window-scale-{rows}': f'conversation-window
                       for rows in (5700, 8700)}
 SUITES += ('read-dot-boundaries',)
 SUITES += ('u25-p55-piece-check',)
+# The Starred hide/show witness counts geometry reads of note bodies inside closed folds on the real desktop panes and
+# the actual /m page; its access count is the assertion (timings are evidence only), so it runs by default.
+SUITES += ('starred-hide-witness',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -59,6 +62,9 @@ CDP_SUITES += ('u25-p55-piece-check',)
 CDP_SUITES += ('phone-glare',)
 # Item-stars needs real frames for native note visibility and phone keyboard focus delivery; its assertions and waits stay unchanged.
 CDP_SUITES += ('item-stars',)
+# The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
+# leave/return must settle across actual frames before the next action.
+CDP_SUITES += ('starred-hide-witness',)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -72,6 +78,10 @@ CDP_OBSERVER_MS['rounds-pane'] = 90000
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.
 CDP_OBSERVER_MS['item-stars'] = 90000
+# The Starred hide witness runs three desktop hide/show and three phone leave/return cycles over a few hundred folded
+# notes; on a regression such as the removed capture the hide handler alone can take tens of seconds. Collection room
+# so the failing witness trail lands in the receipt; never a pass threshold.
+CDP_OBSERVER_MS['starred-hide-witness'] = 180000
 # The focused U10 matrix mounts two actual desktop editor/viewer pairs and a phone, then remounts one pane.
 CDP_OBSERVER_MS['captured-read-operations'] = 90000
 # This native 10k-item case already approached the old horizon before its previously
@@ -159,7 +169,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
