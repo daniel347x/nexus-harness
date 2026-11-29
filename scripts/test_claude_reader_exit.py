@@ -65,9 +65,10 @@ asyncio.run(Host(sys.argv[2], sys.argv[3], launch_builder=base.builder, auth_che
 '''
 
 
-def _hold(pids):
-    """A pidfd for each of these processes, now: the exact process, whatever its pid names later."""
-    held = {}
+def _hold(pids, held=None):
+    """A pidfd for each of these processes, now (into ``held``, skipping one it already holds): the exact process,
+    whatever its pid names later."""
+    held = {} if held is None else held
     for pid in pids:
         if pid and pid not in held:
             try:
@@ -122,10 +123,15 @@ def _refused(sock):
 
 
 def _readers_children(link):
-    """This core's Reader-side children, as its health names them: the fork parent and every process it forked."""
-    pids = [link['fork_parent_pid'], *reader_pids(link)]
-    assert all(parent(pid) == link['fork_parent_pid'] for pid in pids[1:]), [(pid, comm(pid)) for pid in pids]
-    return pids
+    """This core's Reader-side children, as its health names them: the fork parent and every process it forked (held
+    first, checked by :func:`_forked` after, so a failed check still ends them at teardown)."""
+    return [link['fork_parent_pid'], *reader_pids(link)]
+
+
+def _forked(link):
+    """Every Reader process ``link`` names is the fork parent's own child."""
+    pids = reader_pids(link)
+    assert all(parent(pid) == link['fork_parent_pid'] for pid in pids), [(pid, comm(pid)) for pid in pids]
 
 
 def _replaced(sock, before):
@@ -162,6 +168,7 @@ def test_a_reader_frozen_in_its_snapshot_ends_with_the_core(tmp_path, stop):
         first = until(lambda: (lambda h: h if h['host_pid'] == core.pid and serving(h['reader']) else None)(
             health(sock)), timeout=60)
         held = _hold(_readers_children(first['reader']))
+        _forked(first['reader'])
         (root / 'freeze_armed').write_text('The next read stops inside its read transaction.\n')
         caller = socket.socket(socket.AF_UNIX)  # one Reader verb, left waiting on the query that freezes
         caller.connect(str(sock))
@@ -173,7 +180,8 @@ def test_a_reader_frozen_in_its_snapshot_ends_with_the_core(tmp_path, stop):
         assert 'host.sqlite3-wal' in _owned(root, pid)  # its snapshot: the store's files, held open
         if stop == 'replaced':  # its core's links let it go; only the fork parent still owns it
             second_link = _replaced(sock, reader_pids(first['reader']))
-            held.update(_hold(_readers_children(second_link)))
+            _hold(_readers_children(second_link), held)
+            _forked(second_link)
             assert _state(pid) == 'T' and pid not in reader_pids(health(sock)['reader'])
         os.kill(core.pid, signal.SIGTERM if stop == 'clean' else signal.SIGKILL)
         core.wait(timeout=30)
@@ -218,10 +226,12 @@ def test_a_frozen_door_replaced_across_off_and_on_ends_with_the_core(tmp_path, s
     core, old = first['host_pid'], first['reader']['door']['pid']
     held, third = _hold([core, *_readers_children(first['reader'])]), None
     try:
+        _forked(first['reader'])
         os.kill(old, signal.SIGSTOP)
         until(lambda: _state(old) == 'T', timeout=10)
         second = _replaced(sock, reader_pids(first['reader']))
-        held.update(_hold(_readers_children(second)))
+        _hold(_readers_children(second), held)
+        _forked(second)
         assert second['door']['pid'] != old and second['door']['listening']
         # Frozen, and still holding the core's own listening socket (the one socket both of them hold).
         sockets = lambda pid: {target for target in descriptors(pid).values() if target.startswith('socket:')}
@@ -248,13 +258,15 @@ def test_a_frozen_projector_is_owned_and_ended_the_same_way(tmp_path):
     passed, like any Reader process, and named in service.log."""
     root, sock = inline_store(tmp_path), tmp_path / 'h.sock'
     first = start_host(root, sock, reader='on')
-    core, held = first['host_pid'], {}
+    core = first['host_pid']
+    held = _hold([core, *_readers_children(first['reader'])])  # from the start: a failure below still ends them
     try:
         part = until(lambda: (lambda p: p if p['state'] == 'serving' and p['pid'] else None)(
             health(sock)['rows_projection']['projector']), timeout=30)
         pid, link = part['pid'], health(sock)['reader']
+        _hold([pid, *_readers_children(link)], held)
         assert parent(pid) == link['fork_parent_pid']
-        held = _hold([core, pid, *_readers_children(link)])
+        _forked(link)
         os.kill(pid, signal.SIGSTOP)
         until(lambda: _state(pid) == 'T', timeout=10)
         os.kill(core, signal.SIGKILL)
