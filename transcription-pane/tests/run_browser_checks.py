@@ -56,6 +56,8 @@ CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-vie
 CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += ('u25-p55-piece-check',)
 CDP_SUITES += ('phone-glare',)
+# Item-stars needs real frames for native note visibility and phone keyboard focus delivery; its assertions and waits stay unchanged.
+CDP_SUITES += ('item-stars',)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -67,6 +69,8 @@ CDP_OBSERVER_MS['conversation-faults'] = 90000
 CDP_OBSERVER_MS['rounds-pane'] = 90000
 # U08 chain focus boots several actual editor documents and holds reads; the budget is collection room, not a product timeout.
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
+# Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.
+CDP_OBSERVER_MS['item-stars'] = 90000
 # The focused U10 matrix mounts two actual desktop editor/viewer pairs and a phone, then remounts one pane.
 CDP_OBSERVER_MS['captured-read-operations'] = 90000
 # This native 10k-item case already approached the old horizon before its previously
