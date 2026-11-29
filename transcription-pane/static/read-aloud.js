@@ -1280,7 +1280,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; Only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1307,11 +1307,11 @@
           if (i >= 0 && i < plan.sections.length) open(sectionSpec(spec, plan, i));
           return null;
         },
-        leadIn(next) { const section = plan.sections[next[SECTION].index], continuing = sectionStates.some(Boolean); return { time: spec.native?.time ?? null, conversation: incomingFacts?.conversation ?? null,
+        leadIn(next) { const section = plan.sections[next[SECTION].index], continuing = sectionStates.some(Boolean), outerFacts = incomingFacts || ownFacts(); return { time: spec.native?.time ?? null, conversation: outerFacts?.conversation ?? null,
           document: spec.document ? spec.title || null : null, modifiedAt: spec.document?.modifiedAt ?? null,
           section: { position: section.index + 1, count: plan.sections.length, title: section.title },
           // The first section says the reading's unread-below count: the navigation's facts, else (opened directly) its own round's.
-          transition: continuing ? 'next' : incomingFacts?.transition || 'start', below: continuing ? null : (incomingFacts || ownFacts())?.below ?? null }; } };
+          transition: continuing ? 'next' : outerFacts?.transition || 'start', below: continuing ? null : outerFacts?.below ?? null }; } };
       function ownFacts() { try { return outer?.leadIn?.(spec) || null; } catch (_) { return null; } }
       paintContents(); paintNext(); view.paint();
       plan.titled.then(() => { if (!view.closed && view.plan === plan) paintContents(); }, () => {});
@@ -1483,7 +1483,7 @@
         const preparation = match ? ahead.handle?.[PREPARED] : null;
         if (match && ahead.handle) { ahead.handle.handOver(); ahead = null; }
         if (adapter === view.playlist && next[SECTION]?.plan === view.plan) {
-          nextBusy = false; return selectSection(next[SECTION].index, preparation);
+          nextBusy = false; nextLine(''); return selectSection(next[SECTION].index, preparation);
         }
         let facts = null;
         try { facts = adapter.leadIn?.(captureSpec(next)) || null; } catch (_) {}
