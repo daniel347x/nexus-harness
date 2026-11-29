@@ -1389,7 +1389,9 @@ def tally(errors):
 
 def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     """One phase of B10: ``work()`` (line B's case, or a hold) with the host's ``health`` at both ends (its slow
-    steps, verbs and Reader numbers), the core's, the Reader's and the rig's own CPU over it, and line B's core probe
+    steps, verbs and Reader numbers), the core's, the whole Reader's (``health.reader.cpu_s``; ``/proc`` of the front's
+    pid on an older host, ``reader_source`` naming which, and a ``/proc`` sum over every Reader process beside it) and
+    the rig's own CPU over it, and line B's core probe
     (``probe_core``, its stand-in for B1/B2: ``health`` four times a second) in a process of its own beside it. The
     callers', the probe's and the stand-ins' numbers are cut to the phase afterwards (``b10_numbers``). ``last``
     carries one phase's closing ``health`` into the next as its opening one: under the whole load one ``health``
@@ -1398,6 +1400,8 @@ def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     rig.remember_reader(before)
     pids = {'core': rig.host.pid, 'reader': (before.get('reader') or {}).get('pid'), 'rig': os.getpid()}
     cpu = {key: (proc(pid) or {}).get('cpu_s') if pid else None for key, pid in pids.items()}
+    (whole0, source), readers = reader_cpu(before.get('reader')), reader_pids(before.get('reader'))
+    procs0 = proc_cpu(readers)
     side = kit.Background('probe_core', str(rig.socket), probe_s, 0.25) if probe_s else None
     started = time.time()
     try:
@@ -1415,6 +1419,12 @@ def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     for key, pid in pids.items():
         now = (proc(pid) or {}).get('cpu_s') if pid and (key != 'reader' or same_reader) else None
         share[key] = round((now - cpu[key]) / span, 3) if now is not None and cpu[key] is not None else None
+    whole1, _ = reader_cpu(after.get('reader'))
+    if source == 'health.reader.cpu_s' and whole0 is not None and whole1 is not None:
+        share['reader'] = round((whole1 - whole0) / span, 3)  # every Reader process, across restarts (line B leg 3)
+    share['reader_source'] = source
+    share['reader_proc_sum'] = proc_cores(procs0, proc_cpu(readers), span)  # the cross-check, over pids alive throughout
+    share['reader_rss_mb'] = (after.get('reader') or {}).get('rss_mb')
     out = {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case,
            'window': window(before, after, started), 'loop_lag_ms': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
            'reader_before': before.get('reader'), 'reader_after': after.get('reader'), 'cpu_share': share,
@@ -1664,7 +1674,7 @@ def serving(rig, health, limit=1800):
 #   id=opc@rig.b10,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 and every verb at the callers from the mix after lines C and D (its questions and the App's held rows, warmed first), B6 from the host's slow steps, the Reader's answers a second and its work by caller kind (count × quiet cost), per phase; the write-ahead log 30 s after the run.,
+#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 and every verb at the callers from the mix after lines C and D (its questions and the App's held rows, warmed first), B6 from the host's slow steps, the whole Reader's CPU (health.reader.cpu_s over every Reader process, /proc of the front on an older host, a /proc sum beside it), its answers a second and its work by caller kind (count × quiet cost), per phase; the write-ahead log 30 s after the run.,
 # ]
 def b10(rig):
     """B10: the Reader stopped, then frozen for 60 s, flooded and fed slow and abandoned callers, under the whole load
@@ -1734,12 +1744,15 @@ def report_b10(result):
              f"- B10: {json.dumps(budgets.get('B10'))}",
              f"- write-ahead log: {json.dumps(storm.get('wal'))}",
              f"- the Reader at the end: {json.dumps(storm.get('reader_final'))}",
-             f"- the core's garbage collections over the phases: {gc_line(gc_total(storm.get('phases') or []))}", '',
+             f"- the core's garbage collections over the phases: {gc_line(gc_total(storm.get('phases') or []))}",
+             f"- the Reader's CPU from {((storm.get('phases') or [{}])[0].get('cpu_share') or {}).get('reader_source')}"
+             f" (the whole Reader on a host with line B's processes; in brackets a /proc sum over its processes alive"
+             f" through each phase)", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
              '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest (its GC) | >50 ms | busy | '
              'GC longest · ≥ 50 ms | B3 session | B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | '
              'B5 list page | B5 question page | callers failed | Reader handed / refused / busy | '
-             'CPU core / Reader / rig | B\'s probe p99 | case |',
+             'CPU core / Reader (its /proc sum) / rig | B\'s probe p99 | case |',
              '|' + '---|' * 23]
 
     def p(value):
@@ -1764,7 +1777,7 @@ def report_b10(result):
             f"{p(b5.get('list_page_ms_callers'))} | {p(b5.get('question_page_ms_callers'))} | "
             f"{callers.get('failed')} of {callers.get('calls')} "
             f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
-            f"{cpu.get('core')} / {cpu.get('reader')} / {cpu.get('rig')} | "
+            f"{cpu.get('core')} / {cpu.get('reader')} ({cpu.get('reader_proc_sum')}) / {cpu.get('rig')} | "
             f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
     lines += ['', f"- the App's held rows, filled before the load: {json.dumps(storm.get('held_warm'))}", '',
               "## The Reader's work by caller kind (count × quiet cost; the probe's own reads not included)", '',
@@ -1924,28 +1937,74 @@ def thread_classes(before, after, seconds, pid=None):
             for group, row in sorted(classes.items())}
 
 
+def reader_cpu(reader):
+    """The whole Reader's CPU seconds and where they came from: ``health.reader.cpu_s`` (line B leg 3: every Reader
+    process since the core started, ended incarnations kept), else, on an older host, ``/proc`` of
+    ``health.reader.pid`` (one process)."""
+    reader = reader or {}
+    if type(reader.get('cpu_s')) in (int, float):
+        return float(reader['cpu_s']), 'health.reader.cpu_s'
+    return (proc(reader.get('pid')) or {}).get('cpu_s') if reader.get('pid') else None, '/proc of health.reader.pid'
+
+
+def reader_pids(reader):
+    """Every Reader process's pid this health answer names: its ``processes`` rows and the front's ``pid``."""
+    reader = reader or {}
+    return sorted({row.get('pid') for row in reader.get('processes') or () if row.get('pid')} |
+                  ({reader['pid']} if reader.get('pid') else set()))
+
+
+def proc_cpu(pids):
+    """``/proc`` CPU seconds of each of these processes still alive: the cross-check on ``health.reader.cpu_s``."""
+    return {pid: found['cpu_s'] for pid in pids if (found := proc(pid))}
+
+
+def proc_cores(before, after, seconds):
+    """Cores over a span from two ``proc_cpu`` readings, over the processes alive at both ends."""
+    common = set(before) & set(after)
+    return round(sum(after[pid] - before[pid] for pid in common) / max(1e-9, seconds), 3) if common else None
+
+
 def profile_read(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return {}
+    """Every Reader process's profile: ``{pid: body}`` from ``reader-profile.PID.json`` beside ``path`` (one file per
+    process, its ``role`` inside), and the single file ``path`` an older rig host wrote."""
+    out = {}
+    path = Path(path)
+    for found in [path, *sorted(path.parent.glob(f'{path.stem}.*{path.suffix}'))]:
+        try:
+            body = json.loads(found.read_text())
+        except (OSError, ValueError):
+            continue
+        out[body.get('pid')] = body
+    return out
 
 
-def profile_delta(before, after):
-    """The Reader profile's sums over a span, per call kind: requests, and per request the mean milliseconds of wall,
-    the thread's CPU, time queued since the hand-off, wall inside SQLite calls, JSON decoding, the reply's encoding,
-    the waits (wall less CPU: the interpreter lock, or I/O) and rows read; a Reader that restarted counts from zero."""
-    if before.get('pid') != after.get('pid'):
-        before = {}
+def profile_delta(before, after, roles=('worker',)):
+    """The Reader profile's sums over a span, per call kind, merged over every process of these ``roles`` (the query
+    and bulk processes by default; an older host's single Reader has role ``front`` and answers itself, so it counts
+    when no worker wrote): requests, and per request the mean milliseconds of wall, the thread's CPU, time queued in
+    that process, wall inside SQLite calls, JSON decoding, the reply's encoding, the waits (wall less CPU: a lock,
+    or I/O) and rows read. ``before``/``after`` are ``profile_read`` maps; a process born in the span counts from
+    zero, one gone by its end is left out."""
+    if roles == ('worker',) and not any(body.get('role') == 'worker' for body in after.values()):
+        roles = ('front', None)  # an older Reader: one process answers every request
     out, keys = {}, ('wall', 'cpu', 'queued', 'sqlite', 'decode', 'encode', 'encode_cpu', 'rows')
     total = dict.fromkeys(keys, 0.0)
     total['n'] = 0
-    for kind, end in sorted((after.get('kinds') or {}).items()):
-        start = (before.get('kinds') or {}).get(kind) or {}
-        n = end.get('n', 0) - start.get('n', 0)
+    sums = {}
+    for pid, body in after.items():
+        if body.get('role') not in roles:
+            continue
+        start_kinds = (before.get(pid) or {}).get('kinds') or {}
+        for kind, end in (body.get('kinds') or {}).items():
+            start = start_kinds.get(kind) or {}
+            slot = sums.setdefault(kind, dict.fromkeys(('n', *keys), 0.0))
+            for key in ('n', *keys):
+                slot[key] += end.get(key, 0) - start.get(key, 0)
+    for kind, d in sorted(sums.items()):
+        n = int(d['n'])
         if n <= 0:
             continue
-        d = {key: end.get(key, 0) - start.get(key, 0) for key in keys}
         total['n'] += n
         for key in keys:
             total[key] += d[key]
@@ -1966,9 +2025,10 @@ def profile_phase(rig, kit, name, work):
     pid = before.get('pid')
     rig.remember_reader({'reader': before})
     prof0 = profile_read(rig.profile_path)
-    threads0, cpu0, wal0 = reader_threads(pid, prof0.get('threads')), (proc(pid) or {}).get('cpu_s'), kit.wal_state(
-        rig.root)
-    blocked = Blocked(pid, prof0.get('threads')).start() if pid else None
+    names0 = (prof0.get(pid) or {}).get('threads')
+    (cpu0, source), pids = reader_cpu(before), reader_pids(before)
+    threads0, procs0, wal0 = reader_threads(pid, names0), proc_cpu(pids), kit.wal_state(rig.root)
+    blocked = Blocked(pid, names0).start() if pid else None
     started = time.time()
     try:
         case = work()
@@ -1979,22 +2039,33 @@ def profile_phase(rig, kit, name, work):
     time.sleep(1.2)  # the profile is written once a second: this span's last requests are in the next write
     after = rig.call('health').get('reader') or {}
     prof1 = profile_read(rig.profile_path)
-    threads1, cpu1, wal1 = reader_threads(pid, prof1.get('threads')), (proc(pid) or {}).get('cpu_s'), kit.wal_state(
-        rig.root)
+    cpu1, _ = reader_cpu(after)
+    threads1, procs1, wal1 = reader_threads(pid, (prof1.get(pid) or {}).get('threads')), proc_cpu(pids), \
+        kit.wal_state(rig.root)
     span = max(1e-9, ended - started)
     same = pid is not None and pid == after.get('pid')
-    answered = (after.get('answered') or 0) - (before.get('answered') or 0) if same else None
-    cpu = cpu1 - cpu0 if same and cpu0 is not None and cpu1 is not None else None
+    whole = source == 'health.reader.cpu_s'  # summed over every process and across restarts: valid over any span
+    answered = (after.get('answered') or 0) - (before.get('answered') or 0) if same or whole else None
+    cpu = cpu1 - cpu0 if (same or whole) and cpu0 is not None and cpu1 is not None else None
+    rows0 = {row.get('pid'): row for row in before.get('processes') or ()}
+    processes = [{**{key: row.get(key) for key in ('role', 'slot', 'pid', 'state', 'restarts')},
+                  'answered': (row.get('answered') or 0) - ((rows0.get(row.get('pid')) or {}).get('answered') or 0),
+                  'cpu_s': round((row.get('cpu_s') or 0) - ((rows0.get(row.get('pid')) or {}).get('cpu_s') or 0), 3)}
+                 for row in after.get('processes') or ()]
     return {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case, 'reader_pid': pid,
             'restarted': not same, 'answered': answered,
             'answers_per_s': round(answered / span, 1) if answered is not None else None,
-            'reader_cores': round(cpu / span, 3) if cpu is not None else None,
+            'reader_cores': round(cpu / span, 3) if cpu is not None else None, 'cpu_source': source,
+            'reader_cores_proc_sum': proc_cores(procs0, procs1, span), 'rss_mb': after.get('rss_mb'),
+            'query_processes': after.get('query_processes'), 'processes': processes,
             'cpu_ms_per_answer': round(cpu * 1000 / answered, 2) if cpu is not None and answered else None,
             'handed_off': (after.get('handed_off') or 0) - (before.get('handed_off') or 0),
             'queued_at_end': after.get('queued'), 'thread_count': len(threads1),
             'switch_interval': prof1.get('switch_interval'), 'threads': thread_classes(threads0, threads1, span, pid),
             'blocked': blocked,
-            'kinds': profile_delta(prof0, prof1), 'profile_span_s': round((prof1.get('at') or 0) - (prof0.get('at') or 0), 1),
+            'kinds': profile_delta(prof0, prof1), 'front_kinds': profile_delta(prof0, prof1, roles=('front',)),
+            'profile_span_s': round(max((body.get('at') or 0) for body in prof1.values()) -
+                                    max((body.get('at') or 0) for body in prof0.values()), 1) if prof0 and prof1 else None,
             'wal_before': wal0, 'wal_after': wal1}
 
 
@@ -2077,7 +2148,7 @@ def tabs(rig, count, every, seconds):
 #   id=opc@rig.reader_profile,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Reader profiled at full scale (clarification 122): B10's history, 500 stand-ins and the Reader on with ReaderProfile inside it; the whole load (streams and the mix) then the callers alone (readers_only), then the same calls at 1, 8 and 50 callers, then the App's live poll from 8 tabs against one shared read; per span the Reader's CPU per answer, its threads (user, system, runnable, context switches) and its own per-call-kind wall, CPU, queue, SQLite, decoding and encoding.,
+#   comment=The Reader profiled at full scale (clarification 122): B10's history, 500 stand-ins and the Reader on with ReaderProfile inside it; the whole load (streams and the mix) then the callers alone (readers_only), then the same calls at 1, 8 and 50 callers, then the App's live poll from 8 tabs against one shared read; per span the whole Reader's cores and CPU per answer (health.reader.cpu_s, the source named, a /proc sum over its processes beside it), each process's answers and CPU, the front's threads (user, system, runnable, context switches) and the per-call-kind wall, CPU, SQLite, decoding and encoding merged over its query and bulk processes.,
 # ]
 def reader_profile(rig):
     """Clarification 122: why the Reader's answers cost about 20 times their quiet CPU under concurrency. B10's
@@ -2162,13 +2233,23 @@ def report_reader(result):
              f"- machine: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · all cores busy "
              f"{load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}", '',
              '## Per span: the Reader process', '',
-             '| span | s | answers / s | Reader cores | CPU ms an answer | threads | switch interval | queued at end | '
-             'log frames before → after |', '|---|---|---|---|---|---|---|---|---|']
+             '| span | s | answers / s | Reader cores (its /proc sum) | CPU ms an answer | source | RSS MB | query '
+             'processes | front threads | queued at end | log frames before → after |',
+             '|---|---|---|---|---|---|---|---|---|---|---|']
     for phase in result.get('phases') or []:
-        lines.append(f"| {phase['name']} | {phase['seconds']} | {phase.get('answers_per_s')} | {phase.get('reader_cores')} | "
-                     f"{phase.get('cpu_ms_per_answer')} | {phase.get('thread_count')} | {phase.get('switch_interval')} | "
+        lines.append(f"| {phase['name']} | {phase['seconds']} | {phase.get('answers_per_s')} | {phase.get('reader_cores')} "
+                     f"({phase.get('reader_cores_proc_sum')}) | {phase.get('cpu_ms_per_answer')} | {phase.get('cpu_source')} | "
+                     f"{phase.get('rss_mb')} | {phase.get('query_processes')} | {phase.get('thread_count')} | "
                      f"{phase.get('queued_at_end')} | {(phase.get('wal_before') or {}).get('frames')} → "
                      f"{(phase.get('wal_after') or {}).get('frames')} |")
+    lines += ['', '## Per span: each Reader process (answers and CPU seconds in the span, from health.reader.processes)', '']
+    for phase in result.get('phases') or []:
+        rows = phase.get('processes') or []
+        if rows:
+            lines.append(f"- {phase['name']}: " + '; '.join(
+                f"{row.get('role')}{'' if row.get('slot') is None else ' ' + str(row.get('slot'))} pid {row.get('pid')} "
+                f"{row.get('state')} restarts {row.get('restarts')} answered {row.get('answered')} cpu {row.get('cpu_s')} s"
+                for row in rows))
     lines += ['', '## Per span: what makes up its CPU, by thread (cores; context switches a second)', '',
               '| span | class | threads | on CPU | user | system | runnable, waiting | voluntary | involuntary |',
               '|---|---|---|---|---|---|---|---|---|']
@@ -2186,7 +2267,8 @@ def report_reader(result):
                            for group, found in sorted((blocked.get('threads_by_state') or {}).items()))
         words = '; '.join(f"{word['group']} {word['threads']} on {word['where']}" for word in blocked.get('futex_words') or [])
         lines.append(f"- {phase['name']} ({blocked.get('samples')} samples): {states} · futex words: {words or 'none'}")
-    lines += ['', "## Per span and call kind, inside the Reader (mean ms a request; wait = wall less the thread's CPU)", '',
+    lines += ['', "## Per span and call kind, inside the Reader's query and bulk processes, merged (mean ms a request; "
+              "wait = wall less the thread's CPU; queued: in that process; the front holds the queue)", '',
               '| span | kind | n | queued | wall | CPU | SQLite (wall) | decode | encode | wait | rows |',
               '|---|---|---|---|---|---|---|---|---|---|---|']
     for phase in result.get('phases') or []:
@@ -2194,6 +2276,10 @@ def report_reader(result):
             lines.append(f"| {phase['name']} | {kind} | {row['n']} | {row['queued_ms']} | {row['wall_ms']} | "
                          f"{row['cpu_ms']} | {row['sqlite_ms']} | {row['decode_ms']} | {row['encode_ms']} | "
                          f"{row['wait_ms']} | {row['rows']} |")
+    lines += ['', "## The front's own (it reads nothing itself on a host with line B's processes)", '']
+    for phase in result.get('phases') or []:
+        front = (phase.get('front_kinds') or {}).get('all') or {}
+        lines.append(f"- {phase['name']}: {front.get('n', 0)} requests answered in the front")
     lines += ['', '## The sweep and the live poll, at the caller (p50 / p99 ms)', '']
     for phase in result.get('phases') or []:
         case = phase.get('case') or {}

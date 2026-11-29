@@ -310,19 +310,23 @@ class GcPauses:
 #   id=opc@rig.ReaderProfile,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's profile of line B's Reader (clarification 122), inside the Reader child only (reader._reader_main wrapped before the fork parent is forked): every request by call kind with its queue wait, wall and thread CPU, the wall inside SQLite calls (statements and every row fetched), JSON decoding and the reply's encoding, and the rows read; cumulative, written to a file once a second with the worker threads' native ids, so the rig cuts it per phase. No host code is edited.,
+#   comment=The rig's profile of line B's Reader (clarifications 122, 131), inside every Reader process (reader._reader_main, the front, and reader._worker_main, each query and bulk process, wrapped before the fork parent is forked): every request by call kind with its wall and thread CPU (and, where a request queued in this process, its queue wait), the wall inside SQLite calls (statements and every row fetched), JSON decoding and the reply's encoding, and the rows read; cumulative, one file per process (by pid, with its role) written once a second, so the rig merges the workers' tables per phase. No host code is edited.,
 # ]
 class ReaderProfile:
-    """Line B's Reader profiled from inside its own process (``--profile-reader PATH``; clarification 122). Before the
-    fork parent is forked, ``arm`` wraps ``reader._reader_main``, the Reader child's entry, so only the Reader is
-    instrumented; there, before its loop starts, it wraps the worker's request (``_Job.run``), the read connections
+    """Line B's Reader profiled from inside its own processes (``--profile-reader PATH``; clarifications 122, 131).
+    Before the fork parent is forked, ``arm`` wraps the Reader's entries: ``reader._reader_main`` (the front, role
+    ``front``) and, on a host with line B's query processes, ``reader._worker_main`` (each query and bulk process, role
+    ``worker``), so only Reader processes are instrumented; in each, before its loop starts, it wraps the request
+    (``_Job.run``), the read connections
     (``_connect``: a cursor that times every statement and every row fetched), ``json.loads`` and the reply's encoding
     (``reply_bytes``). Per call kind it sums, over every request: the time queued since the hand-off, wall and the
     thread's own CPU, the wall inside SQLite calls (the statement's work plus the wait to take the interpreter lock
     back after it), JSON decoding, the reply's encoding, and rows. Wall minus CPU is time the thread waited: for the
     interpreter lock, or for I/O. Every second the sums go to PATH (written whole, then renamed) with the
-    interpreter's switch interval and each thread's name and native id, so the rig reads the per-thread CPU from
-    ``/proc`` by name. The overhead is two clock reads per statement and per row, and the profile's own lock."""
+    interpreter's switch interval and each thread's name and native id, each process to its own file
+    (``reader-profile.PID.json`` beside PATH, with its role), so the rig merges the workers' tables and keeps the
+    front's beside them. A worker's request never queued in it (the front holds the queue): its queue wait is not
+    counted there. The overhead is two clock reads per statement and per row, and the profile's own lock."""
 
     def __init__(self, path):
         import threading
@@ -330,18 +334,25 @@ class ReaderProfile:
         self.kinds, self.started = {}, time.time()
 
     def arm(self, reader):
-        original = reader._reader_main
+        def wrap(name, role):
+            original = getattr(reader, name)
 
-        def profiled(fd, config):
-            self.install(reader)
-            return original(fd, config)
-        reader._reader_main = profiled
+            def profiled(first, config):
+                self.install(reader, role)
+                return original(first, config)
+            setattr(reader, name, profiled)
+        wrap('_reader_main', 'front')
+        if hasattr(reader, '_worker_main'):  # line B leg 3: the query and bulk processes
+            wrap('_worker_main', 'worker')
 
-    def install(self, reader):
+    def install(self, reader, role='front'):
         import sqlite3
         import threading
         from urllib.parse import quote  # here, before the Reader refuses every import from disk
         clock, cpu, profile = time.perf_counter, time.thread_time, self
+        self.role = role
+        base = Path(self.path)
+        self.path = str(base.with_name(f'{base.stem}.{os.getpid()}{base.suffix}'))  # this process's own file
         raw_loads = json.loads
         self.raw_loads = raw_loads
 
@@ -433,7 +444,8 @@ class ReaderProfile:
 
         def job_run(job, reads):
             kind = profile.kind_of(job.conn)
-            queued = max(0.0, time.monotonic() - job.conn.arrived)
+            arrived = getattr(job.conn, 'arrived', None)  # a worker's request queued in the front, never here
+            queued = max(0.0, time.monotonic() - arrived) if arrived is not None else 0.0
             spot = profile.local.acc = profile._fresh()
             began, began_cpu = clock(), cpu()
             try:
@@ -452,13 +464,14 @@ class ReaderProfile:
 
     def kind_of(self, conn):
         """The call kind: the verb, a v1 ``list`` by its selection, an ``inventory`` by its key."""
-        method = conn.method or '?'
+        try:
+            packet = self.raw_loads(conn.text).get('packet') or {}
+        except (ValueError, AttributeError, TypeError):
+            packet = {}
+        method = getattr(conn, 'method', None) or packet.get('method') or '?'  # a worker's request: the packet's
         if method not in ('list', 'inventory'):
             return method
-        try:
-            params = (self.raw_loads(conn.text).get('packet') or {}).get('params') or {}
-        except (ValueError, AttributeError):
-            return method
+        params = packet.get('params') or {}
         if method == 'inventory':
             return f"inventory:{params.get('by')}"
         for key in ('live', 'role', 'programs', 'execution_ids', 'socket', 'window_days', 'all'):
@@ -483,7 +496,8 @@ class ReaderProfile:
             time.sleep(1.0)
             with self.lock:
                 kinds = {kind: dict(sums) for kind, sums in self.kinds.items()}
-            body = {'pid': os.getpid(), 'at': time.time(), 'switch_interval': sys.getswitchinterval(), 'kinds': kinds,
+            body = {'pid': os.getpid(), 'role': self.role, 'at': time.time(), 'switch_interval': sys.getswitchinterval(),
+                    'kinds': kinds,
                     'threads': {thread.name: thread.native_id for thread in threading.enumerate()}}
             try:
                 with open(self.path + '.tmp', 'w') as out:
