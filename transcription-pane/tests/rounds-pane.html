@@ -1,15 +1,27 @@
 <!doctype html><meta charset="utf-8"><title>Desktop Rounds pane: one list, two hosts, real-frame jump measurements</title>
 <style>body{margin:0}#pane{width:1400px;height:950px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="pane" title="Actual Manager App, inert transport"></iframe><pre id="results">running…</pre>
+<script src="conversation-harness.cjs"></script>
 <script>
 // The existing pane-toggles suite owns all 128 layouts. This suite owns the second rounds host, its controls and K1–K7.
 // Measurement uses rounds-map's 60 x 11-row conversation (660 rows / 120 prose messages), actual documents and CDP frames.
 (async()=>{
-  const checks=[],timings={},check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const checks=[],timings={},record=(name,passed,detail)=>checks.push({name,passed:!!passed,...(detail===undefined?{}:{detail})}),
+    check=(name,passed)=>{record(name,passed);if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=2)=>{for(let i=0;i<n;i++)await new Promise(requestAnimationFrame);};
   const until=async(fn,what)=>{for(const end=Date.now()+5000;Date.now()<end;await sleep(5))if(fn())return;throw Error(what+' did not settle');};
   try{
-    const base=new URL('../static/',location.href),read=async n=>(n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const base=new URL('../static/',location.href),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const read=async n=>{
+      const row=n==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const bytes=await (await fetch(new URL(n,base))).text();
+      const presenter=(n==='conversation.js'||n==='sessions.css'?await fetch(new URL(n==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+      if(n!=='conversation.js')return row+bytes+presenter;
+      const r=await fetch(new URL('conversation-rounds.js',base));
+      if(r.status===404){window.u26RoundsModule='absent';return row+bytes+presenter;}
+      if(!r.ok)throw Error('Rounds loader response: '+r.status);
+      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
+    };
     const reader=await read('conversation-reader.js');
     const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
@@ -89,6 +101,9 @@
       if(url.startsWith('/api/claude/sessions'))return response(env('claude',{sessions:[A,B],status:'complete',hasMore:false}));
       if(url.startsWith('/api/claude/events')){
         if(q.lean&&inert.hold)await inert.hold;
+        if(inert.u26Jump&&q.sessionRef==='s1'&&!q.lean&&q.fromSeq!==undefined){
+          inert.u26Jump.reached=q.fromSeq;await inert.u26Jump.gate;
+        }
         const E=q.sessionRef==='s2'?D.E:C.E,cur=q.cursor||'',at=cur?Number(cur.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):E.length-100;
         const end=cur.startsWith('delta-')?E.length:Math.min(E.length,at+100),more=end<E.length,n=q.sessionRef==='s2'?2:1;
         return response(env('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',events:E.slice(at,end).map(e=>q.lean?{...e,calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name}))}:{...e}),
@@ -172,8 +187,11 @@
       const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'cold flash');const ms=performance.now()-t;cold.push(ms);await frames();
       const reads=inert.requests.slice(before).filter(u=>u.startsWith('/api/claude/events'));coldReads.push(reads);
       check('cold '+i+': same-conversation reset keeps list nodes/scroll/place, ↩, and pane; exact row centred without a mark',centred(row(5+i))&&shown(panel)&&near(list.scrollTop,scroll)&&
-        builds===b0&&placements===p0&&snapshot.every((n,j)=>list.children[j]===n)&&li(5+i).dataset.opened==='true'&&inert.posts.length===postCount&&reads.some(u=>u.includes('fromSeq=')&&!u.includes('lean=1')));
+         builds===b0&&placements===p0&&snapshot.every((n,j)=>list.children[j]===n)&&li(5+i).dataset.opened==='true'&&inert.posts.length===postCount&&reads.some(u=>u.includes('fromSeq=')&&!u.includes('lean=1')));
     }
+    record('P3.9 docked host retains its list and never takes focus on jump',
+      checks.filter(c=>/^pane resident \d: centred/.test(c.name)&&c.passed).length===5&&
+      checks.filter(c=>/^cold \d: same-conversation reset/.test(c.name)&&c.passed).length===5);
     // Same cold read through the unchanged pop-up as a like-for-like baseline.
     button('rounds').click();await frames();
     for(let i=0;i<5;i++){await open();pill.click();const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'popup cold');popupCold.push(performance.now()-t);await frames();check('pop-up cold '+i+': correct row and closed host',panel.hidden&&centred(row(5+i)));}
@@ -245,15 +263,718 @@
     const beforeHistory=inert.requests.length;await api.browse({backend:'history',storeRef:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
     await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60,'History rounds');await frames();
     check('📦 History uses pane with all rounds and ordinary archive reads only',shown(panel)&&list.children.length===120&&!api.state.rounds.live&&inert.requests.slice(beforeHistory).filter(u=>u.startsWith('/api/history/events')).every(u=>!u.includes('lean=')));
+    record('P4.25 docked first rows start the outline without reopening the list',
+      panel.parentElement===he('rounds-pane')&&inert.requests.slice(beforeHistory).some(u=>u.startsWith('/api/history/events')&&u.includes('fromSeq=0')&&!u.includes('lean='))&&
+      list.children.length===120);
     // A standalone sessions document has no editor and cannot acquire this host, even with the saved editor preference.
     const solo=hd.createElement('iframe');hd.body.append(solo);solo.srcdoc=viewer;await new Promise(r=>solo.onload=r);await frames();
     check('standalone sessions page never shows Rounds pane',!shown(solo.contentDocument.getElementById('rounds-pane'))&&!solo.contentDocument.documentElement.classList.contains('rounds-on'));solo.remove();
     measure('popup_open_painted_placed',openSamples);measure('popup_resident_jump',popup);measure('pane_resident_jump',pane);measure('pane_read_jump',cold);measure('popup_read_jump',popupCold);
     timings.fixture={rows:660,prose_messages:120,rounds:60,samples_per_case:5,clock:'performance.now; real CDP frames, no virtual time',transport:'in-memory readers, zero network latency',coldReads,
       server_adds:'ordinary position read and server serialization for a nonresident jump; sequential lean outline reads on an opened conversation'};
+    // Untimed CV-05 arm. Hold the viewer's own position read, not a mock of Show
+    // or a private reset. Keep the original timing samples and assertions above.
+    const cv05='P3.11 star and mark notices repaint the docked list while a jump read is held';
+    const scope='P3.4 one changed mark touches only the affected dots and list entries';
+    let releaseJump;
+    try{
+      await open();
+      show(li(5));await frames();
+      const original=[...list.children],at=list.scrollTop,focus=el('transcript');focus.focus();
+      const markClient=hw.opcMarks.kind('round-reads'),change=C.R[56].reply.star,key=change.key;
+      const oldDot=li(56).querySelector('button.round-read')?.textContent;
+      const oldStar=li(56).querySelector('.round-star')?.textContent;
+      const prior=inert.posts.length;
+      const gate=new Promise(resolve=>releaseJump=resolve);
+      inert.u26Jump={gate,reached:null};
+      li(5).querySelector('.round-jump').click();
+      await until(()=>inert.u26Jump.reached!==null,'CV-05 position read held');
+      await frames();
+      const arrivedBeforeStore=!!row(5);
+      const markedRead=oldDot==='●';
+      await hw.opcItemStars.set(change,oldStar==='☆');
+      await frames();
+      // Count real operations on unrelated retained list entries during the mark
+      // notification. No claim about a pure computation that never accesses a node.
+      const visits=[],restore=[];
+      for(const node of original.filter(n=>n.dataset.round!==key)){
+        for(const method of ['querySelector','setAttribute','toggleAttribute','getBoundingClientRect']){
+          const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];
+          node[method]=function(...args){visits.push({key:this.dataset.key,method});return native.apply(this,args);};
+          restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+        }
+      }
+      try{await markClient.set(key,markedRead);await frames();}
+      finally{for(const undo of restore)undo();}
+      const changed=oldDot&&li(56).querySelector('button.round-read')?.textContent===(markedRead?'○':'●')&&
+        oldStar&&li(56).querySelector('.round-star')?.textContent===(oldStar==='☆'?'★':'☆');
+      record(scope,changed&&visits.length===0,{retainedPeerOperations:visits});
+      const beforeLanding=changed&&!arrivedBeforeStore&&!row(5)&&shown(panel)&&near(list.scrollTop,at)&&d.activeElement===focus&&
+        original.every((n,i)=>list.children[i]===n)&&inert.posts.length===prior+1&&
+        JSON.stringify(inert.posts.at(-1).set)===JSON.stringify({[key]:markedRead});
+      releaseJump();inert.u26Jump=null;
+      await until(()=>row(5)?.classList.contains('reveal-flash'),'CV-05 exact landing');await frames();
+      record(cv05,beforeLanding&&shown(panel)&&near(list.scrollTop,at)&&original.every((n,i)=>list.children[i]===n)&&inert.posts.length===prior+1);
+    }catch(e){record(cv05,false,{fixture:e.message});}
+    finally{releaseJump?.();inert.u26Jump=null;}
+     // T26b adds work-scope and source-wiring arms before the unchanged timing cut.
+     function p3EntryJournal(){
+       const ops=[],restore=[],owners=new Map();
+       for(const entry of list.children)for(const node of [entry,...entry.querySelectorAll('*')])owners.set(node,entry.dataset.key);
+       const take=records=>{for(const mutation of records){const key=owners.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}};
+       const observer=new hw.MutationObserver(take);observer.observe(list,{subtree:true,attributes:true,childList:true});
+       for(const [node,key]of owners){
+         for(const method of ['getBoundingClientRect','getClientRects','querySelector','querySelectorAll','getAttribute','setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','insertBefore','remove','removeChild']){
+           const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];if(typeof native!=='function')continue;
+           node[method]=function(...args){ops.push({key,action:/^get(?:Bounding|Client)/.test(method)?'geometry':/^(?:query|getAttribute)/.test(method)?'visit':'write',prop:method});return native.apply(this,args);};
+           restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+         }
+         for(const prop of ['children','clientHeight','clientWidth','scrollHeight','scrollWidth','offsetHeight','offsetWidth','offsetTop','offsetLeft']){
+           let proto=node,descriptor;
+           while(proto&&!(descriptor=Object.getOwnPropertyDescriptor(proto,prop)))proto=Object.getPrototypeOf(proto);
+           if(!descriptor?.get)continue;
+           const own=Object.getOwnPropertyDescriptor(node,prop);
+           Object.defineProperty(node,prop,{configurable:true,get(){ops.push({key,action:prop==='children'?'visit':'geometry',prop});return descriptor.get.call(this);}});
+           restore.push(()=>own?Object.defineProperty(node,prop,own):delete node[prop]);
+         }
+       }
+       return {ops,finish(){take(observer.takeRecords());observer.disconnect();for(const undo of restore.reverse())undo();}};
+     }
+     function p3RectangleHead(){
+       const rounds=api.state.rounds,view=list.getBoundingClientRect(),spans=new Map();
+       for(const entry of list.children){
+         if(!(entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread))continue;
+         const rect=entry.getBoundingClientRect(),old=spans.get(entry.dataset.round);
+         spans.set(entry.dataset.round,old?{top:Math.min(old.top,rect.top),bottom:Math.max(old.bottom,rect.bottom)}:{top:rect.top,bottom:rect.bottom});
+       }
+       let above=0,here=0,below=0;
+       for(const rect of spans.values())if(rect.bottom<=view.top+1)above++;else if(rect.top>=view.bottom-1)below++;else here++;
+       const parts=[above&&'↑'+above,here&&'●'+here,below&&'↓'+below].filter(Boolean),say=n=>n+(n===1?' unread round':' unread rounds');
+       const text=(parts.length?parts.join(' '):rounds.total?rounds.total+' unread':'Nothing unread')+(rounds.streaming?' ⋯':'');
+       const where=parts.length?[above&&say(above)+' above in this list',here&&say(here)+' in view',below&&say(below)+' below in this list'].filter(Boolean):
+         [rounds.total?say(rounds.total):'Nothing unread'];
+       return {text,label:[...where,rounds.streaming&&'a round under way'].filter(Boolean).join(', ')};
+     }
+     const p3HeadMatches=expected=>he('history-rounds-summary').textContent===expected.text&&he('history-rounds-summary').getAttribute('aria-label')===expected.label;
+     async function p3ScrollHead(){
+       const before=he('history-rounds-summary').textContent,conversationTop=viewport.scrollTop,pillText=pill.textContent,
+         kept=[...list.children],posts=inert.posts.length,stars=inert.starPosts.length,focus=d.activeElement;
+       const trace=p3EntryJournal();
+       try{
+         const maximum=list.scrollHeight-list.clientHeight;list.scrollTop=list.scrollTop<maximum/2?maximum*0.8:maximum*0.2;
+         list.dispatchEvent(new hw.Event('scroll'));await frames();
+       }finally{trace.finish();}
+       const expected=p3RectangleHead();
+       return {passed:kept.length>0&&kept.every((node,i)=>list.children[i]===node)&&
+         he('history-rounds-summary').textContent!==before&&p3HeadMatches(expected)&&trace.ops.length===0&&
+         viewport.scrollTop===conversationTop&&pill.textContent===pillText&&d.activeElement===focus&&
+         inert.posts.length===posts&&inert.starPosts.length===stars,
+         expected,actual:{text:he('history-rounds-summary').textContent,label:he('history-rounds-summary').getAttribute('aria-label')},
+         operations:trace.ops.length,example:trace.ops.slice(0,12)};
+     }
+     try{
+       await open();
+       const readKeys=[C.R[2].reply.star.key,C.R[30].reply.star.key,C.R[55].reply.star.key];
+       await hw.opcMarks.kind('round-reads').setMany(Object.fromEntries(readKeys.map(key=>[key,false])));await frames();
+       panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=0;await frames();
+       const result=await p3ScrollHead();
+       record('P3.26 scrolling the docked list recounts its head without touching an entry',result.passed,result);
+     }catch(error){record('P3.26 scrolling the docked list recounts its head without touching an entry',false,{failureKind:'fixture failure',reason:String(error.stack||error)});}
+
+     try{
+       await hw.opcItemStars.note(C.R[55].reply.star.key,('A kept note that changes the entry height.\n\n').repeat(45));await frames();
+       const fold=li(55).querySelector('.round-note-fold'),collapse=panel.querySelector('[data-note-fold="collapse"]'),expand=panel.querySelector('[data-note-fold="expand"]'),
+         arms=[],posts=inert.posts.length,stars=inert.starPosts.length;
+       if(!fold)throw Error('The actual list has no note disclosure');
+       for(const [name,action]of [['all notes close',()=>collapse.click()],['all notes open',()=>expand.click()],
+         ['one note closes',()=>fold.querySelector('summary').click()],['one note opens',()=>fold.querySelector('summary').click()]]){
+         action();await frames();
+         const expected=p3RectangleHead(),headCorrect=p3HeadMatches(expected),scroll=await p3ScrollHead();
+         arms.push({name,headCorrect,expected,scroll});
+       }
+       record('P3.27 after a note fold opens or closes the list head still counts by the rectangle rule and the next list scroll touches no entry',
+         arms.every(arm=>arm.headCorrect&&arm.scroll.passed)&&inert.posts.length===posts&&inert.starPosts.length===stars,{arms});
+     }catch(error){record('P3.27 after a note fold opens or closes the list head still counts by the rectangle rule and the next list scroll touches no entry',false,
+       {failureKind:'fixture failure',reason:String(error.stack||error)});}
+
+     try{
+       const store=hw.opcItemStars,captured=[];
+       hw.opcItemStars={...store,itemMenu(star,hint,options){const node=store.itemMenu.call(this,star,hint,options);captured.push({star,options,node});return node;}};
+       Object.defineProperty(hw.opcItemStars,'available',{get:()=>store.available});
+       try{
+         C.R[55].reply.text+='\n\n**Exact resident source** 🌱.\n\n```text\nkept spaces  \n```\n';
+         C.R[5].reply.text+=' A source beyond both preview edges. '.repeat(90)+'\n\nExact nonresident closing source 🌱.';
+         await open();
+         if(button('rounds').getAttribute('aria-pressed')==='true'){button('rounds').click();await frames();}
+         if(!panel.hidden)he('history-rounds-close').click();
+         pill.click();await frames();
+         const resident=captured.find(entry=>entry.options?.className==='round-more'&&entry.star()?.key===C.R[55].reply.star.key),
+           outside=captured.find(entry=>entry.options?.className==='round-more'&&entry.star()?.key===C.R[5].reply.star.key),
+           optionsPresent=typeof resident?.options?.copyText==='function'&&typeof outside?.options?.copyText==='function',
+           posts=inert.posts.length,stars=inert.starPosts.length,details={captured:captured.length,optionsPresent,
+             residentOption:typeof resident?.options?.copyText,nonresidentOption:typeof outside?.options?.copyText};
+         let good=false;
+         if(optionsPresent){
+           const actual=[...api.state.rows.values()].find(row=>row.speakEvent?.uuid===C.R[55].reply.uuid),
+             absent=[...api.state.rows.values()].every(row=>row.speakEvent?.uuid!==C.R[5].reply.uuid),
+             before=inert.requests.length,residentSource=await resident.options.copyText(),afterResident=inert.requests.length,
+             source=await outside.options.copyText(),ordinary=inert.requests.slice(afterResident).filter(url=>url.startsWith('/api/claude/events')&&!url.includes('lean=1'));
+           Object.assign(details,{residentExact:residentSource===actual?.speakEvent?.text,nonresidentExact:source===C.R[5].reply.text,
+             nonresidentAbsent:absent,residentReads:afterResident-before,ordinary});
+           good=!!actual&&absent&&residentSource===actual.speakEvent.text&&afterResident===before&&source===C.R[5].reply.text&&
+             ordinary.length===1&&new URL(ordinary[0],location.href).searchParams.get('fromSeq')===String(C.R[5].reply.seq);
+           const transport=inert.transport;let wrongUuid=false;
+           inert.transport=async(url,init)=>{
+             const response=await transport(url,init),query=new URL(String(url),location.href);
+             if(query.pathname==='/api/claude/events'&&!query.searchParams.has('lean')&&query.searchParams.get('fromSeq')===String(C.R[5].reply.seq)){
+               const data=await response.json();data.events=data.events.map(event=>event.uuid===C.R[5].reply.uuid?{...event,uuid:'different-native-uuid'}:event);
+               return new Response(JSON.stringify(data));
+             }
+             return response;
+           };
+           try{await outside.options.copyText();}catch(_){wrongUuid=true;}finally{inert.transport=transport;}
+           details.wrongUuidRejected=wrongUuid;good=good&&wrongUuid;
+         }else details.getterBody='Unexecuted because the row menu option is absent at S.';
+         record('P3.28 a Rounds-list row menu receives a Copy text source that answers that row whole message',
+           optionsPresent&&good&&inert.posts.length===posts&&inert.starPosts.length===stars,details);
+       }finally{hw.opcItemStars=store;}
+     }catch(error){record('P3.28 a Rounds-list row menu receives a Copy text source that answers that row whole message',false,
+       {failureKind:'fixture failure',reason:String(error.stack||error)});}
+
+     // T26c: the permitted late anchor read keeps older clipped rows from moving the reading position.
+     {
+       const name='P3.29 older clipped rounds arriving above the docked list keep the exact reading position';
+       const uuid='55555555-5555-4555-8555-555555555555',
+         session={...A,sessionRef:'p329-session',uuid,executionId:'cc-'+uuid,title:'Older rounds fixture',
+           scopes:[{scopeRef:'p329-main',label:'main'}]},
+         data=build('O','claude:'+session.executionId),native=inert.transport,requests=[];
+       data.R[1].reply.text=Array.from({length:9},(_,i)=>'Older short reply line '+i+'.').join('\n');
+       const styles=hd.createElement('style');
+       // Integer line boxes avoid a rounding tolerance; native anchoring cannot mask the painter's correction.
+       styles.textContent='#history-rounds-list{overflow-anchor:none}'+
+         '#history-rounds-list :is(.round-head,.round-wake,.round-meta){font-size:20px;line-height:24px}'+
+         '#history-rounds-list .round-text{font-size:20px;line-height:27px}';
+       let release,held=false,result={passed:false};
+       const gate=new Promise(resolve=>release=resolve);
+       inert.transport=async(url,init)=>{
+         const address=new URL(String(url),location.href),q=Object.fromEntries(address.searchParams);
+         if(address.pathname!=='/api/claude/events'||q.sessionRef!==session.sessionRef)return native(url,init);
+         inert.requests.push(String(url));requests.push({url:String(url),lean:!!q.lean,from:q.fromSeq});
+         if(q.lean&&q.fromSeq==='0'){held=true;await gate;}
+         const cursor=q.cursor||'',at=cursor?Number(cursor.split('-').at(-1)):q.fromSeq!==undefined?Number(q.fromSeq):data.E.length-100,
+           end=cursor.startsWith('p329-delta-')?data.E.length:Math.min(data.E.length,at+100),more=end<data.E.length;
+         return response(env('claude',{sessionRef:session.sessionRef,scopeRef:session.scopes[0].scopeRef,fileEpoch:'p329-epoch',leafRef:'leaf',
+           events:data.E.slice(at,end).map(event=>({...event,calls:q.lean?event.calls.map(call=>({id:call.id,block:call.block,name:call.name})):event.calls})),
+           status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'p329-forward-'+end:null,
+           deltaCursor:'p329-delta-'+end,branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})}));
+       };
+       try{
+         hd.head.append(styles);
+         if(button('rounds').getAttribute('aria-pressed')!=='true'){button('rounds').click();await frames();}
+         await api.browse(session);api.setFollow(false,{byScroll:true});
+         await until(()=>held&&!api.state.loading&&api.state.rows.size===100&&list.children.length>2,'P3.29 current window before the older outline');
+         const outline=[...api.state.outlines.values()].find(value=>value.epoch==='p329-epoch');
+         if(!outline?.reading||outline.end!==0||outline.view)throw Error('The held older outline must be the actual current owner');
+         panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));
+         const target=[...list.children].find(entry=>entry.whole?.uuid===data.R[55].reply.uuid);
+         if(!target)throw Error('The retained reading-position entry is not resident');
+         list.scrollTop+=target.getBoundingClientRect().top-list.getBoundingClientRect().top-18;await frames();
+         const view=list.getBoundingClientRect(),anchor=[...list.children].find(entry=>entry.getBoundingClientRect().bottom>view.top),
+           before={key:anchor?.dataset.key,offset:anchor?.getBoundingClientRect().top-view.top,top:list.scrollTop,
+             entries:[...list.children],posts:inert.posts.length,stars:inert.starPosts.length};
+         if(!anchor||list.scrollTop===0||api.state.roundsAim)throw Error('The docked list must have a touched, retained reading position');
+         release();await until(()=>!outline.reading&&list.children.length>before.entries.length,'P3.29 older rounds painted');await frames();
+         const afterView=list.getBoundingClientRect(),afterAnchor=[...list.children].find(entry=>entry.getBoundingClientRect().bottom>afterView.top),
+           offset=afterAnchor?.getBoundingClientRect().top-afterView.top,
+           older=[...list.children].find(entry=>entry.whole?.uuid===data.R[1].reply.uuid),
+           clip=older?.querySelector('.round-text')?.dataset.clip;
+         result={passed:panel.parentElement===he('rounds-pane')&&shown(panel)&&older&&clip==='split'&&
+           !before.entries.includes(older)&&before.entries.every(entry=>[...list.children].includes(entry))&&
+           afterAnchor===anchor&&offset===before.offset&&inert.posts.length===before.posts&&inert.starPosts.length===before.stars,
+           before:{key:before.key,offset:before.offset,top:before.top,entries:before.entries.length},
+           after:{key:afterAnchor?.dataset.key,offset,top:list.scrollTop,entries:list.children.length},
+           clippedOlderReply:older?.dataset.key,clip,shortReplyChars:data.R[1].reply.text.length,
+           integerLineBoxes:true,requests};
+       }catch(error){result={passed:false,failureKind:'fixture failure',reason:String(error.stack||error),requests};}
+       finally{
+         release();
+         try{if(api.state.session?.sessionRef===session.sessionRef)await api.browse(A);}
+         catch(error){result.passed=false;result.cleanupError=String(error.stack||error);}
+         inert.transport=native;styles.remove();
+       }
+       record(name,result.passed,result);
+     }
+
+     // T26e: a size-only pass must reach the real painter and the list's rectangle-rule head.
+     {
+       const name="P3.31 a docked list's width or height change repaints its clips and recounts its head",
+         uuid='66666666-6666-4666-8666-666666666666',
+         session={...A,sessionRef:'p331-session',uuid,executionId:'cc-'+uuid,title:'Resized rounds fixture',
+           scopes:[{scopeRef:'p331-main',label:'main'}]},
+         data=build('W','claude:'+session.executionId),native=inert.transport,lib=hw.opcSeenLatest,
+         originalWidth=list.clientWidth,requests=[];
+       data.R[1].reply.text='A short reply keeps its whole text until a narrower pane wraps it into more lines. '.repeat(3);
+       let release,holdPoll=false,lastPaint,paintCalls=0,result={passed:false};
+       const gate=new Promise(resolve=>release=resolve);
+       const resizeRounds=async wanted=>{
+         const outer=frame.getBoundingClientRect(),inside=inner.getBoundingClientRect(),divider=he('rounds-divider').getBoundingClientRect(),
+           x=outer.left+inside.left+divider.left+4,y=outer.top+inside.top+divider.top+60,delta=list.clientWidth-wanted;
+         await mouse('move',x,y);await mouse('press',x,y);await mouse('drag',x+delta,y);await mouse('release',x+delta,y);await frames();
+       };
+       inert.transport=async(url,init)=>{
+         const address=new URL(String(url),location.href),q=Object.fromEntries(address.searchParams);
+         if(address.pathname!=='/api/claude/events'||q.sessionRef!==session.sessionRef)return native(url,init);
+         inert.requests.push(String(url));requests.push({url:String(url),held:holdPoll&&!!q.cursor?.startsWith('p331-delta-')});
+         if(holdPoll&&q.cursor?.startsWith('p331-delta-'))await gate;
+         const cursor=q.cursor||'',at=cursor?Number(cursor.split('-').at(-1)):q.fromSeq!==undefined?Number(q.fromSeq):data.E.length-100,
+           end=cursor.startsWith('p331-delta-')?data.E.length:Math.min(data.E.length,at+100),more=end<data.E.length;
+         return response(env('claude',{sessionRef:session.sessionRef,scopeRef:session.scopes[0].scopeRef,fileEpoch:'p331-epoch',leafRef:'leaf',
+           events:data.E.slice(at,end).map(event=>({...event,calls:q.lean?event.calls.map(call=>({id:call.id,block:call.block,name:call.name})):event.calls})),
+           status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'p331-forward-'+end:null,
+           deltaCursor:'p331-delta-'+end,branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})}));
+       };
+       hw.opcSeenLatest={...lib,paintRounds(...args){
+         if(args[0]===list){lastPaint=args;paintCalls++;}
+         return lib.paintRounds.apply(this,args);
+       }};
+       try{
+         if(button('rounds').getAttribute('aria-pressed')!=='true'){button('rounds').click();await frames();}
+         await resizeRounds(650);
+         await api.browse(session);
+         await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60&&
+           ![...api.state.outlines.values()].some(outline=>outline.epoch==='p331-epoch'&&outline.reading),'P3.31 complete unchanged rounds');
+         api.setFollow(false,{byScroll:true});holdPoll=true;
+         panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=0;await frames();
+         api.controls();await frames();
+         const target=()=>[...list.children].find(entry=>entry.whole?.uuid===data.R[1].reply.uuid)?.querySelector('.round-text'),
+           before={width:list.clientWidth,height:list.clientHeight,head:he('history-rounds-summary').textContent,
+             clip:target()?.dataset.clip,items:api.state.roundItems,version:api.state.rounds.version,
+             entries:[...list.children],posts:inert.posts.length,stars:inert.starPosts.length,calls:paintCalls};
+         if(!lastPaint||before.clip!=='whole'||!p3HeadMatches(p3RectangleHead()))
+           throw Error('The open docked list must start with a whole short preview and a correct head');
+         await resizeRounds(180);api.controls();await frames();
+         const actual={width:list.clientWidth,height:list.clientHeight,text:he('history-rounds-summary').textContent,
+           label:he('history-rounds-summary').getAttribute('aria-label'),clip:target()?.dataset.clip,paintWidth:target()?.width},
+           callsAfterPass=paintCalls-before.calls,version=api.state.rounds.version;
+         // Repaint with the real painter's last actual inputs, outside the measured controls pass.
+         lib.paintRounds.apply(lib,lastPaint);
+         const expected={...p3RectangleHead(),clip:target()?.dataset.clip,paintWidth:target()?.width};
+         if(before.width===actual.width||before.clip===expected.clip)
+           throw Error('The real divider must change the short preview from whole to clipped');
+         result={passed:shown(panel)&&panel.parentElement===he('rounds-pane')&&api.state.roundItems===before.items&&
+           version===before.version&&before.entries.every((entry,i)=>list.children[i]===entry)&&
+           actual.text===expected.text&&actual.label===expected.label&&actual.clip===expected.clip&&
+           inert.posts.length===before.posts&&inert.starPosts.length===before.stars,
+           before:{width:before.width,height:before.height,head:before.head,clip:before.clip,version:before.version},
+           actual,expected,callsAfterPass,version,markWrites:inert.posts.length-before.posts,
+           starWrites:inert.starPosts.length-before.stars,requests};
+       }catch(error){result={passed:false,failureKind:'fixture failure',reason:String(error.stack||error),requests};}
+       finally{
+         release();inert.transport=native;hw.opcSeenLatest=lib;
+         try{await resizeRounds(originalWidth);if(api.state.session?.sessionRef===session.sessionRef)await api.browse(A);}
+         catch(error){result.passed=false;result.cleanupError=String(error.stack||error);}
+       }
+       record(name,result.passed,result);
+     }
+
+     // T26f: the shared painter in the actual docked host, isolated from the shell's later head recount (P36).
+     {
+       const H=ConversationHarness,handleSource=await read('handle-links.js'),noteCss=await read('note-editor.css'),
+         rowSource=await read('conversation-row.js'),longReply=Array.from({length:9},(_,i)=>'Changed short reply line '+i+'.').join('\n');
+       async function p35Fixture({anchor='auto',long=false}={}){
+         const data=H.makeScaleFixture({source:'host-stored',rows:120,seed:'check-p35-boundary'}),
+           replies=data.events.filter(event=>event.kind==='assistant'&&event.star);
+         for(const event of data.events)if(event.star){
+           event.text=(event.kind==='user'?'Question ':'Answer ')+event.seq+'. Short exact prose.';
+           event.textBytes=H.bytes(event.text);
+         }
+         if(long){replies[0].text=longReply;replies[0].textBytes=H.bytes(longReply);}
+         const library=await H.makeLibraryFixture({count:120,fixture:data});
+         for(const entry of Object.values(library.entries))entry.note='';
+         library.entries[replies[0].star.key].note='Kept note [ap:NOTE01].';
+         const reader=H.makeReader({fixtures:[data],library,origin:location.origin}),probe=document.createElement('iframe');
+         probe.style.cssText='width:800px;height:700px;border:0';probe.title='Isolated real docked Rounds painter';
+         const markup=new DOMParser().parseFromString(hhtml,'text/html'),
+           host=markup.getElementById('rounds-pane'),panel=markup.getElementById('history-rounds');
+         panel.hidden=false;host.append(panel);
+         document.body.append(probe);
+         const loaded=new Promise(resolve=>probe.addEventListener('load',resolve,{once:true}));
+         probe.srcdoc='<!doctype html><html><head><base href="'+base.href+'"><style>'+hcss+'\n'+noteCss+
+           '\nbody{display:block!important;margin:0!important;height:auto!important}'+
+           '#rounds-pane{display:flex;width:382px;height:360px;margin:12px}'+
+           (anchor==='none'?'#history-rounds-list{overflow-anchor:none}':'')+
+           '#resident{height:50px;overflow:auto}</style></head><body>'+host.outerHTML+
+           '<div id="resident"></div><button id="reading-focus">Keep reading focus</button></body></html>';
+         await loaded;
+         const win=probe.contentWindow,doc=win.document,errors=[],pending=new Set(),scanner={scheduled:0,fired:0},
+           nativeTimeout=win.setTimeout;
+         Object.defineProperty(win,'localStorage',{value:H.makeStorage()});
+         win.fetch=reader.actor('desktop','p35-acceptance').fetch;
+         win.addEventListener('error',event=>errors.push(event.message));
+         win.addEventListener('unhandledrejection',event=>errors.push(String(event.reason?.stack||event.reason)));
+         // Forward the scanner's own timer unchanged. Drain its callback, not an invented latency threshold.
+         win.setTimeout=function(callback,delay,...args){
+           if(callback!==win.opcHandleLinks?.flush)return nativeTimeout.call(this,callback,delay,...args);
+           scanner.scheduled++;let resolve;
+           const done=new Promise(finish=>resolve=finish);pending.add(done);
+           return nativeTimeout.call(this,function(...values){
+             try{return callback.apply(this,values);}
+             finally{scanner.fired++;pending.delete(done);resolve();}
+           },delay,...args);
+         };
+         for(const source of [marked,purify,markdown,marks,stars,rowSource,seen,handleSource]){
+           const script=doc.createElement('script');script.textContent=source;doc.body.append(script);
+         }
+         await win.opcItemStars.refresh();await win.opcItemStars.ready;
+         const reads=win.opcMarks.kind('round-reads');reads.watch(replies[0].star.key);await reads.refresh();
+         const list=doc.getElementById('history-rounds-list'),tracker=win.opcSeenLatest.create(doc.getElementById('resident')),
+           options={shown:new win.Set(),jump(){},stars:{store:win.opcItemStars},reads};
+         let current;
+         const rounds=(events=data.events)=>{
+           const items=events.map(event=>{
+             const projection=win.opcConversationRow.projectEvent(event,{backend:'claude'});
+             return {...projection.round,seq:event.seq,shown:projection.round.content,node:null};
+           });
+           return current=tracker.rounds('p35-acceptance',items,{epoch:data.epoch,end:true,reads});
+         };
+         const checkpoint=async()=>{await Promise.resolve();await Promise.resolve();},
+           paint=(value=current||rounds())=>win.opcSeenLatest.paintRounds(list,value,options),
+           drainScanner=async()=>{await checkpoint();while(pending.size)await Promise.all([...pending]);},
+           paintFrames=async()=>{for(let i=0;i<2;i++)await new Promise(win.requestAnimationFrame);},
+           posts=()=>reader.requests.filter(request=>request.method==='POST');
+         return {win,doc,list,host:doc.getElementById('rounds-pane'),panel:doc.getElementById('history-rounds'),
+           data,replies,reads,reader,errors,scanner,rounds,paint,checkpoint,drainScanner,frames:paintFrames,posts,
+           async warm(value){paint(value);await paintFrames();await drainScanner();},
+           close(){probe.remove();}};
+       }
+       function p35Journal(f){
+         const {win,list}=f,ops=[],undo=[];
+         const owner=node=>{
+           let at=node?.nodeType===1?node:node?.parentElement;
+           while(at&&at.parentElement!==list)at=at.parentElement;
+           return at?.parentElement===list?at:null;
+         };
+         const take=records=>{for(const mutation of records){
+           const entry=owner(mutation.target);
+           if(entry)ops.push({key:entry.dataset.key,action:'mutation',prop:mutation.attributeName||mutation.type});
+         }};
+         const observer=new win.MutationObserver(take);
+         observer.observe(list,{subtree:true,attributes:true,childList:true,characterData:true});
+         const wrap=(proto,prop,action)=>{
+           const original=proto[prop];if(typeof original!=='function')return;
+           proto[prop]=function(...args){
+             take(observer.takeRecords());const entry=owner(this);
+             if(entry)ops.push({key:entry.dataset.key,action,prop,
+               ...(prop==='closest'?{caller:String(new Error().stack).split('\n').slice(2,6).join('\n')}:{})});
+             return Reflect.apply(original,this,args);
+           };
+           undo.push(()=>proto[prop]=original);
+         };
+         for(const prop of ['getBoundingClientRect','getClientRects'])wrap(win.Element.prototype,prop,'geometry');
+         for(const prop of ['querySelector','querySelectorAll','getAttribute','closest','matches'])wrap(win.Element.prototype,prop,'visit');
+         for(const prop of ['setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','remove'])
+           wrap(win.Element.prototype,prop,'write');
+         for(const prop of ['insertBefore','appendChild','removeChild','replaceChild'])wrap(win.Node.prototype,prop,'write');
+         for(const prop of ['children','clientWidth','clientHeight','scrollHeight','scrollWidth','offsetHeight','offsetWidth','offsetTop','offsetLeft']){
+           let proto=win.Element.prototype,descriptor;
+           while(proto&&!(descriptor=Object.getOwnPropertyDescriptor(proto,prop)))proto=Object.getPrototypeOf(proto);
+           if(!descriptor?.get)continue;
+           Object.defineProperty(proto,prop,{...descriptor,get(){
+             const entry=owner(this);if(entry)ops.push({key:entry.dataset.key,action:prop==='children'?'visit':'geometry',prop});
+             return descriptor.get.call(this);
+           }});
+           undo.push(()=>Object.defineProperty(proto,prop,descriptor));
+         }
+         return {ops,finish(){take(observer.takeRecords());observer.disconnect();for(const restore of undo.reverse())restore();}};
+       }
+       const decorated=(f,entry,handle)=>[...(f.win.CSS.highlights.get('opc-handle')||[])].some(range=>
+         entry.noteLine?.contains(range.startContainer)&&range.startContainer===range.endContainer&&
+         range.startContainer.data.slice(range.startOffset,range.endOffset)===handle);
+       const name32='P3.32 a nonstructural rewrite above the view keeps the reading place within 1 px',arms32=[];
+       for(const anchor of ['auto','none'])for(const direction of ['grows','shrinks']){
+         let f;
+         try{
+           f=await p35Fixture({anchor,long:direction==='shrinks'});await f.warm(f.rounds());
+           const nodes=[...f.list.children],target=nodes[Math.floor(nodes.length*0.7)],view=f.list.getBoundingClientRect();
+           f.list.scrollTop+=target.getBoundingClientRect().top-view.top-18;await f.frames();
+           const anchorEntry=nodes.find(entry=>entry.getBoundingClientRect().bottom>f.list.getBoundingClientRect().top),
+             changed=nodes.filter(entry=>entry.dataset.round===f.replies[0].star.key),
+             changedKeys=new Set(changed.map(entry=>entry.dataset.key)),focus=f.doc.getElementById('reading-focus');
+           focus.focus();
+           const before={y:anchorEntry?.getBoundingClientRect().top,top:f.list.scrollTop,
+             height:changed.reduce((sum,entry)=>sum+entry.getBoundingClientRect().height,0),posts:f.posts().length},
+             anchoring=f.win.getComputedStyle(f.list).overflowAnchor;
+           if(nodes.length<80||!anchorEntry||!changed.length||f.list.scrollTop===0||anchoring!==anchor||
+             changed.some(entry=>entry.getBoundingClientRect().bottom>f.list.getBoundingClientRect().top)||
+             f.panel.hidden||f.panel.parentElement!==f.host)throw Error('The open docked list must have a later reading place and a changed reply wholly above it.');
+           f.replies[0].text=direction==='grows'?longReply:'Answer '+f.replies[0].seq+'. Short exact prose.';
+           f.replies[0].textBytes=H.bytes(f.replies[0].text);
+           const next=f.rounds(),trace=p35Journal(f);
+           try{f.paint(next);await f.checkpoint();}finally{trace.finish();}
+           await f.frames();
+           const after={y:anchorEntry.getBoundingClientRect().top,top:f.list.scrollTop,
+             height:changed.reduce((sum,entry)=>sum+entry.getBoundingClientRect().height,0)},
+             peerOps=trace.ops.filter(op=>!changedKeys.has(op.key)),unchanged=p35Journal(f);
+           try{f.paint();await f.checkpoint();}finally{unchanged.finish();}
+           const placePassed=near(after.y,before.y),retainedPeersPassed=peerOps.length===0,
+             unchangedPassed=unchanged.ops.length===0,retained=nodes.every((entry,i)=>f.list.children[i]===entry),
+             noWrites=f.posts().length===before.posts,focusKept=f.doc.activeElement===focus,
+             heightChanged=direction==='grows'?after.height>before.height:after.height<before.height;
+           arms32.push({anchor,direction,passed:placePassed&&retainedPeersPassed&&unchangedPassed&&retained&&noWrites&&focusKept&&heightChanged&&!f.errors.length,
+             entries:nodes.length,readingKey:anchorEntry.dataset.key,changedKeys:[...changedKeys],before,after,
+             movement:after.y-before.y,heightDelta:after.height-before.height,placePassed,retainedPeersPassed,unchangedPassed,
+             retained,focusKept,heightChanged,markOrStarWrites:f.posts().length-before.posts,
+             retainedPeerOperations:peerOps.length,retainedPeerExample:peerOps.slice(0,12),
+             unchangedOperations:unchanged.ops.length,unchangedExample:unchanged.ops.slice(0,12),errors:f.errors});
+         }catch(error){arms32.push({anchor,direction,passed:false,failureKind:'fixture failure',reason:String(error.stack||error)});}
+         finally{f?.close();}
+       }
+       record(name32,arms32.length===4&&arms32.every(arm=>arm.passed),{arms:arms32});
+       const name33='P3.33 after a note save the next unchanged pass leaves no scanner work on any entry',arms33=[];
+       for(const structural of [false,true]){
+         let f;
+         try{
+           f=await p35Fixture();
+           const initial=structural?f.data.events.filter(event=>event.seq>f.replies[5].seq+1):f.data.events;
+           await f.warm(f.rounds(initial));
+           const retained=[...f.list.children],posts=f.posts().length,key=f.replies[0].star.key,
+             focus=f.doc.getElementById('reading-focus'),scheduled=f.scanner.scheduled,fired=f.scanner.fired;
+           focus.focus();
+           if(!structural)await f.win.opcItemStars.saveNote(key,'Changed note [ap:SECOND].');
+           f.paint(structural?f.rounds():undefined);
+           // Created, open disclosures have a real queued toggle callback of their own. Finish that change
+           // before observing the unchanged pass; leave the scanner's timer alone for the counted drain.
+           const toggles=structural?[...f.list.children].filter(node=>!retained.includes(node)&&node.noteFold?.open)
+             .map(node=>new Promise(resolve=>node.noteFold.addEventListener('toggle',resolve,{once:true}))):[];
+           await f.checkpoint();await Promise.all(toggles);
+           const changedEntries=f.list.children.length-retained.length,trace=p35Journal(f);
+           try{f.paint();await f.drainScanner();}finally{trace.finish();}
+           const entry=[...f.list.children].find(node=>node.noteItem?.key===key),
+             handle=structural?'[ap:NOTE01]':'[ap:SECOND]',highlighted=!!entry&&decorated(f,entry,handle),
+             writes=f.posts().slice(posts),body=writes[0]?.body,command=body?.set?.[key]||body,
+             saved=structural?writes.length===0:writes.length===1&&writes[0].path==='/api/marks/item-favorites'&&
+               (body.key===key||Object.keys(body.set||{}).length===1&&Object.hasOwn(body.set,key))&&
+               command?.text==='Changed note [ap:SECOND].'&&!Object.hasOwn(command,'starred'),
+             timerDrained=f.scanner.scheduled>scheduled&&f.scanner.fired-fired===f.scanner.scheduled-scheduled,
+             retainedKept=retained.every(node=>node.isConnected&&node.parentElement===f.list),
+             focusKept=f.doc.activeElement===focus,scannerCalls=trace.ops.filter(op=>op.prop==='closest');
+           arms33.push({name:structural?'older entries inserted above':'ordinary note',passed:trace.ops.length===0&&highlighted&&saved&&timerDrained&&
+               retainedKept&&focusKept&&(structural?changedEntries>0:changedEntries===0)&&!f.errors.length,
+             entries:f.list.children.length,changedEntries,handle,highlighted,saved,retainedKept,focusKept,timerDrained,
+             scannerTimers:{scheduled:f.scanner.scheduled-scheduled,fired:f.scanner.fired-fired},
+             operations:trace.ops.length,scannerCalls:scannerCalls.length,example:trace.ops.slice(0,12),
+             writes:writes.map(request=>({path:request.path,body:request.body})),errors:f.errors});
+         }catch(error){arms33.push({name:structural?'older entries inserted above':'ordinary note',passed:false,
+           failureKind:'fixture failure',reason:String(error.stack||error)});}
+         finally{f?.close();}
+       }
+       record(name33,arms33.length===2&&arms33.every(arm=>arm.passed),{arms:arms33});
+     }
+
+      // T26i: WO-1(b), the adjudicator's late read marks and the finder's six growing replies.
+      {
+        const name='P3.35 several entries changing height in one non-structural pass keep every remembered place and the list head exact',
+          H=ConversationHarness,assets=new Map(),arms=[];
+        async function p335Asset(name){
+          name=name.replace(/^\//,'');
+          const root=['tool-record-text.js','tool-preview-core.js'].includes(name)?
+            new URL('../../chrome-extension/codenomad-session-watcher/',base):base;
+          if(!assets.has(name))assets.set(name,fetch(new URL(name,root)).then(async response=>{
+            if(!response.ok)throw Error('P3.35 asset did not load: '+name);
+            return response.text();
+          }));
+          return assets.get(name);
+        }
+        async function p335Load(frame,page,reader,storage,errors,observe){
+          const markup=new DOMParser().parseFromString(await p335Asset(page),'text/html'),
+            scripts=[...markup.querySelectorAll('script')].map(node=>({src:node.getAttribute('src'),text:node.textContent}));
+          markup.querySelectorAll('script').forEach(node=>node.remove());
+          for(const link of markup.querySelectorAll('link')){
+            if(link.rel==='stylesheet'){
+              const style=markup.createElement('style');style.textContent=await p335Asset(link.getAttribute('href'));link.replaceWith(style);
+            }else link.remove();
+          }
+          const root=markup.createElement('base');root.href=base.href;markup.head.prepend(root);
+          const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+          frame.srcdoc='<!doctype html>'+markup.documentElement.outerHTML;await loaded;
+          const win=frame.contentWindow,doc=win.document,intervals=[],summaries=[];
+          const clock={Date:win.Date,performance:win.performance,now:()=>win.Date.now(),
+            setTimeout:win.setTimeout.bind(win),clearTimeout:win.clearTimeout.bind(win),
+            setInterval(callback,delay,...args){const id=win.setInterval(callback,delay,...args);intervals.push(id);return id;},
+            clearInterval:win.clearInterval.bind(win),requestAnimationFrame:win.requestAnimationFrame.bind(win),
+            cancelAnimationFrame:win.cancelAnimationFrame.bind(win)};
+          win.addEventListener('error',event=>errors.push(event.message||'P3.35 resource error'));
+          win.addEventListener('unhandledrejection',event=>errors.push(String(event.reason?.stack||event.reason)));
+          Object.defineProperty(win,'localStorage',{configurable:true,value:storage});
+          Object.defineProperty(win,'sessionStorage',{configurable:true,value:H.makeStorage()});
+          Object.defineProperty(win.navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+          const transport=reader.actor(page,'p335-acceptance');
+          win.fetch=(...args)=>transport.fetch(...args);
+          const lazy=doc.getElementById('claude-sessions-frame');
+          if(lazy)Object.defineProperty(lazy,'src',{configurable:true,get:()=>'',set(){}});
+          let paint,ledger;
+          for(const source of scripts){
+            const script=doc.createElement('script');script.textContent=source.src?await p335Asset(source.src):source.text;
+            if(/(?:sessions|m)\.js$/.test(source.src||''))script.conversationDependencies={reader:transport,clock,observe};
+            doc.body.append(script);
+            if(/seen-latest\.js$/.test(source.src||'')){
+              const real=win.opcSeenLatest;
+              win.opcSeenLatest={...real,
+                create(...args){const tracker=real.create(...args);return {...tracker,
+                  rounds(...values){ledger=values;return tracker.rounds(...values);}};},
+                paintRounds(...args){paint=args;return real.paintRounds(...args);},
+                listSummary(list,...args){
+                  const changed=list?._roundsRewritten||[];
+                  if(changed.length)summaries.push({rewritten:changed.length,created:changed.filter(entry=>!entry.before).length,
+                    stale:!!list._roundSpansStale,widthChanged:list.clientWidth!==list._roundSpansWidth});
+                  return real.listSummary(list,...args);
+                }};
+            }
+          }
+          return {win,doc,summaries,get paint(){return paint;},get ledger(){return ledger;},
+            stop(){intervals.forEach(id=>win.clearInterval(id));}};
+        }
+        async function p335Fixture(cold){
+          const data=H.makeScaleFixture({source:'host-stored',rows:cold?240:140,
+            seed:cold?'adjudicator cold reads':'independent audit native input'}),
+            words='alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu'.split(' '),
+            library={entries:{},bodies:{}},errors=[];
+          for(const event of data.events)if(event.star){
+            const count=9+(event.seq*13)%47;
+            event.text=cold?Array.from({length:count},(_,i)=>words[(event.seq*3+i*7)%words.length]).join(' ')+'.':
+              (event.kind==='user'?'Question ':'Reply ')+event.seq+'.';
+            event.textBytes=H.bytes(event.text);
+            library.entries[event.star.key]={kind:'message',role:event.kind,session:data.sessionKey,
+              time:event.time,excerpt:event.text,starred:false,note:''};
+          }
+          const reader=H.makeReader({fixtures:[data],library,origin:location.origin}),probe=document.createElement('iframe');
+          probe.style.cssText='border:0;display:block;width:1400px;height:950px';probe.title='P3.35 actual docked Manager App';
+          document.body.append(probe);
+          let editor,view,api;
+          try{
+            editor=await p335Load(probe,'index.html',reader,H.makeStorage({pane_backend_v1:'claude',pane_rounds_pane_v1:'shown'}),errors);
+            view=await p335Load(editor.doc.getElementById('claude-sessions-frame'),'sessions.html',reader,H.makeStorage(),errors,value=>{api=value;});
+            await until(()=>api,'P3.35 actual presenter');
+            await api.browse(data.descriptor,null,null,{readOnly:true});
+            await until(()=>api.state.rows.size&&!api.state.loading,'P3.35 resident rows');
+            await view.win.opcItemStars.ready;await frames(3);
+            api.roundsHost();
+            await until(()=>api.state.roundsShown&&[...api.state.outlines.values()].some(outline=>outline.ready&&!outline.reading),'P3.35 docked outline');
+            api.controls();await frames();api.controls();
+            const list=view.doc.getElementById('history-rounds-list'),panel=view.doc.getElementById('history-rounds'),
+              host=view.doc.getElementById('rounds-pane'),focus=editor.doc.getElementById('transcript');
+            if(panel.hidden||panel.parentElement!==host||!view.paint||!list.children.length)
+              throw Error('P3.35 requires the actual visible docked list and its shipped painter');
+            return {data,reader,errors,editor,view,api,list,panel,host,focus,lib:view.win.opcSeenLatest,
+              posts:()=>reader.requests.filter(request=>request.method==='POST'),
+              close(){editor.stop();view.stop();probe.remove();}};
+          }catch(error){probe.remove();throw error;}
+          finally{editor?.stop();view?.stop();}
+        }
+        function p335Rectangle(list,rounds){
+          const view=list.getBoundingClientRect(),groups=new Map();
+          for(const entry of list.children){
+            if(!(entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread))continue;
+            const rect=entry.getBoundingClientRect(),old=groups.get(entry.dataset.round);
+            groups.set(entry.dataset.round,old?{top:Math.min(old.top,rect.top),bottom:Math.max(old.bottom,rect.bottom)}:rect);
+          }
+          let above=0,here=0,below=0;
+          for(const rect of groups.values())if(rect.bottom<=view.top+1)above++;else if(rect.top>=view.bottom-1)below++;else here++;
+          return ([above&&'↑'+above,here&&'●'+here,below&&'↓'+below].filter(Boolean).join(' ')||
+            (rounds.total?rounds.total+' unread':'Nothing unread'))+(rounds.streaming?' ⋯':'');
+        }
+        function p335Audit(f,rounds){
+          const {list,lib}=f,view=list.getBoundingClientRect(),scroll=list.scrollTop,wrongSpans=[],
+            counted=[...list.children].filter(entry=>entry.dataset.state==='first'||entry.dataset.state==='unread'||entry.dataset.unread);
+          for(const [entry,span]of list._roundSpans||[]){
+            const rect=entry.getBoundingClientRect(),expected={top:rect.top-view.top+scroll,bottom:rect.bottom-view.top+scroll};
+            if(Math.abs(span.top-expected.top)>1||Math.abs(span.bottom-expected.bottom)>1)
+              wrongSpans.push({key:entry.dataset.key,expected,remembered:{...span}});
+          }
+          const complete=list._roundSpans?.size===counted.length&&counted.every(entry=>list._roundSpans.has(entry)),
+            maximum=list.scrollHeight-list.clientHeight,step=Math.max(40,Math.round(list.clientHeight/5)),positions=new Set([0,maximum]);
+          // Cover the whole list at regular intervals and the entry edges where a wrong span changes a count.
+          for(let y=0;y<maximum;y+=step)positions.add(y);
+          for(const entry of list.children)positions.add(Math.min(maximum,Math.max(0,entry.getBoundingClientRect().top-view.top+scroll+2)));
+          const differences=[],sampled=new Set();
+          for(const y of [...positions].sort((a,b)=>a-b)){
+            list.scrollTop=y;if(sampled.has(list.scrollTop))continue;sampled.add(list.scrollTop);
+            const got=lib.listSummary(list,rounds).text,want=p335Rectangle(list,rounds);
+            if(got!==want)differences.push({scrollTop:list.scrollTop,got,want});
+          }
+          return {passed:complete&&!wrongSpans.length&&!differences.length,complete,entries:list.children.length,
+            spans:list._roundSpans?.size,wrongSpans:wrongSpans.length,spanDifferences:wrongSpans,
+            worstError:wrongSpans.reduce((error,item)=>Math.max(error,Math.abs(item.remembered.top-item.expected.top),
+              Math.abs(item.remembered.bottom-item.expected.bottom)),0),
+            positions:sampled.size,step,maximum,headWrongAt:differences.length,differences,
+            width:list.clientWidth,height:list.clientHeight};
+        }
+        for(const cold of [true,false]){
+          let f;
+          const arm=cold?'Read marks after the first paint':'Several replies at once';
+          try{
+            f=await p335Fixture(cold);
+            const {list,lib,api,view}=f,reads=view.win.opcMarks.kind('round-reads');
+            if(!reads.available||!list.querySelector('.round-read'))throw Error('P3.35 starts with the real usable reads store');
+            let rounds=api.state.rounds,selected=[];
+            if(cold){
+              reads.available=false;api.state.readsRev=(api.state.readsRev||0)+1;api.controls();await frames();
+              if(list.querySelector('.round-read'))throw Error('P3.35 must draw without dots before the reads answer');
+              rounds=api.state.rounds;
+            }else{
+              const [,native,options]=view.ledger,tracker=lib.create(view.doc.getElementById('history-viewport'));
+              // The first resident reply straddles the window boundary; use six complete represented replies after it.
+              selected=native.filter(item=>item.kind==='assistant'&&item.text&&!item.isMeta&&!item.partial).slice(1,7);
+              if(selected.length!==6)throw Error('P3.35 requires six real one-line reply inputs');
+              rounds=tracker.rounds('p335 multiple changes',native,options);
+              lib.paintRounds(list,rounds,view.paint[2]);
+              f.rewrite=()=>{
+                const uuids=new Set(selected.map(item=>item.uuid)),
+                  next=native.map(item=>uuids.has(item.uuid)?{...item,text:('A reply with enough words to grow over six preview lines. ').repeat(8)}:item);
+                rounds=tracker.rounds('p335 multiple changes',next,options);
+                lib.paintRounds(list,rounds,view.paint[2]);lib.listSummary(list,rounds);
+              };
+            }
+            // A first structural draw measures afresh; do not carry a previous artificial availability change's spans.
+            list._roundSpansStale=true;lib.listSummary(list,rounds);
+            f.panel.dispatchEvent(new view.win.PointerEvent('pointerdown',{bubbles:true}));
+            const retained=[...list.children];
+            if(!cold){
+              const target=retained[Math.floor(retained.length*0.7)];
+              list.scrollTop+=target.getBoundingClientRect().top-list.getBoundingClientRect().top-18;await frames();
+            }
+            f.focus.focus({preventScroll:true});
+            const top=list.getBoundingClientRect().top,anchor=retained.find(entry=>entry.getBoundingClientRect().bottom>top),
+              heights=new Map(retained.map(entry=>[entry,entry.getBoundingClientRect().height])),
+              before={offset:anchor?.getBoundingClientRect().top-top,posts:f.posts().length,summaries:view.summaries.length,
+                width:list.clientWidth,spans:list._roundSpans},changed=retained.filter(entry=>selected.some(item=>item.uuid===entry.whole?.uuid));
+            if(!anchor||(!cold&&(changed.length!==6||changed.some(entry=>entry.getBoundingClientRect().bottom>top))))
+              throw Error('P3.35 requires a remembered reading place below all six replies');
+            if(cold){await reads.refresh();await frames();rounds=api.state.rounds;}
+            else{f.rewrite();await frames();}
+            const movement=anchor.getBoundingClientRect().top-list.getBoundingClientRect().top-before.offset,
+              heightChanged=retained.filter(entry=>Math.abs(entry.getBoundingClientRect().height-heights.get(entry))>=1).length,
+              retainedKept=retained.length===list.children.length&&retained.every((entry,i)=>list.children[i]===entry),
+              focusKept=f.editor.doc.activeElement===f.focus,passes=view.summaries.slice(before.summaries),
+              incremental=passes.some(pass=>pass.rewritten>1&&!pass.created&&!pass.stale&&!pass.widthChanged)&&list._roundSpans===before.spans,
+              dotsReturned=reads.available&&!!list.querySelector('.round-read'),
+              replyChanges=changed.map(entry=>({key:entry.dataset.key,before:heights.get(entry),after:entry.getBoundingClientRect().height})),
+              result=p335Audit(f,rounds),writes=f.posts().slice(before.posts),
+              heightsProved=cold?heightChanged>1:replyChanges.length===6&&replyChanges.every(reply=>reply.after>reply.before);
+            Object.assign(result,{arm,heightChanged,rewrittenReplies:selected.length,retainedKept,focusKept,movement,
+              heightsProved,replyChanges,incremental,passes,dotsReturned,markOrStarWrites:writes.length,errors:f.errors});
+            result.passed=result.passed&&heightsProved&&retainedKept&&focusKept&&Math.abs(movement)<=1&&incremental&&
+              dotsReturned&&list.clientWidth===before.width&&!writes.length&&!f.errors.length;
+            arms.push(result);
+          }catch(error){arms.push({arm,passed:false,failureKind:'fixture failure',reason:String(error.stack||error)});}
+          finally{f?.close();}
+        }
+        record(name,arms.length===2&&arms.every(arm=>arm.passed),{arms});
+      }
+
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
     check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
-  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings,module:window.u26RoundsModule};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>

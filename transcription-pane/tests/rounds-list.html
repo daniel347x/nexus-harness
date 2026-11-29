@@ -12,7 +12,7 @@
 // G · each row's ⋯ (item-stars.js itemMenu), the ★ list's own entry menu for the row's item (reviewRowMenus, below).
 // H · a handle in a row's note is live as everywhere else (data-opc-handles): a tap opens View, never a jump.
 (async()=>{
-  const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok,detail)=>{checks.push({name,passed:!!ok,...(detail===undefined?{}:{detail})});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
@@ -354,10 +354,10 @@
           held&&isOpen(b)&&!panel.hidden&&flashes()===0&&!big()&&b.getAttribute('aria-expanded')==='true'&&row.contains(panelOf(b)));
       });
       await step('actions per kind',async()=>{
-        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy|⤢ Large view'],
-            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']]:
-          [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy|⤢ Large view'],
-            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']];
+        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']]:
+          [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']];
         for(const [name,row,want] of kinds){
           await open(row);const seen=labels(more(row)),p=panelOf(more(row)),menu=p.getBoundingClientRect(),view=w.innerWidth,heights=[...p.children].map(x=>Math.round(x.getBoundingClientRect().height));closeMenus();await sleep(10);
           check(prefix+' G '+name+': '+want+' (the ★ list\'s own popover, inside the screen) '+JSON.stringify({seen,left:Math.round(menu.left),right:Math.round(menu.right),view,heights}),
@@ -398,8 +398,8 @@
         check(prefix+' G ⤢ Large view: the row\'s own press-and-hold reader, the whole message over the list; Close returns to it as it was',shownWhole&&!big()&&host.hidden&&!panel.hidden);
       });
       await step('Copy',async()=>{
-        const before=copied.length;await pick(reply(33),'Copy');await until(()=>copied.length===before+1,prefix+' copied');
-        const plain=copied.at(-1);await pick(reply(39),'Copy');await until(()=>copied.length===before+2,prefix+' copied twice');const starred=copied.at(-1);
+        const before=copied.length;await pick(reply(33),'Copy for Manager');await until(()=>copied.length===before+1,prefix+' copied');
+        const plain=copied.at(-1);await pick(reply(39),'Copy for Manager');await until(()=>copied.length===before+2,prefix+' copied twice');const starred=copied.at(-1);
         check(prefix+' G Copy: the ★ list\'s block for a Manager; a reply never starred a plain Message, a starred one ★ Starred, each with its key '+JSON.stringify({plain:plain.split('\n')[0],starred:starred.split('\n')[0]}),
           plain.startsWith('**Message** · ')&&plain.includes('- Key: `'+R[33].reply.star.key+'`')&&!plain.includes('(starred')&&plain.includes('> '+word(33)+' answer.')&&
           starred.startsWith('**★ Starred message** · ')&&starred.includes('- Key: `'+R[39].reply.star.key+'`'));
@@ -411,7 +411,16 @@
     }finally{w.confirm=realConfirm;}
   };
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>{
+      const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
+      const bytes=await (await fetch(new URL(name,base))).text();
+      const presenter=(name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+      if(name!=='conversation.js')return row+bytes+presenter;
+      const r=await fetch(new URL('conversation-rounds.js',base));
+      if(r.status===404){window.u26RoundsModule='absent';return row+bytes+presenter;}
+      if(!r.ok)throw Error('Rounds loader response: '+r.status);
+      window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
+    };
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, handleLinks, glareCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'handle-links.js', 'glare.css'].map(read));
     // ================================================================ the phone (/m)
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -467,6 +476,39 @@
     await until(()=>api&&el('managers').querySelectorAll('[data-execution-id]').length===1,'Managers');
     el('managers').querySelector('[data-execution-id]').click();
     await until(()=>settled()&&rowOf('P40 answer')&&w.opcItemStars.available,'Manager A');await sleep(40);
+
+    // T26b P3.25: exercise the actual phone's unchanged read, not a replacement painter.
+    try {
+      pill.click();await until(()=>!sheet.hidden&&replies().length===40,'P3.25 actual phone sheet');await sleep(40);
+      const kept=[...list.children],top=list.scrollTop,posts=PS.posts.length,ops=[],restore=[],postCalls=[];
+      const identity=new Map();
+      for(const entry of kept)for(const node of [entry,...entry.querySelectorAll('*')])identity.set(node,entry.dataset.key);
+      const observer=new w.MutationObserver(records=>{
+        for(const mutation of records){const key=identity.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}
+      });
+      observer.observe(list,{subtree:true,attributes:true,childList:true});
+      for(const [node,key]of identity)for(const method of ['setAttribute','removeAttribute','toggleAttribute','append','prepend','replaceChildren','insertBefore','remove','removeChild']){
+        const own=Object.getOwnPropertyDescriptor(node,method),native=node[method];if(typeof native!=='function')continue;
+        node[method]=function(...args){ops.push({key,action:'write',prop:method});return native.apply(this,args);};
+        restore.push(()=>own?Object.defineProperty(node,method,own):delete node[method]);
+      }
+      const fetch=w.fetch;
+      w.fetch=function(input,init){if(init?.method==='POST')postCalls.push(String(input));return fetch.apply(this,arguments);};
+      try{
+        await api.readChat();
+        await new Promise(resolve=>w.requestAnimationFrame(()=>w.requestAnimationFrame(resolve)));
+      }finally{
+        for(const mutation of observer.takeRecords()){const key=identity.get(mutation.target);if(key)ops.push({key,action:'mutation',prop:mutation.attributeName||mutation.type});}
+        observer.disconnect();for(const undo of restore.reverse())undo();w.fetch=fetch;
+      }
+      record('P3.25 an unchanged /m pass: no write or mutation on any rounds-sheet entry',
+        kept.length>0&&kept.every((node,i)=>list.children[i]===node)&&list.scrollTop===top&&PS.posts.length===posts&&postCalls.length===0&&ops.length===0,
+        {entries:kept.length,operations:ops.length,example:ops.slice(0,12),postCalls});
+      el('rounds-close').click();await sleep(30);
+    }catch(error){
+      record('P3.25 an unchanged /m pass: no write or mutation on any rounds-sheet entry',false,{failureKind:'fixture failure',reason:String(error.stack||error)});
+      if(!sheet.hidden)el('rounds-close').click();
+    }
 
     // ---- A · no handle taps in the rounds list
     record('phone A: the list is marked whole-target (data-opc-no-handles)',list.hasAttribute('data-opc-no-handles'));
@@ -723,6 +765,11 @@
         executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]}];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(fixture.u26Reads&&url.startsWith('/api/marks/round-reads')){
+          fixture.u26Reads.requests.push({url,method:init?.method||'GET'});
+          return new Response(JSON.stringify({schemaVersion:1,kind:'round-reads',session:fixture.u26Reads.session,
+            since:0,revision:'u26',reads:{}}));
+        }
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -735,7 +782,8 @@
             text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),
             calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
           data=envelope({sessionRef:'s1',scopeRef:'scope-1',fileEpoch:'epoch-1',leafRef:'leaf',targetRef:'target-s1',
-            events:E.slice(at,end).map(e=>q.lean?lean(e):JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
+            events:E.slice(at,end).map(e=>q.lean?lean(e):JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta',
+            ...(q.cursor==='delta'&&fixture.u26Update?{eventUpdates:[fixture.u26Update]}:{}),...(q.lean?{lean:true}:{})});
         }
         else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
         else if(url.startsWith('/api/opencode/'))data={schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]};
@@ -909,9 +957,65 @@
       check('desktop F: a press in the margin closes it',dpanel.hidden);
       desk.style.width='';root.classList.remove('hide-sidebar');if(side)main.style.setProperty('--side-width',side);else main.style.removeProperty('--side-width');
     });
+    record('P3.10 pop-up retains focus filter and scroll through a repaint and whole-reader return · existing controls',
+      checks.some(c=>c.passed&&c.name.startsWith('desktop C: a press outside the reader'))&&
+      checks.some(c=>c.passed&&c.name.startsWith('desktop C: Close returns to the rounds panel as it was'))&&
+      checks.some(c=>c.passed&&c.name.startsWith('desktop E: notes opens the Rounds pop-up starred')));
+
+    const answer=DR[40].reply,key=answer.star.key,prefix=DC.E.slice(0,answer.seq+1),receipt=DC.E[answer.seq+1];
+    const tailTool=DC.E.slice(0,answer.seq).findLast(e=>e.calls.length&&!e.star);
+    const afterWords={...tailTool,seq:answer.seq+1,uuid:'fixture-tool-ended',recordRef:'fixture-tool-ended-ref'};
+    deskFixture.u26Reads={session:DC.session,requests:[]};
+    const u26Open=async (events,settled=true)=>{
+      if(!dpanel.hidden)de('history-rounds-close').click();
+      deskFixture.E1=events;
+      await dapi.browse(dapi.state.inventory[0]);
+      await until(()=>!dapi.state.loading&&drow('D40 answer'),'represented fixture words');
+      badge.click();await until(()=>!dpanel.hidden&&(!settled||dli('D40')),'represented list row');
+      await sleep(30);
+    };
+    await piece('P4.37',async()=>{
+      const pending={...answer,partial:true};delete pending.star;
+      await u26Open([...prefix.slice(0,-1),pending],false);
+      const live=dlist.querySelector('[data-state="live"]'),initial=deskFixture.u26Reads.requests.filter(r=>r.method==='POST').length;
+      const before={liveEntry:!!dapi.state.rounds?.live,liveRow:!!live,controls:!!live?.querySelector('button.round-read, .round-star, .round-more'),
+        head:dapi.state.rounds?.live?.reply?.head,keyAlreadyPresent:(dapi.state.rounds?.rounds || []).some(e=>e.info?.readKey===key)};
+      const pendingOk=before.liveEntry&&before.head?.startsWith('D40 answer')&&!before.controls&&!before.keyAlreadyPresent;
+      deskFixture.u26Update=answer;
+      deskFixture.E1=prefix;
+      try{
+        await dapi.page(dapi.state.delta,'delta');
+        await until(()=>dli('D40')?.querySelector('.round-star'),'the stamped reply settles');
+      }finally{deskFixture.u26Update=null;}
+      record('P4.37 an unstamped partial reply stays under way until its stamp settles',
+        pendingOk&&dli('D40').querySelector('.round-star').item?.key===key&&!!dli('D40').querySelector('.round-more')&&
+        (dapi.state.rounds?.rounds || []).some(e=>e.info?.readKey===key)&&
+        initial===deskFixture.u26Reads.requests.filter(r=>r.method==='POST').length,
+        {before,settledKey:dli('D40').querySelector('.round-star').item?.key,marks:deskFixture.u26Reads.requests});
+    });
+    for(const [name,events] of [
+      ['P4.9 tool-ended reply keeps its own star note and menu',[...prefix,afterWords,{...receipt,seq:answer.seq+2}]],
+      ['P4.10 interrupted reply keeps the last represented item controls',[...prefix,{...receipt,receipt:{...receipt.receipt,subtype:'interrupted'}}]],
+      ['P4.11 receipt-less settled reply keeps its represented item controls',prefix],
+    ])await piece(name,async()=>{
+      await u26Open(events);
+      const row=dli('D40'),before=DS.posts.length,starButton=row.querySelector('.round-star');
+      const listed=dapi.state.rounds?.rounds.find(e=>e.info?.readKey===key);
+      check(name+' · stamp and controls',listed?.info?.star?.key===key&&listed.info.seq===answer.seq&&
+        starButton?.item?.key===key&&!!row.querySelector('.round-more'));
+      starButton.click();await until(()=>DS.posts.length===before+1,'exact represented star action');
+      check(name,DS.posts.at(-1)?.key===key&&row.noteItem?.key===key&&
+        !!row.querySelector('.round-note, .round-note-add')&&!!row.querySelector('.round-more')&&!dpanel.hidden);
+    });
+
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
+  {
+    const source=checks.filter(item=>/^desktop C: (?:a right-click on a row opens|Close returns to the rounds panel)/.test(item.name));
+    record('U25 P5.30 supplied Large view retains the real whole-reader and return oracles',
+      source.length===2&&source.every(item=>item.passed));
+  }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks,module:window.u26RoundsModule},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

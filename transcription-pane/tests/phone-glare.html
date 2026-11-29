@@ -2,6 +2,272 @@
 <style>body{margin:0}iframe{width:390px;height:844px;border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
+// U25's direct common touch host. This does not adopt the presenter in m.js.
+// The existing glare checks below keep every original assertion and run first.
+async function u25TouchHost(checks) {
+  const names = {
+    'P5.13t': 'an inapplicable action reserves space but cannot receive focus',
+    'P5.16t': 'settling a streaming row leaves head boxes and prose start unchanged',
+    'P5.17t': 'changing a read or item mark leaves head boxes and prose start unchanged',
+    'P5.18t': 'opening and closing the menu leaves head boxes and prose start unchanged',
+    'P5.19t': 'a waiting Reply changes its cue without moving the head or prose',
+    'P5.20t': 'Read Aloud waiting and playing leave head boxes and prose start unchanged',
+    'P5.15': 'the common touch host uses its declared tokens without a phone head fork',
+    'P5.32': 'a transitional direct Copy uses the common trailing slot',
+  };
+  const evidence = window.u25TouchEvidence = {cells: [], hostCalls: [], errors: [], environment:
+    'Actual /m markup and styles with the common presenter, inert host, transport and audio; not native iPhone or WebKit.'};
+  const report = (id, cell, passed, detail, failureKind) => checks.push({
+    name: 'U25 ' + id + ' ' + names[id] + ' · ' + cell, passed: !!passed, detail,
+    ...(failureKind ? {failureKind, unexecuted: failureKind === 'interface absent'} : {}),
+  });
+  const base = new URL('../static/', location.href);
+  const read = async name => {
+    const response = await fetch(new URL(name, base));
+    if (!response.ok) throw Error('U25 touch fixture asset missing: ' + name);
+    return response.text();
+  };
+  const files = await Promise.all(['conversation-presenter.js', 'conversation-presenter.css'].map(async name => {
+    const response = await fetch(new URL(name, base));
+    if (response.status === 404) return {name, absent: true};
+    if (!response.ok) throw Error('U25 touch interface response: ' + name + ' ' + response.status);
+    return {name, text: await response.text()};
+  }));
+  const missing = files.filter(file => file.absent).map(file => file.name);
+  if (missing.length) {
+    for (const px of [375, 390]) for (const glare of [false, true]) for (const id of Object.keys(names))
+      report(id, px + ' px, ' + (glare ? 'glare' : 'normal'), false,
+        {missing, dependentBody: 'unexecuted'}, 'interface absent');
+    return;
+  }
+  const assets = {};
+  for (const name of ['m.html', 'm.css', 'teams-break.css', 'glare.css', 'read-aloud.css',
+    'conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js',
+    'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js',
+    'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud-doc.js', 'read-aloud.js',
+    '../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+    '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'])
+    assets[name] = await read(name);
+  const harness = await fetch('conversation-harness.cjs');
+  if (!harness.ok) throw Error('U25 touch fixture harness is missing');
+  assets.harness = await harness.text();
+  const oldReply = window.opcReply;
+  let waitingKey = null, currentFrame = null;
+  const waiters = new Set(), calls = evidence.hostCalls;
+  const reply = {open(spec) { calls.push({member: 'Reply.open', key: spec.star?.key}); },
+    waiting: key => key === waitingKey,
+    subscribe(fn) { waiters.add(fn); return () => waiters.delete(fn); }};
+  // This is the same existing Reply service input used by the desktop arm.
+  // No waiting subscription is added to the host or presenter API.
+  window.opcReply = reply;
+  try {
+    for (const px of [375, 390]) for (const glare of [false, true]) {
+      const cell = px + ' px, ' + (glare ? 'glare' : 'normal'), detail = {cell, transitions: []};
+      evidence.cells.push(detail);
+      const frame = currentFrame = document.createElement('iframe');
+      frame.title = 'Actual phone common touch host · ' + cell; frame.style.width = px + 'px'; document.body.append(frame);
+      const parsed = new DOMParser().parseFromString(assets['m.html'], 'text/html');
+      for (const node of parsed.querySelectorAll('script,link')) node.remove();
+      for (const text of [assets['m.css'], assets['teams-break.css'], assets['glare.css'],
+        assets['read-aloud.css'], files[1].text]) {
+        const style = parsed.createElement('style'); style.textContent = text; parsed.head.append(style);
+      }
+      parsed.documentElement.dataset.glare = glare ? 'on' : 'off';
+      const loaded = new Promise(resolve => frame.onload = resolve);
+      frame.srcdoc = '<!doctype html>' + parsed.documentElement.outerHTML; await loaded;
+      const w = frame.contentWindow, d = w.document, inject = text => {
+        const script = d.createElement('script'); script.textContent = text; d.body.append(script);
+      };
+      w.addEventListener('error', event => evidence.errors.push(event.message));
+      w.addEventListener('unhandledrejection', event => evidence.errors.push(String(event.reason)));
+      inject(assets.harness);
+      const H = w.ConversationHarness, data = H.makeScaleFixture({source: 'host-stored', rows: 1, seed: 'u25-touch'});
+      data.descriptor.realRole = 'manager';
+      const initial = {...data.events[0], kind: 'assistant', semanticKind: 'assistant', originKind: 'assistant',
+        prose: {availability: 'stored', hasProse: true}, text: 'A fixed **source** line 🌱.\n\nAn unchanged final paragraph.',
+        calls: [], thinking: []};
+      initial.textBytes = H.bytes(initial.text); data.events[0] = initial;
+      const reader = H.makeReader({fixtures: [data], origin: location.origin}), transport = reader.actor('touch', cell);
+      const audio = [], audioGate = {held: false, release: null, onHeld: null};
+      let onPlaying, onCopy;
+      const config = {configured: true, voiceId: 'fixture', voiceName: 'Fixture voice', modelId: 'fixture',
+        playbackRate: 1, chunkChars: 1000};
+      w.fetch = async (input, init) => {
+        const url = new URL(String(input), location.href);
+        if (url.pathname === '/api/read-aloud/settings') return new w.Response(JSON.stringify({
+          schemaVersion: 1, backend: 'read-aloud', ...config, key: {set: true, masked: 'fixture'},
+          voices: [], models: [], rewrite: {provider: null, model: null, thinking: null}}));
+        if (url.pathname === '/api/read-aloud/item') {
+          const key = Object.fromEntries(url.searchParams), text = 'An inert saved reading.';
+          return new w.Response(JSON.stringify({schemaVersion: 1, backend: 'read-aloud', found: true, config,
+            item: {id: 'u25-touch-audio', key, sourceHash: '0'.repeat(64), text,
+              chunks: [{index: 0, text, chars: text.length, seconds: 3}], createdAt: 1, complete: true,
+              voice: null, meta: {model: 'fixture', thinking: 'medium', passes: 1, contextTurns: 0, contextBytes: 0, cost: 0}}}));
+        }
+        if (url.pathname === '/api/read-aloud/audio') {
+          if (audioGate.held) await new Promise(resolve => { audioGate.release = resolve; audioGate.onHeld?.(); });
+          return new w.Response(new w.Blob(['inert audio'], {type: 'audio/mpeg'}),
+            {headers: {'Content-Type': 'audio/mpeg', 'X-Read-Aloud-Seconds': '3'}});
+        }
+        return transport.fetch(input, init);
+      };
+      Object.defineProperty(w, 'localStorage', {configurable: true, value: H.makeStorage()});
+      w.opcReply = reply; w.opcNoteEditor = {open() {}};
+      w.Audio = class {
+        constructor() { this._src = ''; this.readyState = 0; this.duration = 3; this.currentTime = 0;
+          this.paused = true; this.listeners = {}; this.playbackRate = 1; audio.push(this); }
+        get src() { return this._src; }
+        set src(value) { this._src = value; this.readyState = 0; if (value) w.queueMicrotask(() => {
+          this.readyState = 1; for (const fn of this.listeners.loadedmetadata || []) fn();
+        }); }
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+        removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(item => item !== fn); }
+        play() { this.paused = false; this.onplay?.(); onPlaying?.(); return Promise.resolve(); }
+        pause() { this.paused = true; this.onpause?.(); }
+        removeAttribute() { this._src = ''; }
+        load() {}
+      };
+      for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js',
+        'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js',
+        '../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+        '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+        'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud-doc.js', 'read-aloud.js']) inject(assets[name]);
+      await w.opcItemStars.ready; inject(files[0].text);
+      const frames = async () => { for (let i = 0; i < 2; i++) await new Promise(resolve => w.requestAnimationFrame(resolve)); };
+      const model = w.opcConversation.createConversation({reader: w.opcConversationReader.createConversationReader({fetch: transport.fetch}),
+        clock: H.makeClock(), schedule: async () => {}});
+      const {backend, sessionRef, scopeRef} = data.descriptor;
+      await model.open({at: 0, binding: {backend, sessionRef, scopeRef}, viewId: data.viewId});
+      const current = () => model.lookupRow(initial.recordRef), reads = new Map();
+      const note = (member, ...args) => calls.push({member, args});
+      const host = {
+        context() { note('context'); return {descriptor: data.descriptor, backend: 'claude', archived: false,
+          subagent: false, sessionRef, scopeRef, sessionId: null}; },
+        tools: {bind(call, witness) { note('tools.bind', witness); }, time(call) { note('tools.time', call.id); }},
+        geometry: {touch: true},
+        focus: null,
+        clipboard: {copy(button, text) { note('clipboard.copy', text); onCopy?.(); return Promise.resolve(true); }, direct: false},
+        disclosure: {thinkingOpen(block) { note('disclosure.thinkingOpen', block.blockIndex); return false; }},
+        reader: {
+          speak(row, part, text) { note('reader.speak', part, text); w.opcReadAloud.open({
+            doc: d, backend: 'claude', conversation: data.descriptor.uuid, message: row.event.uuid,
+            part, text, time: row.event.time, speaker: 'the assistant', title: 'U25 touch fixture'}); },
+          speakWarn(button) { note('reader.speakWarn'); w.opcReadAloud.warnRewrite(button, () => null); },
+          rowSource(row) { note('reader.rowSource', row.key); return Promise.resolve(row.event.text); },
+        },
+      };
+      const options = {host, itemActions: w.opcItemStars, replyOpener(row) { reply.open({star: row.starData}); },
+        rounds: {readOf(row) { return reads.get(row.starData?.key) || null; },
+          toggle(row) { const key = row.starData.key, old = reads.get(key); reads.set(key, {key, read: !old?.read}); }}};
+      const lib = w.opcConversationPresenter, presenter = lib.createConversationPresenter(options);
+      const row = presenter.mountRow(current(), current().renderedEpoch), parent = d.getElementById('m-messages');
+      parent.replaceChildren(row.node); await frames();
+      const paint = extra => {
+        if (extra) {
+          const event = {...current().event, ...extra};
+          if (typeof event.text === 'string') event.textBytes = H.bytes(event.text);
+          model.reconcile([event], 'delta', current().renderedEpoch);
+        }
+        presenter.upsertRow(row, current()); presenter.paintRow(row, current().rendered, current().renderedEpoch);
+      };
+      const rect = (node, root = row.node) => {
+        const r = node.getBoundingClientRect(), p = root.getBoundingClientRect();
+        return [r.left - p.left, r.top - p.top, r.width, r.height];
+      };
+      const rail = () => row.label.querySelector('.opc-rail');
+      const geometry = () => ({head: rect(row.label), rail: rect(rail()),
+        slots: [...rail().children].map(node => rect(node)), proseStart: rect(row.prose).slice(0, 2)});
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      const arm = async (id, change) => {
+        try { await change(); } catch (error) { report(id, cell, false, {error: String(error.stack || error)}, 'fixture failure'); }
+      };
+      await arm('P5.15', async () => {
+        const slots = [...rail().children], style = w.getComputedStyle(rail());
+        const token = Number.parseFloat(style.getPropertyValue('--opc-rail-slot')), gap = style.getPropertyValue('--opc-rail-gap').trim();
+        const r = rail().getBoundingClientRect(), h = row.label.getBoundingClientRect();
+        report('P5.15', cell, row.node.classList.contains('opc-touch') && slots.length === 6 &&
+          lib.RAIL_SLOTS.join('|') === 'reply|speak|read|note|star|more' && token > 0 && gap !== '' &&
+          slots.every((node, index) => (node === row.rail[lib.RAIL_SLOTS[index]] || node === row.empty[lib.RAIL_SLOTS[index]]) &&
+            node.classList.contains('opc-rail-slot') && node.getBoundingClientRect().width === token &&
+            node.getBoundingClientRect().height === token) && r.left >= h.left && r.right <= h.right &&
+          h.right <= d.documentElement.clientWidth && /\.opc-touch\b[^{}]*\{[^}]*--opc-rail-slot:[^}]*--opc-rail-gap:|\.opc-touch\b[^{}]*\{[^}]*--opc-rail-gap:[^}]*--opc-rail-slot:/.test(files[1].text) &&
+          (files[0].text.match(/\[\s*['"]reply['"]\s*,\s*['"]speak['"]\s*,\s*['"]read['"]\s*,\s*['"]note['"]\s*,\s*['"]star['"]\s*,\s*['"]more['"]\s*\]/g) || []).length === 1 &&
+          !/['"](?:m-head|m-copy|m-star|m-read|m-reply|m-speak)['"]/.test(files[0].text),
+        {token, gap, geometry: geometry(), hostMembers: Object.keys(host)});
+      });
+      await arm('P5.13t', async () => {
+        const before = geometry(), empty = [...rail().children].filter(node => node.classList.contains('opc-rail-empty'));
+        row.rail.star?.focus(); const active = d.activeElement;
+        const inert = empty.length > 0 && empty.every(node => {
+          node.focus(); return node.tagName === 'SPAN' && node.getAttribute('aria-hidden') === 'true' &&
+            !node.hasAttribute('tabindex') && node.tabIndex < 0 && node.onclick === null && d.activeElement === active;
+        });
+        reads.set(initial.star.key, {key: initial.star.key, read: false}); paint(); await frames();
+        report('P5.13t', cell, inert && same(before, geometry()), {empty: empty.length, before, after: geometry()});
+      });
+      await arm('P5.16t', async () => {
+        paint({partial: true, star: undefined}); await frames(); const before = geometry();
+        paint({partial: false, star: initial.star}); await frames();
+        report('P5.16t', cell, same(before, geometry()), {before, after: geometry()});
+      });
+      await arm('P5.17t', async () => {
+        const before = geometry(), states = [];
+        for (const read of [true, false]) { reads.set(initial.star.key, {key: initial.star.key, read}); paint(); await frames(); states.push(geometry()); }
+        await w.opcItemStars.set(current().event.star, true); paint(); await frames(); states.push(geometry());
+        await w.opcItemStars.set(current().event.star, false); paint(); await frames(); states.push(geometry());
+        report('P5.17t', cell, states.every(after => same(before, after)), {before, states});
+      });
+      await arm('P5.18t', async () => {
+        const before = geometry(); row.rail.more.click(); await frames();
+        const panel = d.getElementById(row.rail.more.getAttribute('popovertarget')), during = geometry();
+        const opened = !!panel?.matches(':popover-open'); panel?.hidePopover(); await frames();
+        report('P5.18t', cell, opened && same(before, during) && same(before, geometry()), {before, during, after: geometry()});
+      });
+      await arm('P5.19t', async () => {
+        const before = geometry(); waitingKey = initial.star.key;
+        for (const fn of waiters) fn(); paint(); await frames();
+        const during = geometry(), learned = row.rail.reply.dataset.waiting === 'true' && row.replyEnd.dataset.waiting === 'true';
+        waitingKey = null; for (const fn of waiters) fn(); paint(); await frames();
+        report('P5.19t', cell, learned && same(before, during) && same(before, geometry()),
+          {input: 'Existing global Reply waiting service and subscription', before, during, after: geometry()});
+      });
+      await arm('P5.20t', async () => {
+        const before = geometry(), held = new Promise(resolve => { audioGate.onHeld = resolve; });
+        audioGate.held = true; row.rail.speak.click(); await held; await frames();
+        const beganPlaying = new Promise(resolve => { onPlaying = resolve; });
+        const waiting = geometry(); audioGate.held = false; audioGate.release(); audioGate.release = null;
+        await beganPlaying; await frames();
+        const playing = geometry(); w.opcReadAloud.close(); await frames();
+        report('P5.20t', cell, audio.some(node => node.readyState > 0) &&
+          same(before, waiting) && same(before, playing) && same(before, geometry()),
+          {input: 'host.reader.speak forwards to the actual Read Aloud player with inert transport and audio',
+            before, waiting, playing, after: geometry()});
+      });
+      await arm('P5.32', async () => {
+        const before = geometry(); host.clipboard.direct = true;
+        const directPresenter = lib.createConversationPresenter(options), directRow = directPresenter.mountRow(current(), current().renderedEpoch);
+        presenter.disposeView(row); parent.replaceChildren(directRow.node); await frames();
+        const directRail = directRow.label.querySelector('.opc-rail'), copy = directRail.children[5];
+        const boxes = [...directRail.children].map(node => rect(node, directRow.node));
+        const event = {...current().event, text: '  Current **source** 🌱\n\n```text\nexact words\n```\n'};
+        event.textBytes = H.bytes(event.text); model.reconcile([event], 'delta', current().renderedEpoch);
+        directPresenter.upsertRow(directRow, current()); directPresenter.paintRow(directRow, current().rendered, current().renderedEpoch);
+        calls.length = 0; const copiedReady = new Promise(resolve => { onCopy = resolve; });
+        copy.click(); await copiedReady;
+        const copied = calls.filter(call => call.member === 'clipboard.copy');
+        report('P5.32', cell, directRail.children.length === 6 && copy.textContent === '⧉' &&
+          copy.classList.contains('opc-rail-slot') && same(before.slots, boxes) &&
+          copied.length === 1 && copied[0].args[0] === event.text,
+        {defaultSlots: before.slots, directSlots: boxes, copied: copied.map(call => call.args[0])});
+        directPresenter.disposeView(directRow);
+      });
+      detail.requests = reader.requests; frame.remove(); currentFrame = null;
+    }
+  } finally {
+    currentFrame?.remove();
+    if (oldReply === undefined) delete window.opcReply; else window.opcReply = oldReply;
+  }
+}
 // The ☀ switch (glare.js) on the actual /m markup and styles, with the actual Programs page in its frame. glare.js runs in
 // <head> where the pages load it, so a probe at the top of <body> sees what the first paint shows. No m.js or sessions.js:
 // the switch needs neither (phone-programs.html covers the sidebar in glare mode, phone-ui-demo.html sweeps whole views).
@@ -132,9 +398,11 @@
      item(star).querySelector('.opc-stars-more').click();await sleep(5);
      const menu=item(star).querySelector('.opc-stars-menu');
      check('★ ⋯ in glare: Copy and Delete note are visible thumb-sized menu actions, not extra buttons in the row',menu.matches(':popover-open')&&
-        [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note|Remove star and delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
+        [...menu.children].map(b=>b.textContent).join('|')==='Copy for Manager|Delete note|Remove star and delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
      w.opcItemStars.closeList();
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
+   try { await u25TouchHost(checks); }
+   catch(error) { checks.push({name:'U25 touch host fixture failed',passed:false,failureKind:'fixture failure',detail:String(error.stack||error)}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

@@ -5,8 +5,9 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');})();
+const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
@@ -90,7 +91,8 @@ function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClau
       if(u.pathname==='/api/tool-selection')return resp(box);
       throw new Error('unexpected offline request '+url);
     }};
-  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+reading+'\n'+order+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+reading+'\n'+order+'\n'+presenterSource+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  ctx.document=doc;
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,bcMessages,timers,parent,origin,direct:data=>({data,source:parent,origin}),

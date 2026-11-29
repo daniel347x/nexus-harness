@@ -6,7 +6,9 @@
   const checks=[],timings={},check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try {
-    const base=new URL('../static/',location.href),read=async path=>(path==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(path,base))).text();
+    const base=new URL('../static/',location.href),read=async path=>(path==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(path,base))).text()+
+      (path==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (path==='conversation.js'||path==='sessions.css'?await fetch(new URL(path==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, css, conversationReader, conversation, viewer, marked, purify, renderer, fixture, shared, core]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', '../tests/fixtures/message-markdown.md', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
     const js=conversation+'\n'+viewer;
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -135,10 +137,10 @@
     const [a,m,u,x,next]=[0,1,2,3,4].map(n=>api.state.rows.get('u24md'+n));
     if(!a || !m || !u || !x || !next)throw Error('metadata input page not mounted');
     check('genuine text renders Markdown with its exact copy source',a.prose.querySelector('h1')?.textContent==='Same heading'&&a.copySource===answer.text);
-    check('role-shaped metadata is not parsed or copied as prose',[m,u].every(r=>!r.prose.querySelector('h1')&&r.copy.hidden));
+    check('role-shaped metadata is not parsed or copied as prose',[m,u].every(r=>!r.prose.querySelector('h1')&&!r.node.querySelector('.event-label .event-copy')));
     check('user metadata is not a user turn and both keep a label',!u.node.classList.contains('turn-user')&&/meta/i.test(u.role.textContent)&&/replay/i.test(m.role.textContent));
     check('typed unknown remains labelled plain detail',x.node.textContent.includes('Future detail')&&/future-message/i.test(x.role.textContent)&&
-      !x.prose.querySelector('strong')&&x.copy.hidden);
+      !x.prose.querySelector('strong')&&!x.node.querySelector('.event-label .event-copy'));
     check('typed unknown does not block later genuine prose',next.prose.textContent.trim()==='A subsequent real reply');
     const keyed=api.state.roundItems.filter(item=>item.star);
     check('only the genuine answer carries the read witness',keyed.length===1&&keyed[0].star.key===answer.star.key);
@@ -160,6 +162,19 @@
     check('release renders the final Markdown in the same row',api.state.rows.get(partial.rowId)===row&&
       row.prose.querySelector('strong')?.textContent==='Settled reply'&&!row.deferred&&api.state.rows.size===2);
   });
+  // Keep the original reader oracles intact and append the actual-shell U25 cases.
+  const readerCases=checks.filter(check=>/headings|table with cells|nested and ordered|fen block|fen fence|thinking remains|metadata-only replacement/.test(check.name));
+  checks.push({name:'U25 P5.62 inherited Markdown and FEN reader oracles',
+    passed:readerCases.length>0&&readerCases.every(check=>check.passed),detail:{sourceChecks:readerCases.map(check=>check.name)},
+    ...(readerCases.length?{}:{failureKind:'unreached'})});
+  window.u25PriorChecks=checks;window.u25PriorTimings=timings;
+  try{
+    for(const [src,scenario] of [['conversation-harness.cjs',null],['conversation-harness-browser.js','u25-acceptance']]){
+      const script=document.createElement('script');script.src=src;if(scenario)script.dataset.scenario=scenario;
+      await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('U25 fixture dependency failed: '+src));document.body.append(script);});
+    }
+    return;
+  }catch(error){checks.push({name:'U25 fixture loader',passed:false,failureKind:'fixture failure',detail:String(error.stack||error)});}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,timings},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));
 })();

@@ -11,7 +11,9 @@
   const frames=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>requestAnimationFrame(r));await sleep(15);};
   let serial=0;
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, historyHTML, model, viewer, historyCSS, marksJs, itemStars, marked, purify, markdown]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -131,8 +133,8 @@
     // The top row wraps in a narrow column, its ＋ and ↳ with it: its height changes too, and the place still holds.
     await squeeze();button('stars').click();await frames();
     const wrapped=await pause(27),oneLine=he('history-topbar').offsetHeight;
-    // The line itself, the page's own memory of it: a row's centre moves when its label wraps.
-    const heldLine=state.reading?.holds?.[0],lineOff=()=>{const r=heldLine.node.getBoundingClientRect();return Math.round(r.top+heldLine.fraction*r.height-middle());};
+    // The visible line's offset before narrowing: a row's centre moves when its label wraps.
+    const heldLine=state.reading?.holds?.[0],lineBefore=heldLine.node.getBoundingClientRect().top-middle(),lineOff=()=>{const r=heldLine.node.getBoundingClientRect();return Math.round(r.top-middle()-lineBefore);};
     button('stars').click();await frames();
     record('the column narrowed until the top row wrapped ('+oneLine+' → '+he('history-topbar').offsetHeight+'px), ＋ and ↳ still in it: the line being read stayed in the middle ('+lineOff()+'px off)',
       !!heldLine&&he('history-topbar').offsetHeight>oneLine&&he('history-new-manager').getClientRects().length>0&&he('history-new-sub').getBoundingClientRect().right<=he('history-topbar').getBoundingClientRect().right+1&&Math.abs(lineOff())<=2&&!state.follow&&state.followPaused);
@@ -244,6 +246,14 @@
     record('the page initialized and ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
     if(hw.fixture.errors.length)record('errors: '+hw.fixture.errors.join(' | '),false);
   }catch(e){checks.push({name:e.message,passed:false});}
+  window.u25PriorChecks=checks;
+  try{
+    for(const [src,scenario] of [['conversation-harness.cjs',null],['conversation-harness-browser.js','u25-geometry']]){
+      const script=document.createElement('script');script.src=src;if(scenario)script.dataset.scenario=scenario;
+      await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('U25 fixture dependency failed: '+src));document.body.append(script);});
+    }
+    return;
+  }catch(error){checks.push({name:'U25 geometry fixture loader',passed:false,failureKind:'fixture failure',detail:String(error.stack||error)});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};document.getElementById('results').textContent=JSON.stringify(testResults,null,2);document.body.dataset.testPassed=String(testResults.failed===0);
 })();
 </script>

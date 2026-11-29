@@ -303,3 +303,68 @@ test('U24: projected answer keeps its read witness past metadata and receipt', (
     }
   }
 });
+
+function projectedRound(event, seq, backend, history = false) {
+  const {projectEvent} = require('../static/conversation-row.js');
+  const {round, rowId, semanticKind, prose} = projectEvent(event, {backend, history});
+  return {...round, seq, rowId, semanticKind, hasProse: prose.hasProse, shown: round.content};
+}
+
+test('P4.8 final genuine prose and text beside calls keep distinct stamped replies', () => {
+  const {makeScaleFixture} = require('./conversation-harness.cjs');
+  const [ask, withWords, closing,, tool,,,,, receipt] = makeScaleFixture({source:'host-stored', rows:10}).events;
+  // A call can still be gathering input; it has no call stamp yet. The message's
+  // own stamp comes from the unchanged fixture wire item.
+  const beside = {...withWords, calls:[{...tool.calls[0], status:'not-final-fragment', star:undefined}]};
+  const done = {...closing, text:'Saved.', textBytes:6};
+  const details = {...tool, text:'', textBytes:0};
+  const reads = {available:true, isRead:key=>key===closing.star.key};
+  for (const history of [null, 'claude', 'opencode']) {
+    const events = [ask, beside, details, {...done, ...(history==='opencode' ? {turnEnd:'succeeded'} : {})}, ask];
+    if (!history) events.push(receipt);
+    const f = fixture(), s = f.read(events.map((e,i)=>projectedRound(e,i,history || 'claude',!!history)), {history, reads, end:true});
+    const represented = s.rounds.filter(e=>e.info.readKey);
+    assert.deepEqual(plain(represented.map(e=>[e.info.readKey,e.info.readTime,e.read])),
+      [[withWords.star.key,withWords.time,false],[closing.star.key,closing.time,true]]);
+    assert.equal(s.total,1);
+    assert.ok(represented[0].info.tools > 0);
+    assert.equal(represented[1].info.reply.head,'Saved.');
+    assert.ok(s.rounds.filter(e=>!e.info.readKey).every(e=>!e.info.reply));
+  }
+});
+
+test('P4.12 MN9 metadata after an answer does not change its key', () => {
+  const {events} = require('./opencode-conversation-events.json');
+  const answer = events[17], notice = events[9];
+  const f=fixture(), reads={available:true,isRead:()=>false};
+  const rows=[answer,notice,events[18]].map((e,i)=>projectedRound(e,i,'opencode'));
+  const s=f.read(rows,{history:null,reads});
+  assert.equal(s.rounds.length,1);
+  assert.deepEqual([...f.lib.readReplies(s).keys()],[answer.star.key]);
+  assert.equal(s.rounds[0].info.readTime,answer.time);
+  assert.equal(s.rounds[0].info.you.length,0);
+});
+
+test('P4.14 native live shell and skill wakes are named', () => {
+  const {events} = require('./opencode-conversation-events.json');
+  const reply = events[17], reads = {available:true,isRead:()=>false};
+  const actual = [events[12],events[11]].map(notice => {
+    const s = fixture().read([notice,reply].map((e,i)=>projectedRound(e,i,'opencode')), {history:null, reads, end:true});
+    assert.deepEqual(plain(s.rounds.map(e=>e.info.readKey)),[reply.star.key]);
+    assert.equal(s.rounds[0].info.you.length,0);
+    return s.rounds[0].info.wake?.label || '';
+  });
+  assert.deepEqual({shell: /printf hello/.test(actual[0]), skill: /Review skill|skill-id/.test(actual[1])},
+    {shell:true,skill:true}, `the native wakes identify the command and skill: ${JSON.stringify(actual)}`);
+});
+
+test('P4.15 MN9 History names its wake without a receipt or live read', () => {
+  const {makeScaleFixture} = require('./conversation-harness.cjs');
+  const [first,reply] = makeScaleFixture({source:'history',rows:2}).events;
+  const notice={...first,kind:'task',star:undefined,text:'<task-notification><summary>Background command &quot;archive check&quot; completed</summary></task-notification>'};
+  const s=fixture().read([notice,reply].map((e,i)=>projectedRound(e,i,'claude',true)), {history:'claude',end:false});
+  assert.equal(s.streaming,false);
+  assert.equal(s.live,null);
+  assert.equal(s.rounds[0].info.wake?.label,'archive check');
+  assert.equal(s.rounds[0].info.readKey,reply.star.key);
+});

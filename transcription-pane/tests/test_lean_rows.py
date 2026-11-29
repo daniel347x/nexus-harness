@@ -114,6 +114,62 @@ class LeanProjectionTests(unittest.TestCase):
         none = lean_rows.lean_page({**host_page(), 'events': [{**host_page()['events'][0], 'star': None}]})
         self.assertIsNone(none['events'][0]['star'])
 
+    def test_keeps_stamped_semantics_across_preview_cut_without_changing_lean_shape(self):
+        from conversation_rows import limit_row, make_row_record
+        from item_keys import claude_session, stamp_refs, stamp_row
+
+        page = host_page(stars=False)
+        text = ' ' * 2000 + 'Genuine reply in the middle.' + ' ' * 600
+        raw = {**page['events'][1], 'text': text, 'textBytes': len(text.encode()),
+               'originKind': 'assistant'}
+        stamped = copy.deepcopy(raw)
+        stamp_row(stamped, claude_session('11111111-1111-4111-8111-111111111111'), 'msg_01')
+        stamp_refs({**page, 'events': [stamped]}, 'claude', [page['sessionRef'], page['scopeRef']])
+        stamped.update(make_row_record(stamped, alias='fixture-native-alias'))
+        unstamped = {**raw, 'partial': True}
+        unstamped.update(make_row_record(unstamped))
+        legacy = {**raw, 'partial': True}
+        limited = limit_row(stamped, body_bytes=9 * 1024 * 1024, limit_bytes=8 * 1024 * 1024)
+
+        self.assertEqual(stamped['star']['key'], STAR['key'])
+        self.assertEqual(stamped['calls'][0]['star']['key'], CALL_STAR['key'])
+        self.assertEqual(stamped['prose'], {'availability': 'stored', 'hasProse': True})
+        self.assertEqual(limited['prose'], {'availability': 'unavailable', 'hasProse': True})
+
+        pair = ('semanticKind', 'prose')
+        old_page = ('schemaVersion', 'backend', 'source', 'role', 'executionId', 'generation', 'sessionRef',
+                    'scopeRef', 'fileEpoch', 'status', 'change', 'hasMore', 'rowsAhead', 'nextCursor')
+        old_row = ('seq', 'uuid', 'recordRef', 'kind', 'scope', 'status', 'time', 'partial', 'isMeta',
+                   'receipt', 'runId', 'star', 'turnEnd', 'textBytes')
+        actual_facts = []
+        for full in (stamped, unstamped, legacy, limited):
+            whole = {**page, 'events': [full]}
+            before = copy.deepcopy(whole)
+            projected = lean_rows.lean_page(whole)
+            self.assertEqual(whole, before, 'lean projection must not alter its input')
+            self.assertEqual({key: value for key, value in projected.items() if key != 'events'},
+                             {**{key: page[key] for key in old_page}, 'lean': True})
+            lean, = projected['events']
+            expected = {key: full[key] for key in old_row if key in full}
+            expected['text'] = None if full['text'] is None else ' ' * 2000
+            if full['text'] is not None:
+                expected['textEnd'] = ' ' * 600
+            expected['calls'] = [{key: full['calls'][0][key] for key in ('id', 'block', 'name', 'star')
+                                  if key in full['calls'][0]}]
+            expected['thinking'] = [{key: block[key] for key in ('blockIndex', 'availability', 'streaming', 'textBytes')
+                                     if key in block} | {'text': block.get('text', '')[:120]}
+                                    for block in full['thinking']]
+            self.assertEqual({key: value for key, value in lean.items() if key not in pair}, expected)
+            if full is unstamped or full is legacy:
+                self.assertNotIn('star', lean)
+                self.assertNotIn('star', lean['calls'][0])
+            actual_facts.append({key: lean[key] for key in pair if key in lean})
+
+        self.assertEqual(actual_facts, [
+            {key: full[key] for key in pair if key in full}
+            for full in (stamped, unstamped, legacy, limited)
+        ], 'only the supplied C2 pair joins the old lean fields, including prose omitted from both edges')
+
     def test_odd_rows_stay_safe(self):
         page = {'schemaVersion': 1, 'backend': 'opencode', 'source': 'opencode', 'sessionRef': 'ses_x', 'scopeRef': 'main',
                 'events': [{'seq': 0, 'kind': 'synthetic', 'text': None, 'calls': 'not-a-list', 'thinking': None, 'isMeta': True}, 'junk']}

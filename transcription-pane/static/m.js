@@ -24,7 +24,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
   // page) only disables first-class OpenCode Managers; native Claude Managers keep working exactly as before.
-  const ocApi = globalThis.opcOpenCodeManager?.create({prefix:NS+'manager'}) || null;
+  const ocApi = globalThis.opcOpenCodeManager?.create({prefix:NS+'manager',reclaim:keep=>prunePhoneJournals({all:true,keep})}) || null;
   // The text box's own Send state (status-toast.js): on while a Send to the selected Manager is on its way (renderJournals,
   // from Send's own hold), "delivered" a moment on its receipt. Absent with an older status-toast.js: no cue, as before.
   const sendCue = globalThis.opcStatusToast?.sendCue?.($('draft')) || null;
@@ -144,6 +144,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
+    if(globalThis.opcBrowserStorage) return opcBrowserStorage.write(localStorage,key,value,keep=>{
+      prunePhoneJournals({all:true,keep});
+      ocApi?.prune?.({all:true,keep});
+    });
     try {
       localStorage.setItem(key, value);
       if (read(key) !== value) throw new Error('browser storage readback failed');
@@ -2877,32 +2881,39 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@prunePhoneJournals,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Retains the newest 50 finished phone Sends from live storage; unresolved or unreadable records and ACKs still needing draft handling are never pruned.,
+  //   comment=Budgets finished phone Sends to 512 KiB and at most 50 whole records on load and save; quota recovery frees finished records oldest first and retries the write once. Unresolved or unreadable records and any ACK still needing draft handling are never pruned; drafts and Last original are untouched.,
   // ]
-  function prunePhoneJournals() {
+  function prunePhoneJournals({all=false,keep=null}={}) {
     const finished=[];
     for (let i=0;i<localStorage.length;i++) {
       const key=localStorage.key(i); if (!key?.startsWith(KEYS.send)) continue;
       const raw=read(key); let op;
       try { op=JSON.parse(raw); } catch (_) { continue; }
       if (journalValid(op,key) && ['settled','refused','released'].includes(op.state) &&
-          !(op.state === 'settled' && op.receipt?.acknowledged && !op.handledAck)) finished.push({key,raw,op});
+          !(op.receipt?.acknowledged && !op.handledAck)) finished.push({key,raw,op,at:op.createdAt});
     }
     finished.sort((a,b)=>b.op.createdAt-a.op.createdAt || a.key.localeCompare(b.key));
-    for (const {key,raw,op} of finished.slice(50)) {
+    const held=finished.find(entry=>entry.key===keep);
+    let used=held?2*(held.key.length+held.raw.length):0,count=held?1:0;
+    const expired=finished.filter(entry=>{
+      if(entry.key===keep) return false;
+      used+=2*(entry.key.length+entry.raw.length);count++;
+      return all || count>50 || used>512*1024;
+    }).reverse();
+    for (const {key,raw,op} of expired) {
       if (read(key) !== raw) continue; // Another tab's newer, possibly unresolved record wins.
       localStorage.removeItem(key); state.journals.delete(op.messageUuid);
     }
   }
   function saveJournal(op) {
-    prunePhoneJournals(); // Free an existing backlog before attempting the durable write.
     const key=KEYS.send+op.messageUuid, raw=read(key), prior=raw ? JSON.parse(raw) : null;
+    prunePhoneJournals({keep:key}); // Never remove the same UUID's checked disposition while updating it.
     // Phone storage is per UUID, not a desktop generation slot. A stale receipt or catch
     // retains the checked disposition recorded by another same-origin tab for this UUID.
     if (prior?.state === 'released') Object.assign(op,{state:'released',releasedAt:prior.releasedAt});
     if (prior?.handledAck) op.handledAck=true;
     write(key,JSON.stringify(op)); state.journals.set(op.messageUuid,op);
-    prunePhoneJournals();
+    prunePhoneJournals({keep:key});
   }
   function restoreJournals() {
     try {

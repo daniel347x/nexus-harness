@@ -35,7 +35,9 @@
     const names=['needs_you','running','forgettable','unjudged'];
     fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),seals:fx.sealBlock(),
       ...(core?{program:{...fx.programs.find(p=>p.core===core),starred:!!fx.pins['program:'+core]}}:{groups:names.map(key=>({key,programs:fx.programs.filter(p=>p.group===key&&fx.pins['program:'+p.core]).map(p=>({...p,starred:true}))}))})});
-    const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
+    const base=new URL('../static/',location.href),read=async p=>await (await fetch(new URL(p,base))).text()+
+      (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html,css,rowProjection,conversationReader,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-row.js','conversation-reader.js','conversation.js','sessions.js','manager-order.js','m-programs.css','glare.css',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();

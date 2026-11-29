@@ -16,8 +16,8 @@ async function evaluate(expression){const r=await call('Runtime.evaluate',{expre
     ws.addEventListener('message',e=>{const x=JSON.parse(e.data),p=pending.get(x.id);if(p){pending.delete(x.id);x.error?p.reject(Error(JSON.stringify(x.error))):p.resolve(x.result);}
       if(suite==='phone-running'&&x.method==='Runtime.consoleAPICalled')fs.appendFileSync(path.join(receipt,suite+'-events.jsonl'),JSON.stringify(x.params)+'\n');});
     await call('Page.enable');await call('Runtime.enable');
-    // This fixture's draft.focus() needs a focused document to deliver the shell's native focus event.
-    if(suite==='phone-manager')await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+    // These fixtures' draft.focus() needs a focused document to deliver the shell's native focus event.
+    if(suite==='phone-manager'||suite==='item-stars')await call('Emulation.setFocusEmulationEnabled',{enabled:true});
     await call('Page.navigate',{url});
     await until(async()=>{
       if(await evaluate('document.body?.dataset.testPassed'))return true;
