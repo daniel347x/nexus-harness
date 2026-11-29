@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_headless import accounts
+from claude_headless import accounts, syncer
 from claude_headless.host import Host
 from claude_headless.store import Store
 from test_claude_accounts import fake_native_status, native
@@ -103,6 +103,12 @@ def open_host(root):
                 clock=Clock(NOW), monotonic=Clock(MONO))
 
 
+def shut(host):
+    if getattr(host, 'syncer', None) is not None:
+        host.syncer.close()  # a group run's clean end: the next host on this store starts clean
+    close(host)
+
+
 def window_host(root, peers, window, *, history=600, extra=()):
     """A host whose Catalog does not serve yet, over the same records: ``first_build`` (no card yet), ``repair`` (an
     older writer wrote work's newest frame after this store's last host run) or ``stale`` (work's newest frame
@@ -116,7 +122,7 @@ def window_host(root, peers, window, *, history=600, extra=()):
     host = open_host(root)
     assert host.catalog.run_pending(budget=60)  # every card built: this host's Catalog serves
     if window == 'repair':
-        close(host)
+        shut(host)
         bare_write(root, late)  # another writer: its record has no card
         return open_host(root)
 
@@ -177,11 +183,15 @@ def recording(monkeypatch):
 
 
 def drive(host, failed):
-    """One recovery asked while the Catalog does not serve, with the Catalog's own runner and a loop task that beats
-    every millisecond; then one asked once it serves. The recovery is asked before the runner starts, so it begins
-    waiting while nothing is ready, and every step of the Catalog's work is counted with the task that ran it."""
+    """One recovery asked while the Catalog does not serve, with the Catalog's own runner (and, under group sync, the
+    Syncer's own serve part) and a loop task that beats every millisecond; then one asked once it serves. The
+    recovery is asked before the runner starts, so it begins waiting while nothing is ready, and every step of the
+    Catalog's work is counted with the task that ran it."""
     async def body():
         runner = next(part for part in host.serve_parts if type(part).__name__ == '_Runner')
+        group = getattr(host, 'syncer', None)
+        if group is not None:
+            await group.start()  # group sync's own cycles, as Host.serve starts them (first)
         beats, steps = [], []
         real_step = host.catalog.step
 
@@ -211,6 +221,8 @@ def drive(host, failed):
             await asyncio.gather(beating, return_exceptions=True)
             await runner.stop()
             del host.catalog.step
+            if group is not None:
+                group.close()
     return asyncio.run(body())
 
 
@@ -232,13 +244,22 @@ def test_login_expiry_during_a_first_build_never_fills_the_history_inventory(tmp
         close(host)
 
 
+@pytest.fixture(params=['inline', 'group'])
+def sync(request):
+    """Each host this test opens starts in this sync mode (line R2's scratch-host override)."""
+    previous = syncer.start_override(request.param)
+    yield request.param
+    syncer.start_override(previous)
+
+
 @pytest.mark.parametrize('window', ['first_build', 'repair', 'stale'])
 def test_the_recovery_waits_for_the_catalogs_runner_and_chooses_as_the_rule_over_every_record(
-        tmp_path, monkeypatch, peers, window):
+        tmp_path, monkeypatch, peers, window, sync):
     failed = binding(peers[0])
     root = tmp_path / 'state'
     host = window_host(root, peers, window)
     try:
+        assert (host.syncer is not None) == (sync == 'group')
         assert not host.catalog.serving() and host.store.inventory is None
         forbid_whole_store(monkeypatch)
         stored = every_record(root)
@@ -253,7 +274,7 @@ def test_the_recovery_waits_for_the_catalogs_runner_and_chooses_as_the_rule_over
         assert any(not ready for _, ready in run.beats) and len(run.beats) >= 3  # the loop ran on while it waited
         assert host.store.inventory is None
     finally:
-        close(host)
+        shut(host)
 
 
 def test_live_sessions_overlay_the_candidates_before_and_after_readiness(tmp_path, monkeypatch, peers):
