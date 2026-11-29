@@ -436,6 +436,20 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
     asyncio.run(scenario())
 
 
+def window_ways(before, after):
+    """``health.sync.wave.ways`` over a window: each way's rounds and files, and by size, after minus before."""
+    out = {}
+    for way, end in after.items():
+        start, sizes = before.get(way) or {}, {}
+        for size, cell in end['by_files'].items():
+            was = (start.get('by_files') or {}).get(size) or {'rounds': 0, 'files': 0}
+            if cell['rounds'] - was['rounds']:
+                sizes[size] = {'rounds': cell['rounds'] - was['rounds'], 'files': cell['files'] - was['files']}
+        out[way] = {'rounds': end['rounds'] - start.get('rounds', 0), 'files': end['files'] - start.get('files', 0),
+                    'by_files': sizes}
+    return out
+
+
 def test_a_round_s_file_syncs_run_in_turn_and_a_burst_s_round_as_one_wave(tmp_path, mode, monkeypatch):
     """Clarification 129, the adaptive wave: by default (WAVE_WIDTH 1, no pool) a log round's file syncs run one after
     another on the Syncer's thread (the wave cost B2 about 20 ms at p99 over W1). With a scratch host's wave wider than
@@ -451,11 +465,14 @@ def test_a_round_s_file_syncs_run_in_turn_and_a_burst_s_round_as_one_wave(tmp_pa
             sync = host.syncer
             assert (sync.wave, sync.wave_from) == (width, start) and (sync.pool is not None) == (width > 1)
             session = await launch(host, root)
+            # The launch's own round syncs its new files and directories (clarification 134(2)(ii)), a burst by the
+            # wave's rule: the ways judged here are the stream's alone, its window's rounds.
+            before = (await host.dispatch({'method': 'health'}))['sync']['wave']['ways']
             await send(session, 'stream 40 300')
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
             wave = (await host.dispatch({'method': 'health'}))['sync']['wave']
             assert wave['pool'] == (width if width > 1 else 0) and wave['from'] == start and wave['width']['count'] > 0
-            return wave['ways']
+            return window_ways(before, wave['ways'])
     assert (syncer.WAVE_WIDTH, syncer.WAVE_FROM) == (1, 4)
     ways = asyncio.run(scenario('default', 1, 4))
     assert ways['wave']['rounds'] == 0 and ways['serial']['rounds'] > 0, ways  # no pool: never a wave
