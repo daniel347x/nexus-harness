@@ -130,7 +130,7 @@ def test_r1_rows_file_ahead_of_a_restored_store_shows_nothing_past_the_store(tmp
         numbers = project(third, events_from=third.projector.events_from)
         newest = third.store.db.execute('SELECT MAX(seq) FROM events').fetchone()[0]
         mine = third.store.db.execute('SELECT MAX(seq) FROM events WHERE sid=?', (SID,)).fetchone()[0]
-        head, live = third.rows(EID, limit=1), third.rows(EID2, limit=1)
+        head, live = third.rows(EID, limit=1), third.rows(EID2)  # (the scratch test asked limit=1 of the live one)
         assert head['as_of'] <= (mine or 0), 'rows of events the restored store does not hold'
         assert head['status'] == 'complete' and head['as_of'] == mine  # made again from the store it now has
         assert live['status'] == 'complete' and len(live['rows']) == 3, 'the new conversation was never projected'
@@ -244,7 +244,7 @@ def test_a_damaged_legacy_set_is_saved_unreadable_and_no_other_conversation_wait
         _, more = one.run_pass()  # never raises: the damage is that one conversation's
         while more:
             _, more = one.run_pass()
-        healthy = host.rows(EID2, limit=1)
+        healthy = host.rows(EID2)
         assert healthy['status'] == 'complete' and len(healthy['rows']) == 3, healthy
         damaged = host.rows(EID, limit=1)
         assert damaged['status'] == 'unreadable' and damaged['rows'] == []

@@ -102,7 +102,11 @@ def test_a_deleted_rows_file_is_made_again_and_answers_return_to_complete(tmp_pa
                 if path.exists():
                     path.unlink()
             head = host.rows(EID)
-            assert head['rows'] == [] and head['as_of'] == 0  # no set anywhere: never a row past as_of
+            # No set anywhere yet, or the one the Projector has already made again: never a row past as_of.
+            assert all(row['changed'] <= head['as_of'] for row in head['rows'])
+            # Made again with no event of its own, the host running (Audit 2's F2, WorkOrder [ap:P6XFH2] W2 a).
+            await until(lambda: host.rows(EID)['status'] == 'complete' and host.rows(EID)['as_of'] == 4)
+            assert len(host.rows(EID)['rows']) == 4
             frame(host, 4)
             await until(lambda: host.rows(EID)['status'] == 'complete' and host.rows(EID)['as_of'] == 5)
             assert len(host.rows(EID)['rows']) == 5

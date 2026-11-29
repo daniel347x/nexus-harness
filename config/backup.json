@@ -157,7 +157,8 @@
         ".local/state/opencode-companion/claude-headless"
       ],
       "exclude": [
-        ".local/state/opencode-companion/claude-headless/host.sqlite3*"
+        ".local/state/opencode-companion/claude-headless/host.sqlite3*",
+        ".local/state/opencode-companion/claude-headless/rows.sqlite3*"
       ],
       "tiers": [
         "15m",

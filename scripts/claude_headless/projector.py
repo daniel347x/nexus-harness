@@ -11,11 +11,17 @@ moment reads the core's actual mode, never the next one a ``rows_switch`` stored
   **Projector**, a process of its own (``comm`` ``claude-projector``), projects the store's events into
   ``rows.sqlite3`` beside the store with the same code (``rows.py``, and ``Host.append_rows`` run unbound on a
   store-shaped stand-in), one bounded rows-file transaction per pass. It holds no session and no lock, reads the store
-  through a ``mode=ro`` attachment it cannot write, exits on its link's end-of-file and is restarted by the core.
+  through a ``mode=ro`` attachment it cannot write, exits on its link's end-of-file and is restarted by the core. The
+  core's start never waits on it (Audit 2's F1, WorkOrder [ap:P6XFH2] W1). It serves after a bounded open, whatever
+  the file's size; its whole-file check runs beside the passes on a short-lived read-only thread, the projecting thread
+  staying the only writer (clarification [ap:BQKQDF] 140). A rows file out of step with its store is put right in the
+  background (W2): a new one is made whole again, conversation by conversation, and one ahead of its store (a restored
+  ``host.sqlite3``) is set aside and made again.
 
 Either way the four row verbs answer through :func:`answer`: the five ``Host`` row methods are one-line delegations, so
 the Reader (which binds them unbound on its read-only stand-in store) answers through the same path as the core. In
 file mode a reply's ``as_of`` is its set's ``built_through``: its rows are complete through it and none lies past it.
+A rows file that is not this store's history is never read (:func:`_not_this_stores`).
 
 Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override`, :func:`current_override`
 ([ap:BQKQDF] 85), :func:`answer`, :func:`ready`, :func:`open_read`, :func:`main`.
@@ -30,6 +36,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import quote
 
@@ -57,12 +64,14 @@ TRAIL_SECONDS = 2.0           # a complete set trails once its oldest unprojecte
 IDLE_SECONDS = 0.020          # PRAGMA data_version while idle
 STATUS_SECONDS = 0.25
 COPY_ROWS = 500               # rows a seed or a deletion moves per statement
-DEBT_ROWS = 64                # legacy sets examined per pass
-SWEEP_ROWS = 64               # rows-file sets checked per pass by the start sweep
+DEBT_ROWS = 64                # legacy sets examined per statement
+WALK_ROWS = 64                # rows-file sets the start walk reads per statement
+CATCHING_UP = 64              # sets a rebuild or legacy debt keeps in flight at once; they start no more past it
+BEHIND_PROBE = 1000           # events counted per set behind, for a status message: never a history walk
 LAG_WINDOW = 60.0
 BACKOFF_FIRST, BACKOFF_MAX, BACKOFF_RESET = 1.0, 30.0, 60.0
-START_BOUND = 5.0             # serve's start waits at most this long for a Projector that answers
 FORGET_WAIT = 30.0            # [ap:BQKQDF] 72, Q3
+CHECK_JOIN = 5.0              # an ended whole-file check is joined within this; interrupted, it ends at once
 READ_TIMEOUT = 0.05
 
 _override = None
@@ -303,10 +312,49 @@ def open_read(root, rows_path=None):
     return db
 
 
+def _store_sequence(db):
+    """The newest event seq the store ever handed out (``db`` has it attached as ``store``): ``events.seq`` is
+    AUTOINCREMENT, so ``sqlite_sequence`` never goes back while the store lives, a forget's deletions included. Only a
+    restored copy of ``host.sqlite3`` is behind what a rows file has seen."""
+    row = db.execute("SELECT seq FROM store.sqlite_sequence WHERE name='events'").fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _not_this_stores(db, meta, identity, epoch):
+    """Why a rows file is not a projection of this store's history, or None. ``meta`` is its ``rows_meta``, read before
+    the store, so a store read after it is never older; ``db`` has the store attached as ``store``. Not this store's:
+    another store's identity, schema or ``store_epoch`` (line R2's crash epoch, [ap:BQKQDF] 77; absent reads as 0), or a
+    file ahead of its store (Audit 2's F2 b, WorkOrder [ap:P6XFH2] W2 c): the newest event it holds rows of
+    (``high_water``, at least ``events_through``) is past the store's newest, or the store holds another event at its
+    mark's seq (``mark``: that event's seq, sid, generation, time and kind, as the store held it then). A mark whose event
+    is gone (a forget deleted it) is accepted."""
+    if meta.get('store') != identity or meta.get('schema') != SCHEMA or meta.get('store_epoch', '0') != epoch:
+        return 'another store'
+    try:
+        high = max(int(meta.get('events_through') or 0), int(meta.get('high_water') or 0))
+        mark = json.loads(meta['mark']) if meta.get('mark') else None
+    except (ValueError, TypeError):
+        return 'unreadable bookkeeping'
+    if high > _store_sequence(db):
+        return 'ahead of the store'
+    if mark is not None:
+        found = db.execute('SELECT sid, generation, time, kind FROM store.events WHERE seq=?', (mark[0],)).fetchone()
+        if found is not None and list(found) != list(mark[1:]):
+            return "ahead of the store: another event at its mark's seq"
+    return None
+
+
+def _store_epoch(db, schema='store'):
+    row = db.execute(f"SELECT value FROM {schema}.meta WHERE key='store_epoch'").fetchone()
+    return str(row[0]) if row is not None and row[0] is not None else '0'
+
+
 def _file_reader(store):
     """This store's rows-file reader, opened lazily and kept on the store object (one per Reader worker; a connection
     belongs to its thread), reopened when the file is replaced; None while there is no usable rows file. A store
-    carrying ``rows_path`` (the read-only live proof's stand-in) reads that scratch file instead."""
+    carrying ``rows_path`` (the read-only live proof's stand-in) reads that scratch file instead. A file that is not
+    this store's history (:func:`_not_this_stores`: before the Projector has set it aside, say) is never read: that
+    verdict is kept for its inode, so legacy rows answer until the file is replaced."""
     rows_path = getattr(store, 'rows_path', None)
     path = _rows_path(store.root, rows_path)
     cached = getattr(store, '_rows_file_reader', None)
@@ -321,20 +369,26 @@ def _file_reader(store):
             cached[1].db.close()
         except sqlite3.Error:
             pass
-    reader = None
+    reader, verdict = None, False
     if inode is not None:
         try:
             db = open_read(store.root, rows_path)
-            owner = db.execute("SELECT value FROM rows_meta WHERE key='store'").fetchone()
-            if owner is not None and owner[0] == store.identity:
+            try:
+                meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
+                verdict = _not_this_stores(db, meta, store.identity, _store_epoch(db)) is not None
+            except BaseException:
+                db.close()
+                raise
+            if verdict:
+                db.close()
+            else:
                 reader = _stand_in(store.root, db, store.identity)
                 reader.rows_cut = _reader.StatementBudget(db)  # §6's 200 ms cut on this connection too (item 69, 4)
-            else:
-                db.close()
         except (sqlite3.Error, OSError):
             reader = None
-    # Only an open that worked is kept: a file that could not be read is looked at again on the next call.
-    store._rows_file_reader = (inode, reader) if reader is not None else None
+    # An open that worked is kept, and so is a verdict that the file is not this store's; a file that could not be
+    # read is looked at again on the next call.
+    store._rows_file_reader = (inode, reader) if reader is not None or verdict else None
     return reader
 
 
@@ -466,16 +520,18 @@ COMM = 'claude-projecto'  # the Projector's comm: the kernel keeps 15 bytes, so 
 #   id=opc@projector._Link,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Projector, never waited on: forget's one request and its 30 s confirmation, the Projector's numbers from its status messages, and its life. With a fork parent it is line B's second kind of child (reader.child: forked from the core's own code, the Reader's backoff, health.reader.children) and the rows file is named to the Reader's watcher; a fork parent that could not fork says failed with its error; with none (an in-process scratch Host) it is started from disk, never on the live root.,
+#   comment=The core's side of the Projector, never waited on, its start included (Audit 2's F1: serve's start awaits no Projector's ready, so the bind never depends on the rows file): forget's one request and its 30 s confirmation, the Projector's numbers from its status messages, and its life. With a fork parent it is line B's second kind of child (reader.child, held back by its wanted() until this link starts it beside serve: forked from the core's own code, the Reader's backoff, health.reader.children) and the rows file is named to the Reader's watcher; a fork parent that could not fork says failed with its error; with none (an in-process scratch Host) it is started from disk, never on the live root.,
 # ]
 class _Link:
-    """The core's side of the Projector. The core never waits on it; only the forget worker awaits a confirmation, at
-    most 30 s.
+    """The core's side of the Projector. The core never waits on it, its start included; only the forget worker awaits
+    a confirmation, at most 30 s.
 
     - **A core with a fork parent** (``claude_host.py serve``, the rig): the Projector is line B's second kind of
       child (``reader.child``, item 69, 1), forked from the core's own code with the Reader's descriptor hygiene,
       restarted with the Reader's backoff (1 s doubling to 30 s), listed in ``health.reader.children``; this link
-      names the rows file to the Reader's watcher (item 69, 3) and reads the child's messages.
+      names the rows file to the Reader's watcher (item 69, 3) and reads the child's messages. Its ``wanted()`` holds
+      it back until this link's ``start`` runs its child's start as a task beside serve, so no serve part awaits the
+      Projector's ready (Audit 2's F1, WorkOrder [ap:P6XFH2] W1).
     - **A fork parent that could not fork**: no Projector this run; ``health`` says ``failed`` with its error, as the
       Reader's link does (item 73(3)), never an absent key; answers fall back to legacy rows and ``queued``.
     - **No fork parent** (an in-process scratch Host): started from disk and restarted here with the same backoff;
@@ -489,10 +545,12 @@ class _Link:
         self.loop = self.sock = self.proc = self.restart_handle = self.serving_since = self.ready = None
         self.status, self.status_at = {}, None
         self.token, self.waiting = 0, {}
-        self.stopped = False
+        self.stopped = self.started = False
         self.failed = None
+        self.child_start = None
+        # Held back (wanted) until start(): serve awaits each part's start, and the Projector's is never awaited.
         self.child = _reader.child(host, 'projector', f'{__name__}:main', comm=COMM, config=self._config,
-                                   on_message=self._heard)
+                                   on_message=self._heard, wanted=lambda: self.started and not self.stopped)
         line_b = getattr(host, 'reader', None)
         if self.child is None and line_b is not None and callable(getattr(line_b, 'describe', None)):
             described = line_b.describe()
@@ -533,20 +591,25 @@ class _Link:
         return {'root': str(self.host.root), 'events_from': self.events_from, 'core_pid': os.getpid()}
 
     async def start(self):
+        """Start the Projector and return at once: serve's start never waits on it (R1.4; Audit 2's F1). Its ready, which
+        comes after a bounded open whatever the rows file's size, makes it ``serving`` whenever it comes; until then
+        answers fall back to legacy rows and ``queued``, and a forget waits for it (at most 30 s)."""
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
-        if self.child is not None or self.failed is not None:
-            return  # line B's child is a serve part of its own and starts itself; a failed fork parent starts nothing
-        self._spawn()
-        if self.sock is not None:
-            try:
-                await asyncio.wait_for(self.ready.wait(), START_BOUND)
-            except asyncio.TimeoutError:
-                pass
+        self.started = True
+        if self.child is not None:
+            # Line B's child: its own start (fork, then a bounded wait for ready) runs as a task beside serve.
+            self.child_start = self.loop.create_task(self.child.start())
+            return
+        if self.failed is None:
+            self._spawn()  # the disk start: its ready is read by _from_projector, never awaited here
 
     async def stop(self):
         self.stopped = True
         self._fail_waiting()
+        if self.child_start is not None and not self.child_start.done():
+            self.child_start.cancel()
+            await asyncio.gather(self.child_start, return_exceptions=True)
         if self.child is not None:
             return  # stopped with the fork parent, by its own serve part
         if self.restart_handle is not None:
@@ -699,6 +762,11 @@ class _Link:
             self.waiting.pop(token, None)
 
     def health_part(self):
+        """``health.rows_projection``: the mode, the next one, and the Projector's own account from its last status.
+        Besides its life and lag: ``backfill`` (``running`` while any set is behind or a new rows file is still being
+        made whole, Audit 2's F2), ``rebuild`` (that walk: running or done, conversations walked and found), ``check``
+        (the whole-file check beside the passes: running, ok, failed with its error, or none for a file it made),
+        ``open_ms`` (its last open, bounded whatever the file's size) and ``set_aside`` (files renamed aside this life)."""
         status = self.status
         part = {'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
                 'by': 'fork_parent' if self.child is not None else None if self.failed is not None else 'disk',
@@ -707,6 +775,9 @@ class _Link:
                 'events_through': status.get('events_through'), 'passes': status.get('passes'),
                 'max_pass_ms': status.get('max_pass_ms'), 'max_work_ms': status.get('max_work_ms'),
                 'max_commit_ms': status.get('max_commit_ms'), 'left_complete': status.get('left_complete'),
+                'backfill': status.get('backfill'), 'rebuild': status.get('rebuild'), 'check': status.get('check'),
+                'open_ms': status.get('open_ms'), 'set_aside': status.get('set_aside'),
+                'set_aside_why': status.get('set_aside_why'),
                 'status_age_s': round(time.monotonic() - self.status_at, 3) if self.status_at is not None else None}
         if self.failed is not None:
             part['error'] = self.failed
@@ -752,6 +823,73 @@ def _set_comm(name):
         pass
 
 
+# @beacon[
+#   id=opc@projector._Check,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=The rows file's whole-file check (R1.3's PRAGMA quick_check) beside the passes, never before them (Audit 2's F1; clarification 140): a short-lived thread on its own mode=ro connection to the WAL file, so projection and forget's commits go ahead while it reads; it writes and decides nothing (the projecting thread reads its verdict between passes) and is interrupted and joined before any stop, reset or set-aside.,
+# ]
+class _Check:
+    """The rows file's whole-file check (R1.3's ``PRAGMA quick_check``), beside the passes and never before them (Audit
+    2's F1, WorkOrder [ap:P6XFH2] W1; clarification [ap:BQKQDF] 140, R1.4's "one thread" read as one writer).
+
+    A short-lived thread, its own ``mode=ro`` connection to the WAL file: the projecting thread's writes and forget's
+    commits go ahead while it reads, and SQLite releases the interpreter lock while it checks. It writes nothing and
+    decides nothing. Its ``state`` (``running``, then ``ok``, ``failed`` with the check's first lines, ``error`` when it
+    could not read the file at all, or ``stopped``) is read by the projecting thread between passes, which alone sets a
+    failed file aside. :meth:`end` interrupts and joins it, before any stop, reset or set-aside rename."""
+
+    def __init__(self, path, inode):
+        self.path, self.inode = path, inode
+        self.state, self.error, self.seconds, self.applied = 'running', None, None, False
+        self.started, self.ended, self.db = time.monotonic(), False, None
+        self.thread = threading.Thread(target=self._run, name='claude-rows-check', daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        state, error = 'error', None
+        try:
+            db = sqlite3.connect(f'file:{quote(str(self.path))}?mode=ro', uri=True, timeout=1.0, check_same_thread=False)
+            try:
+                self.db = db
+                if self.ended or os.stat(self.path).st_ino != self.inode:
+                    state = 'stopped'  # ended before it began, or not the file it was asked to check
+                else:
+                    found = [row[0] for row in db.execute('PRAGMA main.quick_check')]
+                    state, error = ('ok', None) if found == ['ok'] else ('failed', '; '.join(map(str, found))[:300])
+            finally:
+                self.db = None
+                db.close()
+        except sqlite3.Error as failure:
+            if self.ended or getattr(failure, 'sqlite_errorname', None) == 'SQLITE_INTERRUPT':
+                state = 'stopped'
+            elif type(failure) is sqlite3.DatabaseError:  # SQLITE_CORRUPT, SQLITE_NOTADB: the file fails its check
+                state, error = 'failed', f'{type(failure).__name__}: {failure}'[:300]
+            else:
+                error = f'{type(failure).__name__}: {failure}'[:300]  # busy, I/O: no verdict on the file
+        except Exception as failure:  # noqa: BLE001 - a stat or open that failed: no verdict either
+            error = f'{type(failure).__name__}: {failure}'[:300]
+        self.seconds, self.error = round(time.monotonic() - self.started, 3), error
+        self.state = state  # last: the projecting thread reads the state first
+
+    def end(self):
+        """Interrupt the check (if it still reads) and join its thread."""
+        self.ended = True
+        deadline = time.monotonic() + CHECK_JOIN
+        while self.thread.is_alive() and time.monotonic() < deadline:
+            db = self.db
+            if db is not None:
+                try:
+                    db.interrupt()  # safe from another thread; repeated, in case its statement had not begun
+                except sqlite3.Error:
+                    pass
+            self.thread.join(0.05)
+
+    def report(self):
+        return {'state': self.state, 'seconds': self.seconds if self.seconds is not None
+                else round(time.monotonic() - self.started, 3), 'error': self.error}
+
+
 class _Projector:
     """One Projector: the rows file, its connection (rows file as ``main``, the store attached read-only as ``store``),
     the stand-in store the projection code writes through, and the pass loop's bookkeeping.
@@ -773,60 +911,155 @@ class _Projector:
         self.only_pending = list(self.only or ())
         self.events_from = int(config.get('events_from') or 0)
         self.db = self.store = self.shim = self.inode = None
-        self.events_through = self.legacy_seen = 0
+        self.events_through = self.legacy_seen = self.high = 0
+        self.mark = None         # the rows_meta mark: the newest event the file holds rows of, as the store held it
         self.queued = {}         # sid -> backend: rows-file sets queued or running
         self.recent = {}         # sid -> pass number it last had events (live first)
         self.seeding = {}        # sid -> [table index, last key] of a legacy copy in progress
-        self.deleting = {}       # sid -> [forget tokens]: sets to delete (forget, or the start sweep)
+        self.deleting = {}       # sid -> [forget tokens]: sets to delete (forget, or the start walk)
         self.forgotten = set()
-        self.sweep = None        # the start sweep: the rows-file sets found at open, still to check
-        self.states = {}         # sid -> status of every rows-file set
+        self.walk = None         # the start walk over the file's own sets: the last sid read, None when done
+        self.rebuild = None      # the rebuild walk over the store's conversations: the last sid, None when done
+        self.legacy_pending = False  # legacy row sets not yet examined as debt
+        self.foreign = None      # why the start walk found the file not this store's (set aside between passes)
+        self.check = None        # the whole-file check of this file (or the last one's verdict), beside the passes
+        self.states = {}         # sid -> status of every rows-file set the start walk or a pass has seen
         self.lags = deque()
-        self.passes = self.left_complete = 0
+        self.passes = self.left_complete = self.set_aside_count = 0
+        self.set_aside_why = None
+        self.rebuild_walked = self.rebuild_found = 0
         self.max_pass_ms = self.max_work_ms = self.max_commit_ms = 0.0
+        self.open_ms = None
         self.error = None
+        self.stale = False       # a pass failed: the bookkeeping is read back from the file before the next
         self.data_version = None
 
     # the rows file ------------------------------------------------------------------------------------------------
+    # @beacon[
+    #   id=opc@projector._Projector.open,
+    #   slice_labels=opc-rows,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1): a few rows_meta keys and the store's sequence, never a whole-file read. A file of another store, schema or store_epoch, not in WAL mode, or ahead of its store (W2 c: its newest projected event past the store's newest, or another event at its mark) is set aside, never deleted, and made again. A kept file's quick_check starts beside the passes (_Check); a new one starts the rebuild walk; the start walk reads the sets' statuses beside them too.,
+    # ]
     def open(self):
-        """Open the rows file, or make it: a file that fails quick_check, names another store, or recorded another
-        ``meta.store_epoch`` (line R2's crash epoch, [ap:BQKQDF] 77: absent reads as 0) is renamed aside
-        (``rows.sqlite3.bad-<unix time>``), never deleted."""
+        """Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1, WorkOrder [ap:P6XFH2] W1):
+        its connection, a few ``rows_meta`` keys and the store's sequence, never a read of the whole file. A file that
+        is not this store's history (:func:`_not_this_stores`: another store, schema or ``meta.store_epoch``, or ahead of
+        its store, W2 c), or not in WAL mode (not one a Projector made), is renamed aside (``rows.sqlite3.bad-<unix
+        time>``), never deleted, and made again.
+
+        A kept file's whole-file check (R1.3's quick_check) starts beside the passes (:class:`_Check`); its sets'
+        statuses, the sets it continues and the ones it deletes come from the start walk, beside them too. A new file
+        starts the rebuild walk (W2 a): every conversation with events and a set in neither file is made again.
+        Forget requests not yet confirmed are kept, and so is a check of this same file (a reopen after a failed pass)."""
+        started = time.monotonic()
+        try:
+            current = os.stat(self.path).st_ino
+        except OSError:
+            current = None
+        if self.check is not None and self.check.inode != current:
+            self.check.end()  # it read a file that is no longer this one (ended before _make renames any of its log)
         identity, epoch = self._store_identity()
         db = None
-        if self.path.exists():
+        if current is not None:
             try:
                 db = self._connect()
-                ok = db.execute('PRAGMA main.quick_check').fetchone()[0] == 'ok'
                 meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
-                if (not ok or meta.get('store') != identity or meta.get('schema') != SCHEMA
-                        or meta.get('store_epoch', '0') != epoch):
-                    raise sqlite3.DatabaseError('rows file is not this store\'s')
-            except sqlite3.Error:
+                why = 'not in WAL mode' if self.journal != 'wal' else _not_this_stores(db, meta, identity, epoch)
+            except sqlite3.Error as error:
+                why = f'{type(error).__name__}: {error}'[:200]
+            if why is not None:
                 if db is not None:
                     db.close()
                 db = None
-                stamp = int(time.time())
-                for suffix in ('', '-wal', '-shm'):
-                    aside = self._beside(suffix)
-                    if aside.exists():
-                        aside.rename(self._beside(f'.bad-{stamp}{suffix}'))
-        if db is None:
+                self.set_aside(why)
+        made = db is None
+        if made:
             db = self._make(identity, epoch)
         self.db, self.inode = db, os.stat(self.path).st_ino
         self.store = _stand_in(self.root, db, identity)
         self.shim = _Shim(self.store)
         meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
         self.events_through, self.legacy_seen = int(meta['events_through']), int(meta['legacy_seen'])
+        self.high, self.mark = max(self.events_through, int(meta.get('high_water') or 0)), meta.get('mark')
         self.queued, self.shim.sessions = {}, {}
         # A copy a stopped Projector left half done starts again from nothing (seed clears its leftovers first).
         self.seeding = {sid: None for sid in json.loads(meta.get('seeding') or '[]')}
-        self.states = {sid: status for sid, status in db.execute(
-            "SELECT sid, json_extract(body,'$.status') FROM main.row_sets")}
-        for sid, status in self.states.items():
-            if status in ('queued', 'running'):
-                self.queued[sid] = None
-        self.sweep = sorted(self.states) if self.only is None else None
+        self.states, self.foreign = {}, None
+        proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
+        self.walk = None if proof else ''
+        self.rebuild = None if proof else json.loads(meta.get('rebuild') or '""')  # a file made before W2: once
+        self.legacy_pending = not proof
+        if made and self.check is not None and self.check.state != 'failed':
+            self.check = None  # a file it made needs no check; a failed one's verdict stays in health
+        if not made and (self.check is None or self.check.inode != self.inode):
+            self.check = _Check(self.path, self.inode)
+        self.open_ms = round((time.monotonic() - started) * 1000, 3)
+
+    def set_aside(self, why):
+        """Rename the rows file and its log aside (``rows.sqlite3.bad-<unix time>``, ``-wal``, ``-shm`` beside it), never
+        deleting one, not even an earlier set-aside copy. A whole-file check still reading it is interrupted and joined
+        first, and this Projector's connection closed (clarification 140)."""
+        if self.check is not None:
+            self.check.end()
+        if self.db is not None:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
+        name, n = f'.bad-{int(time.time())}', 0
+        while any(self._beside(name + suffix).exists() for suffix in ('', '-wal', '-shm')):
+            n += 1
+            name = f'.bad-{int(time.time())}-{n}'
+        for suffix in ('', '-wal', '-shm'):
+            aside = self._beside(suffix)
+            if aside.exists():
+                aside.rename(self._beside(name + suffix))
+        self.set_aside_count += 1
+        self.set_aside_why = str(why)[:200]
+
+    def settle(self):
+        """Between passes, on the projecting thread only: act on what was found beside them. A whole-file check of this
+        file that failed, or a start walk that found a set built past the store's newest event, sets the file aside,
+        never deleting it, and makes it again from the store's history. Answers True when it did."""
+        check, why = self.check, self.foreign
+        if why is None and check is not None and not check.applied and check.state == 'failed' \
+                and check.inode == self.inode:
+            check.applied = True
+            why = f'failed its check: {check.error}'
+        if why is None:
+            return False
+        self.set_aside(why)
+        self.open()
+        return True
+
+    def reopen(self):
+        """Read the bookkeeping back from the file (after a failed pass, Audit 2's F4: the in-memory state was ahead of
+        a transaction that rolled back), or open the file that replaced this one. Forget requests not yet confirmed are
+        kept and retried; a check of this same file goes on."""
+        if self.db is not None:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
+        self.stale = False
+        self.open()
+
+    def close(self):
+        """Before this Projector exits: its whole-file check interrupted and joined, its connection closed."""
+        if self.check is not None:
+            self.check.end()
+        if self.db is not None:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
+
+    def checking(self):
+        return self.check is not None and self.check.state == 'running'
 
     def _beside(self, suffix):
         """A file beside the rows file (its log, a temporary build, a set-aside copy): never elsewhere."""
@@ -846,7 +1079,8 @@ class _Projector:
     def _connect(self):
         db = sqlite3.connect(f'file:{quote(str(self.path))}', uri=True, timeout=1.0, check_same_thread=False)
         db.row_factory = sqlite3.Row
-        db.execute('PRAGMA journal_mode=WAL')
+        # Every file a Projector makes is WAL; the whole-file check's reader never holds up its writes only in WAL.
+        self.journal = str(db.execute('PRAGMA journal_mode=WAL').fetchone()[0]).lower()
         db.execute('PRAGMA synchronous=NORMAL')  # derived: a tail lost in a power cut is projected again
         db.execute('ATTACH DATABASE ? AS store', (f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro',))
         return db
@@ -855,17 +1089,20 @@ class _Projector:
     #   id=opc@projector._Projector._make,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0).,
+    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water and its mark, and the rebuild walk from its start: a new file is made whole again, Audit 2's F2).,
     # ]
     def _make(self, identity, epoch='0'):
         # Built whole under a temporary name, then renamed into place: a reader sees no file or all of it. A stray
         # -wal or -shm of a removed file is set aside first, never applied to the new one. Every one of these files
         # lives beside the rows file, so a scratch rows_path leaves the store's own folder untouched.
-        stamp = int(time.time())
+        name, n = f'.bad-{int(time.time())}', 0
+        while any(self._beside(name + suffix).exists() for suffix in ('-wal', '-shm')):
+            n += 1
+            name = f'.bad-{int(time.time())}-{n}'
         for suffix in ('-wal', '-shm'):
             stray = self._beside(suffix)
             if stray.exists():
-                stray.rename(self._beside(f'.bad-{stamp}{suffix}'))
+                stray.rename(self._beside(name + suffix))
         temp = self._beside(f'.new-{os.getpid()}')
         for suffix in ('', '-wal', '-shm', '-journal'):
             Path(f'{temp}{suffix}').unlink(missing_ok=True)
@@ -884,7 +1121,8 @@ class _Projector:
         db.execute('CREATE TABLE rows_meta(key TEXT PRIMARY KEY, value TEXT)')
         db.executemany('INSERT INTO rows_meta VALUES (?,?)', [
             ('schema', SCHEMA), ('store', identity), ('events_through', str(self.events_from)),
-            ('legacy_seen', '0'), ('seeding', '[]'), ('store_epoch', epoch)])
+            ('legacy_seen', '0'), ('seeding', '[]'), ('store_epoch', epoch), ('high_water', str(self.events_from)),
+            ('mark', ''), ('rebuild', '""')])
         db.commit()
         db.close()  # the last connection: its write-ahead log is checkpointed into the file and removed
         os.rename(temp, self.path)
@@ -921,7 +1159,7 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One pass = one rows-file transaction within 50 ms, every projection under its stop: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued; a page the budget cuts stays complete and its conversation is read again next pass); queued sets continued live first by backfill_rows_page; legacy debt and the start sweep; events_through and legacy_seen written; confirmations only after the commit. The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or sweep.,
+    #   comment=One pass = one rows-file transaction within 50 ms, every projection under its stop: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued; a page the budget cuts stays complete and its conversation is read again next pass); queued sets continued live first by backfill_rows_page; then, while fewer than 64 sets are catching up, the start walk, legacy debt and the rebuild walk (a new file made whole again, Audit 2's F2); each conversation's work isolated, its own failure saving its set unreadable (F3); events_through, legacy_seen, the walks and the high-water mark written; forget confirmations and every in-memory consequence only after the commit (F4). The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or walk.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host
@@ -929,14 +1167,15 @@ class _Projector:
         deadline = started + PASS_SECONDS - COMMIT_HEADROOM
         stop = lambda event: now() >= deadline  # noqa: E731 - every projection in the pass shares its budget
         self.passes += 1
-        done_forgets, touched, handled = [], {}, set()
+        done_forgets, deleted, touched, handled = [], [], {}, set()
         with self.store.batch():
             self.db.execute('BEGIN IMMEDIATE')
+            newest = _store_sequence(self.db)  # the pass's store snapshot starts here
             for sid in list(self.deleting):
                 if now() >= deadline:
                     break
                 if self.delete_set(sid, deadline):
-                    done_forgets.extend((sid, token) for token in self.deleting.pop(sid))
+                    deleted.append(sid)  # confirmed only after the commit
             events = [] if self.only is not None else self.db.execute(
                 'SELECT seq, sid, time FROM store.events WHERE seq>? ORDER BY seq LIMIT ?',
                 (self.events_through, PASS_EVENTS)).fetchall()
@@ -963,9 +1202,8 @@ class _Projector:
                     continue
                 if sid in self.seeding or sid in self.queued:
                     continue  # continued below, from its own built_through
-                if not self.has_set(sid) and not self.seed(sid, deadline):
-                    continue  # its copy continues next pass; projected from its own built_through when whole
-                if not self.append(Host, sid, stop, queue_cut=False):
+                taken = self._isolated(sid, lambda: self._take(Host, sid, deadline, stop))
+                if taken == 'cut':
                     # Cut by the budget: the set stays complete a few events behind, and this conversation and the
                     # ones after it are read again next pass, each projected from its own built_through.
                     if seq is not None:
@@ -973,12 +1211,12 @@ class _Projector:
                     else:
                         self.only_pending.insert(0, sid)
                     break
-                handled.add(sid)
+                if taken == 'done':
+                    handled.add(sid)
             for sid in list(self.seeding):
                 if now() >= deadline:
                     break
-                if self.seed(sid, deadline):
-                    self.append(Host, sid, stop)
+                self._isolated(sid, lambda: self.seed(sid, deadline) and self.append(Host, sid, stop))
             order = sorted(self.queued, key=lambda sid: -self.recent.get(sid, 0))
             for sid in order:
                 if now() >= deadline:
@@ -986,27 +1224,44 @@ class _Projector:
                 if self.tombstone(sid):
                     self.queued.pop(sid, None)
                     continue
-                backend = backfill_rows_page(self.store, sid, self.queued[sid] or self.backend(sid), stop=stop)
-                if backend.data['status'] in ('queued', 'running') and backend.cache_tag is not None:
+                backend = self._isolated(sid, lambda: backfill_rows_page(
+                    self.store, sid, self.queued[sid] or self.backend(sid), stop=stop))
+                if backend is not None and backend.data['status'] in ('queued', 'running') \
+                        and backend.cache_tag is not None:
                     self.queued[sid] = backend
                 else:
                     self.queued.pop(sid, None)
             if self.only is None:
+                self.walk_sets(deadline, now, newest)
                 self.legacy_debt(deadline, now, stop)
-                self.sweep_sets(deadline, now)
+                self.rebuild_sets(deadline, now, stop)
             self.events_through = max(self.events_through, through)
+            # The sets this pass changed, read in its own transaction: their status for after the commit, and the
+            # newest event any of them now holds rows of, for the file's high-water mark (W2 c).
+            post = {sid: self.db.execute("SELECT json_extract(body,'$.status'), json_extract(body,'$.built_through') "
+                                         'FROM main.row_sets WHERE sid=?', (sid,)).fetchone()
+                    for sid in self.store.rows_changed}
+            built = max([self.events_through] + [row[1] or 0 for row in post.values() if row is not None])
+            if built > self.high or not self.mark:
+                self.high = max(self.high, built)
+                found = self.db.execute('SELECT seq, sid, generation, time, kind FROM store.events WHERE seq<=? '
+                                        'ORDER BY seq DESC LIMIT 1', (self.high,)).fetchone()
+                self.mark = json.dumps(list(found)) if found is not None else ''
             self.db.executemany('INSERT OR REPLACE INTO main.rows_meta VALUES (?,?)', [
                 ('events_through', str(self.events_through)), ('legacy_seen', str(self.legacy_seen)),
-                ('seeding', json.dumps(sorted(self.seeding)))])
-            changed = set(self.store.rows_changed)
+                ('seeding', json.dumps(sorted(self.seeding))), ('high_water', str(self.high)),
+                ('mark', self.mark), ('rebuild', json.dumps(self.rebuild))])
             worked = now()
         committed, finished = time.time(), now()
         # The pass's own work, and beside it its commit (with any checkpoint the commit runs), as ruling 75 reports a
         # step's sync beside its work: the store snapshot is held for the work, never for the checkpoint.
         self.max_work_ms = max(self.max_work_ms, (worked - started) * 1000)
         self.max_commit_ms = max(self.max_commit_ms, (finished - worked) * 1000)
-        for sid in changed:
-            row = self.db.execute("SELECT json_extract(body,'$.status') FROM main.row_sets WHERE sid=?", (sid,)).fetchone()
+        # Committed: only now are forgets confirmed and the in-memory account brought up to the file (Audit 2's F4).
+        for sid in deleted:
+            self.forgotten.add(sid)
+            done_forgets.extend((sid, token) for token in self.deleting.pop(sid, ()))
+        for sid, row in post.items():
             previous = self.states.get(sid)
             if row is None:
                 self.states.pop(sid, None)
@@ -1024,7 +1279,47 @@ class _Projector:
                         self.lags.append((time.monotonic(), (committed - at) * 1000))
         self.max_pass_ms = max(self.max_pass_ms, (now() - started) * 1000)
         return done_forgets, bool(events) or bool(self.queued) or bool(self.seeding) or bool(self.deleting) \
-            or self.sweep is not None or bool(first)
+            or self.walk is not None or self.rebuild is not None or self.legacy_pending or bool(first)
+
+    def _take(self, Host, sid, deadline, stop):
+        """The first-event path for one conversation: seeded when the rows file lacks its set (``seeding`` while the
+        copy goes on), then projected from its own built_through (``cut`` when the budget ended the page)."""
+        if not self.has_set(sid) and not self.seed(sid, deadline):
+            return 'seeding'
+        return 'done' if self.append(Host, sid, stop, queue_cut=False) else 'cut'
+
+    def _isolated(self, sid, work):
+        """One conversation's work in the pass, under its own savepoint (Audit 2's F3; R1.4): a failure of its own (set
+        metadata that will not decode, say) rolls back just its work and saves its set unreadable in the rows file with
+        its reason, as a failed projection is, and no other set is affected. A storage failure (any SQLite error) still
+        fails the whole pass. Answers what ``work`` answered, None after a failure."""
+        self.db.execute('SAVEPOINT rows_conversation')
+        try:
+            value = work()
+        except sqlite3.Error:
+            raise
+        except Exception as error:  # noqa: BLE001 - that conversation's own failure, never storage
+            self.db.execute('ROLLBACK TO rows_conversation')
+            self.db.execute('RELEASE rows_conversation')
+            self._unreadable(sid, error)
+            return None
+        self.db.execute('RELEASE rows_conversation')
+        return value
+
+    def _unreadable(self, sid, error):
+        """Save one conversation's set unreadable after its work was rolled back: ``SqliteRows.mark_unreadable`` on its
+        set as it now stands (none: the empty set), so no row of it lies past its as_of. A set whose own metadata will not
+        decode either (damage from outside) keeps none of its rows."""
+        self.seeding.pop(sid, None)
+        self.queued.pop(sid, None)
+        self.shim.sessions.pop(sid, None)
+        try:
+            backend = SqliteRows(self.store, sid)
+        except Exception:  # noqa: BLE001
+            for table in ROW_TABLES:
+                self.db.execute(f'DELETE FROM main.{table} WHERE sid=?', (sid,))
+            backend = SqliteRows(self.store, sid)
+        backend.mark_unreadable(error)
 
     def append(self, Host, sid, stop=None, queue_cut=True):
         """``Host.append_rows`` itself, unbound on the stand-in: at most one 250-event page, else the set is queued. The
@@ -1052,7 +1347,10 @@ class _Projector:
         progress = self.seeding.get(sid)
         if progress is None:
             if self.db.execute('SELECT 1 FROM store.row_sets WHERE sid=?', (sid,)).fetchone() is None:
-                return True  # nothing to copy: Host.append_rows starts an empty set
+                # Nothing to copy: Host.append_rows starts an empty set. A copy a stopped Projector left half done
+                # whose legacy set has since gone is no longer one in progress (Audit 2's F6).
+                self.seeding.pop(sid, None)
+                return True
             for table in ROW_TABLES:  # leftovers of a copy or deletion a stopped Projector left behind
                 self.db.execute(f'DELETE FROM main.{table} WHERE sid=?', (sid,))
             progress = self.seeding[sid] = [0, None]
@@ -1083,8 +1381,8 @@ class _Projector:
         return True
 
     def delete_set(self, sid, deadline, now=time.monotonic):
-        """Delete one conversation's set, row_sets first so a half-deleted set is never answered; True when gone."""
-        self.forgotten.add(sid)
+        """Delete one conversation's set, row_sets first so a half-deleted set is never answered; True when gone. The
+        conversation counts as forgotten (never projected again this life) only once the pass has committed."""
         self.seeding.pop(sid, None)
         self.queued.pop(sid, None)
         self.shim.sessions.pop(sid, None)
@@ -1099,17 +1397,31 @@ class _Projector:
         self.store.rows_changed.add(sid)
         return True
 
+    def catching_up(self):
+        """Sets being caught up or copied now: a rebuild or legacy debt starts no more past CATCHING_UP, so a pass's own
+        bookkeeping stays bounded however much debt a new rows file has (Audit 2's F2 and F11)."""
+        return len(self.queued) + sum(sid not in self.queued for sid in self.seeding)
+
     def legacy_debt(self, deadline, now, stop=None):
         """A legacy set an inline writer left queued, running or behind its events is seeded and finished here; found
-        by row_sets rowid above legacy_seen (INSERT OR REPLACE always takes a new rowid), so nothing rescans history."""
-        while now() < deadline:
+        by row_sets rowid above legacy_seen (INSERT OR REPLACE always takes a new rowid), so nothing rescans history.
+        After a new rows file this is every legacy set once: no more is started while CATCHING_UP sets are in flight,
+        and ``legacy_pending`` says it is not done."""
+        from .host import Host
+        self.legacy_pending, first = True, True
+        while (first or now() < deadline) and self.catching_up() < CATCHING_UP:
             found = self.db.execute('SELECT rowid, sid, body FROM store.row_sets WHERE rowid>? ORDER BY rowid LIMIT ?',
                                     (self.legacy_seen, DEBT_ROWS)).fetchall()
             if not found:
+                self.legacy_pending = False
                 return
             for rowid, sid, body in found:
+                if not first and (now() >= deadline or self.catching_up() >= CATCHING_UP):
+                    return  # this row is examined next pass
+                first = False  # every pass examines at least one row: it always progresses
                 self.legacy_seen = rowid
-                if not sid or sid in self.seeding or self.has_set(sid) or self.tombstone(sid):
+                if (not sid or sid in self.seeding or sid in self.deleting or self.has_set(sid)
+                        or self.tombstone(sid)):
                     continue
                 try:
                     data = json.loads(body)
@@ -1121,29 +1433,92 @@ class _Projector:
                                              (sid,)).fetchone()[0]
                     if status != 'complete' or built >= newest:
                         continue
-                if self.seed(sid, deadline, now):
-                    from .host import Host
-                    self.append(Host, sid, stop)
-                if now() >= deadline:
-                    return
+                self._isolated(sid, lambda: self.seed(sid, deadline, now) and self.append(Host, sid, stop))
 
-    def sweep_sets(self, deadline, now):
-        """At each start, over the sets the rows file held at open: delete a set whose session record is a tombstone
-        (a forget made while inline), or is absent with no event of that conversation left. A conversation that still
-        has events is projected as inline projects it, record or not."""
-        while self.sweep and now() < deadline:
-            for sid in self.sweep[:SWEEP_ROWS]:
+    # @beacon[
+    #   id=opc@projector._Projector.walk_sets,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=The start walk, in bounded slices beside the passes instead of a read of every set at open (Audit 2's F1): each set's status (health's counts), queued or running sets continued, and sets deleted whose session record is a tombstone or absent with no event left; a set built past the store's newest event makes the file foreign (W2 c), set aside between passes.,
+    # ]
+    def walk_sets(self, deadline, now, newest):
+        """The start walk over the sets the rows file holds, in sid order and bounded slices, beside the passes and never
+        before them (Audit 2's F1). Each set's status (health's counts: unreadable and remaining sets); a queued or
+        running set is continued; a set is deleted whose session record is a tombstone (a forget made while inline), or
+        is absent with no event of that conversation left (one that still has events is projected as inline projects
+        it, record or not). A set built past the store's newest event means the file is ahead of its store (W2 c): the
+        walk stops, and the file is set aside between passes."""
+        first = True  # every pass reads at least one slice: it always progresses
+        while self.walk is not None and (first or now() < deadline):
+            first = False
+            found = self.db.execute('SELECT sid, body FROM main.row_sets WHERE sid>? ORDER BY sid LIMIT ?',
+                                    (self.walk, WALK_ROWS)).fetchall()
+            if not found:
+                self.walk = None
+                return
+            for sid, body in found:
+                self.walk = sid
+                try:
+                    data = json.loads(body)
+                    status, built = data['status'], int(data['built_through'])
+                except (ValueError, TypeError, KeyError):
+                    status, built = 'unreadable', 0  # a pass that touches it saves it unreadable (_isolated)
+                if built > newest:
+                    self.foreign = f'a set built past the store (conversation {sid} at {built} > {newest})'
+                    self.walk = None
+                    return
+                self.states.setdefault(sid, status)
+                if status in ('queued', 'running'):
+                    self.queued.setdefault(sid, None)
                 if self.tombstone(sid):
                     self.deleting.setdefault(sid, [])
                 elif (self.db.execute('SELECT 1 FROM store.sessions WHERE sid=?', (sid,)).fetchone() is None and
                       self.db.execute('SELECT 1 FROM store.events WHERE sid=? LIMIT 1', (sid,)).fetchone() is None):
                     self.deleting.setdefault(sid, [])
-            del self.sweep[:SWEEP_ROWS]
-        if self.sweep == []:
-            self.sweep = None
+
+    # @beacon[
+    #   id=opc@projector._Projector.rebuild_sets,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=A new rows file made whole again in the background (Audit 2's F2 a): the store's conversations walked in sid order, one index seek each, and every one with events and a set in neither file (born in file mode) started from an empty set and caught up as any queued set, live conversations first; no more started while 64 sets are catching up; legacy sets are legacy debt's; tombstones never projected; the cursor persists in rows_meta, so a later start goes on.,
+    # ]
+    def rebuild_sets(self, deadline, now, stop):
+        """A new rows file is made whole again in the background (Audit 2's F2 a, WorkOrder [ap:P6XFH2] W2): the
+        store's conversations are walked in sid order (one index seek each, ``events_by_session``), and every one with
+        events and a set in neither file (a conversation born in file mode) starts from an empty set and is caught up as
+        any queued set, live conversations first: their events reach the first-event path ahead of this, and queued sets
+        go on in recency order. One whose legacy set exists is legacy debt's (seeded if it is behind, else answered from
+        legacy, as before the file was lost); a tombstone is never projected. No more is started while CATCHING_UP sets
+        are in flight, so new events' projection keeps R1.4's bounds; the cursor persists in ``rows_meta`` (``rebuild``),
+        so a later start goes on where this one stopped."""
+        from .host import Host
+        first = True  # every pass takes at least one step: it always progresses
+        while self.rebuild is not None and (first or now() < deadline) and self.catching_up() < CATCHING_UP:
+            first = False
+            row = self.db.execute('SELECT sid FROM store.events WHERE sid>? ORDER BY sid LIMIT 1',
+                                  (self.rebuild,)).fetchone()
+            if row is None:
+                self.rebuild = None
+                return
+            sid = self.rebuild = row[0]
+            self.rebuild_walked += 1
+            if (sid in self.seeding or sid in self.queued or sid in self.deleting or self.has_set(sid)
+                    or self.db.execute('SELECT 1 FROM store.row_sets WHERE sid=?', (sid,)).fetchone() is not None
+                    # An event past events_through: the first-event path reaches this conversation, live first.
+                    or self.db.execute('SELECT 1 FROM store.events WHERE sid=? AND seq>? LIMIT 1',
+                                       (sid, self.events_through)).fetchone() is not None
+                    or self.tombstone(sid)):
+                continue
+            self.rebuild_found += 1
+            self._isolated(sid, lambda: self.append(Host, sid, stop))
 
     # numbers ------------------------------------------------------------------------------------------------------
     def numbers(self):
+        """The status message, and what ``health.rows_projection`` and line E's rows facts read. ``backfill`` is
+        ``running`` while any set is behind, being copied, or not yet found by the walks of a new rows file (Audit 2's
+        F2 b: never ``complete`` while that debt remains); ``rebuild`` and ``check`` say how far the rebuild walk and the
+        whole-file check are. ``behind_events`` counts at most BEHIND_PROBE events for each of at most 64 sets behind,
+        so a status message never costs a history walk however long the conversations being rebuilt (F11)."""
         horizon = time.monotonic() - LAG_WINDOW
         while self.lags and self.lags[0][0] < horizon:
             self.lags.popleft()
@@ -1156,13 +1531,20 @@ class _Projector:
             built = self.db.execute("SELECT json_extract(body,'$.built_through') FROM main.row_sets WHERE sid=?",
                                     (sid,)).fetchone()
             behind_events += self.db.execute('SELECT COUNT(*) FROM (SELECT 1 FROM store.events WHERE sid=? AND seq>? '
-                                             'LIMIT 100000)', (sid, (built[0] if built else 0) or 0)).fetchone()[0]
+                                             f'LIMIT {BEHIND_PROBE})',
+                                             (sid, (built[0] if built else 0) or 0)).fetchone()[0]
+        walking = self.walk is not None or self.rebuild is not None or self.legacy_pending
+        check = self.check.report() if self.check is not None else {'state': 'none', 'seconds': None, 'error': None}
         return {'op': 'status', 'pid': os.getpid(), 'events_through': self.events_through,
                 'lag_ms': round(p99, 3), 'lag_ms_max': round(lags[-1], 3) if lags else 0.0,
                 'behind_sets': len(behind), 'behind_events': behind_events, 'unreadable': len(unreadable),
                 'unreadable_ids': unreadable,
                 'remaining_sessions': sum(status != 'complete' for status in self.states.values()),
-                'backfill': 'running' if behind else 'complete', 'error': self.error,
+                'backfill': 'running' if behind or walking else 'complete', 'error': self.error,
+                'rebuild': {'state': 'running' if self.rebuild is not None else 'done',
+                            'walked': self.rebuild_walked, 'found': self.rebuild_found},
+                'check': check, 'open_ms': self.open_ms, 'set_aside': self.set_aside_count,
+                'set_aside_why': self.set_aside_why,
                 'passes': self.passes, 'max_pass_ms': round(self.max_pass_ms, 3),
                 'max_work_ms': round(self.max_work_ms, 3), 'max_commit_ms': round(self.max_commit_ms, 3),
                 'left_complete': self.left_complete}
@@ -1188,23 +1570,38 @@ def _send(sock, message):
 #   id=opc@projector.main,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file, then passes whenever the store's data_version moves or work remains, status every 250 ms, forget requests deleted and confirmed after their commit; exits on the core's end-of-file. With until_idle (tests, scratch) it runs passes until caught up and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
+#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file in bounded time, then ready at once (the core never waited on it), then passes whenever the store's data_version moves or work remains, the whole-file check's verdict and a found foreign file acted on between passes, status every 250 ms, forget requests deleted and confirmed after their commit, the bookkeeping read back from the file after a failed pass (Audit 2's F4); exits on the core's end-of-file, its check interrupted and joined first. With until_idle (tests, scratch) it runs passes until caught up and its check has a verdict, and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
 # ]
 def main(fd=None, config=None):
     """Run one Projector. ``fd`` is its end of the core's link: the socket line B's fork parent hands its child
     (``reader.child`` calls ``main(sock, config)``), or a descriptor from the disk start; ``None`` with
     ``config['until_idle']``. Config: ``root``, ``events_from``, ``core_pid``; scratch only ``until_idle``,
-    ``rows_path`` and ``sessions`` (:class:`_Projector`)."""
+    ``rows_path`` and ``sessions`` (:class:`_Projector`).
+
+    Its ready follows an open that is bounded whatever the rows file's size (Audit 2's F1): the whole-file check runs
+    beside the passes, and its verdict, like a start walk's finding that the file is ahead of its store, is acted on
+    only between passes, by this thread. A pass that fails leaves the in-memory bookkeeping ahead of the file, so it
+    is read back from the file before the next one (F4); a forget not yet confirmed stays and is retried."""
     if fd is None and config is None:
         fd, config = int(sys.argv[1]), json.loads(sys.argv[2])
     config = config or {}
     projector = _Projector(config['root'], config)
     if config.get('until_idle'):
-        projector.open()
-        while True:
-            _, more = projector.run_pass()
-            if not more:
+        try:
+            projector.open()
+            while True:
+                settled = projector.settle()
+                _, more = projector.run_pass()
+                if more or settled:
+                    continue
+                if projector.checking():
+                    time.sleep(IDLE_SECONDS)  # caught up: only the whole-file check still reads
+                    continue
+                if projector.settle():
+                    continue  # its verdict came after the last pass: made again, so caught up again
                 return projector.numbers()
+        finally:
+            projector.close()
     _set_comm('claude-projector')
     sock = fd if isinstance(fd, socket.socket) else socket.socket(fileno=fd)
     sock.setblocking(False)
@@ -1212,8 +1609,18 @@ def main(fd=None, config=None):
         projector.open()
     except Exception as error:
         _send(sock, {'op': 'failed', 'error': f'{type(error).__name__}: {str(error)[:200]}'})
+        projector.close()
         return None
-    _send(sock, {'op': 'ready', 'pid': os.getpid()})
+    _send(sock, {'op': 'ready', 'pid': os.getpid(), 'open_ms': projector.open_ms})
+    try:
+        _serve(projector, sock)
+    finally:
+        projector.close()
+    return None
+
+
+def _serve(projector, sock):
+    """The Projector's loop on its link, until the core's end-of-file."""
     poller = select.poll()
     poller.register(sock.fileno(), select.POLLIN)
     work, last_status = True, 0.0
@@ -1228,7 +1635,7 @@ def main(fd=None, config=None):
                 except OSError:
                     data = b''
                 if not data:
-                    return None  # the core is gone, so is its Projector
+                    return  # the core is gone, so is its Projector
                 try:
                     message = json.loads(data)
                 except ValueError:
@@ -1237,9 +1644,10 @@ def main(fd=None, config=None):
                     projector.deleting.setdefault(message['sid'], []).append(message.get('token'))
                     work = True
         try:
-            if projector.replaced():
-                projector.db.close()
-                projector.open()
+            if projector.stale or projector.db is None or projector.replaced():
+                projector.reopen()
+                work = True
+            if projector.settle():
                 work = True
             if work or projector.changed():
                 confirmed, work = projector.run_pass()
@@ -1249,13 +1657,14 @@ def main(fd=None, config=None):
                 projector.error = None
         except Exception as error:
             projector.error = f'{type(error).__name__}: {str(error)[:200]}'
+            projector.stale = True  # read the bookkeeping back from the file before the next pass (F4)
             work = True
             time.sleep(IDLE_SECONDS)
         if time.monotonic() - last_status >= STATUS_SECONDS:
             last_status = time.monotonic()
             try:
                 _send(sock, projector.numbers())
-            except sqlite3.Error:
+            except Exception:  # noqa: BLE001 - a status that could not be read is sent at the next one
                 pass
 
 
