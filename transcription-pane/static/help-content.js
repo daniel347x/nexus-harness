@@ -5611,7 +5611,7 @@ window.opcHelpContent = {
               ['`oc.sh steer --manager --asks --file F`', 'A question to the Manager on duty.', 'The Conductor; a worker'],
               ['`oc.sh ask "[ap:ROOT]" --max 540 --when-idle 300`', 'A worker\'s question to its Conductor, which waits for the answer.', 'A worker'],
               ['`oc.sh card "[ap:ROOT]" --result "…"`', 'Writes the Result and Owed on the program\'s 📇 Card, at a done or halted stop.', 'The Conductor'],
-              ['`oc.sh card "[ap:ROOT]" --progress "…"`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). The Running list shows it on a second line under the program\'s name: a small bar and the number when it starts with a percentage, else the words.', 'The Conductor'],
+              ['`oc.sh card "[ap:ROOT]" --progress "…"`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). A done Result sets Progress to `100% · done` itself unless that call supplies `--progress`; halted leaves the estimate alone. The Running list shows it on a second line under the program\'s name: a small bar and the number when it starts with a percentage, else the words.', 'The Conductor'],
               ['`context_status`', 'How full the caller is, and its own target. A tool, not a command.', 'Every agent'],
             ],
           }},

@@ -128,7 +128,7 @@ class CardsRoutes(unittest.TestCase):
     def test_progress_reads_only_listed_cores_without_stars_or_a_store_scan(self):
         first = self.seed('CARD01', progress='~40% · the App')
         self.seed('CARD02', progress='two lines underway', starred=False)
-        self.seed('CARD03')
+        self.seed('CARD03', result=None)
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
              patch.object(self.cards, 'load', wraps=self.cards.load) as read:
             code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD03,CARD04,%5Bap:CARD01%5D')
@@ -158,6 +158,28 @@ class CardsRoutes(unittest.TestCase):
         entry = next(p for group in answer['groups'] for p in group['programs'])
         self.assertEqual(entry['progress'], card['progress'])
         self.assertEqual(self.single()['program']['progress'], card['progress'])
+
+    def test_old_finished_progress_is_done_in_both_routes_without_rewriting_history(self):
+        card = self.seed('CARD01', progress='~98% · report remains')
+        card['progress']['at'] -= 60
+        path = self.cards.folder / 'CARD01.json'
+        path.write_text(json.dumps(card), encoding='utf-8')
+        before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+        expected = {'text': '100% · done', 'at': card['result']['at'], 'by': card['result']['by']}
+        code, answer = self.request('/api/program-cards/progress?cores=CARD01')
+        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
+        self.assertEqual(self.single()['program']['progress'], expected)
+        code, answer = self.request()
+        self.assertEqual(code, 200)
+        self.assertEqual(next(p for g in answer['groups'] for p in g['programs'])['progress'], expected)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, stamp))
+        self.assertEqual(self.calls, [])
+
+        # The store's resume rule, not a route-specific override, exposes resumed work.
+        self.cards.resume('CARD01', at=card['result']['at'] + 1)
+        self.assertEqual(self.single()['program']['progress'], card['progress'])
+        code, answer = self.request('/api/program-cards/progress?cores=CARD01')
+        self.assertEqual((code, answer['progress']['CARD01']), (200, card['progress']))
 
     def test_known_quiet_grace_and_live_join_both_backends(self):
         self.seed('CARD01', None)

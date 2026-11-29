@@ -81,6 +81,26 @@ def test_progress_can_accompany_result(env, capsys):
     assert cards.load(ROOT)['result']['text'] == 'Still going.'
 
 
+@pytest.mark.parametrize('explicit', [None, '~99% · handed over'])
+@pytest.mark.parametrize('quick', [False, True])
+def test_done_cli_writes_automatic_progress_and_honors_same_call_progress(env, capsys, explicit, quick):
+    wf, cards = env
+    wf.root['note'] = quick_note('done') if quick else ''
+    assert cli.main([ROOT, '--purpose', 'Purpose', '--progress', '~98%']) == 0
+    capsys.readouterr()
+    args = [ROOT, '--result', 'Delivered.', '--by', 'Conductor -002', '--json']
+    if not quick:
+        args.append('--done')
+    if explicit:
+        args.extend(['--progress', explicit])
+    assert cli.main(args) == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card['progress'] == {'text': explicit or '100% · done',
+                                'at': card['result']['at'], 'by': card['result']['by']}
+    assert cards.load(ROOT, strict=True)['progress'] == card['progress']
+    assert card['progress']['text'] in wf.children[0]['note']
+
+
 def test_progress_without_a_card_fails_without_workflowy_write(env, capsys):
     wf, cards = env
     assert cli.main([ROOT, '--progress', '~40%']) == 1

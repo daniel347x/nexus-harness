@@ -176,6 +176,108 @@ def test_progress_collapses_whitespace_and_preserves_other_parts():
         assert updated[key] == original[key]
 
 
+@pytest.mark.parametrize('inferred', [False, True])
+@pytest.mark.parametrize('explicit', [None, '~99% · delivered, awaiting acceptance'])
+def test_done_result_stamps_progress_unless_explicit(inferred, explicit):
+    original = pc.replace_parts(parts(), by='C', at=AT, progress='~98% · closing work remains')
+    updated = pc.replace_parts(original, by='Conductor -002', at=AT + 60.25, result='Delivered.',
+                               state=None if inferred else 'done', state_seen={'value': 'done'},
+                               progress=explicit)
+    expected = {'text': explicit or '100% · done', 'at': AT + 60.25, 'by': 'Conductor -002'}
+    assert updated['progress'] == expected
+    assert updated['progress']['at'] == updated['result']['at']
+    assert updated['purpose'] == original['purpose']
+    assert original['progress']['text'] == '~98% · closing work remains'
+
+
+@pytest.mark.parametrize('state', ['halted', 'running'])
+@pytest.mark.parametrize('estimate', [None, '~72% · one piece remains'])
+def test_non_done_results_leave_omitted_progress_alone(state, estimate):
+    original = parts()
+    if estimate:
+        original = pc.replace_parts(original, by='C', at=AT, progress=estimate)
+    updated = pc.replace_parts(original, by='C', at=AT + 60, result='Current account.', state=state)
+    assert updated['progress'] == original['progress']
+
+
+@pytest.mark.parametrize('quick', [False, True])
+def test_done_writer_persists_progress_in_the_same_workflowy_edit(tmp_path, quick):
+    wf, cards = Workflowy(quick=quick), store(tmp_path, clock=lambda: AT + 120.25)
+    run(cards.write(wf, ROOT, by='M', purpose='Why', progress='~98%'))
+    wf.root['note'] = quick_note('done') if quick else ''
+    wf.calls.clear()
+    card = run(cards.write(wf, ROOT, by='Conductor -002', result='Delivered.',
+                           state=None if quick else 'done'))
+    assert card['progress'] == {'text': '100% · done', 'at': AT + 120.25, 'by': 'Conductor -002'}
+    edits = [p for f, v, p in wf.calls if (f, v) == ('node', 'edit')]
+    assert len(edits) == 1
+    written = pc.parse_note(edits[0]['note'])
+    assert written['progress']['text'] == '100% · done'
+    assert written['progress']['at'] == written['result']['at']
+    assert written['progress']['by'] == written['result']['by']
+    assert cards.load(ROOT, strict=True) == card
+
+
+@pytest.mark.parametrize('state,resumed,progress_at,expected', [
+    ('done', None, AT, '100% · done'),
+    ('done', AT + 60, AT, '100% · done'),  # Equal resume/Result is still current.
+    ('done', AT + 60.001, AT, '~98%'),
+    ('done', None, AT + 60, '~98%'),  # Same-call explicit Progress wins.
+    ('done', None, AT + 61, '~98%'),
+    ('halted', None, AT, '~98%'),
+    ('running', None, AT, '~98%'),
+])
+def test_display_done_uses_the_existing_resume_boundary_without_mutating_parts(
+        state, resumed, progress_at, expected):
+    raw = {**parts(result='Account.', state=state), 'resumed_at': resumed,
+           'progress': {'text': '~98%', 'at': progress_at, 'by': 'Earlier Conductor'}}
+    original = deepcopy(raw)
+    shown = pc.display_card(raw)
+    assert shown['progress']['text'] == expected
+    if expected == '100% · done':
+        assert shown['progress'] == {'text': expected, 'at': raw['result']['at'], 'by': raw['result']['by']}
+    assert raw == original
+    shown['purpose']['text'] = 'A caller cannot change the source.'
+    assert raw == original
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_old_done_display_load_and_all_never_rewrite_the_local_record(tmp_path, missing):
+    cards = store(tmp_path)
+    raw = {**parts(result='Delivered.'), 'core': CORE, 'resumed_at': None,
+           'progress': None if missing else {'text': '~98%', 'at': AT, 'by': 'Earlier Conductor'}}
+    cards._save(raw)
+    path = cards._path(CORE)
+    before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+    expected = {'text': '100% · done', 'at': raw['result']['at'], 'by': raw['result']['by']}
+    assert cards.load(ROOT)['progress'] == expected
+    assert cards.all([CORE])[CORE]['progress'] == expected
+    assert cards.load(ROOT, strict=True) == raw
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == stamp
+
+
+def test_derived_done_progress_does_not_leak_into_unrelated_writes_or_resume(tmp_path):
+    raw = parts(result='Delivered.')
+    raw['progress'] = {'text': '~98%', 'at': AT, 'by': 'Earlier Conductor'}
+    wf, cards = Workflowy(existing=[record(note=pc.render_note(raw), modifiedAt=AT + 60)]), store(tmp_path)
+    synced = run(cards.sync(wf, ROOT))
+    assert synced['progress']['text'] == '100% · done'
+    assert cards.load(ROOT, strict=True)['progress'] == raw['progress']
+    changed = run(cards.write(wf, ROOT, by='M', owed='Dan: inspect'))
+    assert changed['progress']['text'] == '100% · done'
+    assert pc.parse_note(wf.children[0]['note'])['progress'] == raw['progress']
+    assert cards.load(ROOT, strict=True)['progress'] == raw['progress']
+    resumed = cards.resume(ROOT, at=AT + 180)
+    assert resumed['progress'] == raw['progress']  # The old display heal was never stored.
+    cards.clock = lambda: AT + 180.25
+    wf.now = AT + 180.25
+    current = run(cards.write(wf, ROOT, by='C', progress='~20% · follow-up'))
+    assert cards.load(ROOT)['progress'] == current['progress']
+    assert current['progress']['text'] == '~20% · follow-up'
+    run(cards.sync(wf, ROOT))
+    assert cards.load(ROOT)['progress']['text'] == '~20% · follow-up'
+
+
 @pytest.mark.parametrize('text', ['', ' \n\t ', 40, ['~40%']])
 def test_progress_invalid_text_refuses_before_any_mutation(tmp_path, text):
     wf, cards = Workflowy(), store(tmp_path)

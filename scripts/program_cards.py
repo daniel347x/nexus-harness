@@ -171,7 +171,7 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Replace only supplied card parts; revise Purpose for Manager or Conductor, collapse Progress whitespace to one line under the same limits, infer quick Result done/halted, accept an explicit running Result (not a stop) without a halt-question prefill, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+#   comment=Replace supplied card parts and stamp Progress as 100% · done with a done Result unless Progress was explicit; halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
@@ -182,6 +182,8 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     A bare Result infers quick_state, which must already be done or halted;
     an explicit running Result is not a stop and does not prefill a halt question.
     Progress collapses whitespace to one line under the same part limits.
+    A done Result also stamps Progress as 100% · done unless Progress was supplied.
+    Halted and running Results leave an omitted Progress untouched.
     """
     updated = deepcopy(parts)
     if not isinstance(by, str) or not by.strip() or '\n' in by:
@@ -203,6 +205,8 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
         elif state not in ('done', 'halted', 'running'):
             raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
         updated['result'] = {'text': _text(result, 'Result', warn), 'at': at, 'by': by, 'state': state}
+        if state == 'done' and progress is None:
+            updated['progress'] = {'text': '100% · done', 'at': at, 'by': by}
         if owed is None:
             question = (state_seen or {}).get('question')
             if state == 'halted' and question:
@@ -216,6 +220,33 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     if not updated.get('purpose'):
         raise ValueError('a new card needs Purpose')
     return updated
+
+
+def _current_done(result, resumed_at):
+    """The done-transition rule: a resume after the Result supersedes it."""
+    return (result or {}).get('state') == 'done' and (resumed_at or 0) <= ((result or {}).get('at') or 0)
+
+
+# @beacon[
+#   id=program-cards@display_card,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=The shared reader projection: copy a card and show 100% · done at the current done Result's stamp when stored Progress is older or absent. Reuse the writer's resume rule, preserve equal/newer explicit Progress, and never change stored text or clocks.,
+# ]
+def display_card(card):
+    """Project old finished cards for every reader without rewriting their record.
+
+    Equal-time Progress was supplied with the Result and wins. Strict store reads
+    bypass this view so sync, resume and unrelated writes preserve the raw parts.
+    """
+    if card is None:
+        return None
+    shown = deepcopy(card)
+    result, progress = shown.get('result'), shown.get('progress')
+    if (_current_done(result, shown.get('resumed_at'))
+            and ((progress or {}).get('at') or 0) < (result.get('at') or 0)):
+        shown['progress'] = {'text': '100% · done', 'at': result['at'], 'by': result.get('by')}
+    return shown
 
 
 # @beacon[
@@ -386,7 +417,7 @@ def _retain_precision(parts, previous, modified=None):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict previous-card reads and verified atomic publication; failed preservation propagates even for a missing copy source. Cache-only healing never overwrites newer data, resume stamps remain exact, and display reads stay cheap. No polling or liveness fetching.,
+#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict raw previous-card reads and verified atomic publication; failed preservation propagates even for a missing copy source. Cache-only healing never overwrites newer data, resume stamps remain exact, and cheap display_card reads show old finished cards as done without persisting that view. No polling or liveness fetching.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
@@ -440,7 +471,7 @@ class ProgramCards:
             os.close(fd)
 
     def load(self, root, *, strict=False):
-        """Copy a cached display card, or read strictly; every preservation failure propagates."""
+        """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly."""
         path = self._path(root)
         with self._cache_lock:
             try:
@@ -462,7 +493,8 @@ class ProgramCards:
                     self._cache.pop(path, None)
                     return None
                 self._cache[path] = stamp, card
-            return deepcopy(self._cache[path][1])
+            card = self._cache[path][1]
+            return deepcopy(card) if strict else display_card(card)
 
     def all(self, cores=None):
         """Local only; callers normally select their program stars first."""
@@ -471,11 +503,12 @@ class ProgramCards:
         return {core_of(core): card for core in cores if (card := self.load(core)) is not None}
 
     def _save(self, card):
+        """Publish raw parts; return the same display view as load without saving derived Progress."""
         path = self._path(card['core'])
         mark_files.publish(path, (json.dumps(card, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
         with self._cache_lock:
             self._cache.pop(path, None)
-        return deepcopy(card)
+        return display_card(card)
 
     def _project(self, root, card, parts, previous, source, kind=None):
         core = _identity(root)
@@ -491,7 +524,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock preserve prior card clocks and write/publish the one Workflowy card without retrying writes. Unchanged progress heals only its projection. A quick card's transition to done starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
+    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including automatic done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
@@ -502,6 +535,8 @@ class ProgramCards:
         clocks. Supplied parts can repair their own damaged stamp syntax. Owed
         can be updated alone by the Manager. Unchanged progress-only text skips
         Workflowy writes and heals only a differing local projection.
+        replace_parts stamps omitted Progress on done; display_card heals older
+        finished cards for readers without feeding derived parts into storage.
         Birth may pass kind='quick' before oc_quick has written the root policy.
         Only a current quick profile's transition to done starts the queue remover;
         it does not wait on that child or change the acknowledged card on failure.
@@ -537,7 +572,7 @@ class ProgramCards:
                     if live and (live.get('progress') or {}).get('text') == _progress_text(progress, lambda _: None):
                         live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')))
                         if previous and all(previous.get(k) == v for k, v in _public_parts(live).items()):
-                            return previous
+                            return display_card(previous)
                         return self._save(self._project(identity, found, live, previous, 'sync', kind))
                 replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
                                                    ('result', result), ('owed', owed))
@@ -583,8 +618,7 @@ class ProgramCards:
                 updated = _retain_precision(parse_note(record.get('note') or ''), previous,
                                             record.get('modifiedAt', record.get('modified')))
             card = self._save(self._project(identity, record, updated, previous, 'write', kind))
-            was_done = prior_result.get('state') == 'done' and (
-                (previous or {}).get('resumed_at') or 0) <= (prior_result.get('at') or 0)
+            was_done = _current_done(prior_result, (previous or {}).get('resumed_at'))
             if card['kind'] == 'quick' and (card.get('result') or {}).get('state') == 'done' and not was_done:
                 try:
                     from oc_allocator_queue import card_done
@@ -597,7 +631,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Heal one program from a fresh daemon-cache snapshot under its WSL flock and a strict previous-card read; retain resume/part precision and never replace a newer Library card with older data. Updated quick state/promotion still projects through verified publication.,
+    #   comment=Heal one program from a fresh daemon-cache snapshot under its WSL flock and a strict raw previous-card read; retain resume/part precision and never replace a newer Library card with older data. Updated quick state/promotion still projects through verified publication; every return uses display_card without persisting its derived done Progress.,
     # ]
     async def sync(self, wf, root, *, source='sync'):
         """No Workflowy writes. source='fresh' for a single-card popup read.
@@ -605,6 +639,7 @@ class ProgramCards:
         The pane/CLI owns the read's observer deadline/fail-soft presentation.
         This module does not hide the last local card on a failed fresh read;
         an unreadable previous file fails the mutation rather than replacing it.
+        Return the shared display view, while storing only the source's raw parts.
         """
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
@@ -614,11 +649,11 @@ class ProgramCards:
             previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             if found is None:
-                return previous
+                return display_card(previous)
             modified = found.get('modifiedAt', found.get('modified'))
             old_modified = (previous or {}).get('workflowy_modified')
             if previous and old_modified is not None and (modified is None or modified < old_modified):
-                return previous
+                return display_card(previous)
             parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified)
             return self._save(self._project(identity, found, parts, previous, source))
 

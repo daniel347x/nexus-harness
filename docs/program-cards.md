@@ -44,7 +44,9 @@ Kept by oc.sh card · a hand edit shows the next time the card is opened.
 
 Progress is the Conductor's rough estimate, written at worker returns: one line
 (whitespace, newlines included, collapses to single spaces) under the same 700/1,400
-limits. It is never cleared, and an unchanged line is not rewritten.
+limits. It is never cleared, and an unchanged line is not rewritten. A done Result
+automatically writes `100% · done` with the Result's time and writer unless the
+same write supplies Progress explicitly. Halted and running Results leave it alone.
 
 Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
 above **700** characters and refuses above **1,400**, per supplied part. Reading
@@ -87,14 +89,14 @@ key, reason = group(card, live=True, quiet_since=None, sealed=False, mark=None)
 
 `wf` is the existing async Workflowy client (`call`, `read_note`), not a second
 transport. `write`/`sync` accept root UUIDs too; local-only operations take a CORE
-or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts`,
+or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts`, `display_card`,
 `find_card`, `core_of`, `program_title`. `parse_note` internally retains
 `purpose.why` so changing another part preserves the revision reason; it is
 prose-only and is deliberately not added to the locked local schema.
 
 **Omission choices:** `None` means leave a part alone (so `progress=None` leaves
-Progress). `owed='none'` or `[]` explicitly clears it. A bare Result infers
-quick_state's `done|halted`; a
+Progress, except alongside a done Result). `owed='none'` or `[]` explicitly clears
+it. A bare Result infers quick_state's `done|halted`; a
 still-running quick program is not inferred into a Result. Full programs
 provide `state`: `done`, `halted`, or `running`. `running` is current progress,
 not a stop, and does not prefill a halt question. A halt with a quick_state
@@ -147,6 +149,12 @@ Otherwise a completely absent local copy has only the note's recorded minute.
 `sync` also updates observed quick_state/kind when the card itself did not change.
 A missing card or failed fresh read does not erase the last usable local file.
 Readers cache by mtime/size/inode, never age-expire or hide an older card.
+The shared `display_card` view presents older or absent Progress as `100% · done`,
+stamped like its done Result, unless `resumed_at` supersedes that Result.
+Equal/newer Progress remains explicit. `load` and returned write/sync/resume cards
+use this view; strict preservation reads and stored JSON keep the raw parts.
+Thus previously finished cards read as done in the App and `oc.sh view` without
+rewriting history or needing a sync.
 The pane/CLI owns observer deadlines and fail-soft presentation; the store adds
 no polling, process management, liveness probe or independent timeout.
 
@@ -258,6 +266,7 @@ Quick Result state is inferred (`done|halted` only). Full Result uses
 `--done`, `--halted` or `--running`; `--running` publishes a Result that is not
 yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
 or beside another part, and reports an unchanged line without rewriting it.
+A done Result supplies `100% · done` itself unless that call includes `--progress`.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
 running inventory as liveness input. `--clear` with no cores selects only
