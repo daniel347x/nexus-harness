@@ -2061,10 +2061,10 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock.,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)).,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
-                   only_if_idle=False):
+                   only_if_idle=False, reply=None):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
@@ -2207,7 +2207,12 @@ class NativeSession:
                 self.store.put('receipts', self.sid, receipt, mid)
             barrier = getattr(self.host, 'syncer', None)
             if barrier is not None:
-                await barrier.durable(session=self)  # and this session's channel bytes (clarification 105)
+                # And this session's channel bytes (clarification 105). Given the caller's one-shot reply (clarification
+                # 125(b)), the barrier's release writes this receipt to the caller itself, the moment the sync holds.
+                if reply is None:
+                    await barrier.durable(session=self)
+                else:
+                    await barrier.durable(session=self, reply=lambda: reply(receipt))
             return receipt
 
     # @beacon[
@@ -4604,9 +4609,9 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
-    async def dispatch(self, packet):
+    async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
@@ -4826,7 +4831,8 @@ class Host:
             if 'steer' in params:
                 raise ValueError('a steer is its own method, never a send parameter')
             try:
-                return await session.send(**params, steer=method == 'steer')
+                # Line R2 (clarification 125(b)): the connection's one-shot reply, for the barrier's release to write.
+                return await session.send(**params, steer=method == 'steer', reply=reply)
             except (OSError, sqlite3.Error) as error:
                 session.failed_storage(error)
                 raise
@@ -4927,6 +4933,16 @@ class Host:
         raise ValueError('unknown method')
 
     async def connection(self, reader, writer, first=None):
+        oversize = {'ok': False, 'error': 'oversize_response',
+                    'message': 'response exceeds 64 MiB; read raw records in slices'}
+
+        def frame(value):
+            # wire.write_packet's payload, for a reply the barrier's release writes without awaiting (clarification
+            # 125(b)); the connection then awaits the drain write_packet would.
+            payload = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            if len(payload) > wire.IPC_LIMIT:
+                raise ValueError('IPC response exceeds 64 MiB; use raw slice reads')
+            return payload
         try:
             peer = writer.get_extra_info('socket')
             _, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -4937,6 +4953,27 @@ class Host:
                 if self.frontdoor is not None and self.frontdoor.take(packet, reader, writer):
                     return  # the front door took it: handed to the Reader, or answered (contract rev 1 §6)
                 timing = self.metrics.begin(packet) if self.metrics is not None else None
+                # Line R2 (clarification 125(b)): under group sync a Send's or steer's reply is written by its barrier's
+                # release, the moment the sync covering it holds (one crossing of the loop fewer). `sent` then holds that
+                # one packet's size and ok, or the error its write met, and this connection writes no second packet.
+                sent = reply = None
+                if self.syncer is not None and packet.get('method') in ('send', 'steer'):
+                    sent = {}
+
+                    def reply(result, sent=sent):
+                        if sent:
+                            return  # one-shot: one packet per request
+                        sent['made'] = True
+                        try:
+                            try:
+                                payload, ok = frame({'ok': True, 'result': result}), True
+                            except ValueError:
+                                payload, ok = frame(oversize), False
+                            writer.write(struct.pack('!Q', len(payload)))
+                            writer.write(payload)
+                            sent.update(size=len(payload), ok=ok)
+                        except Exception as error:
+                            sent['error'] = error  # met below, where this connection's own write would have met it
                 try:
                     if packet.get('method') == 'subscribe':
                         work = asyncio.create_task(self.dispatch(packet))
@@ -4951,23 +4988,29 @@ class Host:
                             disconnected.cancel()
                             await asyncio.gather(work, disconnected, return_exceptions=True)
                     else:
-                        result = await self.dispatch(packet)
+                        result = await self.dispatch(packet, reply=reply)
                     response = {'ok': True, 'result': result}
                 except Exception as error:
                     # Do NOT serialize errors/argv/env/prompt bodies from arbitrary exceptions.
                     response = {'ok': False, 'error': type(error).__name__,
                                 'message': str(error) if isinstance(error, (ValueError, RuntimeError))
                                 else 'infrastructure failure; inspect state/private records'}
-                reply, ok = None, response['ok']
+                reply_bytes, ok = None, response['ok']
                 try:
-                    reply = await write_packet(writer, response)  # only this client waits on its own socket
-                except ValueError:
-                    ok = False
-                    reply = await write_packet(writer, {'ok': False, 'error': 'oversize_response',
-                        'message': 'response exceeds 64 MiB; read raw records in slices'})
+                    if sent:  # the release wrote this request's one packet: never a second, whatever came after it
+                        if 'error' in sent:
+                            raise sent['error']
+                        await writer.drain()
+                        reply_bytes, ok = sent['size'], sent['ok']
+                    else:
+                        try:
+                            reply_bytes = await write_packet(writer, response)  # only this client waits on its own socket
+                        except ValueError:
+                            ok = False
+                            reply_bytes = await write_packet(writer, oversize)
                 finally:
                     if timing is not None:
-                        self.metrics.end(timing, reply, ok)
+                        self.metrics.end(timing, reply_bytes, ok)
         except (asyncio.IncompleteReadError, ConnectionError, ValueError, OSError):
             pass
         finally:

@@ -205,12 +205,13 @@ def _boot_id():
 
 
 def _site():
-    """Who asked for a sync on the core's thread: the first two callers outside the store and this module."""
+    """Who asked for a sync on the core's thread: the first two callers outside the store and this module (and the
+    rig's store instrumentation, ``host_main.py``, which would otherwise name itself for every event's commit)."""
     frame, names = sys._getframe(2), []
     while frame is not None and len(names) < 2:
         code = frame.f_code
         name = os.path.basename(code.co_filename)
-        if name not in ('store.py', 'syncer.py', 'contextlib.py'):
+        if name not in ('store.py', 'syncer.py', 'contextlib.py', 'host_main.py'):
             names.append(f"{name[:-3] if name.endswith('.py') else name}.{getattr(code, 'co_qualname', code.co_name)}")
         frame = frame.f_back
     return ' < '.join(names) or 'unknown'
@@ -809,6 +810,7 @@ class Syncer:
         # waiter yet, so the sync runs while the writer is on its way; and how the writers' barriers ended.
         self.intents, self.prepared, self.wanted, self.kick_after = {}, [], 0, False
         self.met_at_call = self.written_in_release = self.prepares = 0
+        self.replied_in_release = 0         # clarification 125(b): Send and steer replies written by the release
         # Clarification 123(1): an input decided inside a read's batch has that batch's commit as its writer's log
         # target (sealing: its intents, until the commit names its seq); how many barriers took it, and how many
         # commits later the call-time target would have been.
@@ -1239,7 +1241,9 @@ class Syncer:
 
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files (and the channel files a barrier
-        outside a run needs), then the log, on this thread."""
+        outside a run needs), then the log, on this thread. Counted by site with its wall time (clarification
+        132(2)(c): which launch-phase commits sync inline, and what they cost a step)."""
+        began = time.monotonic()
         try:
             with self.raw_lock:             # waits for a log round already syncing files this commit may need
                 target = self.store.commit_seq
@@ -1258,10 +1262,13 @@ class Syncer:
             if log is not None:
                 self._wal(*log)
         self.inline_count += 1
-        entry = self.inline_sites.setdefault(site, [0, 0])
+        entry = self.inline_sites.setdefault(site, [0, 0, 0.0, 0.0])
         entry[0] += 1
         fsyncs = sum(size is not None for size in lengths.values()) + channels_synced + 1
         entry[1] += fsyncs
+        ms = (time.monotonic() - began) * 1000
+        entry[2] += ms
+        entry[3] = max(entry[3], ms)
         self._core_sync('inline < ' + site, fsyncs)
         if self.loop is not None and self.waiters:
             self._release(self.durable_seq)
@@ -1270,9 +1277,9 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
     # ]
-    async def durable(self, seq=None, session=None, intent=None, write=None):
+    async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
         inside a read's batch, that batch's commit, which holds the request's event, its decision and its intent:
         clarification 123(1)) is on disk and, with a
@@ -1281,7 +1288,11 @@ class Syncer:
         (clarification 105). ``write``, the writer's stdin write, is made by :meth:`_release` the moment both hold, on
         the loop's thread, before the waiter resumes: the answer is then ``'written'`` or the write's own exception
         (returned, never raised, so a broken pipe stays the writer's stdin_uncertain, never a fall back's withheld).
-        Met at the call (or outside a run) the answer is None and the caller writes, as before."""
+        ``reply``, a Send's or steer's answer to its caller (clarification 125(b): the connection's one-shot, which
+        never raises and keeps its own error for the connection), is made by the release the same way, so the caller
+        is answered in that callback rather than after the Send's task resumes. Met at the call (or outside a run, or
+        failed by a fall back) neither is made: the answer is None (or the OSError) and the caller writes, as
+        before."""
         target = self.store.commit_seq if seq is None else seq
         kept = self.intents.pop(intent, None) if intent is not None else None
         if kept is None:
@@ -1308,7 +1319,7 @@ class Syncer:
         future = self.loop.create_future()
         # The sixth field is the split's (clarification 123(1)): the cycles completed, whether one is running, the kind.
         kind = 'writer' if write is not None else 'send' if session is not None else 'other'
-        self.waiters.append((target, future, time.monotonic(), needs, write, (self.cycles, self.in_cycle, kind)))
+        self.waiters.append((target, future, time.monotonic(), needs, write, (self.cycles, self.in_cycle, kind), reply))
         self._kick()
         return await future
 
@@ -1318,8 +1329,11 @@ class Syncer:
         (clarification 121) has it made here, under exactly that condition and before its future resolves, so the
         bytes reach the CLI in this callback and the writer resumes only to drain and journal them; waiters are
         released in the order they came (one session's writer holds one at a time). A cancelled writer's waiter is
-        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain.
-        ``info``, the releasing cycle's times (a log round's wake), splits each waiter's time (clarification 123(1))."""
+        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain. A Send's
+        waiter that brought its caller's reply (clarification 125(b)) has it written here the same way: the caller is
+        answered in this callback, its connection writes no second packet, and a cancelled Send's waiter answers
+        nothing. ``info``, the releasing cycle's times (a log round's wake), splits each waiter's time (clarification
+        123(1))."""
         now, keep = time.monotonic(), []
         queued = len(getattr(self.loop, '_ready', ())) if info is not None else None  # the split's: the loop's queue
         for waiter in self.waiters:
@@ -1335,6 +1349,9 @@ class Syncer:
                         self.written_in_release += 1
                     except Exception as error:  # e.g. BrokenPipeError: the writer journals it as it would its own
                         outcome = error
+                elif len(waiter) > 6 and waiter[6] is not None:
+                    waiter[6]()                 # the caller's one reply packet; its connection keeps any error
+                    self.replied_in_release += 1
                 future.set_result(outcome)
                 self.barrier_ms.add((now - started) * 1000)
                 context = waiter[5] if len(waiter) > 5 else None
@@ -1587,6 +1604,7 @@ class Syncer:
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'barrier': {'met_at_call': self.met_at_call, 'written_in_release': self.written_in_release,
+                            'replied_in_release': self.replied_in_release,
                             'prepared': self.prepares, 'intents_kept': len(self.intents),
                             'decided_targets': self.decided_targets, 'target_gap_commits': self.target_gap.view()},
                 'channels': {'synced_for_barriers': self.channel_syncs, 'synced_owed': self.first_syncs,
@@ -1598,8 +1616,9 @@ class Syncer:
                                             'peeked_bytes': self.peeked_bytes, 'held_now': len(self.windowed)},
                              'read_past_durable': sum(gap > 0 for gap in gaps),
                              'bytes_past_durable': sum(gap for gap in gaps if gap > 0), 'owed': owed},
-                'inline_syncs': {'count': self.inline_count, 'by_site': {site: {'count': n, 'fsyncs': f}
-                                 for site, (n, f) in sorted(self.inline_sites.items(), key=lambda item: -item[1][0])}},
+                'inline_syncs': {'count': self.inline_count, 'by_site': {
+                    site: {'count': n, 'fsyncs': f, 'ms': round(ms, 1), 'max_ms': round(longest, 3)}
+                    for site, (n, f, ms, longest) in sorted(self.inline_sites.items(), key=lambda item: -item[1][0])}},
                 'core_syncs': {'count': self.core_sync_count, 'by_site': dict(sorted(
                     self.core_sites.items(), key=lambda item: -item[1]))},
                 'checkpoints': {'count': self.checkpoints, 'frames': self.checkpoint_frames,

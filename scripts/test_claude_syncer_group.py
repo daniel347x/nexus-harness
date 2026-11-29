@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ import pytest
 from claude_headless import channels, syncer
 from claude_headless.host import Host, NativeSession
 from claude_headless.store import private_file
+from claude_headless.wire import read_packet, write_packet
 from test_claude_headless_host import auth, until
 
 HERE = Path(__file__).resolve()
@@ -615,6 +617,170 @@ def test_only_a_control_frame_s_wake_jumps_and_every_other_wake_is_decided_as_be
         assert sync._wake_now(at(two), three, now) == 'control'
     finally:
         os.close(fd)
+
+
+# ------------------------------------------------------ clarification 125(b): the Send's reply written by the release
+
+def send_packet(session, mid, text):
+    return {'method': 'send', 'params': {'execution_id': session.record['execution_id'],
+                                         'generation': session.generation, 'mid': mid, 'submitted': text,
+                                         'original': text}}
+
+
+async def raw_packet(reader):
+    """One framed reply's exact payload bytes."""
+    length = struct.unpack('!Q', await reader.readexactly(8))[0]
+    return await reader.readexactly(length)
+
+
+def at_barrier_with_reply(sync):
+    return any(len(waiter) > 6 and waiter[6] is not None for waiter in sync.waiters)
+
+
+def test_a_send_s_reply_is_written_once_by_its_barrier_s_release_and_replies_keep_their_order(tmp_path, mode,
+                                                                                               monkeypatch):
+    """Clarification 125(b): under group sync a Send that waits at its barrier is answered by the release itself:
+    exactly one reply packet, byte for byte what the connection would have written for the Send's result, and the
+    next request on the same connection gets the next packet. A refusal and every other verb are written by the
+    connection as before, the release writing nothing for them."""
+    mode('group')
+    returned, real = [], NativeSession.send
+
+    async def recording(self, *args, **kwargs):
+        receipt = await real(self, *args, **kwargs)
+        returned.append(receipt)
+        return receipt
+    monkeypatch.setattr(NativeSession, 'send', recording)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            reader, writer = await asyncio.open_unix_connection(host.socket_path)
+            try:
+                sync.hold.set()             # the Send waits at its barrier until the hold ends
+                await until(lambda: not sync.in_cycle)
+                replied, mid = sync.replied_in_release, str(uuid.uuid4())
+                await write_packet(writer, send_packet(session, mid, 'deltas 200 100'))
+                await until(lambda: at_barrier_with_reply(sync))
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.readexactly(1), .3)  # nothing answered before its sync
+                sync.hold.clear()
+                payload = await asyncio.wait_for(raw_packet(reader), 10)
+                assert sync.replied_in_release == replied + 1
+                await until(lambda: returned)
+                assert payload == json.dumps({'ok': True, 'result': returned[-1]}, ensure_ascii=False,
+                                             separators=(',', ':')).encode('utf-8')
+                # A refusal (its turn still streams): the connection's own packet, and only that one.
+                await write_packet(writer, send_packet(session, str(uuid.uuid4()), 'refused'))
+                refusal = json.loads(await asyncio.wait_for(raw_packet(reader), 10))
+                assert not refusal['ok'] and refusal['error'] == 'RuntimeError' and 'busy' in refusal['message']
+                await write_packet(writer, {'method': 'health'})  # every other verb as before, in its order
+                health = json.loads(await asyncio.wait_for(raw_packet(reader), 10))
+                assert health['ok'] and health['result']['sync']['barrier']['replied_in_release'] == replied + 1
+                await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            finally:
+                writer.close()
+    asyncio.run(scenario())
+
+
+def test_a_duplicate_send_waits_on_the_command_lock_and_finds_the_receipt_the_release_answered(tmp_path, mode):
+    """Clarification 125(b): with the first Send at its barrier (holding the command lock), the same Send on another
+    connection waits on the lock, then finds the receipt on disk: each caller one packet, the release writing only
+    the first, the message written to the CLI once."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            first = await asyncio.open_unix_connection(host.socket_path)
+            second = await asyncio.open_unix_connection(host.socket_path)
+            try:
+                sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+                replied, mid = sync.replied_in_release, str(uuid.uuid4())
+                await write_packet(first[1], send_packet(session, mid, 'hello'))
+                await until(lambda: at_barrier_with_reply(sync))
+                await write_packet(second[1], send_packet(session, mid, 'hello'))
+                await asyncio.sleep(.2)
+                assert session.command_lock.locked()  # the duplicate waits behind the first, at its barrier
+                sync.hold.clear()
+                one = json.loads(await asyncio.wait_for(raw_packet(first[0]), 10))
+                two = json.loads(await asyncio.wait_for(raw_packet(second[0]), 10))
+                assert one['ok'] and two['ok'] and one['result']['message_uuid'] == two['result']['message_uuid'] == mid
+                assert sync.replied_in_release == replied + 1  # the duplicate's receipt came from the store
+                await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+                lines = session.store.path(session.sid, session.generation, 'stdin').read_bytes().splitlines()
+                assert sum(json.loads(line).get('uuid') == mid for line in lines) == 1
+            finally:
+                for _, writer in (first, second):
+                    writer.close()
+    asyncio.run(scenario())
+
+
+def test_after_the_release_wrote_no_error_sends_a_second_packet_and_a_failed_write_closes_the_connection(
+        tmp_path, mode, monkeypatch):
+    """Clarification 125(b): an error raised after the release wrote a Send's reply never sends a second packet (the
+    next request gets the next one); a write error in the release closes the connection as a failed reply does today,
+    and the Send stands (accepted, written once); the host serves on."""
+    mode('group')
+    real, armed, breaking = NativeSession.send, [], []
+
+    async def wrapped(self, *args, reply=None, **kwargs):
+        if breaking and reply is not None:
+            original = reply
+
+            def reply(result):
+                armed.append(True)
+                try:
+                    original(result)
+                finally:
+                    armed.clear()
+        receipt = await real(self, *args, reply=reply, **kwargs)
+        if not breaking:
+            raise RuntimeError('an error after the release wrote')
+        return receipt
+    real_write = asyncio.StreamWriter.write
+
+    def write(self, data):
+        if armed:
+            raise ConnectionResetError('the peer went away')
+        return real_write(self, data)
+    monkeypatch.setattr(NativeSession, 'send', wrapped)
+    monkeypatch.setattr(asyncio.StreamWriter, 'write', write)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            for broken in (False, True):
+                if broken:
+                    breaking.append(True)
+                reader, writer = await asyncio.open_unix_connection(host.socket_path)
+                try:
+                    sync.hold.set()
+                    await until(lambda: not sync.in_cycle)
+                    mid = str(uuid.uuid4())
+                    await write_packet(writer, send_packet(session, mid, 'hello'))
+                    await until(lambda: at_barrier_with_reply(sync))
+                    sync.hold.clear()
+                    if not broken:
+                        first = json.loads(await asyncio.wait_for(raw_packet(reader), 10))
+                        assert first['ok'] and first['result']['message_uuid'] == mid
+                        await write_packet(writer, {'method': 'health'})
+                        assert 'protocol_version' in json.loads(await asyncio.wait_for(raw_packet(reader), 10))['result']
+                    else:
+                        with pytest.raises(asyncio.IncompleteReadError):
+                            await asyncio.wait_for(read_packet(reader), 10)  # closed with no packet
+                    receipt = session.store.get('receipts', session.sid, mid)  # the Send stands, answered or not
+                    assert receipt['message_uuid'] == mid and receipt['durable']
+                    await until(lambda: (session.store.get('receipts', session.sid, mid) or {}).get('completed'))
+                finally:
+                    writer.close()
+            breaking.clear()
+            assert (await host.dispatch({'method': 'health'}))['sync']['state'] == 'running'
+    asyncio.run(scenario())
 
 
 def test_an_input_decided_in_a_batch_waits_for_its_own_commit_and_no_later_one(tmp_path, mode, monkeypatch):
