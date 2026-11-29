@@ -535,8 +535,27 @@ is equal within the histogram's 0.25–1 ms. With the whole mix's 200 callers on
 load 7–24 mean, 162 caller processes started, 0 left in a call) the drain p99 is at most 0.5 ms for B3 kinds and at
 most 5 ms for pages. At 2,000 records the mix's about 58 calls a second decode too little to contend for one
 interpreter. Line B's drain p99 of 11.8–77 ms comes from the full store's walks (`view --running` decodes about
-1,000 pages a walk), so the shrink shows only at 100,000 records, in `before_main.sh`'s full-scale runs. Evidence:
-`oc-scratch/opencode-companion/host-architecture-f/leg9/`.
+1,000 pages a walk), so the shrink shows only at 100,000 records.
+
+**At 100,000 records** (clarification 138; one pair, no reruns). `reader` with the toy live set (24) and streams (4),
+the whole mix's 200 callers and a 300 s load span (a view caller reaches `view --running` on its fifth turn). Host
+`89bf8621`, driver `4b65f14b`, the same seed's store, each run alone under the lane lock: threads 06:41–06:51Z (load
+15.3 mean, max 40.0), then processes 06:51–07:00Z (load 11.9, max 23.1). In the load span, threads → processes:
+- **The callers' receive at the host** (drain p99): state 70 → 1 ms, list 50 → 15, rows_changed 30 → 1, quota 15 → 1,
+  changes 15 → 1, seat_facts 5 → 1.
+- **At the callers** (p99): state 440 → 12.7 ms, list 472 → 56, health 418 → 6.4, get_context_usage 446 → 1.5, a
+  Programs request 905 → 74. Calls offered 21,802 → 24,754 (5 → 0 failed). `view --running`: 3 walks abandoned at the
+  60 s deadline → 7 completed, about 34 s each.
+- **At the host, processes:** B3 misses (state and session 15.65 ms, seat_facts 20.65, quota 15.65). The Reader
+  front's queue holds it (p99 10–15 ms), behind the four query processes' pages (list run p99 50 ms); the accept (p99
+  0.65 ms) and the drain (1 ms) do not. B4 live 15.65 held. B5 changes 10.65 and rows_changed 15.65 held; list and
+  inventory sit in the (30, 50] bucket at their budget. In the threads shape, a big reply's send waits on its starved
+  caller (list send p99 100 ms, answer 100): the old shape inflated even the host's own time.
+- **The processes shape holds at the full store:** 371 processes started, at most 157 at once, 0 left in a call; their
+  resident memory at most 10.7 GB together, the largest 1.8 GB (a view caller holding a `view --running` walk's 100,500
+  rows); start 7.7 s, first build 27.7 s.
+
+Evidence: `oc-scratch/opencode-companion/host-architecture-f/leg9/` (`compare*.md`, the receipts).
 
 ## The budgets, before
 
