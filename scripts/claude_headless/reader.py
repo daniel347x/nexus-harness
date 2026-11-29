@@ -36,8 +36,13 @@ The Catalog's verbs (``list``, ``state``, ``program_activity``, the six question
 Catalog serves (every record has its card), with the core's own ``Cards.context()`` at that moment: its wall clock,
 its settled-age clock and its cursor scope. The Reader answers them by ``Cards.answer`` itself on its read-only
 connection, so its bytes are the core's.
+
+Where each answered request's time goes, from the front door's ``take`` to its caller hanging up, is timed by stage
+(``STAGES``) into per-kind histograms, ``health.reader.stages``; a scratch host can also trace each request's stamps
+(``CLAUDE_HOST_READER_TRACE``).
 """
 import asyncio
+import bisect
 import collections
 import importlib
 import json
@@ -96,8 +101,30 @@ STATUS_EVERY = 0.25
 WORKER_STATUS_EVERY = 1.0  # a query process's own numbers (answered, CPU, memory) to the core
 WAKE_STALE = 1.0           # a wake its query process has not answered by then is given to another one
 READ_BUSY_TIMEOUT = 0.05   # SQLite busy wait inside a statement: never longer than its cut
+# Where a read's time goes (line B leg 4, [ap:BQKQDF] 131): every answered request's stages, per kind (its verb;
+# ``inventory_all`` on the bulk process), as fixed-bucket histograms in health.reader.stages, cumulative since this
+# core started (an ended front's kept). Each stage is one stretch of one request's path, on one machine clock:
+#   door        the core's front door, take() to the hand-off's send (routing, a Catalog verb's flush and context)
+#   flush       of door, the core's pending card touches written (cards.flush(), Catalog verbs only)
+#   transit     the hand-off sent, until the front took it off its socket
+#   queue       the front's queue, until a query process was given it
+#   to_worker   the give, until the query process read it
+#   run         the query process's own work: the read, the answer, its reply bytes
+#   from_worker its reply, until the front read it
+#   send        the front writing the reply into the caller's socket (a reply larger than the socket waits on the
+#               caller reading)
+#   drain       the last byte written, until the caller hung up (it read, parsed and closed: its receive)
+#   total       take() until the caller hung up
+# What no host stamp sees: the caller's connect until take() (the core's accept and its first packet on its loop),
+# and the caller's own work after its close; a caller's probe measures those. A held request (subscribe, since and
+# wait) is counted in ``held``, never timed: it waits on purpose.
+STAGE_BOUNDS_MS = (0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000)
+STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'total')
+STAGES_EVERY = 1.0         # the front's histograms to the core at most once a second
+STAGE_KINDS = 64           # distinct kinds timed; the rest under '(other)'
+TRACE_ENV = 'CLAUDE_HOST_READER_TRACE'  # a scratch host's per-request trace directory (the rig's runs); never set live
 
-ONE_REQUEST = {'ok': False, 'error': 'ValueError', 'message': 'one request per connection'}
+ONE_REQUEST ={'ok': False, 'error': 'ValueError', 'message': 'one request per connection'}
 OVERSIZE = {'ok': False, 'error': 'oversize_response', 'message': 'response exceeds 64 MiB; read raw records in slices'}
 
 
@@ -192,6 +219,103 @@ def _usage():
     except (OSError, ValueError, IndexError):
         rss = None
     return {'cpu_s': round(time.process_time(), 3), 'rss_mb': rss}
+
+
+class _Stages:
+    """The front's stage histograms: per kind, one count list per stage of ``STAGES``, bucket ``i`` holding the
+    times of at most ``STAGE_BOUNDS_MS[i]`` and the last one the rest (one bisect a stage: cheap enough to leave on)."""
+    __slots__ = ('by_kind', 'answers', 'held')
+
+    def __init__(self):
+        self.by_kind, self.answers, self.held = {}, 0, 0
+
+    def add(self, kind, values):
+        rows = self.by_kind.get(kind)
+        if rows is None:
+            kind = kind if len(self.by_kind) < STAGE_KINDS else '(other)'
+            rows = self.by_kind.setdefault(kind, [[0] * (len(STAGE_BOUNDS_MS) + 1) for _ in STAGES])
+        for row, stage in zip(rows, STAGES):
+            value = values.get(stage)
+            if value is not None:
+                row[bisect.bisect_left(STAGE_BOUNDS_MS, value)] += 1
+        self.answers += 1
+
+    def view(self):
+        """``{answers, held, by_kind: {kind: {stage: counts}}}``, each count list without its trailing zeros."""
+        def trimmed(row):
+            end = len(row)
+            while end and not row[end - 1]:
+                end -= 1
+            return row[:end]
+        return {'answers': self.answers, 'held': self.held,
+                'by_kind': {kind: {stage: trimmed(row) for stage, row in zip(STAGES, rows) if any(row)}
+                            for kind, rows in self.by_kind.items()}}
+
+
+def stage_merge(*views):
+    """The sum of stage views (``_Stages.view()`` shapes; None skipped): an ended front's and the current one's."""
+    answers, held, by_kind = 0, 0, {}
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        answers += int(view.get('answers') or 0)
+        held += int(view.get('held') or 0)
+        for kind, stages in (view.get('by_kind') or {}).items():
+            into = by_kind.setdefault(kind, {})
+            for stage, counts in stages.items():
+                row = into.setdefault(stage, [])
+                row.extend([0] * (len(counts) - len(row)))
+                for index, count in enumerate(counts):
+                    row[index] += count
+    return {'answers': answers, 'held': held, 'by_kind': by_kind}
+
+
+def stage_summary(stages, before=None, fractions=(0.5, 0.99)):
+    """Per kind and stage of ``stages`` (``health.reader.stages``), or of what it gained since ``before`` (an earlier
+    one: a phase's own requests): ``{n, p50, p99}``, each fraction the upper bound in ms of the bucket holding it
+    (``'>10000'`` beyond the last). For reports: the host never reads it."""
+    bounds = list((stages or {}).get('bounds_ms') or STAGE_BOUNDS_MS)
+    old = (before or {}).get('by_kind') or {}
+    out = {}
+    for kind, rows in ((stages or {}).get('by_kind') or {}).items():
+        for stage, counts in rows.items():
+            prior = (old.get(kind) or {}).get(stage) or []
+            counts = [count - (prior[index] if index < len(prior) else 0) for index, count in enumerate(counts)]
+            total = sum(counts)
+            if total <= 0:
+                continue
+            row = {'n': total}
+            for fraction in fractions:
+                need, seen = fraction * total, 0
+                for index, count in enumerate(counts):
+                    seen += count
+                    if seen >= need:
+                        row[f'p{round(fraction * 100):g}'] = bounds[index] if index < len(bounds) else f'>{bounds[-1]}'
+                        break
+            out.setdefault(kind, {})[stage] = row
+    return out
+
+
+class _Trace:
+    """A scratch host's per-request trace (``CLAUDE_HOST_READER_TRACE``, the rig's runs; never set live): one JSON line
+    per answered or held request with its every stamp on the machine's monotonic clock and its caller's pid, so a
+    caller's own probe can be matched to it. Buffered; written out on the front's tick and at its end."""
+
+    def __init__(self, directory):
+        self.file = open(os.path.join(directory, f'front-{os.getpid()}.jsonl'), 'a', buffering=1 << 16)
+        self.write({'front_pid': os.getpid(), 'wall_minus_monotonic': time.time() - time.monotonic()})
+
+    def write(self, entry):
+        try:
+            self.file.write(json.dumps(entry, separators=(',', ':')) + '\n')
+        except (OSError, ValueError):
+            pass
+
+    def flush(self):
+        try:
+            self.file.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def _report(what):
@@ -481,11 +605,13 @@ def _store_mode(host, mode):
     return True
 
 
-def _handoff_message(packet, context=None):
+def _handoff_message(packet, context=None, took=None, flushed=None):
     """The request as the Reader reads it back: inline JSON, or a memfd beside the connection when it is large. It
     carries the packet, the core's Catalog context for a Catalog verb (None for the others) and the core's monotonic
-    clock at the hand-off (one machine clock: a held request's later looks advance the context by the time since)."""
-    request = {'packet': packet, 'context': context, 'at': time.monotonic()}
+    clock at the hand-off (one machine clock: a held request's later looks advance the context by the time since),
+    and the front door's own stamps for the request's stages (``took``: its take(); ``flushed``: after a Catalog
+    verb's card touches were written; ``STAGES``)."""
+    request = {'packet': packet, 'context': context, 'at': time.monotonic(), 'took': took, 'flushed': flushed}
     text = json.dumps(request, ensure_ascii=True, separators=(',', ':')).encode('ascii')
     if len(text) <= INLINE_MAX:
         return b'H' + text, []
@@ -661,7 +787,7 @@ class ChildLink:
 #   id=opc@reader.ReaderLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process and the bulk one (each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker hands each worker and the current front the two ends of one socket pair, never waiting; numbers read from status messages without waiting; hand_off is one non-blocking send_fds, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
+#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process and the bulk one (each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker hands each worker and the current front the two ends of one socket pair, never waiting; numbers read from status messages without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
 # ]
 class ReaderLink(ChildLink):
     """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off to its front, and the
@@ -676,6 +802,8 @@ class ReaderLink(ChildLink):
         self.watch_files = []
         self.epoch = 0                # fronts started by this core: a worker's channel belongs to one of them
         self.ended_cpu = 0.0          # CPU seconds of fronts that ended (each process's own, as it last said)
+        self.stages = None            # the current front's stage histograms, as it last said (STAGES)
+        self.ended_stages = None      # every ended front's, summed
         queries = getattr(fork, 'queries', QUERY_PROCESSES)
         self.workers = [_WorkerLink(self, 'query', slot) for slot in range(queries)] + [_WorkerLink(self, 'bulk', 0)]
 
@@ -717,11 +845,17 @@ class ReaderLink(ChildLink):
 
     def spawned(self):
         self.ended_cpu += float(self.status.get('cpu_s') or 0)
+        if self.stages is not None:
+            self.ended_stages, self.stages = stage_merge(self.ended_stages, self.stages), None
         self.handed = self.taken = 0
         self.status = {}
         self.epoch += 1  # a new front: every worker is handed a fresh channel to it once it serves
 
     def heard(self, message):
+        if message.get('op') == 'stages':  # the front's histograms, at most once a second: never its status
+            if isinstance(message.get('stages'), dict):
+                self.stages = message['stages']
+            return
         self.status = message
         self.taken = max(self.taken, int(message.get('taken') or 0))
         super().heard(message)
@@ -772,10 +906,11 @@ class ReaderLink(ChildLink):
         return self.mode == 'on'
 
     # the hand-off --------------------------------------------------------------------------------------------------
-    def hand_off(self, packet, fd, context=None):
-        """One non-blocking ``send_fds`` of the packet (with ``context``, the core's Catalog context for a Catalog verb)
-        and a duplicate of the connection; answers None when sent, else the ``ReaderUnavailable`` message the front
-        door writes at once. Never waits, never runs the verb."""
+    def hand_off(self, packet, fd, context=None, took=None, flushed=None):
+        """One non-blocking ``send_fds`` of the packet (with ``context``, the core's Catalog context for a Catalog verb,
+        and the front door's stamps ``took`` and ``flushed`` for the request's stages) and a duplicate of the
+        connection; answers None when sent, else the ``ReaderUnavailable`` message the front door writes at once.
+        Never waits, never runs the verb."""
         if self.state != 'serving' or self.sock is None:
             self.counts['refused_not_running'] += 1
             return 'the read process is not running'
@@ -783,7 +918,7 @@ class ReaderLink(ChildLink):
             self.counts['refused_not_answering'] += 1
             return 'the read process is not taking requests'
         try:
-            data, extra = _handoff_message(packet, context)
+            data, extra = _handoff_message(packet, context, took, flushed)
         except (OSError, ValueError, TypeError):
             self.counts['refused_not_answering'] += 1
             return 'the read process is not taking requests'
@@ -806,7 +941,9 @@ class ReaderLink(ChildLink):
         """``health.reader``: the front's numbers (``pid`` is the front's, the process that holds the callers), the
         core's hand-off counts, and ``processes``, one row per Reader process (the front, each query process, the bulk
         one: role, slot, state, pid, restarts, whether attached to the front, answered, CPU seconds and memory as the
-        process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them."""
+        process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them.
+        ``stages``: where each answered request's time went, per kind and stage (``STAGES``), as counts in the buckets
+        of ``bounds_ms`` since this core started, every front's (``stage_summary`` reads it, or a phase's delta)."""
         status = self.status if self.state == 'serving' else {}
         front = {'role': 'front', 'slot': 0, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
                  'attached': None, 'busy': None, 'answered': status.get('answered', 0), 'cpu_s': self.status.get('cpu_s'),
@@ -832,6 +969,8 @@ class ReaderLink(ChildLink):
                 'spawn_failed': self.counts['spawn_failed'] + sum(w.counts['spawn_failed'] for w in self.workers),
                 'processes': processes, 'cpu_s': round(cpu, 3),
                 'rss_mb': round(sum(row['rss_mb'] or 0 for row in processes), 1),
+                'stages': {'bounds_ms': list(STAGE_BOUNDS_MS), 'order': list(STAGES),
+                           **stage_merge(self.ended_stages, self.stages)},
                 'children': {link.name: link.describe() for link in self.fork.children
                              if link is not self and not isinstance(link, _WorkerLink)}}
 
@@ -1148,9 +1287,12 @@ class _Reads:
 
 class _Conn:
     """One handed-off connection in the Reader: its request (the packet, the core's Catalog context and the core's
-    monotonic clock at the hand-off), its reply in flight, its hold."""
+    monotonic clock at the hand-off), its reply in flight, its hold, and the stamps of its stages (``STAGES``: the
+    front door's ``took`` and ``flushed``, the front's ``received``, ``gave``, ``answered`` and ``written``, the query
+    process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
-                 'expired', 'timer', 'given', 'at', 'looked')
+                 'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer')
 
     def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
@@ -1160,6 +1302,10 @@ class _Conn:
         self.arrived = time.monotonic()
         self.given, self.at = given, at if type(at) in (int, float) else self.arrived
         self.key = id(self)
+        self.kind = method
+        self.took = self.flushed = self.received = self.gave = self.began = self.ended = None
+        self.answered = self.written = self.size = self.peer = None
+        self.was_held = False
 
     def packet(self):
         """A fresh copy of the request's packet each run (dispatch consumes its params)."""
@@ -1290,11 +1436,13 @@ class _Wake:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket (overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; on the core's end-of-file finishes within the cut and exits.,
+#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket (overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
 # ]
 class _Reader:
     """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It
-    reads nothing itself but the watcher's ``PRAGMA data_version``: every answer comes from a worker process."""
+    reads nothing itself but the watcher's ``PRAGMA data_version``: every answer comes from a worker process. It
+    times each answered request's stages (``STAGES``), from the stamps the front door sent with it, its own and its
+    query process's, when the caller hangs up after its reply."""
 
     def __init__(self, sock, config):
         self.sock = sock
@@ -1321,10 +1469,19 @@ class _Reader:
         self.last_status = 0.0
         self.last_tick = None
         self.status_dirty = True
+        self.stages = _Stages()
+        self.stages_dirty, self.last_stages = False, 0.0
+        self.trace = None         # a scratch host's per-request trace (TRACE_ENV)
 
     async def main(self):
         self.loop = asyncio.get_running_loop()
         self.done = self.loop.create_future()
+        directory = os.environ.get(TRACE_ENV)
+        if directory:
+            try:
+                self.trace = _Trace(directory)
+            except OSError:
+                self.trace = None  # a trace is a scratch measurement: never a reason not to serve
         try:
             self.watch_db = _connect(self.root)
             self.watch_db.execute('PRAGMA data_version').fetchone()  # the watcher's store files open from the start
@@ -1446,7 +1603,7 @@ class _Reader:
                 os.close(fd)
         worker.job, job.given = job, time.monotonic()
         if isinstance(job, _Job):
-            job.conn.phase = 'running'
+            job.conn.phase, job.conn.gave = 'running', job.given
         self.status_dirty = True
         return True
 
@@ -1479,6 +1636,11 @@ class _Reader:
                 continue  # not the request it holds (never sent twice): nothing to answer; None: it could not read it
             worker.job, self.status_dirty = None, True
             kind = header.get('kind')
+            if kind == 'reply' and isinstance(job, _Job):  # its stages' stamps: the query process's, then the front's
+                conn = job.conn
+                conn.began, conn.ended = (value if type(value) in (int, float) else None
+                                          for value in (header.get('began'), header.get('ended')))
+                conn.answered = time.monotonic()
             self._finished(job, (kind, payload if kind == 'reply' else header.get('value')))
             self._dispatch()
 
@@ -1508,13 +1670,15 @@ class _Reader:
                 continue
             taken += 1
             self.taken += 1
-            self._admit(data, fds, flags)
+            self._admit(data, fds, flags, time.monotonic())
         if taken:
             self.status_dirty = True
             if time.monotonic() - self.last_status >= .02:
                 self._status()
 
-    def _admit(self, data, fds, flags):
+    def _admit(self, data, fds, flags, received=None):
+        """One hand-off off the front's socket (``received``: when, for its stages): a Reader verb is queued for a
+        worker, the rest answered at once."""
         if not fds or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
             for fd in fds:
                 os.close(fd)
@@ -1536,13 +1700,23 @@ class _Reader:
         try:
             request = json.loads(text)
             method, given, at = request['packet'].get('method'), request.get('context'), request.get('at')
+            took, flushed = request.get('took'), request.get('flushed')
         except (ValueError, AttributeError, KeyError, TypeError):
-            method, given, at = None, None, None
+            method, given, at, took, flushed = None, None, None, None, None
         conn = _Conn(sock, text, method, given if isinstance(given, dict) else None, at)
+        conn.took, conn.flushed = (value if type(value) in (int, float) else None for value in (took, flushed))
+        conn.received = received
+        if self.trace is not None:  # a scratch host's trace names each caller, so its own probe can be matched
+            try:
+                conn.peer = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            except OSError:
+                conn.peer = None
         if method not in READER_VERBS:
             self._send(conn, reply_bytes({'ok': False, 'error': 'ValueError', 'message': 'not a Reader verb'}))
             return
         jobs = self._jobs_for(conn)
+        if jobs is self.bulk_jobs:
+            conn.kind = 'inventory_all'  # the bulk process's export pages: never timed with the ordinary pages
         if self._queued() >= QUEUE_MAX:
             self.counts['busy'] += 1
             self._send(conn, reply_bytes(unavailable('busy')))
@@ -1574,6 +1748,7 @@ class _Reader:
             self.counts['answered'] += 1
             self._send(job.conn, value)
         elif kind == 'hold':
+            job.conn.was_held = True  # it waits on purpose: counted in the stages' held, never timed
             self._hold(job.conn, value)
         else:
             self._close(job.conn)
@@ -1708,6 +1883,7 @@ class _Reader:
             self._close(conn)
             return
         conn.out, conn.progress, conn.phase = memoryview(data), time.monotonic(), 'last' if last else 'sending'
+        conn.size = len(data)
         self._flush(conn)
 
     def _flush(self, conn):
@@ -1727,12 +1903,13 @@ class _Reader:
             self._close(conn)
             return
         conn.out = None
+        conn.written = time.monotonic()
         self._stop_sending(conn)
         if conn.phase == 'last' or self.closing:
             self._close(conn)
             self._maybe_exit()
             return
-        conn.phase, conn.progress = 'after', time.monotonic()
+        conn.phase, conn.progress = 'after', conn.written
         self.after[conn.key] = conn
         self.loop.add_reader(conn.fd, self._later, conn)
 
@@ -1752,10 +1929,47 @@ class _Reader:
             data = b''
         self._end_after(conn)
         if not data:
+            self._record(conn, time.monotonic())
             self._close(conn)  # the ordinary end: the caller read its reply and closed
         else:
             self.counts['later_refused'] += 1
             self._send(conn, reply_bytes(ONE_REQUEST), last=True)
+
+    def _record(self, conn, closed):
+        """An answered request's caller hung up after its reply (the ordinary end): its stages (``STAGES``) into the
+        histograms of its kind, and on a scratch host its stamps into the trace. A refusal is no answer, and a held
+        request waited on purpose (counted, never timed)."""
+        if conn.answered is None:
+            return
+
+        def ms(begin, end):
+            return None if begin is None or end is None else max(0.0, (end - begin) * 1000)
+        if self.trace is not None:
+            self.trace.write({'kind': conn.kind, 'peer': conn.peer, 'held': conn.was_held, 'bytes': conn.size,
+                              'took': conn.took, 'flushed': conn.flushed, 'at': conn.at, 'received': conn.received,
+                              'gave': conn.gave, 'began': conn.began, 'ended': conn.ended,
+                              'answered': conn.answered, 'written': conn.written, 'closed': closed})
+        self.stages_dirty = True
+        if conn.was_held:
+            self.stages.held += 1
+            return
+        self.stages.add(conn.kind, {
+            'door': ms(conn.took, conn.at), 'flush': ms(conn.took, conn.flushed), 'transit': ms(conn.at, conn.received),
+            'queue': ms(conn.received, conn.gave), 'to_worker': ms(conn.gave, conn.began),
+            'run': ms(conn.began, conn.ended), 'from_worker': ms(conn.ended, conn.answered),
+            'send': ms(conn.answered, conn.written), 'drain': ms(conn.written, closed),
+            'total': ms(conn.took if conn.took is not None else conn.at, closed)})
+
+    def _stages_out(self):
+        """The histograms to the core, at most once a second and only when they moved (never waiting on it)."""
+        if not self.stages_dirty or time.monotonic() - self.last_stages < STAGES_EVERY:
+            return
+        try:
+            self.sock.send(json.dumps({'op': 'stages', 'stages': self.stages.view()},
+                                      separators=(',', ':')).encode(), socket.MSG_DONTWAIT)
+        except OSError:
+            return  # the core takes them at the next second
+        self.stages_dirty, self.last_stages = False, time.monotonic()
 
     def _end_after(self, conn):
         if self.after.pop(conn.key, None) is not None:
@@ -1798,6 +2012,9 @@ class _Reader:
             if isinstance(job, _Job) and not job.abandoned and now - job.given >= SLOW_CALLER:
                 self._unanswered(job, 'stuck', 'the read process answering this request is not answering')
         self._status()
+        self._stages_out()
+        if self.trace is not None:
+            self.trace.flush()
         if not self.closing:
             self.loop.call_later(STATUS_EVERY, self._tick)
 
@@ -1844,6 +2061,8 @@ class _Reader:
             self._exit()  # nothing left in flight: no reason to wait out the grace
 
     def _exit(self):
+        if self.trace is not None:
+            self.trace.flush()
         if not self.done.done():
             self.done.set_result(None)
 
@@ -1878,7 +2097,7 @@ class _Request:
 #   id=opc@reader._worker_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One Reader worker process (a query process, or the bulk one), forked from the fork parent: exactly one worker in its interpreter (§6 as amended, DECISION [ap:SH1LT7]), with its own read-only autocommit query_only connection and the 200 ms StatementBudget cut; takes one request at a time from the front over the channel the core brokers, runs it in one snapshot ended before its reply is built (_Job.run and _Wake.run: the core's own code), sends the bytes back without blocking, reports its numbers to the core; exits on the core's end-of-file, outlives a front that goes and takes the next front's channel.,
+#   comment=One Reader worker process (a query process, or the bulk one), forked from the fork parent: exactly one worker in its interpreter (§6 as amended, DECISION [ap:SH1LT7]), with its own read-only autocommit query_only connection and the 200 ms StatementBudget cut; takes one request at a time from the front over the channel the core brokers, runs it in one snapshot ended before its reply is built (_Job.run and _Wake.run: the core's own code), sends the bytes back without blocking with its run's two stamps (began, ended: the front times the request's stages from them), reports its numbers to the core; exits on the core's end-of-file, outlives a front that goes and takes the next front's channel.,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any
@@ -1970,6 +2189,7 @@ class _WorkerProcess:
         if not data and not fds:
             self._drop_front()  # the next front's channel comes from the core
             return
+        began = time.monotonic()
         try:
             if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
                 for fd in fds:
@@ -1988,7 +2208,8 @@ class _WorkerProcess:
                 kind, value = 'close', None
         except BaseException:
             kind, value = 'close', None  # one request never takes its worker down
-        reply = {'op': 'done', 'id': header.get('id'), 'kind': kind}
+        # began and ended: this run on the machine's monotonic clock, for the request's stages (the front's STAGES)
+        reply = {'op': 'done', 'id': header.get('id'), 'kind': kind, 'began': began, 'ended': time.monotonic()}
         if kind in ('hold', 'woke'):
             reply['value'] = value
         try:

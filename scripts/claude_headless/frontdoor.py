@@ -20,7 +20,11 @@ never awaits, never runs a verb, never reads a second packet.
   fallback onto the core.
 - A handed-off connection stays with the Reader for its life: a later packet on it, for a Reader verb or a core verb
   alike, is refused ``one request per connection`` and the connection closed (the client library never sends one).
+- Each hand-off carries the front door's two stamps (``take`` began; a Catalog verb's touches written), from which
+  the Reader times the request's stages (``health.reader.stages``, ``reader.STAGES``).
 """
+import time
+
 from . import reader as _reader
 
 
@@ -37,9 +41,10 @@ class FrontDoor:
     #   id=opc@frontdoor.FrontDoor.take,
     #   slice_labels=opc-claude-restart,
     #   kind=ast,
-    #   comment=Synchronous, never awaited: answers reader_switch inside the core; with the Reader on hands a Reader verb's connection off by one non-blocking send_fds (the Catalog's verbs only while the core's Catalog serves, with its pending touches written and its context: clocks and cursor scope), refuses bytes beyond the first packet (one request per connection) and answers ReaderUnavailable at once when the Reader cannot take it. Core verbs, and every verb while the Reader is off, go to dispatch as today.,
+    #   comment=Synchronous, never awaited: answers reader_switch inside the core; with the Reader on hands a Reader verb's connection off by one non-blocking send_fds (the Catalog's verbs only while the core's Catalog serves, with its pending touches written and its context: clocks and cursor scope), stamped for its stages (took, and flushed after the touches: health.reader.stages' door and flush), refuses bytes beyond the first packet (one request per connection) and answers ReaderUnavailable at once when the Reader cannot take it. Core verbs, and every verb while the Reader is off, go to dispatch as today.,
     # ]
     def take(self, packet, reader, writer):
+        took = time.monotonic()  # the request's first stamp in the core (reader.STAGES: door, flush, total)
         method = packet.get('method')
         if method == 'reader_switch':
             writer.write(_reader.reply_bytes(self.switch(packet)))
@@ -54,13 +59,14 @@ class FrontDoor:
             link.counts['refused_one_request'] += 1
             writer.write(_reader.reply_bytes(_reader.ONE_REQUEST))
             return True
-        context = None
+        context = flushed = None
         if cards is not None:
             cards.flush()  # the core's pending touches first, as Cards.answer writes them first (one small commit)
+            flushed = time.monotonic()
             if not cards.serving():
                 return False
             context = cards.context()
-        refusal = link.hand_off(packet, writer.get_extra_info('socket').fileno(), context)
+        refusal = link.hand_off(packet, writer.get_extra_info('socket').fileno(), context, took=took, flushed=flushed)
         if refusal is not None:
             writer.write(_reader.reply_bytes(_reader.unavailable(refusal)))
         return True  # Host.connection's finally closes the core's copy; the Reader's stays connected
