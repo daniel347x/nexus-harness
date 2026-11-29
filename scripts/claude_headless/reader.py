@@ -26,6 +26,12 @@ The processes share the host's command line, each with its own ``comm``:
   Catalog's questions) on a read-only stand-in, never by a copy of them. Each is the core's child link
   (:class:`ChildLink`), restarted with its own backoff; a query process that stops, freezes or crashes costs only the
   request it holds (``ReaderUnavailable`` to that caller), never the others or the core.
+- **the door** (``claude-door``; DECISION [ap:QEPPTB]; ``frontdoor.door_main``, the core's side :class:`DoorLink`):
+  on while the Reader is, it accepts beside the core on the one listening socket, hands Reader verbs straight to the
+  front over a channel the core brokers and passes every other verb to the core with its packet read. It holds no
+  store; its numbers are a page of shared memory (:class:`DoorPage`) the core reads at any moment. A scratch host
+  runs the Reader without it with ``CLAUDE_HOST_READER_DOOR=off``. At the core's end-of-file the fork parent kills a
+  door that is still there (a frozen one cannot close the listener itself) by its pidfd.
 
 Every child exits on end-of-file from the core, never on a signal: a warm restart ends in ``os._exit`` and never runs
 ``serve``'s stops. A host built in-process with no fork parent (most of the test suite) attaches nothing: no front
@@ -46,6 +52,7 @@ import bisect
 import collections
 import importlib
 import json
+import mmap
 import os
 from pathlib import Path
 import pkgutil
@@ -124,6 +131,14 @@ STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker'
 STAGES_EVERY = 1.0         # the front's histograms to the core at most once a second
 STAGE_KINDS = 64           # distinct kinds timed; the rest under '(other)'
 TRACE_ENV = 'CLAUDE_HOST_READER_TRACE'  # a scratch host's per-request trace directory (the rig's runs); never set live
+# The door (DECISION [ap:QEPPTB]): one more child of the fork parent, on while the Reader is.
+DOOR_ENV = 'CLAUDE_HOST_READER_DOOR'    # a scratch host's 'off': the Reader without its door (the core accepts alone)
+DOOR_ENTRY = __name__.rpartition('.')[0] + '.frontdoor:door_main'
+DOOR_LOOK_EVERY = 0.1                    # the core tells its door when its Catalog's serving state moved
+PAGE_FIELDS = ('accepted', 'to_reader', 'to_core', 'held', 'refused_not_running', 'refused_not_answering',
+               'refused_one_request', 'dropped', 'late', 'listening', 'in_flight', 'beat_ms', 'cpu_ms', 'rss_kb')
+PAGE_BYTES = 4096
+_PAGE_AT = {field: 8 * index for index, field in enumerate(PAGE_FIELDS)}
 
 ONE_REQUEST ={'ok': False, 'error': 'ValueError', 'message': 'one request per connection'}
 OVERSIZE = {'ok': False, 'error': 'oversize_response', 'message': 'response exceeds 64 MiB; read raw records in slices'}
@@ -209,6 +224,29 @@ def _unpack(data, fds):
     view = memoryview(data)[1:]
     length = struct.unpack('!I', view[:4])[0]
     return json.loads(bytes(view[4:4 + length])), view[4 + length:]
+
+
+class DoorPage:
+    """The door's numbers in one page of shared memory (DECISION [ap:QEPPTB]): a memfd the core makes for each door
+    and maps too (``fd``; None: a private page). One writer, the door, as it goes: one 64-bit integer per field of
+    ``PAGE_FIELDS``. The core reads it for ``health`` at any moment, exactly, and once its door has ended reads what
+    that door still held (``stranded``). No message per connection, and nothing the core waits on."""
+
+    def __init__(self, fd):
+        self.map = mmap.mmap(-1 if fd is None else fd, PAGE_BYTES)
+
+    def add(self, field, n=1):
+        at = _PAGE_AT[field]
+        struct.pack_into('<q', self.map, at, struct.unpack_from('<q', self.map, at)[0] + n)
+
+    def set(self, field, value):
+        struct.pack_into('<q', self.map, _PAGE_AT[field], int(value))
+
+    def read(self):
+        return dict(zip(PAGE_FIELDS, struct.unpack_from(f'<{len(PAGE_FIELDS)}q', self.map, 0)))
+
+    def close(self):
+        self.map.close()
 
 
 def _usage():
@@ -354,8 +392,8 @@ class _ForkParent:
     """The core's handle on its fork parent: pid, the core's end of the control socket, the start override, the
     Reader's number of query processes, and the children it keeps (the Reader's processes, and item 69's second
     kind): each reply reaches the asking link by its token."""
-    def __init__(self, pid, control, mode, queries=QUERY_PROCESSES):
-        self.pid, self.control, self.mode, self.queries = pid, control, mode, queries
+    def __init__(self, pid, control, mode, queries=QUERY_PROCESSES, door=True):
+        self.pid, self.control, self.mode, self.queries, self.door = pid, control, mode, queries, door
         self.claimed, self.alive = False, True
         self.loop, self.token, self.waiting, self.children = None, 0, {}, set()
 
@@ -365,12 +403,13 @@ class _ForkParent:
             loop.add_reader(self.control.fileno(), self._replies)
 
     def spawn(self, link, entry, comm, config, fd):
-        """Ask for one child, never waiting: the token its reply will carry, or None when the request cannot go."""
+        """Ask for one child, never waiting: the token its reply will carry, or None when the request cannot go. A
+        link that holds the public listening socket (the door) asks to be ended with the core."""
         if not self.alive:
             return None
         self.token += 1
         request = json.dumps({'op': 'spawn', 'token': self.token, 'entry': entry, 'comm': comm,
-                              'config': config}).encode()
+                              'config': config, 'end_with_core': bool(getattr(link, 'end_with_core', False))}).encode()
         try:
             socket.send_fds(self.control, [request], [fd], socket.MSG_DONTWAIT)
         except OSError:
@@ -422,7 +461,7 @@ class _FailedFork:
 
     def __init__(self, error, mode, queries=QUERY_PROCESSES):
         self.error, self.mode, self.claimed = f'{type(error).__name__}: {error}', mode, False
-        self.queries = queries
+        self.queries, self.door = queries, False
 
 
 _REGISTERED = None
@@ -495,8 +534,14 @@ def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
             os._exit(0)
     parent_end.close()
     core_end.setblocking(False)
-    _REGISTERED = _ForkParent(pid, core_end, mode, queries)
+    _REGISTERED = _ForkParent(pid, core_end, mode, queries, _door_wanted())
     return pid
+
+
+def _door_wanted():
+    """Whether the Reader runs its door (DECISION [ap:QEPPTB]): yes, unless a scratch host's ``CLAUDE_HOST_READER_DOOR``
+    says ``off`` (the rig's or a test's comparison of the core's own accept), read once when the fork parent forks."""
+    return os.environ.get(DOOR_ENV, '').strip().lower() not in ('off', '0', 'no', 'false')
 
 
 def _query_processes(queries):
@@ -520,21 +565,38 @@ def _query_processes(queries):
     return QUERY_PROCESSES
 
 
+def _end_door(door):
+    """The core is gone: its door, when still there, killed by its pidfd (that exact process, never a reused pid). A
+    door ends on the core's end-of-file by itself, its listener closed first; a frozen one cannot, and would keep the
+    public socket listening for a next host's probe to find."""
+    if door is None:
+        return
+    try:
+        signal.pidfd_send_signal(door, signal.SIGKILL)
+    except (AttributeError, OSError):
+        pass  # already gone (reaped by the kernel), or no pidfd here
+    os.close(door)
+
+
 def _fork_parent_loop(control):
-    """The fork parent's whole life: fork one Reader per request, and end on the core's end-of-file."""
+    """The fork parent's whole life: fork one Reader per request, and end on the core's end-of-file (ending the door
+    first: :func:`_end_door`)."""
     _set_comm('claude-forker')
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # the core's operator stop is the core's; we follow its exit
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # Readers are reaped by the kernel: none outlives itself
+    door = None  # the newest door's pidfd (DECISION [ap:QEPPTB])
     while True:
         try:
             data, fds, _, _ = socket.recv_fds(control, 65536, 4)
         except InterruptedError:
             continue
         except OSError:
+            _end_door(door)
             return
         if not data:
             for fd in fds:
                 os.close(fd)
+            _end_door(door)
             return  # the core is gone, so is its fork parent
         try:
             request = json.loads(data)
@@ -562,6 +624,14 @@ def _fork_parent_loop(control):
             finally:
                 os._exit(0)
         os.close(fds[0])
+        if request.get('end_with_core'):  # the door: held by its pidfd, to be ended with the core
+            try:
+                pidfd = os.pidfd_open(pid)
+            except (AttributeError, OSError):
+                pidfd = None
+            if door is not None:
+                os.close(door)
+            door = pidfd
         _tell(control, {'op': 'spawned', 'token': request.get('token'), 'pid': pid})
 
 
@@ -606,13 +676,15 @@ def _store_mode(host, mode):
     return True
 
 
-def _handoff_message(packet, context=None, took=None, flushed=None):
+def _handoff_message(packet, context=None, took=None, flushed=None, via=None):
     """The request as the Reader reads it back: inline JSON, or a memfd beside the connection when it is large. It
-    carries the packet, the core's Catalog context for a Catalog verb (None for the others) and the core's monotonic
-    clock at the hand-off (one machine clock: a held request's later looks advance the context by the time since),
-    and the front door's own stamps for the request's stages (``took``: its take(); ``flushed``: after a Catalog
-    verb's card touches were written; ``STAGES``)."""
-    request = {'packet': packet, 'context': context, 'at': time.monotonic(), 'took': took, 'flushed': flushed}
+    carries the packet, the core's Catalog context for a Catalog verb (None for the others) and the monotonic clock at
+    the hand-off (one machine clock: a held request's later looks advance the context by the time since), and the
+    sender's own stamps for the request's stages (``took``: its routing began; ``flushed``: after a core-routed
+    Catalog verb's card touches were written; ``STAGES``). ``via``: ``'door'`` when the door sent it (the core's own,
+    None). The core and the door send exactly this format."""
+    request = {'packet': packet, 'context': context, 'at': time.monotonic(), 'took': took, 'flushed': flushed,
+               'via': via}
     text = json.dumps(request, ensure_ascii=True, separators=(',', ':')).encode('ascii')
     if len(text) <= INLINE_MAX:
         return b'H' + text, []
@@ -788,7 +860,7 @@ class ChildLink:
 #   id=opc@reader.ReaderLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process and the bulk one (each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker hands each worker and the current front the two ends of one socket pair, never waiting; numbers read from status messages without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
+#   comment=The core's side of the Reader, a ChildLink for its front plus one per query process, the bulk one and the door (DECISION [ap:QEPPTB]; each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker and broker_door hand each worker, and the door, and the current front the two ends of one socket pair, never waiting; numbers read from status messages and the door's page without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages; handed_off and refused count the core's hand-offs and the door's); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
 # ]
 class ReaderLink(ChildLink):
     """The core's side of the Reader: its switch, its numbers and the one non-blocking hand-off to its front, and the
@@ -807,6 +879,7 @@ class ReaderLink(ChildLink):
         self.ended_stages = None      # every ended front's, summed
         queries = getattr(fork, 'queries', QUERY_PROCESSES)
         self.workers = [_WorkerLink(self, 'query', slot) for slot in range(queries)] + [_WorkerLink(self, 'bulk', 0)]
+        self.door = DoorLink(self) if getattr(fork, 'door', True) else None  # DECISION [ap:QEPPTB]
 
     def _config(self):
         return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
@@ -819,7 +892,7 @@ class ReaderLink(ChildLink):
             self.watch_files.append(str(path))
 
     def links(self):
-        return (self, *self.workers)
+        return (self, *self.workers, *(() if self.door is None else (self.door,)))
 
     async def start(self):
         """Read the switch and, when on, start the front and every worker and return only once all of them serve,
@@ -839,7 +912,7 @@ class ReaderLink(ChildLink):
 
     async def stop(self):
         self.mode = 'off'
-        for worker in self.workers:
+        for worker in self.links()[1:]:
             worker._cancel_restart()
             worker._close('off')
         await super().stop()
@@ -863,6 +936,27 @@ class ReaderLink(ChildLink):
         if self.state == 'serving':
             for worker in self.workers:  # a worker whose last broker could not be sent is tried again here
                 self.broker(worker)
+            self.broker_door()
+
+    def broker_door(self):
+        """Hand the door and this core's current front the two ends of one fresh socket pair, the door's channel for
+        its hand-offs (two non-blocking sends, nothing read), as :meth:`broker` does for a worker: once per pair of
+        incarnations, a send that cannot go now tried again at the front's next status message."""
+        door = self.door
+        if (door is None or self.state != 'serving' or self.sock is None or door.state != 'serving'
+                or door.sock is None or door.epoch == self.epoch):
+            return
+        try:
+            front_end, door_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError:
+            return
+        try:
+            if (self.send(b'D' + json.dumps({'op': 'door', 'pid': door.pid}).encode(), [front_end.fileno()])
+                    and door.send(json.dumps({'op': 'front', 'epoch': self.epoch}).encode(), [door_end.fileno()])):
+                door.epoch = self.epoch
+        finally:
+            front_end.close()  # only the two processes keep their ends: either one's exit is the other's EOF
+            door_end.close()
 
     def broker(self, worker):
         """Hand ``worker`` and this core's current front the two ends of one fresh socket pair, the worker's own
@@ -945,24 +1039,32 @@ class ReaderLink(ChildLink):
         process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them.
         ``stages``: where each answered request's time went, per kind and stage (``STAGES``), as counts in the buckets
         of ``bounds_ms`` since this core started, every front's (``stage_summary`` reads it, or a phase's delta);
-        ``accepted``: how the front door's one-pass listener took connections (:meth:`_accepted`)."""
+        ``accepted``: how the front door's one-pass listener took connections (:meth:`_accepted`). With the door
+        (DECISION [ap:QEPPTB]): ``handed_off``, ``refused`` and ``in_flight`` count the whole read path, the core's
+        hand-offs and the door's; ``door`` is the door's own (:meth:`DoorLink.describe`), and its row is in
+        ``processes``."""
         status = self.status if self.state == 'serving' else {}
         front = {'role': 'front', 'slot': 0, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
                  'attached': None, 'busy': None, 'answered': status.get('answered', 0), 'cpu_s': self.status.get('cpu_s'),
                  'rss_mb': status.get('rss_mb')}
-        processes = [front, *(worker.describe() for worker in self.workers)]
+        door = self.door.describe() if self.door is not None else None
+        processes = [front, *(worker.describe() for worker in self.workers),
+                     *(() if self.door is None else (self.door.process_row(),))]
         cpu = self.ended_cpu + sum(worker.ended_cpu for worker in self.workers) + sum(
-            row['cpu_s'] or 0 for row in processes)
+            row['cpu_s'] or 0 for row in processes) + (self.door.ended_cpu if self.door is not None else 0)
+        by_door = door['refused'] if door is not None else {}
         return {'mode': self.mode, 'state': self.state, 'pid': self.pid, 'fork_parent_pid': self.fork.pid,
                 'fork_parent': 'alive' if self.fork.alive else 'gone', 'restarts': self.restarts,
                 'query_processes': sum(worker.role == 'query' for worker in self.workers),
                 'queued': status.get('queued', 0), 'held': status.get('held', 0),
                 'running': status.get('running', 0), 'sending': status.get('sending', 0),
-                'in_flight': self.handed - self.taken if self.state == 'serving' else 0,
-                'handed_off': self.counts['handed_off'],
-                'refused': {'not_running': self.counts['refused_not_running'],
-                            'not_answering': self.counts['refused_not_answering'],
-                            'one_request': self.counts['refused_one_request']},
+                'in_flight': (self.handed - self.taken if self.state == 'serving' else 0) + (
+                    door['in_flight'] if door is not None else 0),
+                'handed_off': self.counts['handed_off'] + (door['to_reader'] if door is not None else 0),
+                'refused': {'not_running': self.counts['refused_not_running'] + by_door.get('not_running', 0),
+                            'not_answering': self.counts['refused_not_answering'] + by_door.get('not_answering', 0),
+                            'one_request': self.counts['refused_one_request'] + by_door.get('one_request', 0)},
+                'door': door,
                 'answered': status.get('answered', 0), 'busy': status.get('busy', 0), 'cut': status.get('cut', 0),
                 'lost': status.get('lost', 0), 'stuck': status.get('stuck', 0),
                 'dropped': {'slow': status.get('dropped_slow', 0), 'gone': status.get('dropped_gone', 0),
@@ -975,7 +1077,7 @@ class ReaderLink(ChildLink):
                            **stage_merge(self.ended_stages, self.stages)},
                 'accepted': self._accepted(),
                 'children': {link.name: link.describe() for link in self.fork.children
-                             if link is not self and not isinstance(link, _WorkerLink)}}
+                             if link is not self and not isinstance(link, (_WorkerLink, DoorLink))}}
 
     def _accepted(self):
         """``health.reader.accepted``: how the front door's listener took connections ([ap:BQKQDF] 133): ``one_pass``
@@ -1031,6 +1133,203 @@ class _WorkerLink(ChildLink):
                 'busy': attached and f'{self.role}-{self.slot}' in (self.front.status.get('holding') or ()),
                 'answered': numbers.get('answered', 0), 'cpu_s': self.numbers.get('cpu_s'),  # its last word, kept
                 'rss_mb': numbers.get('rss_mb')}                                            # until the next one starts
+
+
+# @beacon[
+#   id=opc@reader.DoorLink,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=The core's link to the door process (DECISION [ap:QEPPTB]): on exactly while the Reader is, its own life and backoff, ended with the core by the fork parent; once it serves the core sends it its hello (a fresh shared page for its numbers, the Catalog's context anchors and serving state), the bound listening socket (and again to every new door; never once begin_shutdown stopped accepting), and brokers its channel to the current front; it reads the connections the door passes (one recv_fds, the packet already read) into FrontDoor.door_passed in one pass; its numbers are the page's, read without waiting, and what a door still held when it ended is counted stranded.,
+# ]
+class DoorLink(ChildLink):
+    """The core's link to the door (``frontdoor.door_main``): on exactly while the Reader is, with its own life and
+    backoff. Once it serves, the core sends it its hello (the page its numbers go in, one per door, and the Catalog's
+    context anchors and serving state), the bound listening socket and its channel to the current front
+    (:meth:`ReaderLink.broker_door`); it takes the connections the door passes into ``FrontDoor.door_passed``. Nothing
+    of the door is ever awaited."""
+    end_with_core = True  # the fork parent kills it at the core's end-of-file (a frozen one cannot close the listener)
+
+    def __init__(self, front):
+        super().__init__(front.host, front.fork, 'reader-door', DOOR_ENTRY, 'claude-door',
+                         wanted=lambda: front.mode == 'on')
+        self.front = front
+        self.epoch = None             # the front whose channel it holds (ReaderLink.epoch at the broker)
+        self.page = self.page_fd = None
+        self.ended = collections.Counter()  # every ended door's numbers, summed
+        self.stranded = 0             # connections ended doors still held when they ended
+        self.ended_cpu = 0.0
+        self.said = None              # the serving state (and a test clock's context) last told the door
+        self.stopped = False          # begin_shutdown: no door is sent the listener again
+        self.look = None
+
+    def spawned(self):
+        """A fresh door: a fresh page for its numbers (the last one's were kept when it ended)."""
+        self._end_page()
+        self.epoch, self.said = None, None
+        try:
+            fd = os.memfd_create('claude-door-page', os.MFD_CLOEXEC)
+        except OSError:
+            return
+        try:
+            os.ftruncate(fd, PAGE_BYTES)
+            self.page, self.page_fd = DoorPage(fd), fd
+        except (OSError, ValueError):
+            os.close(fd)
+
+    def _close(self, state):
+        super()._close(state)
+        self._end_page()
+        if self.look is not None:
+            self.look.cancel()
+            self.look = None
+
+    def _end_page(self):
+        """The door this page was for has ended (or been ended): its numbers kept, and what it still held stranded."""
+        if self.page is not None:
+            numbers = self.page.read()
+            for field in PAGE_FIELDS:
+                if field not in ('held', 'listening', 'in_flight', 'beat_ms', 'cpu_ms', 'rss_kb'):
+                    self.ended[field] += numbers[field]
+            self.stranded += max(0, numbers['held'])
+            self.ended_cpu += numbers['cpu_ms'] / 1000
+            self.page.close()
+            self.page = None
+        if self.page_fd is not None:
+            os.close(self.page_fd)
+            self.page_fd = None
+
+    def heard(self, message):
+        super().heard(message)
+        if message.get('op') == 'ready' and self.state == 'serving':
+            told = {'op': 'hello', **self._said()}
+            if self.send(json.dumps(told).encode(), [self.page_fd] if self.page_fd is not None else []):
+                self.said = (told['serving'], None if told['real'] else json.dumps(told['context'], sort_keys=True))
+            self.listening()
+            self.front.broker_door()
+            self.look = self.loop.call_later(DOOR_LOOK_EVERY, self._look)
+
+    def _said(self):
+        """What the door needs to route the Catalog's verbs as the core would: whether the Catalog serves, its context
+        now (``Cards.context()``) and its anchors; ``real``: the core's clocks are the machine's, so the door computes
+        the context itself at each hand-off (a test's clocks: the readings sent are used as they are)."""
+        cards = getattr(self.host, 'catalog', None)
+        if cards is None:
+            return {'serving': False, 'context': None, 'real': True, 'anchor': None}
+        real = (getattr(self.host.supervisor, 'clock', None) is time.time
+                and getattr(self.host, 'monotonic', None) is time.monotonic)
+        return {'serving': bool(cards.serving()), 'context': cards.context(), 'real': real,
+                'anchor': [cards.anchor_wall, cards.anchor_mono]}
+
+    def _look(self):
+        """Every ``DOOR_LOOK_EVERY`` while the door serves: tell it when the Catalog's serving state moved (a test's
+        clocks: their readings too). A door's view is at most this old; the core's own hand-off reads it exactly."""
+        self.look = None
+        if self.state != 'serving':
+            return
+        said = self._said()
+        key = (said['serving'], None if said['real'] else json.dumps(said['context'], sort_keys=True))
+        if key != self.said and self.send(json.dumps({'op': 'context', **said}).encode()):
+            self.said = key
+        self.look = self.loop.call_later(DOOR_LOOK_EVERY, self._look)
+
+    def listening(self):
+        """Send the door the bound listening socket (``FrontDoor.listen`` calls it once bound; a door that becomes ready
+        after asks here itself). Never after begin_shutdown stopped accepting."""
+        door = getattr(self.host, 'frontdoor', None)
+        listeners = list(getattr(door, 'listeners', None) or ())
+        if self.state != 'serving' or self.stopped or getattr(door, 'stopping', False) or not listeners:
+            return
+        self.send(json.dumps({'op': 'listener'}).encode(), [listeners[0].fileno()])
+
+    def stop_accepting(self):
+        """``begin_shutdown`` (through ``FrontDoor.stop_accepting``): the door closes its copy of the listener."""
+        self.stopped = True
+        self.send(json.dumps({'op': 'stop'}).encode())
+
+    def _from_child(self):
+        """The door's messages, read without waiting: JSON (``ready``), or a connection it passes (``C``: one
+        descriptor, the packet read or not, ``_pack``'s format), routed at once in this pass."""
+        sock = self.sock
+        while sock is not None and sock is self.sock:
+            try:
+                data, fds, flags, _ = socket.recv_fds(sock, INLINE_MAX + 64, 3, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                data, fds, flags = b'', [], 0
+            if not data and not fds:
+                self._gone()
+                return
+            if data[:1] == b'C':
+                self._passed(data[1:], fds, flags)
+                continue
+            for fd in fds:
+                os.close(fd)
+            try:
+                message = json.loads(data)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                self.heard(message)
+
+    def _passed(self, data, fds, flags):
+        if not fds or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+            for fd in fds:
+                os.close(fd)
+            return
+        try:
+            conn = socket.socket(fileno=fds.pop(0))
+        except OSError:
+            for fd in fds:
+                os.close(fd)
+            return
+        try:
+            header, payload = _unpack(data, fds)  # closes the rest
+            packet = json.loads(bytes(payload)) if header.get('read') else None
+            if header.get('read') and not isinstance(packet, dict):
+                raise ValueError('not a packet')
+            self.host.frontdoor.door_passed(conn, packet, bool(header.get('trailing')), header.get('took'),
+                                            b'' if header.get('read') else bytes(payload))
+        except Exception:
+            conn.close()
+
+    def attached(self):
+        return self.state == 'serving' and self.front.state == 'serving' and self.epoch == self.front.epoch
+
+    def numbers(self):
+        """The door's numbers since this core started: every ended door's plus the current one's page."""
+        now = self.page.read() if self.page is not None and self.state == 'serving' else {}
+        total = {field: self.ended[field] + now.get(field, 0) for field in PAGE_FIELDS}
+        return now, total
+
+    def describe(self):
+        """``health.reader.door`` (DECISION [ap:QEPPTB]): ``state``, ``pid``, ``restarts``; ``accepted`` (connections
+        the door took off the listener), ``to_reader`` (handed to the front), ``to_core`` (passed to the core),
+        ``stranded`` (held by doors that ended), each since this core started; ``held`` (now: accepted and not yet
+        sent on), its own refusals, ``late`` (passed bare after ``DOOR_WAIT``), ``dropped``, ``in_flight`` (handed and
+        not yet taken by the front), ``listening``, ``attached`` (it holds the current front's channel), ``beat_age_s``
+        (since its last heartbeat: a frozen door's grows), ``cpu_s`` and ``rss_mb``."""
+        now, total = self.numbers()
+        beat = now.get('beat_ms')
+        return {'state': self.state, 'pid': self.pid, 'restarts': self.restarts, 'accepted': total['accepted'],
+                'to_reader': total['to_reader'], 'to_core': total['to_core'], 'stranded': self.stranded,
+                'held': max(0, now.get('held', 0)),
+                'refused': {'not_running': total['refused_not_running'],
+                            'not_answering': total['refused_not_answering'],
+                            'one_request': total['refused_one_request']},
+                'late': total['late'], 'dropped': total['dropped'], 'in_flight': now.get('in_flight', 0),
+                'listening': bool(now.get('listening')), 'attached': self.attached(),
+                'beat_age_s': round(max(0.0, time.monotonic() - beat / 1000), 3) if beat else None,
+                'cpu_s': round(self.ended_cpu + now.get('cpu_ms', 0) / 1000, 3),
+                'rss_mb': round(now.get('rss_kb', 0) / 1024, 1) if now.get('rss_kb') else None}
+
+    def process_row(self):
+        """The door's row of ``health.reader.processes`` (role ``door``): the read path's processes, all of them."""
+        now, _ = self.numbers()
+        return {'role': 'door', 'slot': 0, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
+                'attached': self.attached(), 'busy': None, 'answered': 0,
+                'cpu_s': round(now.get('cpu_ms', 0) / 1000, 3) if now else None,
+                'rss_mb': round(now.get('rss_kb', 0) / 1024, 1) if now.get('rss_kb') else None}
 
 
 # @beacon[
@@ -1304,7 +1603,7 @@ class _Conn:
     process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
                  'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
-                 'ended', 'answered', 'written', 'was_held', 'size', 'peer')
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via')
 
     def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
@@ -1317,7 +1616,7 @@ class _Conn:
         self.kind = method
         self.took = self.flushed = self.received = self.gave = self.began = self.ended = None
         self.answered = self.written = self.size = self.peer = None
-        self.was_held = False
+        self.was_held, self.via = False, 'core'
 
     def packet(self):
         """A fresh copy of the request's packet each run (dispatch consumes its params)."""
@@ -1448,7 +1747,7 @@ class _Wake:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket (overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
+#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket and off the door's channel alike (DECISION [ap:QEPPTB]; the door told how many it took; overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
 # ]
 class _Reader:
     """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It
@@ -1484,6 +1783,8 @@ class _Reader:
         self.stages = _Stages()
         self.stages_dirty, self.last_stages = False, 0.0
         self.trace = None         # a scratch host's per-request trace (TRACE_ENV)
+        self.door_sock = None     # the door's channel (DECISION [ap:QEPPTB]): its hand-offs, as the core's
+        self.door_taken = 0       # hand-offs taken off it, told back to the door (its own in-flight bound)
 
     async def main(self):
         self.loop = asyncio.get_running_loop()
@@ -1680,6 +1981,9 @@ class _Reader:
             if data[:1] == b'W':
                 self._worker_channel(data, fds)  # the core's broker, never a hand-off
                 continue
+            if data[:1] == b'D':
+                self._door_channel(fds)  # the core's broker of the door's channel
+                continue
             taken += 1
             self.taken += 1
             self._admit(data, fds, flags, time.monotonic())
@@ -1687,6 +1991,59 @@ class _Reader:
             self.status_dirty = True
             if time.monotonic() - self.last_status >= .02:
                 self._status()
+
+    def _door_channel(self, fds):
+        """The core's broker: the door's end of a fresh channel (a new door, or this new front). Its hand-offs are
+        admitted exactly as the core's are."""
+        for fd in fds[1:]:
+            os.close(fd)
+        if not fds:
+            return
+        if self.closing:
+            os.close(fds[0])
+            return
+        self._drop_door()  # a door restarted: its old channel ended with it
+        try:
+            sock = socket.socket(fileno=fds[0])
+        except OSError:
+            os.close(fds[0])
+            return
+        sock.setblocking(False)
+        self.door_sock, self.door_taken = sock, 0
+        self.loop.add_reader(sock.fileno(), self._from_door, sock)
+
+    def _from_door(self, sock):
+        """The door's hand-offs off its channel, each admitted as one of the core's; then how many were taken, told
+        back without waiting (the door's in-flight bound, as the core's status gives the core its own)."""
+        taken = 0
+        while sock is self.door_sock and not self.closing:
+            try:
+                data, fds, flags, _ = socket.recv_fds(sock, INLINE_MAX + 64, 2, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                data, fds, flags = b'', [], 0
+            if not data and not fds:
+                self._drop_door()  # the door ended: the core restarts it, and brokers its next channel
+                return
+            taken += 1
+            self.door_taken += 1
+            self._admit(data, fds, flags, time.monotonic())
+        if taken and sock is self.door_sock:
+            self.status_dirty = True
+            try:
+                sock.send(json.dumps({'op': 'taken', 'n': self.door_taken}).encode(), socket.MSG_DONTWAIT)
+            except OSError:
+                pass  # the door reads it when it can; a later one carries the count
+
+    def _drop_door(self):
+        sock, self.door_sock = self.door_sock, None
+        if sock is not None:
+            try:
+                self.loop.remove_reader(sock.fileno())
+            except (ValueError, OSError):
+                pass
+            sock.close()
 
     def _admit(self, data, fds, flags, received=None):
         """One hand-off off the front's socket (``received``: when, for its stages): a Reader verb is queued for a
@@ -1712,12 +2069,12 @@ class _Reader:
         try:
             request = json.loads(text)
             method, given, at = request['packet'].get('method'), request.get('context'), request.get('at')
-            took, flushed = request.get('took'), request.get('flushed')
+            took, flushed, via = request.get('took'), request.get('flushed'), request.get('via')
         except (ValueError, AttributeError, KeyError, TypeError):
-            method, given, at, took, flushed = None, None, None, None, None
+            method, given, at, took, flushed, via = None, None, None, None, None, None
         conn = _Conn(sock, text, method, given if isinstance(given, dict) else None, at)
         conn.took, conn.flushed = (value if type(value) in (int, float) else None for value in (took, flushed))
-        conn.received = received
+        conn.received, conn.via = received, via if via == 'door' else 'core'
         if self.trace is not None:  # a scratch host's trace names each caller, so its own probe can be matched
             try:
                 conn.peer = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
@@ -1957,7 +2314,8 @@ class _Reader:
         def ms(begin, end):
             return None if begin is None or end is None else max(0.0, (end - begin) * 1000)
         if self.trace is not None:
-            self.trace.write({'kind': conn.kind, 'peer': conn.peer, 'held': conn.was_held, 'bytes': conn.size,
+            self.trace.write({'kind': conn.kind, 'via': conn.via, 'peer': conn.peer, 'held': conn.was_held,
+                              'bytes': conn.size,
                               'took': conn.took, 'flushed': conn.flushed, 'at': conn.at, 'received': conn.received,
                               'gave': conn.gave, 'began': conn.began, 'ended': conn.ended,
                               'answered': conn.answered, 'written': conn.written, 'closed': closed})
@@ -2058,6 +2416,7 @@ class _Reader:
             self.loop.remove_reader(self.sock.fileno())
         except (ValueError, OSError):
             pass
+        self._drop_door()  # no more hand-offs from the door either
         for conn in list(self.held.values()):
             self._close(conn)
         for conn in list(self.after.values()):

@@ -14,6 +14,7 @@ request. Stopped only by the exact pids its health names.
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -25,7 +26,7 @@ import uuid
 import test_claude_catalog_questions as q
 import test_claude_catalog_v1 as base
 from claude_headless import catalog
-from test_claude_reader_kit import call, exchange, framed, health, read_reply, stop_host, until
+from test_claude_reader_kit import call, exchange, framed, health, read_reply, serving, stop_host, until
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -185,6 +186,10 @@ def _switch(sock, to):
 
 
 def test_catalog_verbs_are_byte_identical_with_the_reader_on_and_off(tmp_path):
+    """Reader off (the core answers from its Catalog), Reader on through the door (DECISION [ap:QEPPTB]: the core's
+    process stopped meanwhile, so the door takes every connection and the context is the one it computes from the
+    core's anchors) and Reader on through the core's own hand-off (the door stopped meanwhile): every page and every
+    refusal byte for byte the same."""
     rng, records = _store(tmp_path, 23, 260)
     core = Core(tmp_path, 'off')
     sock = core.sock
@@ -193,15 +198,31 @@ def test_catalog_verbs_are_byte_identical_with_the_reader_on_and_off(tmp_path):
         walks = _requests(rng, records)
         before = _answers(sock, walks)
         _switch(sock, 'on')
-        handed = health(sock)['reader']['handed_off']
-        with_reader = _answers(sock, walks)
+        until(lambda: serving(health(sock)['reader']), timeout=10)  # the door listening, attached to the front
+        link = health(sock)['reader']
+        handed, door = link['handed_off'], link['door']
+        os.kill(core.proc.pid, signal.SIGSTOP)  # the door's alone: no Reader verb needs the core's process
+        try:
+            with_reader = _answers(sock, walks)
+        finally:
+            os.kill(core.proc.pid, signal.SIGCONT)
         pages = sum(len(replies) for replies in with_reader)
-        assert health(sock)['reader']['handed_off'] == handed + pages  # every page went to the Reader
+        link = health(sock)['reader']
+        assert link['door']['to_reader'] == door['to_reader'] + pages  # every page went to the Reader by the door
+        assert link['handed_off'] == handed + pages
+        os.kill(door['pid'], signal.SIGSTOP)  # the core's own hand-off: it accepts every connection itself
+        try:
+            by_core = _answers(sock, walks)
+            assert health(sock)['reader']['handed_off'] == handed + 2 * pages
+        finally:
+            os.kill(door['pid'], signal.SIGCONT)
+        assert health(sock)['reader']['door']['to_reader'] == door['to_reader'] + pages
         _switch(sock, 'off')
         after = _answers(sock, walks)
         assert before == after  # the frozen core answers the same twice: nothing moved between the passes
-        for (method, params), off, on in zip(walks, before, with_reader):
+        for (method, params), off, on, cored in zip(walks, before, with_reader, by_core):
             assert on == off, (method, params, [page[:400] for page in on], [page[:400] for page in off])
+            assert cored == off, (method, params, [page[:400] for page in cored], [page[:400] for page in off])
         decoded = [json.loads(page) for replies in with_reader for page in replies]
         assert pages > len(walks) + 60  # the walks really paged
         assert {answer['error'] for answer in decoded if not answer['ok']} >= {'QuestionRefused', 'ValueError',

@@ -1533,7 +1533,8 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 
 - **The processes, one command line.** The core (the only writer), the fork parent (`comm` `claude-forker`) and the
   Reader's processes, all the fork parent's children: its front (`claude-reader`), N query processes (`claude-rq-0`
-  …) and one bulk process (`claude-rbulk`); every pid is in `health.reader`. `claude_host.py serve` forks the fork
+  …), one bulk process (`claude-rbulk`) and the door (`claude-door`, below); every pid is in `health.reader`.
+  `claude_host.py serve` forks the fork
   parent before `Host(...)`, while the process is single-threaded: it keeps the modules imported by then (the running
   host's own code; no Reader process reads a module from disk) and holds only its stdio and control socket (the
   inherited host-lock descriptor is closed, never unlocked). Every child ends on end-of-file from the core, a warm
@@ -1548,8 +1549,9 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 - **The hand-off.** With the Reader on, the front door hands every Reader verb of the contract's table (§6) to the
   Reader with one non-blocking `send_fds` and returns; it never waits. `list`, `state`, `program_activity` and the six
   questions go only while the core's Catalog serves (every record has its card; during a store's first build the core
-  answers them as with the Reader off), after the core's pending card touches are written, with the core's own Catalog
-  context (its clocks and cursor scope at that moment): the Reader runs `Cards.answer` itself on its read-only
+  answers them as with the Reader off), with the core's own Catalog context (its clocks and cursor scope at that
+  moment); every card touch (`attention`, `collecting`, `resident`, `settled_at`) is committed by the end of the core
+  step that made it, so the committed cards are the whole answer: the Reader runs `Cards.answer` itself on its read-only
   connection, so its bytes are the core's. When the Reader cannot take it (starting, restarting, frozen, gone) the
   caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first packet get `one request per
   connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader verb or a core verb alike,
@@ -1561,6 +1563,20 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   packet not there yet takes today's path. asyncio's own server took five passes before the front door, and on a busy
   loop each waited behind everything queued ahead of it. `health.reader.accepted` counts `in_pass`,
   `handed_in_pass` and `read_later`.
+- **The door** (DECISION [ap:QEPPTB]). While the Reader is on, a door process accepts beside the core on the same
+  listening socket (the core sends it the bound socket, and again to every new door): each connection goes to whichever
+  accepts first, the idle door nearly always, so under load a read never waits on the core's busy loop. The door
+  admits a connection as the core's accept does (`frontdoor.first_packet`: the uid check, exactly one packet; one not
+  all there is waited for up to 1 s, then passed on unread), hands a Reader verb straight to the front over a channel
+  the core brokers (the same hand-off; a Catalog verb while the Catalog serves, with the context it computes from the
+  core's anchors), and passes every other verb, and any verb while it has no channel to the front, to the core with
+  one `send_fds` and its packet read (`FrontDoor.door_passed`). It refuses trailing bytes (`one request per
+  connection`) and what the front cannot take now (`ReaderUnavailable`) itself. It holds no store, session or lock; a
+  stopped, frozen or crashing door strands only the connections it holds at that instant, and the core accepts
+  everything else. `begin_shutdown` shuts the shared listening socket down first (every new connect refused at once,
+  whatever the door's state); at the core's end the door closes its copy, and the fork parent kills a door still there
+  (a frozen one) by its pidfd, so a next host's probe finds the path free. A scratch host runs the Reader without it
+  with `CLAUDE_HOST_READER_DOOR=off`.
 - **The Reader.** No two query workers share an interpreter (the contract's §6 as amended, DECISION [ap:SH1LT7]: 16
   threads in one process convoyed on the interpreter lock). The front is one thread and one loop and reads nothing
   itself: it takes the hand-offs, queues them (256 waiting, then `ReaderUnavailable: busy`), gives each to an idle
@@ -1588,7 +1604,10 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   `answered`, `busy`, `lost`, `stuck`, `dropped`, `later_refused`; `processes`, one row per Reader process (`role`,
   `slot`, `state`, `pid`, `restarts`, `attached`, `busy`, `answered`, `cpu_s`, `rss_mb`), and `cpu_s` / `rss_mb`
   summed over them; `state: failed` with `error` when the fork parent could not be forked); `since_wait`. A request the
-  front door takes never reaches the metrics timer: these are its counts.
+  front door takes never reaches the metrics timer: these are its counts. `handed_off`, `refused` and `in_flight`
+  count the whole read path, the core's hand-offs and the door's; `reader.door` is the door's own (`state`, `pid`,
+  `restarts`, `accepted`, `to_reader`, `to_core`, `stranded`, `held` now, its `refused`, `late`, `dropped`,
+  `listening`, `attached`, `beat_age_s`, `cpu_s`, `rss_mb`), read from a page of shared memory the door writes.
 - **Where a read's time goes:** `reader.stages` times every answered request, per kind (its verb; `inventory_all` on
   the bulk process), from the front door's `take` to its caller hanging up, as counts in the buckets of `bounds_ms`
   for each stage of `order` (`reader.STAGES`: `door`, `flush`, `transit`, `queue`, `to_worker`, `run`,

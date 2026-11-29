@@ -15,9 +15,9 @@ import sqlite3
 import socket
 import time
 
-from test_claude_reader_kit import (Background, call, case_flooded, case_frozen, case_slow_and_abandoned,
-                                    case_stopped, exchange, framed, health, loop_lag, read_reply, seed_events,
-                                    start_host, stop_host, until, wal_state)
+from test_claude_reader_kit import (Background, call, case_door_frozen, case_door_stopped, case_flooded, case_frozen,
+                                    case_slow_and_abandoned, case_stopped, exchange, framed, health, loop_lag,
+                                    read_reply, seed_events, start_host, stop_host, until, wal_state)
 
 SLOW_SID = '22222222-2222-4222-8222-222222222222'
 CUT = {'ok': False, 'error': 'StatementCut',
@@ -167,4 +167,55 @@ def test_b10_the_reader_killed_frozen_flooded_and_slow_leaves_the_core_answering
     finally:
         for conn in slow:
             conn.close()
+        stop_host(sock)
+
+
+def test_b10_the_door_stopped_and_frozen_leaves_the_core_answering(tmp_path):
+    """DECISION [ap:QEPPTB] postcondition 5 on the B10 stand-ins: the door killed, then frozen for 60 s, under a
+    continuing read storm and a continuing writer. The core accepts whatever the door does not, so its own answers
+    (B1 and B2's stand-in) and its longest step (B6's) hold; what the door held at that instant is counted (stranded
+    when killed, held while frozen) beside what each storm caller saw (lost, or a wait through the freeze)."""
+    root, sock = tmp_path / 'state', tmp_path / 'h.sock'
+    seed_events(root, 3000, detail_bytes=2000)
+    start_host(root, sock)
+    numbers = {'started_at': time.time()}
+    storm_packet = {'method': 'replay', 'params': {'limit': 100}}
+    try:
+        writer = Background('write_until_eof', root, 200)
+        storm = Background('storm_until_eof', sock, storm_packet, 32)
+        try:
+            time.sleep(2)
+            numbers['baseline'] = {'health': _probe(sock, 5).result(), 'loop_lag_ms': loop_lag(sock)}
+            probe = _probe(sock, 4)
+            numbers['door_stopped'] = case_door_stopped(sock)
+            numbers['door_stopped'].update(health=probe.result(), loop_lag_ms=loop_lag(sock))
+            frozen = case_door_frozen(sock, 60, during=lambda: {'health': _probe(sock, 60).result()})
+            numbers['door_frozen'] = {**frozen, 'loop_lag_ms': loop_lag(sock),
+                                      'slow_steps': health(sock).get('slow_steps')}
+            time.sleep(2)
+        finally:
+            storm.stop()
+            writer.stop()
+        numbers['storm'], numbers['writer'] = storm.result(), writer.result()
+        numbers['reader'] = health(sock)['reader']
+        receipts = os.environ.get('CLAUDE_READER_RECEIPTS')
+        if receipts:
+            Path(receipts, f'b10-door-{int(numbers["started_at"])}.json').write_text(json.dumps(numbers, indent=1))
+        stopped, frozen = numbers['door_stopped'], numbers['door_frozen']
+        for phase in (numbers['baseline'], stopped, frozen['during']):
+            assert phase['health']['p99_ms'] <= 50, numbers  # B1/B2 stand-in: the core answers its own verbs
+        for phase in (numbers['baseline'], stopped, frozen):
+            assert phase['loop_lag_ms'] <= 50, numbers       # B6 stand-in: the core's longest step
+        door = numbers['reader']['door']
+        assert stopped['case'] == 'door_stopped' and frozen['case'] == 'door_frozen'
+        assert door['state'] == 'serving' and door['restarts'] == 1 and door['stranded'] == stopped['stranded']
+        assert numbers['reader']['state'] == 'serving' and numbers['reader']['restarts'] == 0  # the Reader untouched
+        # What each caller saw: a connection the killed door held was closed under its caller (lost); one the frozen
+        # door held waited the freeze out, then was answered; nobody else noticed either.
+        storm_lost = numbers['storm'].get('lost', 0) + stopped['health']['lost']
+        assert storm_lost <= stopped['stranded'] + frozen['during']['health']['lost'], numbers
+        waited = [entry for entry in numbers['storm']['over_5s'] if entry[0] == 'ok' and entry[1] >= 50_000]
+        assert len(waited) + frozen['during']['health']['lost'] <= max(1, frozen['held_while_frozen'] or 0) + 1, numbers
+        assert numbers['storm'].get('ok', 0) > 0 and door['held'] == 0, numbers
+    finally:
         stop_host(sock)

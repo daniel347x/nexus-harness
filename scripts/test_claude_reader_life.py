@@ -79,20 +79,28 @@ def test_fork_parent_and_reader_hold_no_lock_and_end_with_a_killed_core(tmp_path
         assert first['reader_handoff'] == 1 and link['mode'] == 'on' and link['state'] == 'serving'
         assert link['restarts'] == 0 and link['queued'] == 0 and link['held'] == 0
         assert link['query_processes'] == reader.QUERY_PROCESSES and pids[0] == read_pid
-        assert [row['role'] for row in link['processes']] == ['front'] + ['query'] * reader.QUERY_PROCESSES + ['bulk']
+        assert [row['role'] for row in link['processes']] == (['front'] + ['query'] * reader.QUERY_PROCESSES
+                                                              + ['bulk', 'door'])
         assert (comm(forker), parent(forker)) == ('claude-forker', core)
-        # Every Reader process is the fork parent's child, each with its own name.
-        names = ['claude-reader', *(f'claude-rq-{slot}' for slot in range(reader.QUERY_PROCESSES)), 'claude-rbulk']
+        # Every Reader process is the fork parent's child, each with its own name (the door last: DECISION
+        # [ap:QEPPTB]).
+        names = ['claude-reader', *(f'claude-rq-{slot}' for slot in range(reader.QUERY_PROCESSES)), 'claude-rbulk',
+                 'claude-door']
         assert [(comm(pid), parent(pid)) for pid in pids] == [(name, forker) for name in names]
-        # The fork parent: its stdio and its control socket, nothing else (no host.lock, no store, no FIFO).
+        # The fork parent: its stdio, its control socket and the door's pidfd (to end it with the core), nothing else
+        # (no host.lock, no store, no FIFO).
         held = descriptors(forker)
-        assert sorted(held) == [0, 1, 2, max(held)] and held[max(held)].startswith('socket:')
+        assert sorted(held)[:3] == [0, 1, 2] and len(held) == 5, held
+        assert sorted(target.split(':')[0] for fd, target in held.items() if fd > 2) == ['anon_inode', 'socket'], held
+        assert any(target == 'anon_inode:[pidfd]' for target in held.values()), held
         # Each Reader process: stdio, its sockets (the front's loop its own too) and its read-only store files (the
-        # front's are its watcher's, each worker's its one connection); never host.lock.
+        # front's are its watcher's, each worker's its one connection); the door no store file at all; never
+        # host.lock.
         for pid in pids:
             mine = descriptors(pid)
-            assert _owned(root, mine) == ['host.sqlite3', 'host.sqlite3-shm', 'host.sqlite3-wal', 'service.log'], (
-                comm(pid), mine)
+            files = ['service.log'] if comm(pid) == 'claude-door' else [
+                'host.sqlite3', 'host.sqlite3-shm', 'host.sqlite3-wal', 'service.log']
+            assert _owned(root, mine) == files, (comm(pid), mine)
             assert not any(target.endswith('host.lock') for target in mine.values())
         assert 'host.lock' in _owned(root, descriptors(core))
         # A burst of reads in flight on the Reader, and the core killed with SIGKILL at its exact pid.
@@ -165,8 +173,8 @@ def test_a_warm_stop_ends_every_process(tmp_path):
     first = start_host(root, sock)
     started = time.monotonic()
     pids = stop_host(sock, timeout=10)
-    # the core, the fork parent, the front, every query process and the bulk one
-    assert len(pids) == 4 + first['reader']['query_processes'] and first['host_pid'] in pids
+    # the core, the fork parent, the front, every query process, the bulk one and the door
+    assert len(pids) == 5 + first['reader']['query_processes'] and first['host_pid'] in pids
     assert time.monotonic() - started < 10
     # The next start finds the lock free and the socket refusing, exactly as after any warm stop.
     second = start_host(root, sock, reader='off')

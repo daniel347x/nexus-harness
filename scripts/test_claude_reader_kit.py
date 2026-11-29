@@ -83,27 +83,35 @@ def _until_eof():
 
 def storm_until_eof(socket_path, packet, threads=32):
     """A continuing read storm until stdin closes: ``threads`` callers sending ``packet`` on fresh connections in a
-    loop. Answers the replies by outcome (ok, the error's type, lost)."""
+    loop. Answers the replies by outcome (ok, the error's type, lost), and what the callers waited: ``max_ms``, and
+    ``over_5s``, each caller's request that took 5 s or more as ``[outcome, ms]`` (a stranded one waits its holder's
+    freeze out, or is lost with it)."""
     import collections
     import threading
     done, counts, lock = _until_eof(), collections.Counter(), threading.Lock()
+    waited = {'max_ms': 0.0, 'over_5s': []}
 
     def run():
         while not done.is_set():
+            started = time.monotonic()
             try:
                 reply = json.loads(exchange(socket_path, packet, timeout=90))
                 outcome = 'ok' if reply['ok'] else reply['error']
             except (OSError, ConnectionError, ValueError):
                 outcome = 'lost'
+            ms = (time.monotonic() - started) * 1000
             with lock:
                 counts[outcome] += 1
+                waited['max_ms'] = max(waited['max_ms'], ms)
+                if ms >= 5000:
+                    waited['over_5s'].append([outcome, round(ms)])
     workers = [threading.Thread(target=run, daemon=True) for _ in range(threads)]
     for worker in workers:
         worker.start()
     done.wait()
     for worker in workers:
         worker.join(120)
-    return dict(counts)
+    return {**dict(counts), 'max_ms': round(waited['max_ms'], 1), 'over_5s': waited['over_5s']}
 
 
 def write_until_eof(root, rate=200):
@@ -159,23 +167,29 @@ _STARTED = {}  # socket path -> the host pid its start answered: stop_host's way
 
 
 def serving(link):
-    """A Reader whose every process serves and whose workers are attached to its front (health.reader)."""
+    """A Reader whose every process serves, whose workers and door are attached to its front, and whose door (if it
+    has one) has the listening socket (health.reader)."""
     link = link or {}
-    return link.get('state') == 'serving' and all(
+    door = link.get('door')
+    return link.get('state') == 'serving' and (door is None or door.get('listening')) and all(
         row['state'] == 'serving' and (row['role'] == 'front' or row['attached']) for row in link.get('processes') or ())
 
 
-def start_host(root, socket_path, reader='on', timeout=60.0, queries=None):
+def start_host(root, socket_path, reader='on', timeout=60.0, queries=None, door=True):
     """``claude_host.py start`` on a scratch root and socket; answers its first health once it answers (and, with the
     Reader on, once every Reader process serves). ``queries`` is the Reader's number of query processes
-    (``CLAUDE_HOST_READER_QUERIES``)."""
+    (``CLAUDE_HOST_READER_QUERIES``); ``door=False`` starts the Reader without its door (``CLAUDE_HOST_READER_DOOR``:
+    the core accepts every connection itself)."""
     argv = [sys.executable, str(CLAUDE_HOST), '--socket-path', str(socket_path), '--state-root', str(root)]
     if reader is not None:
         argv += ['--_reader', reader]
     env = dict(os.environ)
     env.pop('CLAUDE_HOST_READER_QUERIES', None)
+    env.pop('CLAUDE_HOST_READER_DOOR', None)
     if queries is not None:
         env['CLAUDE_HOST_READER_QUERIES'] = str(queries)
+    if not door:
+        env['CLAUDE_HOST_READER_DOOR'] = 'off'
     started = subprocess.run(argv + ['start'], capture_output=True, text=True, timeout=timeout, env=env)
     assert started.returncode == 0, started.stderr
     pid = json.loads(started.stdout)['host_pid']
@@ -284,17 +298,22 @@ def wal_state(root):
 
 def probe_core(socket_path, seconds, every=0.05):
     """The core's own answer time while something else happens: ``health`` (a core verb, standing in for B1 and B2's
-    callbacks and Sends) every ``every`` seconds for ``seconds``; percentiles in ms."""
-    samples = []
+    callbacks and Sends) every ``every`` seconds for ``seconds``; percentiles in ms. A probe whose connection was lost
+    (one a stopped door held) is counted in ``lost``, never timed."""
+    samples, lost = [], 0
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         started = time.monotonic()
-        exchange(socket_path, {'method': 'health', 'params': {}}, timeout=30)
-        samples.append((time.monotonic() - started) * 1000)
+        try:
+            exchange(socket_path, {'method': 'health', 'params': {}}, timeout=30)
+        except (OSError, ConnectionError, ValueError):
+            lost += 1
+        else:
+            samples.append((time.monotonic() - started) * 1000)
         time.sleep(every)
     samples.sort()
-    pick = lambda q: round(samples[min(len(samples) - 1, int(q * len(samples)))], 2)
-    return {'n': len(samples), 'p50_ms': pick(.5), 'p99_ms': pick(.99), 'max_ms': round(samples[-1], 2)}
+    pick = lambda q: round(samples[min(len(samples) - 1, int(q * len(samples)))], 2) if samples else None
+    return {'n': len(samples), 'p50_ms': pick(.5), 'p99_ms': pick(.99), 'max_ms': pick(1.0), 'lost': lost}
 
 
 def loop_lag(socket_path):
@@ -302,32 +321,48 @@ def loop_lag(socket_path):
     return health(socket_path)['load']['loop_lag_ms_max_60s']
 
 
-# The four failure cases of B10, as functions line F's rig calls against a running scratch host (ruling 36). Each acts
-# only on the exact Reader pids that host's health names, and answers what it did. "The Reader" is every Reader
-# process (its front, each query process, the bulk one: §6 as amended), stopped or frozen together.
+# The failure cases of B10, as functions line F's rig calls against a running scratch host (ruling 36). Each acts only
+# on the exact pids that host's health names, and answers what it did, its name first ('case'). "The Reader" is every
+# Reader process (its front, each query process, the bulk one: §6 as amended), stopped or frozen together; the door
+# (DECISION [ap:QEPPTB]) has its own two cases, which a scratch run's CLAUDE_KIT_B10=door puts in the stopped and
+# frozen phases' place (the rig's b10 calls case_stopped and case_frozen: line B leg 5's one run of the door cases).
+KIT_B10 = 'CLAUDE_KIT_B10'
+
+
+def _reader_only(link):
+    """The Reader's own processes, the door left out (it has its own cases)."""
+    link = link or {}
+    pids = [row['pid'] for row in link.get('processes') or () if row.get('pid') and row.get('role') != 'door']
+    return pids or ([link['pid']] if link.get('pid') else [])
+
 
 def case_stopped(socket_path):
     """The whole Reader killed (SIGKILL, every process at once) and restarted by the core, each process with its own
-    backoff; answers once every process serves again, each worker attached to the new front."""
+    backoff; answers once every process serves again, each worker attached to the new front. With
+    ``CLAUDE_KIT_B10=door`` in the environment it is :func:`case_door_stopped`."""
+    if os.environ.get(KIT_B10) == 'door':
+        return case_door_stopped(socket_path)
     before = health(socket_path)['reader']
-    pids = reader_pids(before)
+    pids = _reader_only(before)
     for pid in pids:
         os.kill(pid, signal.SIGKILL)
     killed = time.monotonic()
 
     def back():
         link = health(socket_path)['reader']
-        return link if serving(link) and not set(reader_pids(link)) & set(pids) else None
+        return link if serving(link) and not set(_reader_only(link)) & set(pids) else None
     after = until(back, timeout=60)
-    return {'killed_pid': before['pid'], 'new_pid': after['pid'], 'killed_pids': pids, 'new_pids': reader_pids(after),
-            'back_after_s': round(time.monotonic() - killed, 3)}
+    return {'case': 'stopped', 'killed_pid': before['pid'], 'new_pid': after['pid'], 'killed_pids': pids,
+            'new_pids': _reader_only(after), 'back_after_s': round(time.monotonic() - killed, 3)}
 
 
 def case_frozen(socket_path, seconds=60.0, during=None):
     """The whole Reader frozen (SIGSTOP, every process) for ``seconds``, then let go (SIGCONT); ``during`` runs while
-    it is frozen."""
+    it is frozen. With ``CLAUDE_KIT_B10=door`` in the environment it is :func:`case_door_frozen`."""
+    if os.environ.get(KIT_B10) == 'door':
+        return case_door_frozen(socket_path, seconds, during)
     link = health(socket_path)['reader']
-    pids = reader_pids(link)
+    pids = _reader_only(link)
     for pid in pids:
         os.kill(pid, signal.SIGSTOP)
     measured = None
@@ -336,7 +371,48 @@ def case_frozen(socket_path, seconds=60.0, during=None):
     finally:
         for pid in pids:
             os.kill(pid, signal.SIGCONT)
-    return {'frozen_pid': link['pid'], 'frozen_pids': pids, 'seconds': seconds, 'during': measured}
+    return {'case': 'frozen', 'frozen_pid': link['pid'], 'frozen_pids': pids, 'seconds': seconds, 'during': measured}
+
+
+def case_door_stopped(socket_path):
+    """The door killed (SIGKILL at its exact pid) and restarted by the core with its backoff, while the core accepts
+    every connection itself; answers once a new door serves with the listener, attached to the front, and how many
+    connections the killed one held at that instant (``stranded``: their callers saw their connection closed)."""
+    before = health(socket_path)['reader']
+    door = before['door']
+    os.kill(door['pid'], signal.SIGKILL)
+    killed = time.monotonic()
+
+    def back():
+        link = health(socket_path)['reader']
+        now = link.get('door') or {}
+        return link if (now.get('state') == 'serving' and now.get('pid') != door['pid'] and now.get('listening')
+                        and now.get('attached')) else None
+    after = until(back, timeout=60)
+    return {'case': 'door_stopped', 'killed_pid': door['pid'], 'new_pid': after['door']['pid'],
+            'killed_pids': [door['pid']], 'new_pids': [after['door']['pid']],
+            'back_after_s': round(time.monotonic() - killed, 3),
+            'stranded': after['door']['stranded'] - door['stranded'], 'restarts': after['door']['restarts']}
+
+
+def case_door_frozen(socket_path, seconds=60.0, during=None):
+    """The door frozen (SIGSTOP at its exact pid) for ``seconds``, then let go (SIGCONT); ``during`` runs while it is
+    frozen. The core accepts everything meanwhile; what the frozen door held at that instant (``held``) waits the
+    freeze out, then goes on. Answers that, and the door's numbers on both sides of the freeze."""
+    link = health(socket_path)['reader']
+    door = link['door']
+    os.kill(door['pid'], signal.SIGSTOP)
+    measured = held = None
+    try:
+        measured = during() if during is not None else time.sleep(seconds)
+        held = (health(socket_path)['reader'].get('door') or {}).get('held')  # stranded while it is frozen
+    finally:
+        os.kill(door['pid'], signal.SIGCONT)
+    after = (health(socket_path)['reader'].get('door') or {})
+    return {'case': 'door_frozen', 'frozen_pid': door['pid'], 'frozen_pids': [door['pid']], 'seconds': seconds,
+            'during': measured, 'held_while_frozen': held,
+            'door_before': {key: door.get(key) for key in ('accepted', 'to_reader', 'to_core', 'stranded')},
+            'door_after': {key: after.get(key) for key in ('accepted', 'to_reader', 'to_core', 'stranded', 'held')}}
 
 
 def case_query_killed(socket_path, slot=0):

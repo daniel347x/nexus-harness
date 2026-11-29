@@ -5026,7 +5026,7 @@ class Host:
     #   id=opc@Host.begin_shutdown,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=SIGTERM's single host-only cut: stop listening and admitting mutations, pause channel readers and scheduling, then drain already queued writer frames. Never close native input, retire, interrupt or signal a session.,
+    #   comment=SIGTERM's single host-only cut: stop listening (with line B's door, the shared listening socket shut down first, so every new connect is refused at once whatever the door's state) and admitting mutations, pause channel readers and scheduling, then drain already queued writer frames. Never close native input, retire, interrupt or signal a session.,
     # ]
     def begin_shutdown(self):
         if self.stopping:
@@ -5034,6 +5034,7 @@ class Host:
         self.stopping = True
         # No asyncio.run teardown: it would SIGKILL the legacy pipe children.
         self.shutdown_task = asyncio.create_task(self.drain_and_exit())
+        getattr(self.frontdoor, 'stop_accepting', lambda: None)()  # the door's copy too (DECISION [ap:QEPPTB])
         if self.server:
             self.server.close()
         if self.supervisor_task:

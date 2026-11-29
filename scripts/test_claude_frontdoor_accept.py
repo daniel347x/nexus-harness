@@ -4,7 +4,9 @@ or starts the connection's ordinary loop with it, all in the accept's own pass; 
 path. Contract §6 holds word for word: one packet, one request per connection, trailing bytes refused, nothing
 awaited, ReaderUnavailable at once. ``health.reader.accepted`` counts how connections came in.
 
-Scratch hosts run on their own socket and ext4 state root, started the real way and stopped by exact pid.
+Scratch hosts run on their own socket and ext4 state root, started the real way and stopped by exact pid. This one
+runs the Reader without its door (``CLAUDE_HOST_READER_DOOR=off``), so the core's own listener takes every connection;
+the door, which accepts beside it, is ``test_claude_frontdoor_door.py``'s.
 """
 import json
 import socket
@@ -24,7 +26,7 @@ def _accepted(sock):
 def test_each_connection_is_taken_in_the_accept_pass_and_section_6_holds(tmp_path):
     root, sock = tmp_path / 'state', tmp_path / 'h.sock'
     seed_events(root, 50)
-    first = start_host(root, sock, queries=2)
+    first = start_host(root, sock, queries=2, door=False)
     try:
         assert first['reader']['accepted']['one_pass'] is True
         before = _accepted(sock)
