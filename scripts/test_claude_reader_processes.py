@@ -55,10 +55,11 @@ def test_no_two_query_workers_ever_share_a_process(tmp_path):
         link = first['reader']
         assert link['query_processes'] == 3
         assert [(row['role'], row['slot']) for row in link['processes']] == [
-            ('front', 0), ('query', 0), ('query', 1), ('query', 2), ('bulk', 0)]
+            ('front', 0), ('query', 0), ('query', 1), ('query', 2), ('bulk', 0), ('door', 0)]
         pids = reader_pids(link)
-        assert len(set(pids)) == 5 and first['host_pid'] not in pids
-        # Under a concurrent storm every Reader process stays single-threaded (the front's loop, or one worker) and
+        assert len(set(pids)) == 6 and first['host_pid'] not in pids
+        # Under a concurrent storm every Reader process stays single-threaded (the front's loop, one worker, or the
+        # door's selector: DECISION [ap:QEPPTB]) and
         # every query process answers its share.
         end = _asking(sock, {'method': 'replay', 'params': {'limit': 100}}, 12)
         samples, deadline = [], time.monotonic() + 3
