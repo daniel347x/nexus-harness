@@ -30,11 +30,15 @@ The processes share the host's command line, each with its own ``comm``:
   on while the Reader is, it accepts beside the core on the one listening socket, hands Reader verbs straight to the
   front over a channel the core brokers and passes every other verb to the core with its packet read. It holds no
   store; its numbers are a page of shared memory (:class:`DoorPage`) the core reads at any moment. A scratch host
-  runs the Reader without it with ``CLAUDE_HOST_READER_DOOR=off``. At the core's end-of-file the fork parent kills a
-  door that is still there (a frozen one cannot close the listener itself) by its pidfd.
+  runs the Reader without it with ``CLAUDE_HOST_READER_DOOR=off``. At the core's end-of-file the fork parent kills at
+  once, by its pidfd, every door still there, a replaced one too (a frozen one cannot close the listener itself).
 
-Every child exits on end-of-file from the core, never on a signal: a warm restart ends in ``os._exit`` and never runs
-``serve``'s stops. A host built in-process with no fork parent (most of the test suite) attaches nothing: no front
+Every child exits on end-of-file from the core (a warm restart ends in ``os._exit`` and never runs ``serve``'s stops),
+and the core never signals one. The fork parent owns each child it forks by its pidfd until it has reaped it, whatever
+the core's links did meanwhile (the Reader off and on, a child replaced; Audit 3 F1, clarification 142): at the core's
+end it kills every door at once, lets every other child end by itself, and kills one still there after ``END_GRACE``
+(a frozen one cannot see that end), so no process of a gone core keeps the public listener or a read snapshot
+(:class:`_Children`). A host built in-process with no fork parent (most of the test suite) attaches nothing: no front
 door, no Reader, no ``health`` key; it behaves exactly as before. A fork parent that could not be forked leaves the
 host running without a Reader, and ``health.reader`` says ``failed`` with the error, never an absent key.
 
@@ -56,6 +60,7 @@ import mmap
 import os
 from pathlib import Path
 import pkgutil
+import select
 import selectors
 import signal
 import socket
@@ -104,6 +109,9 @@ INLINE_MAX = 64 * 1024     # a larger request rides beside the connection in a m
 START_BOUND = 5.0          # serve's start waits at most this long for a Reader that takes hand-offs
 BACKOFF_FIRST, BACKOFF_MAX, BACKOFF_RESET = 1.0, 30.0, 60.0
 EXIT_GRACE = 1.0           # on the core's end-of-file: in-flight answers get this long, held callers are dropped
+# The fork parent's wait at the core's end for its children to end by themselves (each needs at most EXIT_GRACE once
+# it has seen that end); one still there then cannot see it (frozen) and is killed by its pidfd (clarification 142).
+END_GRACE = 2 * EXIT_GRACE
 STATUS_EVERY = 0.25
 WORKER_STATUS_EVERY = 1.0  # a query process's own numbers (answered, CPU, memory) to the core
 WAKE_STALE = 1.0           # a wake its query process has not answered by then is given to another one
@@ -403,13 +411,15 @@ class _ForkParent:
             loop.add_reader(self.control.fileno(), self._replies)
 
     def spawn(self, link, entry, comm, config, fd):
-        """Ask for one child, never waiting: the token its reply will carry, or None when the request cannot go. A
-        link that holds the public listening socket (the door) asks to be ended with the core."""
+        """Ask for one child, never waiting: the token its reply will carry, or None when the request cannot go. The
+        fork parent owns every child it forks until that child has ended, and ends each with the core
+        (:class:`_Children`); a link whose child holds the public listening socket (the door) asks for it to be ended
+        at once then."""
         if not self.alive:
             return None
         self.token += 1
-        request = json.dumps({'op': 'spawn', 'token': self.token, 'entry': entry, 'comm': comm,
-                              'config': config, 'end_with_core': bool(getattr(link, 'end_with_core', False))}).encode()
+        request = json.dumps({'op': 'spawn', 'token': self.token, 'entry': entry, 'comm': comm, 'config': config,
+                              'holds_listener': bool(getattr(link, 'holds_listener', False))}).encode()
         try:
             socket.send_fds(self.control, [request], [fd], socket.MSG_DONTWAIT)
         except OSError:
@@ -565,74 +575,161 @@ def _query_processes(queries):
     return QUERY_PROCESSES
 
 
-def _end_door(door):
-    """The core is gone: its door, when still there, killed by its pidfd (that exact process, never a reused pid). A
-    door ends on the core's end-of-file by itself, its listener closed first; a frozen one cannot, and would keep the
-    public socket listening for a next host's probe to find."""
-    if door is None:
-        return
-    try:
-        signal.pidfd_send_signal(door, signal.SIGKILL)
-    except (AttributeError, OSError):
-        pass  # already gone (reaped by the kernel), or no pidfd here
-    os.close(door)
+# @beacon[
+#   id=opc@reader._Children,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=The fork parent's ownership of every child it forks (Audit 3 F1, clarification 142): the Reader's front, query and bulk processes, the door, and every reader.child (R1's Projector), each held by its pidfd from its fork until this process reaps it (SIGCHLD at its default, so its pid and pidfd stay that one process's), whatever the core's links did meanwhile (the Reader off and on, a child replaced). At the core's end-of-file every door is killed at once (the public socket free at once), every other child gets END_GRACE to end by itself, one still there (frozen) is killed by its pidfd and named in service.log, and the fork parent ends once all are reaped. It never signals anything but these exact children, and never while the core runs.,
+# ]
+class _Children:
+    """The fork parent's children, each owned by its pidfd from its fork until this process reaps it: the Reader's
+    processes (the front, every query process, the bulk one), the door, and every ``reader.child`` (R1's Projector),
+    whatever the core's links did meanwhile (the Reader off and on, a child replaced: its link closed, it is still
+    owned until it has ended). SIGCHLD stays at its default, so a child that ended is a zombie until :meth:`reap`:
+    from its fork to its reap its pid and its pidfd name that one process. Only these are ever signalled, only by
+    their pidfds and only once the core is gone (:meth:`end_with_core`): never a native session (the core starts those
+    itself), never a process found by its name, never a pid that could have been reused."""
+
+    def __init__(self, poller):
+        self.poller = poller
+        self.owned = {}  # pidfd -> (pid, comm, door): a door holds the public listening socket
+
+    def own(self, pid, comm, door):
+        """Own the child just forked as ``pid`` (not reaped yet, so the pid is still that child's). One that cannot be
+        owned is not left running: killed and reaped at once, and False (its link then restarts it, with backoff)."""
+        try:
+            pidfd = os.pidfd_open(pid)
+        except (OSError, AttributeError):
+            try:
+                os.kill(pid, signal.SIGKILL)  # unreaped: this pid is still that child
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            return False
+        self.owned[pidfd] = (pid, comm, door)
+        self.poller.register(pidfd, select.POLLIN)
+        return True
+
+    def reap(self, pidfd):
+        """``pidfd`` became readable: that child ended. Reaped, and no longer owned."""
+        pid = self.owned[pidfd][0]
+        try:
+            ended = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG) is not None
+        except ChildProcessError:
+            ended = True  # reaped already: nothing left of it
+        except (OSError, AttributeError):  # no P_PIDFD here: its pid, still its own until it is reaped
+            try:
+                ended = os.waitpid(pid, os.WNOHANG)[0] == pid
+            except ChildProcessError:
+                ended = True
+        if not ended:
+            return  # not reapable yet: still owned
+        del self.owned[pidfd]
+        self.poller.unregister(pidfd)
+        os.close(pidfd)
+
+    def end_with_core(self):
+        """The core is gone. Every door is killed at once: it holds the public listening socket, which a frozen one
+        cannot close, and the next host's probe must find the path free. Every other child ends by itself on that
+        same end-of-file (the front answers what it has in flight within ``EXIT_GRACE``, a query process ends its
+        statement within its cut), so each gets ``END_GRACE``; one still there then cannot see the end (frozen), and
+        is killed by its pidfd and named in ``service.log``. Answers once every child has been reaped."""
+        for pidfd, (_, _, door) in list(self.owned.items()):
+            if door:
+                self._kill(pidfd)
+        self._wait(time.monotonic() + END_GRACE)
+        for pidfd, (pid, comm, _) in list(self.owned.items()):
+            self._kill(pidfd)
+            try:
+                print(f'{time.strftime("%Y-%m-%dT%H:%M:%S%z")} Claude host Reader: the core is gone and {comm} '
+                      f'(pid {pid}) had not ended {END_GRACE:g} s after; it was ended by its pidfd', file=sys.stderr,
+                      flush=True)
+            except Exception:
+                pass
+        self._wait()
+
+    def _wait(self, deadline=None):
+        """Reap children as they end, until none is left or ``deadline`` (``None``: until none is left)."""
+        while self.owned:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return
+            for fd, _ in self.poller.poll(None if left is None else max(1, int(left * 1000))):
+                if fd in self.owned:
+                    self.reap(fd)
+
+    @staticmethod
+    def _kill(pidfd):
+        """SIGKILL to exactly that process (a stopped one too); one that ended meanwhile is reaped all the same."""
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _fork_parent_loop(control):
-    """The fork parent's whole life: fork one Reader per request, and end on the core's end-of-file (ending the door
-    first: :func:`_end_door`)."""
+    """The fork parent's whole life: fork one child per request and own it until it has ended (:class:`_Children`);
+    at the core's end-of-file end them all (:meth:`_Children.end_with_core`), then itself."""
     _set_comm('claude-forker')
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # the core's operator stop is the core's; we follow its exit
-    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # Readers are reaped by the kernel: none outlives itself
-    door = None  # the newest door's pidfd (DECISION [ap:QEPPTB])
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # never ignored: an ended child waits for _Children to reap it
+    poller = select.poll()
+    poller.register(control.fileno(), select.POLLIN)
+    children = _Children(poller)
     while True:
-        try:
-            data, fds, _, _ = socket.recv_fds(control, 65536, 4)
-        except InterruptedError:
-            continue
-        except OSError:
-            _end_door(door)
-            return
-        if not data:
-            for fd in fds:
-                os.close(fd)
-            _end_door(door)
-            return  # the core is gone, so is its fork parent
-        try:
-            request = json.loads(data)
-        except ValueError:
-            request = {}
-        if not isinstance(request, dict) or request.get('op') != 'spawn' or len(fds) != 1:
-            for fd in fds:
-                os.close(fd)
-            _tell(control, {'op': 'refused', 'error': 'not a spawn request'})
-            continue
-        try:
-            pid = os.fork()
-        except OSError as error:
-            os.close(fds[0])
-            _tell(control, {'op': 'spawn_failed', 'token': request.get('token'), 'error': type(error).__name__})
-            continue
-        if pid == 0:
-            try:
-                control.close()
-                _keep_only({0, 1, 2, fds[0]})
-                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                _child_main(request.get('entry') or 'reader', request.get('comm'), fds[0], request.get('config') or {})
-            except BaseException:
-                _report(f"child {request.get('entry')!r} failed")
-            finally:
-                os._exit(0)
+        for fd, _ in poller.poll():
+            if fd != control.fileno():
+                children.reap(fd)
+            elif not _fork_one(control, children):
+                poller.unregister(control.fileno())
+                children.end_with_core()
+                return  # the core is gone, so is its fork parent
+
+
+def _fork_one(control, children):
+    """One request from the core: fork the child it asks for (its entry, its comm, its end of a socket pair) and own
+    it. False at the core's end-of-file."""
+    try:
+        data, fds, _, _ = socket.recv_fds(control, 65536, 4)
+    except InterruptedError:
+        return True
+    except OSError:
+        return False
+    if not data:
+        for fd in fds:
+            os.close(fd)
+        return False
+    try:
+        request = json.loads(data)
+    except ValueError:
+        request = {}
+    if not isinstance(request, dict) or request.get('op') != 'spawn' or len(fds) != 1:
+        for fd in fds:
+            os.close(fd)
+        _tell(control, {'op': 'refused', 'error': 'not a spawn request'})
+        return True
+    try:
+        pid = os.fork()
+    except OSError as error:
         os.close(fds[0])
-        if request.get('end_with_core'):  # the door: held by its pidfd, to be ended with the core
-            try:
-                pidfd = os.pidfd_open(pid)
-            except (AttributeError, OSError):
-                pidfd = None
-            if door is not None:
-                os.close(door)
-            door = pidfd
-        _tell(control, {'op': 'spawned', 'token': request.get('token'), 'pid': pid})
+        _tell(control, {'op': 'spawn_failed', 'token': request.get('token'), 'error': type(error).__name__})
+        return True
+    if pid == 0:
+        try:
+            control.close()
+            _keep_only({0, 1, 2, fds[0]})  # everything else closed: its siblings' pidfds and sockets too
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            _child_main(request.get('entry') or 'reader', request.get('comm'), fds[0], request.get('config') or {})
+        except BaseException:
+            _report(f"child {request.get('entry')!r} failed")
+        finally:
+            os._exit(0)
+    os.close(fds[0])
+    if not children.own(pid, request.get('comm') or 'claude-child', bool(request.get('holds_listener'))):
+        _tell(control, {'op': 'spawn_failed', 'token': request.get('token'), 'error': 'not owned'})
+        return True
+    _tell(control, {'op': 'spawned', 'token': request.get('token'), 'pid': pid})
+    return True
 
 
 def _child_main(entry, comm, fd, config):
@@ -1139,7 +1236,7 @@ class _WorkerLink(ChildLink):
 #   id=opc@reader.DoorLink,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=The core's link to the door process (DECISION [ap:QEPPTB]): on exactly while the Reader is, its own life and backoff, ended with the core by the fork parent; once it serves the core sends it its hello (a fresh shared page for its numbers, the Catalog's context anchors and serving state), the bound listening socket (and again to every new door; never once begin_shutdown stopped accepting), and brokers its channel to the current front; it reads the connections the door passes (one recv_fds, the packet already read) into FrontDoor.door_passed in one pass; its numbers are the page's, read without waiting, and what a door still held when it ended is counted stranded.,
+#   comment=The core's link to the door process (DECISION [ap:QEPPTB]): on exactly while the Reader is, its own life and backoff; it holds the listener, so the fork parent kills every door (a replaced one too) at once at the core's end-of-file; once it serves the core sends it its hello (a fresh shared page for its numbers, the Catalog's context anchors and serving state), the bound listening socket (and again to every new door; never once begin_shutdown stopped accepting), and brokers its channel to the current front; it reads the connections the door passes (one recv_fds, the packet already read) into FrontDoor.door_passed in one pass; its numbers are the page's, read without waiting, and what a door still held when it ended is counted stranded.,
 # ]
 class DoorLink(ChildLink):
     """The core's link to the door (``frontdoor.door_main``): on exactly while the Reader is, with its own life and
@@ -1147,7 +1244,7 @@ class DoorLink(ChildLink):
     context anchors and serving state), the bound listening socket and its channel to the current front
     (:meth:`ReaderLink.broker_door`); it takes the connections the door passes into ``FrontDoor.door_passed``. Nothing
     of the door is ever awaited."""
-    end_with_core = True  # the fork parent kills it at the core's end-of-file (a frozen one cannot close the listener)
+    holds_listener = True  # the fork parent kills it at once at the core's end-of-file (a frozen one cannot close it)
 
     def __init__(self, front):
         super().__init__(front.host, front.fork, 'reader-door', DOOR_ENTRY, 'claude-door',

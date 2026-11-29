@@ -87,12 +87,12 @@ def test_fork_parent_and_reader_hold_no_lock_and_end_with_a_killed_core(tmp_path
         names = ['claude-reader', *(f'claude-rq-{slot}' for slot in range(reader.QUERY_PROCESSES)), 'claude-rbulk',
                  'claude-door']
         assert [(comm(pid), parent(pid)) for pid in pids] == [(name, forker) for name in names]
-        # The fork parent: its stdio, its control socket and the door's pidfd (to end it with the core), nothing else
-        # (no host.lock, no store, no FIFO).
+        # The fork parent: its stdio, its control socket and one pidfd for each process it forked (it owns each one
+        # until it has ended, and ends them with the core: Audit 3 F1), nothing else (no host.lock, no store, no FIFO).
         held = descriptors(forker)
-        assert sorted(held)[:3] == [0, 1, 2] and len(held) == 5, held
-        assert sorted(target.split(':')[0] for fd, target in held.items() if fd > 2) == ['anon_inode', 'socket'], held
-        assert any(target == 'anon_inode:[pidfd]' for target in held.values()), held
+        assert sorted(held)[:3] == [0, 1, 2] and len(held) == 4 + len(pids), held
+        targets = sorted(target for fd, target in held.items() if fd > 2)
+        assert targets[:-1] == ['anon_inode:[pidfd]'] * len(pids) and targets[-1].startswith('socket:'), held
         # Each Reader process: stdio, its sockets (the front's loop its own too) and its read-only store files (the
         # front's are its watcher's, each worker's its one connection); the door no store file at all; never
         # host.lock.

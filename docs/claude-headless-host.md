@@ -1538,9 +1538,14 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   …), one bulk process (`claude-rbulk`) and the door (`claude-door`, below); every pid is in `health.reader`.
   `claude_host.py serve` forks the fork
   parent before `Host(...)`, while the process is single-threaded: it keeps the modules imported by then (the running
-  host's own code; no Reader process reads a module from disk) and holds only its stdio and control socket (the
-  inherited host-lock descriptor is closed, never unlocked). Every child ends on end-of-file from the core, a warm
-  restart's `os._exit` included; stop a scratch one only by those pids.
+  host's own code; no Reader process reads a module from disk) and holds only its stdio, its control socket and one
+  pidfd per child (the inherited host-lock descriptor is closed, never unlocked). Every child ends on end-of-file from
+  the core, a warm restart's `os._exit` included. The fork parent owns each child by its pidfd until it has ended,
+  whatever the switch or a restart did meanwhile (Audit 3 F1, clarification 142). At the core's end it kills every
+  door at once, so the socket is free at once. It gives every other child `reader.END_GRACE` (2 s, twice the front's
+  own 1 s for what it has in flight) to end by itself, then kills any still there: a frozen one cannot see that end,
+  and `service.log` names it. So no process of a gone core keeps the listener or a read snapshot. Stop a scratch one
+  only by those pids.
 - **The switch.** `claude_host.sh reader on|off|status` (verb `reader_switch`), answered inside the core, stored in
   `catalog_meta.reader` (`catalog.set_reader_mode`), applied at once and read at the next start
   (`catalog.reader_mode`); nothing switches by itself and there is no fallback onto the core. Off is every host's
@@ -1576,9 +1581,9 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   connection`) and what the front cannot take now (`ReaderUnavailable`) itself. It holds no store, session or lock; a
   stopped, frozen or crashing door strands only the connections it holds at that instant, and the core accepts
   everything else. `begin_shutdown` shuts the shared listening socket down first (every new connect refused at once,
-  whatever the door's state); at the core's end the door closes its copy, and the fork parent kills a door still there
-  (a frozen one) by its pidfd, so a next host's probe finds the path free. A scratch host runs the Reader without it
-  with `CLAUDE_HOST_READER_DOOR=off`.
+  whatever the door's state); at the core's end the door closes its copy, and the fork parent kills every door still
+  there (a frozen one, a replaced one too) by its pidfd at once, so a next host's probe finds the path free. A scratch
+  host runs the Reader without it with `CLAUDE_HOST_READER_DOOR=off`.
 - **The Reader.** No two query workers share an interpreter (the contract's §6 as amended, DECISION [ap:SH1LT7]: 16
   threads in one process convoyed on the interpreter lock). The front is one thread and one loop and reads nothing
   itself: it takes the hand-offs, queues them (256 waiting, then `ReaderUnavailable: busy`), gives each to an idle
