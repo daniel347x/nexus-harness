@@ -588,8 +588,9 @@ def main(argv=None):
                      RIG_PERMISSION_EVERY=args.permission_every)
 
     def builder(run_dir, **kwargs):
+        write = kwargs.get('write') or private_file  # R2 leg 9 ([ap:BQKQDF] 139): the host's writer under group sync
         for name in ('settings.json', 'mcp.json', 'prompt.md'):
-            private_file(run_dir / name, b'rig')
+            write(run_dir / name, b'rig')
         return {'argv': [sys.executable, '-I', '-S', str(HERE / 'agent.py'), '--run-dir', str(run_dir)],
                 'env': dict(agent_env), 'safe': {'rig': True}}
 

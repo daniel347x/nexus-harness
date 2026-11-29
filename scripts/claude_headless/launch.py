@@ -1026,12 +1026,16 @@ def build_launch(
     account: dict | None = None,
     annual_credential=None,
     verified_monthly: bool = False,
+    write=None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
     ``run_dir`` must be an absolute, existing directory the caller owns privately; the
     ``prompt.md``, ``settings.json`` and ``mcp.json`` snapshots are written into it with
-    owner-only permissions and are the only configuration the child reads. ``native_uuid`` is the
+    owner-only permissions and are the only configuration the child reads. ``write(path, data)``
+    writes each snapshot: :func:`_write_private` by default; under group sync ``Host.launch`` passes
+    the Syncer's variant, the same write with its syncs left to the round its barrier before the
+    spawn waits for (line R2, [ap:BQKQDF] 139). ``native_uuid`` is the
     preallocated session UUID (``--session-id``, or ``--resume`` when ``resume`` is true).
     ``environ`` defaults to ``os.environ``. The native login folder and, when present, the
     captured annual credential are applied separately, never serialized with the settings.
@@ -1190,16 +1194,17 @@ def build_launch(
             },
         }
         mcp_bytes = (json.dumps(mcp_config, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _write_private(prompt_path, prompt_bytes)
-    _write_private(settings_path, settings_bytes)
-    _write_private(mcp_path, mcp_bytes)
+    write = write or _write_private
+    write(prompt_path, prompt_bytes)
+    write(settings_path, settings_bytes)
+    write(mcp_path, mcp_bytes)
 
     agents_bytes = None
     if role == 'Manager':
         from .quick_agent import manager_quick_definition
         agents, agents_provenance = manager_quick_definition()
         agents_bytes = (json.dumps(agents, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
-        _write_private(run_dir / 'agents.json', agents_bytes)
+        write(run_dir / 'agents.json', agents_bytes)
     elif saved_launch.get('agents_sha256'):
         # A fork of a Manager, and its resumes: the base's per-run agent definitions, byte-identical. They shape
         # the Agent tool's description, which every request carries; regenerated ones would miss the cache.
@@ -1207,7 +1212,7 @@ def build_launch(
         if _sha256(agents_bytes) != saved_launch['agents_sha256']:
             raise ValueError(('fork' if fork_from else 'resume') + ' agents.json differs from snapshot')
         agents_provenance = saved_launch.get('agents_provenance')
-        _write_private(run_dir / 'agents.json', agents_bytes)
+        write(run_dir / 'agents.json', agents_bytes)
 
     argv = [
         CLI,

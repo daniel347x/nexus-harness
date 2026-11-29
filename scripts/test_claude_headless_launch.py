@@ -152,13 +152,21 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
         "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
-        "annual_credential", "verified_monthly",
+        "annual_credential", "verified_monthly", "write",
     ]
     assert parameters["run_dir"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert parameters["run_dir"].default is inspect.Parameter.empty
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in list(parameters.values())[1:])
     assert parameters["annual_credential"].default is None
     assert parameters["verified_monthly"].default is False
+    # Line R2 ([ap:BQKQDF] 139): the snapshots' writer (group sync's, from Host.launch), never a flag or an argv entry.
+    assert parameters["write"].default is None
+    written = []
+    def write(path, data):
+        written.append(path.name)
+        path.write_bytes(data)
+    assert build(tmp_path, write=write)["argv"] == build(tmp_path)["argv"]
+    assert sorted(written) == ["mcp.json", "prompt.md", "settings.json"]
     with pytest.raises(TypeError, match="unexpected keyword argument 'extra_argv'"):
         build(tmp_path, extra_argv=["--max-turns", "1"])
 

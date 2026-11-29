@@ -31,8 +31,9 @@ FIXED_SID = '3d2c1b0a-9f8e-4d7c-8b6a-5f4e3d2c1b0a'
 
 
 def builder(run_dir, **kwargs):
+    write = kwargs.get('write') or private_file  # group sync: the host's writer, its syncs in the round ([ap:BQKQDF] 139)
     for name in ('settings.json', 'mcp.json', 'prompt.md'):
-        private_file(run_dir / name, b'fixture')
+        write(run_dir / name, b'fixture')
     return {'argv': [sys.executable, '-u', str(HERE), '--cli', str(run_dir)], 'env': dict(os.environ),
             'safe': {'fixture': True}}
 
@@ -923,6 +924,140 @@ def test_a_launch_spawns_only_after_its_journal_is_synced(tmp_path, mode, monkey
             assert len(spawned) == 2 and spawned[1][0] >= spawned[1][1] and spawned[1][2] == 2
             await send(first, 'hello')
             await send(second, 'hello')
+    asyncio.run(scenario())
+
+
+def test_a_launch_s_files_are_synced_by_its_pre_spawn_round_and_never_on_the_core_s_thread(tmp_path, mode, monkeypatch):
+    """Clarification 134(2)(ii), [ap:BQKQDF] 139: under group sync a launch's new directories and files (its own and the
+    builder's) are made with no sync on the core's thread and handed to the round its barrier before the spawn waits
+    for; with that round withheld nothing is spawned and they wait; at the spawn none of them is still waiting.
+    134(2)(iii): the launch's parts are timed, in health."""
+    mode('group')
+    tracer, spawned, real = Tracer(monkeypatch), [], channels.spawn
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+
+            def spawn(*args, **kwargs):
+                run = Path(kwargs['run_dir'])
+                mine = {str(run / name) for name in ('prompt.md', 'settings.json', 'mcp.json', 'launch.json')}
+                with sync.lock:
+                    spawned.append((mine & sync.created, sync.created_syncs))
+                return real(*args, **kwargs)
+            monkeypatch.setattr(channels, 'spawn', spawn)
+            tracer.calls, tracer.on = [], True
+            try:
+                first = await launch(host, tmp_path)
+            finally:
+                tracer.on = False
+            assert [where for _, where in tracer.calls if 'private' in where or 'builder' in where] == []
+            assert spawned[0][0] == set() and spawned[0][1] >= 7  # the 4 files, the generation, session and root dirs
+            launch_health = (await host.dispatch({'method': 'health'}))['sync']['launch']
+            assert launch_health['created']['synced'] >= 7 and launch_health['created']['waiting'] == 0
+            parts = {'pre_builder', 'builder', 'post_builder', 'setup', 'sync_dir', 'readers', 'popen', 'witness',
+                     'spawn', 'post_spawn'}
+            assert parts <= set(launch_health['parts_ms'])
+            assert all(launch_health['parts_ms'][part]['count'] == 1 for part in parts)
+            sync.hold.set()  # the covering round withheld: no spawn, the files wait for it
+            await until(lambda: not sync.in_cycle)
+            task = asyncio.create_task(launch(host, tmp_path))
+            await asyncio.sleep(.8)
+            assert len(spawned) == 1 and not task.done()
+            with sync.lock:
+                waiting = set(sync.created)
+            assert {Path(path).name for path in waiting} >= {'prompt.md', 'settings.json', 'mcp.json', 'launch.json'}
+            sync.hold.clear()
+            second = await task
+            assert len(spawned) == 2 and spawned[1][0] == set()
+            await send(first, 'hello')
+            await send(second, 'hello')
+    asyncio.run(scenario())
+
+
+def test_a_control_s_commits_are_deferred_and_its_caller_is_answered_only_once_they_are_on_disk(
+        tmp_path, mode, monkeypatch):
+    """Clarification 134(2)(i), [ap:BQKQDF] 139: under group sync a control's issue and its reply's commits make no
+    inline sync on the core's thread, and a caller is answered only once they are on disk: dispatch_control after its
+    barrier (the covering round withheld, no answer), begin_control's pending row after its own."""
+    mode('group')
+    from claude_headless import controls
+    inner, done, armed = controls._dispatch, [], []
+
+    async def dispatching(session, method, params):
+        answer = await inner(session, method, params)
+        if not armed or session.sid != armed[0]:
+            return answer  # every other control (a launch's own readback) as it is
+        armed.clear()
+        sync = session.host.syncer
+        sync.hold.set()  # every commit of the control made; from here no round runs
+        await until(lambda: not sync.in_cycle)
+        with session.store.deferred():
+            session.event('fixture_after_hold', {})  # one commit no round can cover while held
+        done.append(session.store.commit_seq)
+        return answer
+    monkeypatch.setattr(controls, '_dispatch', dispatching)
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session = await launch(host, tmp_path)
+            ids = {'execution_id': session.record['execution_id'], 'generation': session.generation}
+            armed.append(session.sid)
+            task = asyncio.create_task(host.dispatch({'method': 'get_settings', 'params': dict(ids)}))
+            await until(lambda: done)
+            await asyncio.sleep(.5)
+            assert not task.done()  # its commits not yet on disk: no answer
+            sync.hold.clear()
+            answer = await task
+            assert answer['state'] == 'applied' and sync.durable_seq >= done[0]
+            sites = (await host.dispatch({'method': 'health'}))['sync']['inline_syncs']['by_site']
+            assert not [site for site in sites if 'controls.' in site], sites  # the launch's readback included
+            row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku', effort='low',
+                                    system_prompt='fixture', role='Manager')
+            manager = host.sessions[row['native_uuid']]
+            await until(lambda: row.get('state') == 'ready' and not row.get('setting_control_pending'))
+            sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            pending = asyncio.create_task(host.begin_control(
+                execution_id=row['execution_id'], generation=manager.generation, request_id=str(uuid.uuid4()),
+                operation='interrupt', authority='fixture: the pane'))
+            await asyncio.sleep(.5)
+            assert not pending.done()  # its row is written, not on disk: no answer
+            seq = host.store.commit_seq
+            sync.hold.clear()
+            assert (await pending)['state'] == 'pending' and sync.durable_seq >= seq
+    asyncio.run(scenario())
+
+
+def test_a_held_record_write_still_brings_the_card_s_live_fields_in_its_step(tmp_path, mode):
+    """Clarification 137(5): under group sync a record write that changes only volatile keys is held, yet a moved
+    settled clock or collection check reaches the card's live fields by the end of that step (the Catalog's touch,
+    inside the batch): a reader's session answer shows them while the record's other bytes still wait."""
+    mode('group')
+    from claude_headless import catalog
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            store, records, sid = host.store, host.store.record_filter, session.sid
+            await until(lambda: sid in store.session_cache and sid not in records.held)
+            for change in ('settled', 'collecting', 'collected'):  # each in one step: no await from here to the checks
+                stored = store.get('sessions', sid)
+                if change == 'settled':
+                    session.settled_since = host.monotonic() - 30
+                else:
+                    session.collection_in_progress = change == 'collecting'
+                session.record['last_activity_at'] = time.time() + 1  # a volatile key alone: the write is held
+                touched = records.live_touched
+                with store.batch(defer_sync=True):
+                    store.put('sessions', sid, session.record)
+                assert sid in records.held and records.live_touched == touched + 1
+                assert store.get('sessions', sid) == stored  # the record still waits
+                seen = catalog.session(store.db, id='cc-' + sid, fields='record')['row']
+                assert seen['collection_check_in_progress'] is session.collection_in_progress
+                assert abs(seen['settled_age_seconds'] - 30) < 2
+                assert seen['last_activity_at'] == stored['last_activity_at']  # the held bytes are not the card's
     asyncio.run(scenario())
 
 

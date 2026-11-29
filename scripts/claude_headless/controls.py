@@ -31,6 +31,11 @@ Policy this module implements:
   setter still in flight, refused by the native, or lost with its caller stays closed until a readback.
 * **Nothing is silently applied.** Every method returns its durable receipt, and every receipt
   stays reachable through the host's existing ``control_receipt`` (same ``controls`` index).
+* **On disk before it is acknowledged, in either sync mode.** Each synchronous section of a control's
+  path (its issue, and each part after a native reply) runs in ``store.deferred()`` (:func:`_deferred`):
+  inline, every commit is synced as it is made, as before; under line R2's group sync the Syncer's next
+  round syncs them, the control's stdin bytes wait at the writer's barrier, and :func:`dispatch_control`
+  answers its caller only after the barrier covering them (clarification 134(2)(i)).
 * **Readbacks verify only what they name.** Only the native ``applied.model`` / ``applied.effort``
   can verify a choice; a value missing from ``applied`` (an ``effective``-only reply) is
   unverifiable, never applied. An explicit native model name must match exactly or up to a
@@ -53,6 +58,7 @@ verification may call :func:`resolve_readback` with its verified readback.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -288,6 +294,23 @@ def _readback_values(readback):
 # ---------------------------------------------------------------------------------------------
 # Durable records and the Send gate
 # ---------------------------------------------------------------------------------------------
+
+def _deferred(session):
+    """Line R2 (clarification 134(2)(i)): one synchronous section of a control's path (no await inside), its commits
+    deferred under group sync. The Syncer's next round syncs them, the control's stdin bytes wait at the writer's
+    barrier, and a caller is answered only after :func:`_durable`. Inline (no Syncer installed) the scope changes
+    nothing: every commit is synced as it is made, as before. A stand-in store without the scope gets none."""
+    deferred = getattr(getattr(session, 'store', None), 'deferred', None)
+    return deferred() if deferred is not None else contextlib.nullcontext()
+
+
+async def _durable(session):
+    """Line R2 (clarification 134(2)(i)): before a caller is answered, the barrier covering every commit its control
+    made (group sync); inline there is no Syncer and nothing to wait for."""
+    barrier = getattr(getattr(session, 'host', None), 'syncer', None)
+    if barrier is not None:
+        await barrier.durable()
+
 
 def _record(session, request_id):
     return session.store.get('controls', session.sid, request_id)
@@ -546,44 +569,48 @@ def _issue_control(session, *, operation, operation_class, native_subtype, nativ
 
     Durable order is authority event -> control journal -> operation fields, all before the
     stdin writer can run (the writer only acts at the next await), so the authority and the
-    operation are on disk before anything reaches the native process.
+    operation are on disk before anything reaches the native process. One deferred section (line R2,
+    clarification 134(2)(i)): inline each commit is synced as it is made; under group sync the writer's
+    barrier puts them on disk before the control's bytes reach the CLI, and a caller hears of them
+    only after :func:`_durable`.
     """
-    if pending_gate:
-        session.update(setting_control_pending=True, setting_control_state='pending',
-                       setting_control_block_reason='awaiting_native_reply',
-                       setting_control_disclosure=None, setting_control_request_id=None)
-    cursor = session.event('control_authority', {
-        'operation': operation, 'authority': authority, 'generation': session.generation,
-        'requested': requested, 'supersedes': supersedes, 'pending_gate': bool(pending_gate)})
-    try:
-        body = (session.control(native_subtype, native_request,
-                                request_id=caller_request['request_id']) if caller_request
-                else session.control(native_subtype, native_request))
-    except Exception:
-        if caller_request and _record(session, caller_request['request_id']) is not None:
-            _record_update(session, caller_request['request_id'], caller_request=caller_request,
-                           operation=operation, operation_class=operation_class,
-                           requested=requested, state='uncertain', applied=False,
-                           blocks_send=bool(pending_gate),
-                           disclosure='durable control journal exists but stdin intent failed; never repeat blindly')
+    with _deferred(session):
         if pending_gate:
-            # Nothing reached the native process; keep the gate closed but say so precisely.
-            session.update(setting_control_state='uncertain',
-                           setting_control_block_reason='uncertain_outcome',
-                           setting_control_disclosure='the control was not queued (write unavailable); the '
-                           'requested choice is unverified — reconcile before sending')
-        raise
-    request_id = body['request_id']
-    _record_update(session, request_id, operation=operation, operation_class=operation_class,
-                   native_subtype=native_subtype, requested=requested, no_op=no_op,
-                   authority=authority, authority_cursor=cursor,
-                   dispatched_generation=session.generation, dispatched_at=time.time(),
-                   state='pending', applied=False, blocks_send=bool(pending_gate), supersedes=supersedes,
-                   caller_request=caller_request,
-                   **(receipt_extra or {}))
-    if pending_gate:
-        session.update(setting_control_request_id=request_id)
-    return request_id
+            session.update(setting_control_pending=True, setting_control_state='pending',
+                           setting_control_block_reason='awaiting_native_reply',
+                           setting_control_disclosure=None, setting_control_request_id=None)
+        cursor = session.event('control_authority', {
+            'operation': operation, 'authority': authority, 'generation': session.generation,
+            'requested': requested, 'supersedes': supersedes, 'pending_gate': bool(pending_gate)})
+        try:
+            body = (session.control(native_subtype, native_request,
+                                    request_id=caller_request['request_id']) if caller_request
+                    else session.control(native_subtype, native_request))
+        except Exception:
+            if caller_request and _record(session, caller_request['request_id']) is not None:
+                _record_update(session, caller_request['request_id'], caller_request=caller_request,
+                               operation=operation, operation_class=operation_class,
+                               requested=requested, state='uncertain', applied=False,
+                               blocks_send=bool(pending_gate),
+                               disclosure='durable control journal exists but stdin intent failed; never repeat blindly')
+            if pending_gate:
+                # Nothing reached the native process; keep the gate closed but say so precisely.
+                session.update(setting_control_state='uncertain',
+                               setting_control_block_reason='uncertain_outcome',
+                               setting_control_disclosure='the control was not queued (write unavailable); the '
+                               'requested choice is unverified — reconcile before sending')
+            raise
+        request_id = body['request_id']
+        _record_update(session, request_id, operation=operation, operation_class=operation_class,
+                       native_subtype=native_subtype, requested=requested, no_op=no_op,
+                       authority=authority, authority_cursor=cursor,
+                       dispatched_generation=session.generation, dispatched_at=time.time(),
+                       state='pending', applied=False, blocks_send=bool(pending_gate), supersedes=supersedes,
+                       caller_request=caller_request,
+                       **(receipt_extra or {}))
+        if pending_gate:
+            session.update(setting_control_request_id=request_id)
+        return request_id
 
 
 def _supersede_prior(session):
@@ -850,38 +877,40 @@ async def _readback_record(session, *, authority):
     try:
         record = await await_control(session, request_id)
     except asyncio.CancelledError:
-        _mark_uncertain(session, request_id,
-                        disclosure='caller cancelled or disconnected before the readback reply')
-        session.event('control_caller_lost', {'request_id': request_id, 'operation': 'get_settings'})
+        with _deferred(session):
+            _mark_uncertain(session, request_id,
+                            disclosure='caller cancelled or disconnected before the readback reply')
+            session.event('control_caller_lost', {'request_id': request_id, 'operation': 'get_settings'})
         raise
-    if record is None:
-        reason = 'the native process exited before the readback reply'
-        _mark_uncertain(session, request_id, disclosure=reason)
-        return None, {'state': 'uncertain', 'reason': reason, 'request_id': request_id}
-    status = record.get('status')
-    response = record.get('response') if isinstance(record.get('response'), dict) else {}
-    if status == 'error':
-        reason = f"native get_settings error: {response.get('error') or 'no error detail'}"
-        _record_update(session, request_id, state='refused', disclosure=reason)
-        return None, {'state': 'refused', 'reason': reason, 'request_id': request_id}
-    if status != 'success':
-        reason = f'unrecognized native get_settings reply status {status!r}'
-        _record_update(session, request_id, state='unsupported', disclosure=reason)
-        return None, {'state': 'unsupported', 'reason': reason, 'request_id': request_id}
-    readback = parse_readback(record)
-    readback['request_id'] = request_id
-    # An incomplete reply is still a readback: its missing values are unverifiable (open with a warning),
-    # and a value it does name is still compared (a positive difference blocks).
-    _record_update(session, request_id, state='applied' if readback['complete'] else 'unverified',
-                   verified=readback['complete'], blocks_send=False,
-                   readback=readback, verified_generation=session.generation,
-                   readback_model=readback['model'], readback_effort=readback['effort'],
-                   **({} if readback['complete'] else {'disclosure': (
-                       'native get_settings reply does not name both applied.model and applied.effort; '
-                       'the missing value is unverifiable (effective-only is never applied)')}))
-    session.event('control_readback', {'request_id': request_id, 'complete': readback['complete'],
-                                       **_readback_values(readback)})
-    return readback, None
+    with _deferred(session):  # the reply's record update and event (line R2, clarification 134(2)(i))
+        if record is None:
+            reason = 'the native process exited before the readback reply'
+            _mark_uncertain(session, request_id, disclosure=reason)
+            return None, {'state': 'uncertain', 'reason': reason, 'request_id': request_id}
+        status = record.get('status')
+        response = record.get('response') if isinstance(record.get('response'), dict) else {}
+        if status == 'error':
+            reason = f"native get_settings error: {response.get('error') or 'no error detail'}"
+            _record_update(session, request_id, state='refused', disclosure=reason)
+            return None, {'state': 'refused', 'reason': reason, 'request_id': request_id}
+        if status != 'success':
+            reason = f'unrecognized native get_settings reply status {status!r}'
+            _record_update(session, request_id, state='unsupported', disclosure=reason)
+            return None, {'state': 'unsupported', 'reason': reason, 'request_id': request_id}
+        readback = parse_readback(record)
+        readback['request_id'] = request_id
+        # An incomplete reply is still a readback: its missing values are unverifiable (open with a warning),
+        # and a value it does name is still compared (a positive difference blocks).
+        _record_update(session, request_id, state='applied' if readback['complete'] else 'unverified',
+                       verified=readback['complete'], blocks_send=False,
+                       readback=readback, verified_generation=session.generation,
+                       readback_model=readback['model'], readback_effort=readback['effort'],
+                       **({} if readback['complete'] else {'disclosure': (
+                           'native get_settings reply does not name both applied.model and applied.effort; '
+                           'the missing value is unverifiable (effective-only is never applied)')}))
+        session.event('control_readback', {'request_id': request_id, 'complete': readback['complete'],
+                                           **_readback_values(readback)})
+        return readback, None
 
 
 def _verify_setting(session, request_id, readback, failure):
@@ -933,55 +962,59 @@ async def _setting_operation(session, method, requested, *, generation, authorit
                            f'{"/".join(SEAT_SWITCH_ROLES)}); {role!r} model/effort stay as launched')
     _check_generation(session, generation)
     async with session.command_lock:
-        _require_ready_idle(session)
-        restore_setting_gate(session)
-        prior_state = session.record.get('setting_control_state')
-        prior_id = session.record.get('setting_control_request_id')
-        prior = _record(session, prior_id) if prior_id else None
-        # Only a setter this very process may still answer serializes the next one. An uncertain
-        # outcome, or a setter from an ended generation (its reply can never arrive), is
-        # superseded by the new request, whose own readback is authoritative.
-        if (session.record.get('setting_control_pending') is True and prior_id
-                and prior_state in ('pending', 'replied')
-                and (prior or {}).get('dispatched_generation', session.generation) == session.generation):
-            raise RuntimeError(f'busy: a setting operation is {prior_state} without a native terminal '
-                               'reply; wait a moment or press Re-check settings')
-        supersedes = _supersede_prior(session)
-        no_op = _matches_effective(requested, session.record.get('controls_effective'))
-        if 'model' in requested:
-            native_subtype = 'set_model'
-            native_request = {'model': requested['model']}
-        else:
-            native_subtype = 'apply_flag_settings'
-            native_request = {'settings': {'effortLevel': requested['effort']}}
-        request_id = _issue_control(session, operation=method, operation_class='setting',
-                                    native_subtype=native_subtype, native_request=native_request,
-                                    requested=dict(requested), authority=authority, no_op=no_op,
-                                    supersedes=supersedes, pending_gate=True, caller_request=caller_request)
+        with _deferred(session):  # line R2 (clarification 134(2)(i)): the setter's issue, one section
+            _require_ready_idle(session)
+            restore_setting_gate(session)
+            prior_state = session.record.get('setting_control_state')
+            prior_id = session.record.get('setting_control_request_id')
+            prior = _record(session, prior_id) if prior_id else None
+            # Only a setter this very process may still answer serializes the next one. An uncertain
+            # outcome, or a setter from an ended generation (its reply can never arrive), is
+            # superseded by the new request, whose own readback is authoritative.
+            if (session.record.get('setting_control_pending') is True and prior_id
+                    and prior_state in ('pending', 'replied')
+                    and (prior or {}).get('dispatched_generation', session.generation) == session.generation):
+                raise RuntimeError(f'busy: a setting operation is {prior_state} without a native terminal '
+                                   'reply; wait a moment or press Re-check settings')
+            supersedes = _supersede_prior(session)
+            no_op = _matches_effective(requested, session.record.get('controls_effective'))
+            if 'model' in requested:
+                native_subtype = 'set_model'
+                native_request = {'model': requested['model']}
+            else:
+                native_subtype = 'apply_flag_settings'
+                native_request = {'settings': {'effortLevel': requested['effort']}}
+            request_id = _issue_control(session, operation=method, operation_class='setting',
+                                        native_subtype=native_subtype, native_request=native_request,
+                                        requested=dict(requested), authority=authority, no_op=no_op,
+                                        supersedes=supersedes, pending_gate=True, caller_request=caller_request)
     try:
         record = await await_control(session, request_id)
-        if record is None:
-            return _block_setting(session, request_id, 'uncertain', disclosure=(
-                'the native process exited before the control reply; the requested choice must not be assumed'))
-        status = record.get('status')
-        response = record.get('response') if isinstance(record.get('response'), dict) else {}
-        if status == 'error':
-            return _block_setting(session, request_id, 'refused', disclosure=(
-                f"native error reply: {response.get('error') or 'no error detail'}"),
-                native_response=response)
-        # Success, or a reply status this code does not know (not evidence that the setter failed):
-        # the native readback decides.
-        _record_update(session, request_id, state='replied',
-                       **({} if status == 'success' else {'disclosure': f'unrecognized native control reply '
-                                                          f'status {status!r}; verified by readback'}))
-        session.update(setting_control_state='replied', setting_control_block_reason='awaiting_readback')
+        with _deferred(session):
+            if record is None:
+                return _block_setting(session, request_id, 'uncertain', disclosure=(
+                    'the native process exited before the control reply; the requested choice must not be assumed'))
+            status = record.get('status')
+            response = record.get('response') if isinstance(record.get('response'), dict) else {}
+            if status == 'error':
+                return _block_setting(session, request_id, 'refused', disclosure=(
+                    f"native error reply: {response.get('error') or 'no error detail'}"),
+                    native_response=response)
+            # Success, or a reply status this code does not know (not evidence that the setter failed):
+            # the native readback decides.
+            _record_update(session, request_id, state='replied',
+                           **({} if status == 'success' else {'disclosure': f'unrecognized native control reply '
+                                                              f'status {status!r}; verified by readback'}))
+            session.update(setting_control_state='replied', setting_control_block_reason='awaiting_readback')
         readback, failure = await _readback_record(session, authority=f'verify:{method}')
-        return _verify_setting(session, request_id, readback, failure)
+        with _deferred(session):
+            return _verify_setting(session, request_id, readback, failure)
     except asyncio.CancelledError:
-        _block_setting(session, request_id, 'uncertain', disclosure=(
-            'caller cancelled or disconnected before a verified readback; the native operation may '
-            'still apply'), caller_lost=True)
-        session.event('control_caller_lost', {'request_id': request_id, 'operation': method})
+        with _deferred(session):
+            _block_setting(session, request_id, 'uncertain', disclosure=(
+                'caller cancelled or disconnected before a verified readback; the native operation may '
+                'still apply'), caller_lost=True)
+            session.event('control_caller_lost', {'request_id': request_id, 'operation': method})
         raise
 
 
@@ -995,41 +1028,44 @@ async def _interrupt(session, params, *, generation, authority, caller_request=N
     _reject_leftovers(params)
     _check_generation(session, generation)
     _require_alive(session)
-    restore_setting_gate(session)
-    # The classifier needs the authorization before the native turn can end (host.result clears it);
-    # set a string before the control is queued, then refine it to the exact request id.
-    session.update(interrupt_authorized=authority.strip())
-    try:
-        request_id = _issue_control(session, operation='interrupt', operation_class='interrupt',
-                                    native_subtype='interrupt', native_request={'cancel_queued': cancel_queued},
-                                    requested={'cancel_queued': cancel_queued}, authority=authority.strip(),
-                                    caller_request=caller_request,
-                                    receipt_extra={'reason': reason, 'pending_message_uuids': sorted(session.pending)})
-    except Exception:
-        session.update(interrupt_authorized=None)  # nothing reached the CLI: no authorization stands
-        raise
-    session.update(interrupt_authorized=request_id)
+    with _deferred(session):  # line R2 (clarification 134(2)(i)): the interrupt's issue, one section
+        restore_setting_gate(session)
+        # The classifier needs the authorization before the native turn can end (host.result clears it);
+        # set a string before the control is queued, then refine it to the exact request id.
+        session.update(interrupt_authorized=authority.strip())
+        try:
+            request_id = _issue_control(session, operation='interrupt', operation_class='interrupt',
+                                        native_subtype='interrupt', native_request={'cancel_queued': cancel_queued},
+                                        requested={'cancel_queued': cancel_queued}, authority=authority.strip(),
+                                        caller_request=caller_request,
+                                        receipt_extra={'reason': reason, 'pending_message_uuids': sorted(session.pending)})
+        except Exception:
+            session.update(interrupt_authorized=None)  # nothing reached the CLI: no authorization stands
+            raise
+        session.update(interrupt_authorized=request_id)
     try:
         record = await await_control(session, request_id)
     except asyncio.CancelledError:
-        _mark_uncertain(session, request_id, disclosure=(
-            'caller cancelled or disconnected before the native interrupt receipt; the interrupt may '
-            'still have been applied and is not settlement'))
-        session.event('control_caller_lost', {'request_id': request_id, 'operation': 'interrupt'})
+        with _deferred(session):
+            _mark_uncertain(session, request_id, disclosure=(
+                'caller cancelled or disconnected before the native interrupt receipt; the interrupt may '
+                'still have been applied and is not settlement'))
+            session.event('control_caller_lost', {'request_id': request_id, 'operation': 'interrupt'})
         raise
-    if record is None:
-        return _finalize_interrupt(session, request_id, 'uncertain', disclosure=(
-            'the native process exited before the interrupt reply; read native result/task evidence'))
-    status = record.get('status')
-    response = record.get('response') if isinstance(record.get('response'), dict) else {}
-    payload = response.get('response') if isinstance(response.get('response'), dict) else {}
-    if status == 'success':
-        return _finalize_interrupt(session, request_id, 'replied', payload=payload)
-    if status == 'error':
-        return _finalize_interrupt(session, request_id, 'refused', disclosure=(
-            f"native error reply: {response.get('error') or 'no error detail'}"))
-    return _finalize_interrupt(session, request_id, 'unsupported', disclosure=(
-        f'unrecognized native control reply status {status!r}'))
+    with _deferred(session):
+        if record is None:
+            return _finalize_interrupt(session, request_id, 'uncertain', disclosure=(
+                'the native process exited before the interrupt reply; read native result/task evidence'))
+        status = record.get('status')
+        response = record.get('response') if isinstance(record.get('response'), dict) else {}
+        payload = response.get('response') if isinstance(response.get('response'), dict) else {}
+        if status == 'success':
+            return _finalize_interrupt(session, request_id, 'replied', payload=payload)
+        if status == 'error':
+            return _finalize_interrupt(session, request_id, 'refused', disclosure=(
+                f"native error reply: {response.get('error') or 'no error detail'}"))
+        return _finalize_interrupt(session, request_id, 'unsupported', disclosure=(
+            f'unrecognized native control reply status {status!r}'))
 
 
 def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=None):
@@ -1049,16 +1085,29 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
 #   id=opc@dispatch_control,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement.,
+#   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement. Its caller is answered only once every commit the control made is on disk (under group sync, line R2: the barrier first; clarification 134(2)(i)); verify_initial_settings answers no caller and passes answers=False.,
 # ]
-async def dispatch_control(session, method, params):
+async def dispatch_control(session, method, params, *, answers=True):
     """Dispatch one correlated native control and return its durable receipt.
 
     ``method`` is one of :data:`CONTROL_METHODS`; ``params`` may carry the optional
     ``generation`` (checked against the owned writer) and, for ``interrupt``, the required
     ``authority`` string recorded before the control is sent. Unknown methods or parameters
     fail loudly; nothing is silently applied or silently substituted.
+
+    ``answers`` (line R2, clarification 134(2)(i)): the receipt goes back to a caller, so it is
+    returned only once every commit the control made is on disk; under group sync, after the
+    barrier covering them (:func:`_durable`). ``NativeSession.verify_initial_settings`` answers no
+    caller and passes False: a later Send's barrier covers its commits.
     """
+    answer = await _dispatch(session, method, params)
+    if answers:
+        await _durable(session)
+    return answer
+
+
+async def _dispatch(session, method, params):
+    """:func:`dispatch_control`'s routing: the method's own path, its durable receipt answered."""
     if not isinstance(params, dict):
         raise ValueError('params must be object')
     if method not in CONTROL_METHODS:
@@ -1118,8 +1167,9 @@ async def mcp_control(session, method, *, server=None, authority=None):
     rid = _issue_control(session, operation=method, operation_class='mcp', native_subtype=method,
                          native_request=request, authority=authority or 'Workflowy readiness')
     record = await await_control(session, rid)
-    _record_update(session, rid, state='replied' if record else 'uncertain', blocks_send=False)
-    return receipt(session, rid)
+    with _deferred(session):  # line R2 (clarification 134(2)(i)): the reply's record update
+        _record_update(session, rid, state='replied' if record else 'uncertain', blocks_send=False)
+        return receipt(session, rid)
 
 
 def workflowy_status(record):
@@ -1159,19 +1209,21 @@ async def ensure_workflowy_ready(session):
         while session.process.returncode is None:
             status = await mcp_control(session, 'mcp_status')
             server, ready = workflowy_status(status)
-            session.update(workflowy_ready=ready, workflowy_status=server,
-                           workflowy_status_request_id=status['request_id'])
-            if ready:
-                if (session.record.get('state') == 'initializing' and session.record.get('initialized')
-                        and initialize_route_ready(session.record)):
-                    session.update(state='ready')
-                session.event('workflowy_tools_ready', {'request_id': status['request_id'],
-                                                       'tools': len(server['tools'])})
-                return
+            with _deferred(session):  # line R2 (clarification 134(2)(i)): a reply's commits, one section
+                session.update(workflowy_ready=ready, workflowy_status=server,
+                               workflowy_status_request_id=status['request_id'])
+                if ready:
+                    if (session.record.get('state') == 'initializing' and session.record.get('initialized')
+                            and initialize_route_ready(session.record)):
+                        session.update(state='ready')
+                    session.event('workflowy_tools_ready', {'request_id': status['request_id'],
+                                                           'tools': len(server['tools'])})
+                    return
             if server is None or server.get('status') in ('failed', 'disconnected', 'needs-auth', 'disabled'):
                 reconnect = await mcp_control(session, 'mcp_reconnect', server='workflowy')
-                session.update(workflowy_reconnect_request_id=reconnect['request_id'],
-                               workflowy_reconnect_status=reconnect.get('status'))
+                with _deferred(session):
+                    session.update(workflowy_reconnect_request_id=reconnect['request_id'],
+                                   workflowy_reconnect_status=reconnect.get('status'))
                 # Its success is only an acknowledgement. The next status supplies the tools.
             await asyncio.sleep(1)
 
@@ -1186,32 +1238,34 @@ async def read_settings(session, *, generation=None, authority=None):
     """
     _check_generation(session, generation)
     _require_alive(session)
-    restore_setting_gate(session)
+    with _deferred(session):  # line R2 (clarification 134(2)(i)): each section deferred
+        restore_setting_gate(session)
     readback, failure = await _readback_record(session, authority=authority or 'readback')
-    if readback is not None:
-        disposition = resolve_readback(session, readback, request_id=readback['request_id'],
-                                       source=authority or 'readback')
+    with _deferred(session):
+        if readback is not None:
+            disposition = resolve_readback(session, readback, request_id=readback['request_id'],
+                                           source=authority or 'readback')
+            gate = settings_gate(session)
+            stored = _record(session, readback['request_id']) or {}
+            return {**stored, 'state': 'applied' if readback['complete'] else 'unverified',
+                    'applied': readback['complete'], 'operation': 'get_settings',
+                    'model': readback['model'], 'effort': readback['effort'],
+                    'effective': session.record.get('controls_effective'), 'readback': readback,
+                    'disposition': disposition, 'gate': gate, 'blocks_send': gate['blocked']}
+        disposition = {'disposition': 'failed', **failure}
+        if failure['state'] in UNVERIFIABLE_READBACK_STATES and session.record.get('setting_control_pending') is True:
+            # get_settings itself failed or answered in a shape this code does not know: unverifiable, not
+            # different. A launch/resume gate (no setter) or a setter nothing names differently opens with a
+            # loud warning; an in-flight, mismatched or natively refused setter stays as it is.
+            pending_id = _pending_setting_id(session)
+            if pending_id is None or session.record.get('setting_control_state') in OPENABLE_SETTING_STATES:
+                disposition = open_unverified(session, pending_id, None, ['model', 'effort'],
+                                              source=authority or 'readback', disclosure=failure['reason'])
         gate = settings_gate(session)
-        stored = _record(session, readback['request_id']) or {}
-        return {**stored, 'state': 'applied' if readback['complete'] else 'unverified',
-                'applied': readback['complete'], 'operation': 'get_settings',
-                'model': readback['model'], 'effort': readback['effort'],
-                'effective': session.record.get('controls_effective'), 'readback': readback,
-                'disposition': disposition, 'gate': gate, 'blocks_send': gate['blocked']}
-    disposition = {'disposition': 'failed', **failure}
-    if failure['state'] in UNVERIFIABLE_READBACK_STATES and session.record.get('setting_control_pending') is True:
-        # get_settings itself failed or answered in a shape this code does not know: unverifiable, not
-        # different. A launch/resume gate (no setter) or a setter nothing names differently opens with a
-        # loud warning; an in-flight, mismatched or natively refused setter stays as it is.
-        pending_id = _pending_setting_id(session)
-        if pending_id is None or session.record.get('setting_control_state') in OPENABLE_SETTING_STATES:
-            disposition = open_unverified(session, pending_id, None, ['model', 'effort'],
-                                          source=authority or 'readback', disclosure=failure['reason'])
-    gate = settings_gate(session)
-    stored = _record(session, failure['request_id']) if failure.get('request_id') else {}
-    return {**(stored or {}), 'state': failure['state'], 'applied': False, 'blocks_send': gate['blocked'],
-            'disclosure': failure['reason'], 'disposition': disposition,
-            'gate': gate, 'effective': session.record.get('controls_effective')}
+        stored = _record(session, failure['request_id']) if failure.get('request_id') else {}
+        return {**(stored or {}), 'state': failure['state'], 'applied': False, 'blocks_send': gate['blocked'],
+                'disclosure': failure['reason'], 'disposition': disposition,
+                'gate': gate, 'effective': session.record.get('controls_effective')}
 
 
 async def reconcile_setting_state(session, *, authority='reconcile'):
@@ -1222,15 +1276,17 @@ async def reconcile_setting_state(session, *, authority='reconcile'):
     keeps it blocked with the mismatch disclosed. Call it after initialize verification (it needs
     a live owned process); it never assumes a native choice.
     """
-    restore_setting_gate(session)
-    gate = settings_gate(session)
-    if not gate['blocked']:
-        return gate
-    try:
-        _require_alive(session)
-    except RuntimeError as error:
-        return {**gate, 'reconcile': f'not attempted: {error}'}
+    with _deferred(session):  # line R2 (clarification 134(2)(i)): each section deferred
+        restore_setting_gate(session)
+        gate = settings_gate(session)
+        if not gate['blocked']:
+            return gate
+        try:
+            _require_alive(session)
+        except RuntimeError as error:
+            return {**gate, 'reconcile': f'not attempted: {error}'}
     readback, failure = await _readback_record(session, authority=authority)
-    disposition = (resolve_readback(session, readback, request_id=readback['request_id'], source=authority)
-                   if readback is not None else {'disposition': 'failed', **failure})
-    return {**settings_gate(session), 'disposition': disposition}
+    with _deferred(session):
+        disposition = (resolve_readback(session, readback, request_id=readback['request_id'], source=authority)
+                       if readback is not None else {'disposition': 'failed', **failure})
+        return {**settings_gate(session), 'disposition': disposition}

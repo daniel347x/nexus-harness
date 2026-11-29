@@ -12,6 +12,7 @@ from pathlib import Path
 import signal
 import stat
 import subprocess
+import time
 
 from .store import sync_directory
 
@@ -314,11 +315,21 @@ def stream_end(store, sid, generation, stream):
 #   id=opc@channels.spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Prepare private FIFO and append files and sync their directory before plain Popen with O_RDWR stdin and inherited UUID lock; only pre-spawn setup errors permit pipe fallback, and no asyncio subprocess transport can kill this child at host exit.,
+#   comment=Prepare private FIFO and append files and sync their directory before plain Popen with O_RDWR stdin and inherited UUID lock; only pre-spawn setup errors permit pipe fallback, and no asyncio subprocess transport can kill this child at host exit. Under group sync its parts are timed for the launch's spawn step (line R2, clarification 134(2)(iii)).,
 # ]
-def spawn(argv, *, run_dir, cwd, env, lock_fd):
+def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
+    """``timing`` (line R2, clarification 134(2)(iii); ``Host.launch`` passes one under group sync only): a dict that
+    gets each part's wall time in milliseconds, ``setup`` (the FIFO and the two append files), ``sync_dir`` (their
+    directory's sync), ``readers``, ``popen`` and ``witness``, so the launch's spawn step can be split by part."""
     run_dir = Path(run_dir)
     fds = []
+    mark = [time.monotonic()] if timing is not None else None
+
+    def lap(part):
+        if mark is not None:
+            now = time.monotonic()
+            timing[part] = (now - mark[0]) * 1000
+            mark[0] = now
     try:
         try:
             os.mkfifo(run_dir / 'stdin.fifo', 0o600)
@@ -334,9 +345,12 @@ def spawn(argv, *, run_dir, cwd, env, lock_fd):
                     size //= 2  # best capacity the kernel permits; no minimum or frame cap
             for name in ('stdout.bin', 'stderr.bin'):
                 fds.append(os.open(run_dir / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
+            lap('setup')
             sync_directory(run_dir)
+            lap('sync_dir')
             # Open readers before Popen too: a failure here is still eligible for pipe fallback.
             process = Process(0, run_dir, None)
+            lap('readers')
         except OSError as error:
             raise SetupError(*error.args) from error
         try:
@@ -346,9 +360,11 @@ def spawn(argv, *, run_dir, cwd, env, lock_fd):
             os.close(process.stdout.fd)
             os.close(process.stderr.fd)
             raise
+        lap('popen')
         process.pid, process.popen = child.pid, child
         from .host import witness
         process.proof = witness(child.pid)
+        lap('witness')
         return process
     finally:
         for fd in fds:

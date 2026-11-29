@@ -18,7 +18,10 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
   sync that covers it: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before
   they write to a CLI, answer a caller or start a process (the stdout/stderr read batches, the writer, ``send``,
-  ``Host.launch`` and ``collection.collect_session``), and a barrier that acts for a session waits too for that
+  ``Host.launch``, ``collection.collect_session`` and the control path, clarification 134(2)(i)); ``Host.launch``'s
+  pre-spawn step also makes its new directories and files with no sync on the core's thread (:meth:`Syncer.private_dir`,
+  :meth:`Syncer.private_file`), and the log round syncs them before its log, as it does the host-appended files, so
+  the barrier before the spawn covers them (clarification 134(2)(ii)); and a barrier that acts for a session waits too for that
   session's channel files to be synced through everything its readers have read, so whatever was decided from them is
   on disk first; a writer's barrier for an answer decided in a read waits for that read's commit and the bytes read
   then, not for later ones (clarifications 121 and 123(1)). Every other commit is synced inline before its call returns
@@ -36,7 +39,9 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   batch, else by a flush step (about ``FLUSH_BUDGET_MS`` of writing a step, overdue records first: clarification
   110(2); checked record by record, so a step ends at its budget: clarification 129), so within about 250 ms; also by
   its next real change, or at a clean stop. :func:`rederive` restores those
-  keys from committed events after a crash or a rolled-back read.
+  keys from committed events after a crash or a rolled-back read. A held write never holds the card's live fields: when
+  the session's settled clock or collection check moved, the Catalog's touch writes them in that step (clarification
+  137(5)).
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
 a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
@@ -48,7 +53,9 @@ the run (R2.8).
 
 Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override` and
 :func:`rederive`; on the :class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
-(``health``'s ``sync``), plus the serve-part pair ``start``/``stop`` and ``close`` (``Host.drain_and_exit``'s last
+(``health``'s ``sync``), ``Host.launch``'s :meth:`Syncer.private_dir`, :meth:`Syncer.private_file`,
+:meth:`Syncer.write_private` (the builder's writer) and :meth:`Syncer.laps` (with :data:`NO_LAPS` inline), plus the
+serve-part pair ``start``/``stop`` and ``close`` (``Host.drain_and_exit``'s last
 inline sync).
 """
 import asyncio
@@ -66,6 +73,7 @@ import threading
 import time
 
 from . import channels
+from .store import private_dir as store_private_dir, private_file as store_private_file
 
 MODES = ('inline', 'group')
 META_KEY = 'sync_mode'          # the next start's mode: written by sync_switch only
@@ -455,7 +463,7 @@ def _volatile_only(record, last):
 #   id=opc@syncer._Records,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write.,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write. A held write never holds the card's live fields (clarification 137(5)): when the session's settled clock or collection check moved since the filter's last answer for it, Cards.touch writes them into the batch's own transaction, in that step.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
@@ -470,10 +478,21 @@ class _Records:
 
     ``last_subagent_cursor`` is held only between two non-null values. Its one reader, settlement's ``never_tasked``,
     decides only None against not-None, so a change from None to a cursor (or back) is written at once and that
-    decision stays exact after any crash. If a reader of its exact value ever appears, the key leaves the list."""
+    decision stays exact after any crash. If a reader of its exact value ever appears, the key leaves the list.
 
-    def __init__(self, store):
+    Clarification 137(5): the card's live fields ``settled_at`` and ``collecting`` come from the session's memory
+    (``settled_since``, ``collection_in_progress``) and reach the card with a record write, so a held write must not
+    hold them. Every answer notes those two as they are then; an answer of False (a hold) that finds them moved since
+    this filter's last answer for the session has the Catalog's ``touch`` write the card's live fields into the batch's
+    own transaction (``Cards.touch`` inside a batch), committed in that same step; the held write's other bytes still
+    wait, and the card's other columns stay those of the committed record. A write that goes through carries them
+    itself (``record_hook`` derives the card with them)."""
+
+    def __init__(self, store, host=None):
         self.store = store
+        self.host = host        # clarification 137(5): its sessions' live inputs and its Catalog (None: no live carry)
+        self.live = {}          # sid -> (settled_since, collection_in_progress) at this filter's last answer for it
+        self.live_touched = 0   # held writes whose live fields the Catalog's touch carried to the card
         self.held = {}          # sid -> (monotonic first held, the record object held): in order of first hold
         self.forcing = None     # the sids a flush writes as they are
         self.written = self.skipped = self.flushed = self.flushes = self.dropped = self.errors = 0
@@ -505,6 +524,7 @@ class _Records:
                 if entry is None or time.monotonic() - entry[0] < FLUSH_SECONDS - FLUSH_STEP:
                     self.hold(sid, record)
                     self.skipped += 1
+                    self._live(sid, held=True)
                     return False
                 self.carried += 1           # due: this batch writes it (clarification 110(2))
         else:
@@ -517,6 +537,7 @@ class _Records:
                 self.held[sid] = (forcing[sid], record)
                 self.over_budget += 1
                 self.due_left = True
+                self._live(sid, held=True)
                 return False
             self.flush_written += 1
             self.last_write_at = now
@@ -524,7 +545,27 @@ class _Records:
         if entry is not None:
             self.oldest_ms = max(self.oldest_ms, (time.monotonic() - entry[0]) * 1000)
         self.written += 1
+        self._live(sid, held=False)
         return True
+
+    def _live(self, sid, held):
+        """Clarification 137(5), at each answer: note the session's two live inputs (its ``settled_since``, the card's
+        ``settled_at``; its ``collection_in_progress``, its ``collecting``). A write that goes through carries them to
+        the card itself (``record_hook`` derives the card with them). A held one whose inputs moved since this filter's
+        last answer for the session has the Catalog's ``touch`` write the card's live fields now, into this batch's
+        transaction (``Cards.touch`` inside an open batch: no commit of its own; it writes nothing when the card
+        already shows them), so they reach the card by the end of this step while the record still waits."""
+        host = self.host
+        session = host.sessions.get(sid) if host is not None else None
+        if session is None:
+            return
+        live = (session.settled_since, session.collection_in_progress)
+        if held and self.live.get(sid) != live:
+            catalog = getattr(host, 'catalog', None)
+            if catalog is not None:
+                catalog.touch(sid)
+                self.live_touched += 1
+        self.live[sid] = live
 
     def hold(self, sid, record):
         entry = self.held.get(sid)
@@ -612,7 +653,8 @@ class _Records:
                 'flush_budget_ms': FLUSH_BUDGET_MS, 'record_ms': round(self.record_ms, 4), 'capped': self.capped,
                 'over_budget': self.over_budget, 'commit_ms': round(self.commit_ms, 4),
                 'dropped': self.dropped, 'errors': self.errors, 'flush_ms': self.flush_ms.view(),
-                'slowest_flush': self.slowest, 'longest_held_ms': round(self.oldest_ms, 3)}
+                'slowest_flush': self.slowest, 'longest_held_ms': round(self.oldest_ms, 3),
+                'live_touched': self.live_touched}
 
 
 class _Hist:
@@ -714,6 +756,38 @@ class _Split:
                          'sums_ms': {name: round(value, 1) for name, value in self.slow_sums.items()},
                          'by_second': {str(second): count for second, count in sorted(self.slow_seconds.items())},
                          'slowest': [record for _, record in self.slowest]}}
+
+
+class _Laps:
+    """Clarification 134(2)(iii): one launch's parts by wall time, on the loop's thread. ``lap(part)`` ends the part
+    begun at the last lap (or at ``begin``); ``parts`` is also ``channels.spawn``'s ``timing``, which adds the spawn's
+    own parts; ``done()`` hands them to the Syncer (``health``'s ``launch``). :data:`NO_LAPS` (no Syncer: inline) does
+    nothing and passes no ``timing``."""
+    __slots__ = ('syncer', 'mark', 'parts')
+
+    def __init__(self, syncer):
+        self.syncer, self.mark, self.parts = syncer, time.monotonic(), ({} if syncer is not None else None)
+
+    def begin(self):
+        if self.parts is not None:
+            self.mark = time.monotonic()
+
+    def lap(self, part):
+        if self.parts is not None:
+            now = time.monotonic()
+            self.parts[part] = (now - self.mark) * 1000
+            self.mark = now
+
+    def spawn(self):
+        """``channels.spawn``'s keyword arguments: its ``timing`` under group sync, none inline."""
+        return {'timing': self.parts} if self.parts is not None else {}
+
+    def done(self):
+        if self.parts is not None:
+            self.syncer.launch_timed(self.parts)
+
+
+NO_LAPS = _Laps(None)
 
 
 class _Entry:
@@ -869,6 +943,11 @@ class Syncer:
         self.control_past_first_read = 0    # control frames that began past the woken read's first FIRST_READ_BYTES
         self.wake_lag = {'first': _Hist(), 'back': _Hist()}
         self.resume_lag = {'first': _Hist(), 'back': _Hist()}
+        # Clarification 134(2)(ii): the new files and directories a launch's pre-spawn step made with no sync on the
+        # core's thread (private_file, private_dir), synced by the next log round before its log, as the dirty
+        # host-appended files are; how many were handed over and synced. (iii): each launch's parts by wall time.
+        self.created, self.created_made, self.created_syncs = set(), 0, 0
+        self.launch_ms = {}
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -885,7 +964,7 @@ class Syncer:
         db.execute('PRAGMA synchronous=NORMAL')   # never inside a transaction: attach runs before any batch is open
         db.execute('PRAGMA wal_autocheckpoint=0')
         self.pragmas = (db.execute('PRAGMA synchronous').fetchone()[0], db.execute('PRAGMA wal_autocheckpoint').fetchone()[0])
-        self.records = _Records(self.store)
+        self.records = _Records(self.store, host)
         if self.pragmas != (1, 0):
             self._restore_pragmas()
             self.mode, self.state, self.reason = 'inline', 'fallen_back', f'pragma readback {self.pragmas}'
@@ -1154,6 +1233,80 @@ class Syncer:
             self.dirty.add(str(path))
         return True
 
+    def private_dir(self, path):
+        """Clarification 134(2)(ii), ``store.private_dir``'s group variant for ``Host.launch``'s pre-spawn step: the same
+        owner-only directory (made, checked and moded on the loop's thread) with no sync there; it and its parent are
+        synced by the next log round before that round's log sync (:meth:`_made`), so the barrier before the spawn
+        covers them. Outside a run (starting, fallen back, stopped): ``store.private_dir``, synced now."""
+        if self.state != 'running':
+            return store_private_dir(path)
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.is_symlink() or path.stat().st_uid != os.getuid():
+            raise ValueError('state directory must be owned, not a symlink')
+        path.chmod(0o700)
+        self._made(path, path.parent)
+        return path
+
+    # @beacon[
+    #   id=opc@syncer.Syncer.private_file,
+    #   slice_labels=opc-claude-restart,opc-basic,
+    #   kind=ast,
+    #   comment=Clarification 134(2)(ii), the group variants of store.private_file and store.private_dir (private_dir beside it), and of launch._write_private (write_private, the builder's writer: item 139), for Host.launch's pre-spawn step: the same owner-only file or directory, written on the loop's thread with no sync there, handed with its parent directory to the next log round, which syncs them before its log sync as it does the dirty host-appended files; the barrier before the spawn waits for that round, so no process starts before its journal and its files are durable (R2.5 rule 3). Outside a run, store's own, synced at once.,
+    # ]
+    def private_file(self, path, data):
+        """Clarification 134(2)(ii), ``store.private_file``'s group variant: the same new owner-only file, written on the
+        loop's thread with no sync there; it and its directory are synced by the next log round before that round's log
+        sync (:meth:`_made`), so the barrier before the spawn covers them. Outside a run, ``store.private_file``."""
+        if self.state != 'running':
+            return store_private_file(path, data)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+        self._made(Path(path), Path(path).parent)
+
+    def write_private(self, path, data):
+        """[ap:BQKQDF] 139, ``launch._write_private``'s group variant: ``build_launch``'s ``write``, which ``Host.launch``
+        passes to the builder under group sync. The same owner-only snapshot write, never following a symlink and
+        truncating a file an earlier attempt at this generation left, with no sync on the loop's thread; the file and its
+        directory are synced by the next log round before that round's log sync (:meth:`_made`), so the barrier before
+        the spawn covers them. Outside a run, synced here as ``_write_private`` syncs: the file, then its directory."""
+        running = self.state == 'running'
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+        with os.fdopen(os.open(path, flags, 0o600), 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            if not running:
+                os.fsync(handle.fileno())
+        os.chmod(path, 0o600)  # O_CREAT's mode is ignored when the file already existed
+        if running:
+            self._made(Path(path), Path(path).parent)
+        else:
+            _fsync_path(Path(path).parent)
+
+    def _made(self, *paths):
+        """New files and directories the next log round (or inline sync) syncs before its log sync. A log round reads
+        its target before it takes this set, so whatever was handed over before a commit is synced before the log sync
+        that covers that commit: the same rule as the dirty host-appended files."""
+        with self.lock:
+            self.created.update(str(path) for path in paths)
+            self.created_made += len(paths)
+
+    def laps(self):
+        """Clarification 134(2)(iii): ``Host.launch``'s timer for one launch's parts (:class:`_Laps`), begun now."""
+        return _Laps(self)
+
+    def launch_timed(self, parts):
+        """Clarification 134(2)(iii), on the loop's thread: one launch's parts by wall time in milliseconds (``Host.launch``
+        under group sync: its pre-spawn section around the builder, ``channels.spawn`` and the parts it timed, the
+        post-spawn section), each into its own histogram; ``health``'s ``launch``."""
+        for part, ms in parts.items():
+            hist = self.launch_ms.get(part)
+            if hist is None:
+                hist = self.launch_ms[part] = _Hist()
+            hist.add(ms)
+
     def _sync_hook(self, deferred):
         """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.
         Then the log's restart (item 94(a)). A record flush's commit notes when it ended, before that (clarification
@@ -1240,16 +1393,19 @@ class Syncer:
         self.tail_skips[reason] = self.tail_skips.get(reason, 0) + 1
 
     def _inline(self, site, needs=()):
-        """Today's durability for a commit no barrier covers: its host-appended files (and the channel files a barrier
-        outside a run needs), then the log, on this thread. Counted by site with its wall time (clarification
-        132(2)(c): which launch-phase commits sync inline, and what they cost a step)."""
+        """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
+        directories (clarification 134(2)(ii)), and the channel files a barrier outside a run needs, then the log, on
+        this thread. Counted by site with its wall time (clarification 132(2)(c): which launch-phase commits sync
+        inline, and what they cost a step)."""
         began = time.monotonic()
         try:
             with self.raw_lock:             # waits for a log round already syncing files this commit may need
                 target = self.store.commit_seq
                 with self.lock:
                     files, self.dirty = self.dirty, set()
+                    created, self.created = self.created, set()
                 lengths = {path: _fsync_path(path) for path in files}
+                made = sum(_fsync_path(path) is not None for path in created)
                 channels_synced = self._sync_paths({key: path for key, path, _ in needs}.items())
             log = self._log_state()
             os.fsync(self.log_fd)
@@ -1261,10 +1417,11 @@ class Syncer:
             self.durable_files.update((self._key(path), size) for path, size in lengths.items() if size is not None)
             if log is not None:
                 self._wal(*log)
+        self.created_syncs += made
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0, 0.0, 0.0])
         entry[0] += 1
-        fsyncs = sum(size is not None for size in lengths.values()) + channels_synced + 1
+        fsyncs = sum(size is not None for size in lengths.values()) + made + channels_synced + 1
         entry[1] += fsyncs
         ms = (time.monotonic() - began) * 1000
         entry[2] += ms
@@ -1277,7 +1434,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones.,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones (a launch's new files handed over before it synced then: clarification 134(2)(ii)).,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1310,7 +1467,7 @@ class Syncer:
         if self.state == 'fallen_back':
             if not self.cover_ok:
                 raise OSError('group sync fell back before these commits were synced')
-            if needs:
+            if needs or self.created:       # a launch's files handed over before the fall back (134(2)(ii))
                 self._inline('barrier after a fall back', needs)
             return None
         if self.state != 'running':
@@ -1397,6 +1554,9 @@ class Syncer:
         for session in self.host.sessions.values():
             process = session.process
             live.update((id(getattr(process, 'stdout', None)), id(getattr(process, 'stderr', None))))
+        noted = self.records.live           # clarification 137(5): the filter's notes on sessions this core let go of
+        for sid in [sid for sid in noted if sid not in self.host.sessions]:
+            del noted[sid]
         with self.lock:
             for key, entry in list(self.entries.items()):
                 if not entry.dead and (entry.reader.fd is None or key not in live) and now - entry.born > TICK_SECONDS:
@@ -1650,6 +1810,11 @@ class Syncer:
                                 'control_past_first_read': self.control_past_first_read,
                                 'lag_ms': {way: hist.view() for way, hist in self.wake_lag.items()},
                                 'resume_ms': {way: hist.view() for way, hist in self.resume_lag.items()}},
+                # Clarification 134(2)(ii)-(iii): a launch's new files and directories handed to the log round (made
+                # with no sync on the core's thread) and synced there, and each launch's parts by wall time.
+                'launch': {'created': {'handed_over': self.created_made, 'synced': self.created_syncs,
+                                       'waiting': len(self.created)},
+                           'parts_ms': {part: hist.view() for part, hist in sorted(self.launch_ms.items())}},
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1744,7 +1909,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split. A test's hold, set under the Syncer's lock, is re-checked under it here, so a held Syncer begins no cycle (clarification 136).,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set and a launch's new files and directories (clarification 134(2)(ii)) are taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split. A test's hold, set under the Syncer's lock, is re-checked under it here, so a held Syncer begins no cycle (clarification 136).,
     # ]
     def _cycle(self, woke=None):
         with self.lock:
@@ -1940,9 +2105,10 @@ class Syncer:
         return errors
 
     def _log_round(self, unmet=()):
-        """Target first, then the host-appended files dirtied for it and the channel files waiting barriers need
-        (clarification 105), in turn or, for a burst's round, as one wave (:meth:`_wave`, clarification 129), then the
-        log: every commit through ``target``.
+        """Target first, then the host-appended files dirtied for it, a launch's new files and directories handed over
+        for it (clarification 134(2)(ii): synced, never given a durable length) and the channel files waiting barriers
+        need (clarification 105), in turn or, for a burst's round, as one wave (:meth:`_wave`, clarification 129), then
+        the log: every commit through ``target``.
         While its syncs run the core's checkpoint
         tail waits, and a slow round makes it wait a while longer (clarification 110(3)). Answers when it read its
         target and when every sync was done, and times its phases and syscalls (clarification 123(1))."""
@@ -1951,7 +2117,9 @@ class Syncer:
             read_at = time.monotonic()
             with self.lock:
                 files, self.dirty = self.dirty, set()
+                created, self.created = self.created, set()
             opened = []                     # (path, descriptor, its length before the sync)
+            made = []                       # a launch's new files and directories: their descriptors
             began = None
             try:
                 for path in files:
@@ -1960,9 +2128,14 @@ class Syncer:
                     except FileNotFoundError:
                         continue
                     opened.append((path, fd, os.fstat(fd).st_size))
+                for path in created:
+                    try:
+                        made.append(os.open(path, os.O_RDONLY))
+                    except FileNotFoundError:
+                        continue            # gone (a failed launch's, or forgotten): nothing left to make durable
                 frames, _, page, change, salt = self._shm()
                 self.log_syncing, began = True, time.monotonic()
-                errors = self._wave([fd for _, fd, _ in opened], unmet)  # host and channel files at once (123(1))
+                errors = self._wave([fd for _, fd, _ in opened] + made, unmet)  # host and channel files (123(1))
                 files_at = time.monotonic()
                 if unmet:
                     self.channel_ms.add((files_at - began) * 1000)  # the wave that synced them
@@ -1977,6 +2150,8 @@ class Syncer:
                         self.tail_quiet_until = max(self.tail_quiet_until, ended + TAIL_QUIET_SECONDS)
                 for _, fd, _ in opened:
                     os.close(fd)
+                for fd in made:
+                    os.close(fd)
         if errors:
             raise errors[0]
         parts = self.round_parts
@@ -1985,6 +2160,7 @@ class Syncer:
         parts[2] += (files_at - began) * 1000
         parts[3] += (ended - files_at) * 1000
         self.file_syncs += len(opened)
+        self.created_syncs += len(made)
         self.log_syncs += 1
         with self.lock:
             self.durable_files.update((self._key(path), size) for path, _, size in opened)

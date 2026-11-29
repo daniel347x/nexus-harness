@@ -2259,7 +2259,9 @@ class NativeSession:
     async def verify_initial_settings(self):
         from .controls import dispatch_control, open_unverified
         try:
-            await dispatch_control(self, 'get_settings', {})
+            # It answers no caller (line R2, clarification 134(2)(i)): its commits wait for no barrier here; a later
+            # Send's barrier covers them, and a fall back meanwhile is no storage failure of this session.
+            await dispatch_control(self, 'get_settings', {}, answers=False)
         except Exception as error:
             if isinstance(error, (OSError, sqlite3.Error)):
                 self.failed_storage(error)
@@ -3517,7 +3519,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged.,
+    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged. Under group sync (line R2) its journal is two deferred scopes, a barrier before the spawn and one before the answer, and its directories and files, its own and the builder's, are made with no sync on the core's thread and synced by the round the barrier before the spawn waits for (clarification 134(2)(ii), item 139); its parts are timed (134(2)(iii)).,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -3594,7 +3596,13 @@ class Host:
                 # A fork has no transcript before its first message (Part A, T9): an unstarted fork whose
                 # process ended is forked from its base again, never restarted with an empty history.
                 base = self.fork_base(old['forked_from'], sid=sid, cwd=cwd, role=role)
-            directory = private_dir(self.root / sid)
+            # Line R2 (clarification 134(2)(ii), [ap:BQKQDF] 139): under group sync the launch's new directories and files
+            # (its own and the builder's) are made with no sync on the core's thread, and the round its barrier before
+            # the spawn waits for syncs them, then the log; inline, store's and the builder's own, synced at once.
+            group = self.syncer
+            make_dir, make_file = ((group.private_dir, group.private_file) if group is not None
+                                   else (private_dir, private_file))
+            directory = make_dir(self.root / sid)
             lock_fd = owner_lock(directory / 'owner.lock')
             process = None
             try:
@@ -3650,16 +3658,20 @@ class Host:
                     self.check_expiry_admission(sid, recovery_id, self.store.get('sessions', sid), resume, account)
                 if base:
                     refuse_archived(self.store.get('sessions', base['native_uuid']))
+                laps = group.laps() if group is not None else syncer.NO_LAPS  # 134(2)(iii): this step by part
                 generation = old['generation'] + 1 if old else 1
-                run_dir = private_dir(directory / f'g{generation:06d}')
+                run_dir = make_dir(directory / f'g{generation:06d}')
                 # A fork (or a re-fork) is built from the stored snapshot: the base's, or its own unstarted one.
                 fork_kwargs = ({'fork_from': base['native_uuid'], 'snapshot_source': (old or base)['run_dir']}
                                if base is not None else {})
+                laps.lap('pre_builder')
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
                     **({'role': role, 'account': account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
-                       if not self.launch_builder else {}), **route_kwargs)
+                       if not self.launch_builder else {}), **route_kwargs,
+                    **({'write': group.write_private} if group is not None else {}))
+                laps.lap('builder')
                 if base is not None and old:
                     spec['safe']['resume_strategy'] = 're-fork: an unstarted fork forked from its base again'
                 elif (old and not self.launch_builder and '--resume' in spec['argv'] and
@@ -3733,7 +3745,7 @@ class Host:
                                                f"ended; renew now. Steps: {LOGIN_RUNBOOK}")
                 if monthly_binding is not None and binding != monthly_binding:
                     raise RuntimeError('The exact monthly recovery grant changed before spawn.')
-                private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
+                make_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
                 if role == 'Manager':
                     from .manager import publish_manager_prompt
                     publish_manager_prompt(system_prompt, self.root / 'manager-prompt-latest.md')
@@ -3799,11 +3811,15 @@ class Host:
                     with self.store.batch():
                         self.store.mark_task_inputs_complete(sid, generation)
                         self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                laps.lap('post_builder')
                 if self.syncer is not None:
-                    await self.syncer.durable()
+                    await self.syncer.durable()  # the journal and the files and directories made above, on disk
+                laps.begin()
                 if record.get('channels') == 1:
                     try:
-                        process = channels.spawn(spec['argv'], run_dir=run_dir, cwd=cwd, env=spec['env'], lock_fd=lock_fd)
+                        process = channels.spawn(spec['argv'], run_dir=run_dir, cwd=cwd, env=spec['env'], lock_fd=lock_fd,
+                                                 **laps.spawn())
+                        laps.lap('spawn')
                     except channels.SetupError as error:
                         record.pop('channels')
                         record['channels_off_reason'] = f'channel setup failed: {type(error.__cause__).__name__}'
@@ -3812,6 +3828,7 @@ class Host:
                     process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
+                    laps.begin()  # the pipe lane's spawn is a step of its own: not timed
                 record.update(pid=process.pid, process_witness=witness(process.pid), state='initializing')
                 session = NativeSession(self, record, process, lock_fd)
                 from .launch import BEARER_ENV
@@ -3830,6 +3847,8 @@ class Host:
                     record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
                     session.update()
                     self.warn_stdio(record, stdio)
+                laps.lap('post_spawn')
+                laps.done()
                 if self.syncer is not None:
                     await self.syncer.durable()
                 return record
@@ -4527,7 +4546,7 @@ class Host:
     #   id=opc@ClaudeHost.begin_control,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Starts one caller-ID Manager control durably then returns pending; observer disconnect cannot cancel native reply/readback reconciliation.,
+    #   comment=Starts one caller-ID Manager control durably then returns pending; observer disconnect cannot cancel native reply/readback reconciliation. Under group sync the pending row is answered only after the barrier covering its deferred journal (line R2, item 139).,
     # ]
     async def begin_control(self, *, execution_id, generation, request_id, operation, **params):
         from .controls import dispatch_control
@@ -4544,6 +4563,8 @@ class Host:
             if previous is not None:
                 if previous.get('caller_request') != caller:
                     raise ValueError('control request UUID already bound to different operation')
+                if self.syncer is not None:
+                    await self.syncer.durable()  # line R2 ([ap:BQKQDF] 139): the row on disk before it is answered
                 return previous
             task = asyncio.create_task(dispatch_control(session, operation,
                 {**params, 'generation': generation, '_caller_request': caller}))
@@ -4563,6 +4584,10 @@ class Host:
             while True:
                 previous = self.store.get('controls', session.sid, request_id)
                 if previous is not None:
+                    if self.syncer is not None:
+                        # Line R2 ([ap:BQKQDF] 139): issuance is deferred under group sync, so the pending row is
+                        # answered once the barrier covering its journal holds; inline it was synced as it was written.
+                        await self.syncer.durable()
                     return previous
                 if task.done():
                     return task.result()  # parameter/busy refusal before any write
