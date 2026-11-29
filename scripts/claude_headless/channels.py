@@ -161,6 +161,10 @@ class Reader:
                 if self.at_end is not None:
                     self.at_end(self, size)  # group sync: caught up; the Syncer wakes this reader at the next growth
             await self.wake.wait()
+            if self.at_end is not None:
+                # Group sync (line R2, clarification 132(2)(a)): when this read resumed. A control frame's wake puts
+                # this task first in the loop's queue; its next catch-up tells the Syncer how long the crossing took.
+                self.resumed_at = asyncio.get_running_loop().time()
 
     def retained(self):
         # Native writes own growth; sync those bytes, never append them a second time. Under group sync the Syncer

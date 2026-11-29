@@ -10,7 +10,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   (clarification 105): the :class:`Syncer`'s thread is the tail (a one-shot watch on each reader that has caught up,
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
-  110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
+  110(5); a control frame's wake, and its reader's task, go to the front of the loop's ready queue: clarification
+  132(2)(a)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
   so far and the channel files a waiting barrier needs (one at a time; a scratch host's adaptive wave runs a burst's
   round of ``WAVE_FROM`` or more at once: clarification 129), then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
@@ -78,6 +79,7 @@ COALESCE_SECONDS = .1           # clarification 110(5): a waiting reader's new b
 CONTROL_FRAME = b'"control_'    # ... unless they hold a control frame (request, response, cancel) ...
 TURN_END = b'"result"'          # ... or a turn's result (it settles the pending inputs a caller's next Send waits on)
 PEEK_BYTES = 1 << 20            # the most new bytes the tail reads to look for one; more than this wakes at once
+FIRST_READ_BYTES = 65536        # NativeSession.stdout's read: a control frame past it is read after its fairness yield
 # While group sync runs, the interpreter's thread switch interval (0: Python's own, 5 ms by default): the Syncer's thread
 # needs the interpreter lock back after every sync and at every wake. Off: at 1 ms a full W1 showed no gain over the
 # default (leg 4); a scratch host's CLAUDE_HOST_SYNC_SWITCH_MS still sets it, for measuring.
@@ -274,6 +276,30 @@ def _front(loop):
             and callable(getattr(loop, '_write_to_self', None))):
         return ready
     return None
+
+
+def _first_resume(loop):
+    """Clarification 132(2)(a), probed once at start on the loop's thread: does a future's result schedule its done
+    callbacks through ``call_soon`` looked up on the loop object (CPython 3.12: the C future and the Python one alike),
+    so that a callback on the loop's thread can catch the task wakeup a reader's ``wake.set()`` schedules and put it at
+    the front of the ready queue (:meth:`Syncer._resume_first`)? A loop that already carries its own ``call_soon``
+    (an instrumented one) is left alone. The probe's one handle is dropped, never run."""
+    if _front(loop) is None or 'call_soon' in vars(loop):
+        return False
+    future, caught = loop.create_future(), []
+    future.add_done_callback(lambda _: None)
+
+    def first(callback, *args, context=None):
+        caught.append(callback)
+        return asyncio.Handle(callback, args, loop, context)
+    loop.call_soon = first
+    try:
+        future.set_result(None)
+    except Exception:
+        return False
+    finally:
+        del loop.call_soon
+    return len(caught) == 1
 
 
 def _generation(salt):
@@ -694,15 +720,17 @@ class _Entry:
     and its one-shot watch. ``want``: the reader has caught up and waits for the file to change from ``seen``. What is
     known durable is the Syncer's ``durable_files[key]``; the reader reads past it. ``due``: the file grew with no
     control frame in it, and the reader is woken then (clarification 110(5)); ``peeked``: how far its new bytes were
-    looked at for one."""
-    __slots__ = ('reader', 'fd', 'wd', 'key', 'path', 'seen', 'base', 'born', 'busy', 'dead', 'want', 'due', 'peeked')
+    looked at for one. ``woke_at``/``woke_path``: when the cycle that woke it found the growth, and which way the wake
+    went (``'first'`` or ``'back'``), for the crossing split its next catch-up measures (clarification 132(2)(a))."""
+    __slots__ = ('reader', 'fd', 'wd', 'key', 'path', 'seen', 'base', 'born', 'busy', 'dead', 'want', 'due', 'peeked',
+                 'woke_at', 'woke_path')
 
     def __init__(self, reader, fd, key):
         self.reader, self.fd, self.wd, self.key, self.path = reader, fd, None, key, reader.path
         self.seen = self.peeked = reader.offset
         self.base = self.born = time.monotonic()
         self.busy = self.dead = self.want = False
-        self.due = None
+        self.due = self.woke_at = self.woke_path = None
 
 
 class _Inotify:
@@ -831,6 +859,14 @@ class Syncer:
         # Clarification 127: the barrier's wake goes to the front of the loop's ready queue when the loop allows it
         # (_front, decided at start), else to the back as any call_soon_threadsafe; how many went each way.
         self.front, self.wakes_front, self.wakes_back = None, 0, 0
+        # Clarification 132(2)(a): a reader whose new bytes hold a control frame is woken at the front of that queue too
+        # (its wake, and its task's resume when _first_resume allows it); every other wake keeps its order at the back.
+        # The front wakes and the tasks put first, and by way ('first', 'back') the time from the cycle that found the
+        # growth to the wake being set on the loop (lag) and to the reader's task running again (resume).
+        self.first_resume, self.reader_wakes_first, self.resumed_first = False, 0, 0
+        self.control_past_first_read = 0    # control frames that began past the woken read's first FIRST_READ_BYTES
+        self.wake_lag = {'first': _Hist(), 'back': _Hist()}
+        self.resume_lag = {'first': _Hist(), 'back': _Hist()}
         self.cpu = 0.0
         self.last_cycle = self.last_sweep = self.last_checkpoint = self.last_log = self.cycle_started = time.monotonic()
         self.synced_change = self.salt = self.core_salt = None
@@ -896,12 +932,17 @@ class Syncer:
     #   id=opc@syncer.Syncer._caught_up,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), after the read-coalescing window unless the new bytes hold a control frame or a turn's result (clarification 110(5)); a write before the watch was armed is found here and handed to the Syncer's next cycle. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
+    #   comment=Clarification 105, Reader.read's word on the loop's thread: this reader has read everything in its channel file and waits. A one-shot watch is armed so the Syncer's thread wakes it at the file's next change (the tail; the 50 ms sweep backs it up), after the read-coalescing window unless the new bytes hold a control frame or a turn's result (clarification 110(5)); a control frame's wake goes to the front of the loop's ready queue and its task resumes first (clarification 132(2)(a)), and here the last wake's crossing (growth found to the task running again) is counted by way; a write before the watch was armed is found here and handed to the Syncer's next cycle. No sync on the read path: a barrier acting for the session syncs the bytes before anything decided from them is acknowledged.,
     # ]
     def _caught_up(self, reader, size):
         entry = self.entries.get(id(reader))
         if entry is None or self.state not in ('starting', 'running'):
             return
+        if entry.woke_at is not None:       # clarification 132(2)(a): the last wake's crossing, now its read is done
+            resumed, path = getattr(reader, 'resumed_at', None), entry.woke_path
+            if resumed is not None and resumed >= entry.woke_at:
+                self.resume_lag[path].add((resumed - entry.woke_at) * 1000)
+            entry.woke_at = None
         with self.lock:
             if entry.dead:
                 return
@@ -921,27 +962,34 @@ class Syncer:
     def _wake_now(self, entry, size, now):
         """Clarification 110(5), on the Syncer's thread, for a waiting reader whose file grew: wake it now, or hold it
         in the read-coalescing window so that its next read takes more frames (and the loop pays a read's fixed cost
-        once for them). At once when the window is off, the file is shorter than what was read (its read says why),
-        the window is over, the new bytes hold a control frame (a request, a response or a cancel, so a callback or a
-        control is never held behind the batching) or a turn's result (so the pending inputs it settles, which a
-        caller's next Send waits on, are never held either), or they are too many to look at. Answers ``'now'``, or
-        ``'window'`` for a wake whose window simply ended (clarification 123(1): the cycle queues those after its
-        barrier wake), or False to hold it."""
-        if self.coalesce <= 0 or size < entry.seen:
+        once for them). At once when the file is shorter than what was read (its read says why), the new bytes hold a
+        control frame (a request, a response or a cancel, so a callback or a control is never held behind the
+        batching), the window is off or over, the new bytes hold a turn's result (so the pending inputs it settles,
+        which a caller's next Send waits on, are never held either), or they are too many to look at. Answers
+        ``'control'`` for a control frame (clarification 132(2)(a): looked for first, window or not, and its wake goes
+        to the front of the loop's ready queue, its reader's task resumed first), ``'now'``, ``'window'`` for a wake
+        whose window simply ended (clarification 123(1): the cycle queues those after its barrier wake), or False to
+        hold it. Every wake but a control frame's is decided exactly as before."""
+        if size < entry.seen:
+            return 'now'
+        start = max(entry.seen, entry.peeked - len(CONTROL_FRAME) + 1)  # a marker split by two writes is still found
+        data = b''
+        if size > entry.peeked and size - start <= PEEK_BYTES:
+            data = os.pread(entry.fd, size - start, start)
+            self.peeked_bytes += len(data)
+            if (at := data.find(CONTROL_FRAME)) >= 0:
+                self.woken_by_control += 1
+                if start + at >= entry.seen + FIRST_READ_BYTES:
+                    self.control_past_first_read += 1  # reached after the reader's own fairness yield, as today
+                return 'control'
+        if self.coalesce <= 0:
             return 'now'
         if entry.due is not None and now >= entry.due:
             self.woken_by_window += 1
             return 'window'
-        start = max(entry.seen, entry.peeked - len(CONTROL_FRAME) + 1)  # a marker split by two writes is still found
-        if size - start > PEEK_BYTES:
+        if size - start > PEEK_BYTES or TURN_END in data:
             self.woken_by_control += 1
             return 'now'
-        if size > entry.peeked:
-            data = os.pread(entry.fd, size - start, start)
-            self.peeked_bytes += len(data)
-            if CONTROL_FRAME in data or TURN_END in data:
-                self.woken_by_control += 1
-                return 'now'
         return False
 
     def _woken(self, entries, seen):
@@ -949,9 +997,67 @@ class Syncer:
         if self.state != 'running':
             return
         now = time.monotonic()
+        lag = self.wake_lag['back']
         for entry in entries:
+            entry.woke_at, entry.woke_path = seen, 'back'
             entry.reader.wake.set()
             self.raw_lag_ms.add((now - seen) * 1000)  # found on the Syncer's thread, woken on the loop's
+            lag.add((now - seen) * 1000)
+
+    def _schedule_first(self, entries, seen):
+        """Clarification 132(2)(a), from the Syncer's thread: the wake of readers whose new bytes hold a control frame,
+        at the front of the loop's ready queue as :meth:`_schedule_wake` puts the barrier's (``self.front``, decided at
+        start), so a callback request is never held behind the hundreds of callbacks a busy loop queues; any other loop:
+        the back, as every other wake. Safe to jump the queue: the wake only sets these readers' events (and puts their
+        tasks first), microseconds of work; the read it starts is the step the loop would run for them anyway, and
+        every other wake keeps its order behind. Two front wakes scheduled while the loop runs one long step run
+        newest first, as two barrier wakes do."""
+        loop, front = self.loop, self.front
+        if front is not None and not loop.is_closed():
+            front.appendleft(asyncio.Handle(self._woken_first, (entries, seen), loop))
+            loop._write_to_self()
+            self.reader_wakes_first += 1
+        else:
+            loop.call_soon_threadsafe(self._woken, entries, seen)
+
+    def _woken_first(self, entries, seen):
+        """Clarification 132(2)(a), the front wake on the loop's thread: each reader's wake is set and, where
+        ``_first_resume`` found it possible, its task (the event's one waiter, ``Reader.read``) is resumed in the
+        loop's very next callback, ahead of everything queued, rather than through its event's waiter at the back."""
+        if self.state != 'running':
+            return
+        now = time.monotonic()
+        lag = self.wake_lag['first']
+        for entry in entries:
+            entry.woke_at, entry.woke_path = seen, 'first'
+            self.raw_lag_ms.add((now - seen) * 1000)
+            lag.add((now - seen) * 1000)
+        if self.first_resume and 'call_soon' not in vars(self.loop):
+            self.resumed_first += self._resume_first([entry.reader for entry in entries])
+        else:
+            for entry in entries:
+                entry.reader.wake.set()
+
+    def _resume_first(self, readers):
+        """Clarification 132(2)(a), inside the front wake: set each reader's wake so that the task wakeups it schedules
+        (its waiter's future resolved, which schedules through ``loop.call_soon``) go to the front of the ready queue
+        in their order, not its back. The loop's ``call_soon`` is shadowed on the loop object for exactly these
+        ``set()`` calls, on the loop's own thread; another thread schedules through ``call_soon_threadsafe``, which
+        never looks it up, so nothing else is moved. Answers how many task wakeups went first."""
+        loop, handles = self.loop, []
+
+        def first(callback, *args, context=None):
+            handle = asyncio.Handle(callback, args, loop, context)
+            handles.append(handle)
+            return handle
+        loop.call_soon = first
+        try:
+            for reader in readers:
+                reader.wake.set()
+        finally:
+            del loop.call_soon
+        self.front.extendleft(reversed(handles))  # in the order they were scheduled, before everything queued
+        return len(handles)
 
     def _sync_paths(self, paths):
         """Channel files synced by path on the calling thread, each once: ``(key, path)`` pairs. Each one's length is
@@ -1388,6 +1494,7 @@ class Syncer:
             return
         self.loop = asyncio.get_running_loop()
         self.front = _front(self.loop)      # clarification 127: where the barrier's wake goes
+        self.first_resume = _first_resume(self.loop)  # 132(2)(a): a control frame's reader task can be resumed first
         self.state = 'running'
         self.last_cycle = time.monotonic()
         self.switch_was = sys.getswitchinterval()
@@ -1518,6 +1625,12 @@ class Syncer:
                 'wake_burst': self.wake_burst.view(),
                 'barrier_wake': {'path': 'front' if self.front is not None else 'back',
                                  'front': self.wakes_front, 'back': self.wakes_back},
+                # Clarification 132(2)(a): a control frame's reader wake, its path, and each way's crossing.
+                'reader_wake': {'path': ('front+resume' if self.first_resume else 'front') if self.front is not None
+                                else 'back', 'first': self.reader_wakes_first, 'resumed_first': self.resumed_first,
+                                'control_past_first_read': self.control_past_first_read,
+                                'lag_ms': {way: hist.view() for way, hist in self.wake_lag.items()},
+                                'resume_ms': {way: hist.view() for way, hist in self.resume_lag.items()}},
                 'log_bytes': {'file': log_file, 'largest': max(self.log_largest, log_file or 0), 'frames': frames,
                               'frames_written': self.log_frames_written + (frames or 0),
                               'outstanding_frames': (frames - backfill)
@@ -1612,7 +1725,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1656,7 +1769,7 @@ class Syncer:
             owed, self.owed = self.owed[:FIRST_SYNCS], self.owed[FIRST_SYNCS:]
         if sweep:
             self.last_sweep, self.sweeps = now, self.sweeps + 1
-        woken, held, rearm, later = [], [], [], []
+        woken, first, held, rearm, later = [], [], [], [], []
         try:
             for entry in due:
                 began = time.monotonic()
@@ -1666,9 +1779,13 @@ class Syncer:
                     if entry.wd is None:
                         rearm.append(entry)  # a spent watch whose write changed nothing it waits for
                 elif (why := self._wake_now(entry, size, now)):
-                    # grown (or shorter than its checkpoint: its read says so); a window that simply ended is woken
-                    # after this cycle's barrier wake (clarification 123(1)), a control frame or a turn's end at once
-                    (later if why == 'window' else woken).append(entry)
+                    # grown (or shorter than its checkpoint: its read says so); a control frame's wake goes to the
+                    # front of the loop's queue (clarification 132(2)(a)), a window that simply ended is woken after
+                    # this cycle's barrier wake (clarification 123(1)), a turn's end and the rest at once, in order
+                    if why == 'control' and self.front is not None:
+                        first.append(entry)
+                    else:
+                        (later if why == 'window' else woken).append(entry)
                 else:
                     held.append((entry, size))  # in its window: woken when it ends, or at a control frame
                     if entry.wd is None:
@@ -1677,7 +1794,7 @@ class Syncer:
             with self.lock:
                 for entry in due:
                     entry.busy = False
-                for entry in (*woken, *later):
+                for entry in (*first, *woken, *later):
                     entry.want, entry.due = False, None
                     self.windowed.discard(entry)
                 for entry, size in held:
@@ -1701,12 +1818,14 @@ class Syncer:
             again = bool(self.recheck)
         if again:
             self._kick()
-        if woken or later:
+        if first or woken or later:
             if sweep:
-                self.wakes_by_sweep += len(woken) + len(later)
+                self.wakes_by_sweep += len(first) + len(woken) + len(later)
             else:
-                self.wakes_by_watch += len(woken) + len(later)
-            self.wake_burst.add(len(woken) + len(later))
+                self.wakes_by_watch += len(first) + len(woken) + len(later)
+            self.wake_burst.add(len(first) + len(woken) + len(later))
+        if first:   # clarification 132(2)(a): a control request is never held behind the loop's queue
+            self._schedule_first(first, now)
         if woken:
             self.loop.call_soon_threadsafe(self._woken, woken, now)
         if owed:

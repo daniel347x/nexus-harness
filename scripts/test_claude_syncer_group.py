@@ -507,6 +507,116 @@ def test_the_barrier_wake_jumps_the_loop_queue_and_falls_back_to_its_back(tmp_pa
     asyncio.run(scenario())
 
 
+def test_a_control_frame_s_reader_wake_and_its_task_jump_the_loop_queue_and_fall_back_to_its_back(tmp_path, mode):
+    """Clarification 132(2)(a): a reader whose new bytes hold a control frame is woken at the front of the loop's
+    ready queue and, on CPython 3.12's selector loop, its task (the event's waiter) resumes in the very next callback,
+    before callbacks already queued; with the resume not possible its wake still runs first and the task resumes at the
+    back; on any other loop both go to the back, after them. The loop's call_soon is never left shadowed. A streamed
+    script's callback requests take the front path and are each answered once."""
+    mode('group')
+
+    class Waiting:                  # a reader's part the wake touches: its event, its path and offset for _Entry
+        def __init__(self, name):
+            self.name, self.wake, self.path, self.offset = name, asyncio.Event(), Path('/nonexistent') / name, 0
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            sync, loop, order = host.syncer, asyncio.get_running_loop(), []
+            if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
+                assert sync.front is loop._ready and sync.first_resume  # the fast path is the one 3.12 takes
+                assert (await host.dispatch({'method': 'health'}))['sync']['reader_wake']['path'] == 'front+resume'
+            sync.hold.set()  # no round of the Syncer's own: this test schedules the wakes
+            await until(lambda: not sync.in_cycle)
+            for front, resume in ((syncer._front(loop), True), (syncer._front(loop), False), (None, False)):
+                sync.front, sync.first_resume = front, resume
+                name = 'front+resume' if resume else 'front' if front is not None else 'back'
+                reader = Waiting(name)
+                entry = syncer._Entry(reader, None, name)
+
+                async def reading(reader=reader):
+                    await reader.wake.wait()
+                    order.append(reader.name)  # in the step its resume runs
+                task = asyncio.create_task(reading())
+                await asyncio.sleep(0)         # it waits on its event now
+                for index in range(5):
+                    loop.call_soon(order.append, f'{name} queued {index}')
+                thread = threading.Thread(target=sync._schedule_first, args=([entry], time.monotonic()))
+                thread.start()                 # as the Syncer's thread does
+                thread.join()
+                await task
+                queued = [index for index, item in enumerate(order) if item.startswith(f'{name} queued')]
+                if resume:
+                    assert order.index(name) < queued[0], order
+                else:
+                    assert order.index(name) > queued[-1], order
+                assert entry.woke_path == ('first' if front is not None else 'back') and entry.woke_at is not None
+                assert 'call_soon' not in vars(loop)  # the shadow is only ever around the wake's own set()
+            wake = (await host.dispatch({'method': 'health'}))['sync']['reader_wake']
+            assert wake['first'] >= 2 and wake['resumed_first'] >= 1, wake
+            assert wake['lag_ms']['first']['count'] >= 2 and wake['lag_ms']['back']['count'] >= 1, wake
+            sync.front, sync.first_resume = syncer._front(loop), syncer._first_resume(loop)
+            sync.hold.clear()
+            if sync.first_resume:          # the streamed path: a hook and a permission request, each answered once
+                session = await launch(host, tmp_path)
+                before = (await host.dispatch({'method': 'health'}))['sync']['reader_wake']
+                await send(session, 'script 1')
+                assert asked(session) and all(answers(session).get(f['request_id']) == 1 for f in asked(session))
+                after = (await host.dispatch({'method': 'health'}))['sync']['reader_wake']
+                assert after['first'] > before['first'] and after['resumed_first'] > before['resumed_first'], after
+                assert after['resume_ms']['first']['count'] > before['resume_ms']['first']['count'], after
+    asyncio.run(scenario())
+
+
+def test_only_a_control_frame_s_wake_jumps_and_every_other_wake_is_decided_as_before(tmp_path):
+    """Clarification 132(2)(a): the tail answers 'control' for new bytes holding a control frame, looked for first
+    (so even as its window ends, or with the window off); a delta still waits in its window, a window that ended is
+    'window', a turn's result and a file shorter than what was read are 'now', exactly as before. A control frame that
+    begins past the woken read's first 64 KiB is counted (its read comes after the reader's own fairness yield)."""
+    path = tmp_path / 'stdout.bin'
+    path.write_bytes(b'')
+    fd = os.open(path, os.O_RDONLY)
+    sync = syncer.Syncer.__new__(syncer.Syncer)   # only _wake_now's own state
+    sync.coalesce, sync.woken_by_window, sync.woken_by_control = .1, 0, 0
+    sync.peeked_bytes = sync.control_past_first_read = 0
+
+    class Read:
+        path, offset = tmp_path / 'stdout.bin', 0
+
+    def at(offset, due=None):
+        entry = syncer._Entry(Read(), fd, 'stdout.bin')
+        entry.seen = entry.peeked = offset
+        entry.due = due
+        return entry
+
+    def grow(data):
+        with open(path, 'ab') as handle:
+            handle.write(data)
+        return path.stat().st_size
+    try:
+        now = time.monotonic()
+        one = grow(b'{"type":"stream_event","event":{"delta":{"text":"x"}}}\n')
+        assert sync._wake_now(at(0), one, now) is False                 # a delta waits in its window
+        assert sync._wake_now(at(0, due=now - 1), one, now) == 'window'  # its window over: after the barrier wake
+        two = grow(b'{"type":"result","subtype":"success"}\n')
+        assert sync._wake_now(at(one), two, now) == 'now'                # a turn's result: at once, in its order
+        three = grow(b'{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool"}}\n')
+        assert sync._wake_now(at(two), three, now) == 'control'
+        assert sync._wake_now(at(two, due=now - 1), three, now) == 'control'  # first, even as its window ends
+        split = at(two)
+        split.peeked = two + 5                                            # '"cont' seen by an earlier peek
+        assert sync._wake_now(split, three, now) == 'control'             # a marker split by two writes is found
+        assert sync._wake_now(at(three + 1), three, now) == 'now'         # shorter than what was read
+        assert sync.control_past_first_read == 0
+        far = grow(b'{"type":"assistant","text":"' + b'x' * 70000 + b'"}\n'
+                   b'{"type":"control_request","request_id":"r2","request":{"subtype":"hook_callback"}}\n')
+        assert sync._wake_now(at(three), far, now) == 'control' and sync.control_past_first_read == 1
+        sync.coalesce = 0                                                 # the window off (a scratch knob)
+        assert sync._wake_now(at(0), one, now) == 'now'
+        assert sync._wake_now(at(two), three, now) == 'control'
+    finally:
+        os.close(fd)
+
+
 def test_an_input_decided_in_a_batch_waits_for_its_own_commit_and_no_later_one(tmp_path, mode, monkeypatch):
     """Clarification 123(1): an input decided inside a read's batch has that batch's commit as its writer's log
     target (the request's event, its decision and its intent are that one transaction), so the commits other sessions
