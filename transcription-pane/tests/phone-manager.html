@@ -6,14 +6,17 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(RUNNING_ONLY)console.info('Phone Running check',name,!!ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const RUNNING_ONLY=new URLSearchParams(location.search).has('running');
-  const report=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);document.body.dataset.testPassed=String(checks.every(x=>x.passed));};
+  const STORAGE_ONLY=new URLSearchParams(location.search).has('storage'),BASELINE=new URLSearchParams(location.search).has('baseline');
+  const JOURNAL_ONLY=new URLSearchParams(location.search).has('journal');
+  let storageMeasurements=null;
+  const report=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,...(storageMeasurements?{storageMeasurements}:{})},null,2);document.body.dataset.testPassed=String(checks.every(x=>x.passed));};
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
     const [runningCSS,tokensCore,runningGauges,runningStrip,gaugeFixture]=await Promise.all(['running-strip.css','tokens-core.js','running-gauges.js','running-strip.js','../tests/fixtures/tokens/gauges.json'].map(read));
-    const [editRecords,noteEditor]=await Promise.all(['edit-records.js','note-editor.js'].map(read));
+    const [editRecords,noteEditor,draftsJS,ocManager,browserStorage]=await Promise.all(['edit-records.js','note-editor.js','drafts.js','opencode-manager.js','browser-storage.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -304,13 +307,93 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+runningCSS+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,...(RUNNING_ONLY?[editRecords,noteEditor]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
+    if(STORAGE_ONLY) {
+      await api.selectManager(A.executionId);
+      const breakdown=()=>w.opcBrowserStorage.measure(w.localStorage);
+      // Real app writes, including the complete draft witness in each Send journal. No fake journal envelope here.
+      for(let i=0;i<50;i++) {
+        edit(('Brain dump '+i+' · A realistic paragraph about the work. 😀\n').repeat(450));
+        await api.send();
+      }
+      // Other realistic holders, all isolated synthetic records. Marks have no localStorage cache: marks.js uses
+      // server stores, so their contribution is zero, not a guessed browser copy of the Library.
+      phoneFixture.store.set('pane_m_v1:original',JSON.stringify(Array.from({length:10},(_,i)=>({text:'Prior Refine original '+i+' '+ 'words '.repeat(1500),at:new Date().toISOString(),action:'Send'}))));
+      const notes=w.opcEditRecords.create({storage:w.localStorage,tabId:'fixture-note-owner'});
+      for(let i=0;i<4;i++) notes.begin({targetKind:'note',key:'fixture-note-'+i,text:'Note words '.repeat(700),base:''});
+      const oc=w.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:w.localStorage});
+      for(let i=0;i<3;i++) {
+        const operationId='44444444-4444-4444-8444-'+String(i).padStart(12,'0'),nativeId='msg_123456789abcABCDEFGHIJKLMN';
+        const text='An earlier OpenCode Manager message. '.repeat(220);
+        oc.save({operationId,kind:'send',nativeId,createdAt:phoneFixture.now+i,handledAck:true,
+          intent:{schemaVersion:1,backend:'opencode',operationId,kind:'send',target:{backend:'opencode',sessionId:'ses_fixtureManager',witness:'a'.repeat(64)},original:text,submitted:text.trim()},
+          receipt:{state:'delivered',acknowledged:true,nativeId,intentRef:operationId}});
+      }
+      for(let i=0;i<20;i++) phoneFixture.store.set('pane_m_v1:control:fixture-'+i,JSON.stringify({schemaVersion:1,state:'applied',value:'claude-opus-5-5',at:phoneFixture.now}));
+      phoneFixture.store.set('pane_view_history_v1:phone',JSON.stringify({entries:Array.from({length:30},(_,i)=>({handle:'fixture-'+i,title:'A remembered View root '+i,description:'A short description.',source:'Chat'}))}));
+      phoneFixture.store.set('refine_system_prompt','A saved custom cleanup instruction. '.repeat(150));
+      storageMeasurements={basis:'Actual phone page and draft owner; 50 synthetic upper-tail dictated messages plus realistic recovery and settings holders; no device data',marksLocalBytes:0,afterFifty:breakdown()};
+      const prefix='pane_m_v1:send:',journal=[...phoneFixture.store].find(([key])=>key.startsWith(prefix));
+      const template=JSON.parse(journal[1]),long='  '+('A long dictated brain dump with complete words and emoji 😀.\n').repeat(1200)+'END Ω  ';
+      edit(long);
+      const originalBefore=phoneFixture.store.get('pane_m_v1:original'),draftsBefore=api.drafts().get(api.drafts().activeId()).text;
+      // A nearly full 5 MiB origin composed of finished, valid journals. Bypass the fake quota only while seeding
+      // old-profile data, exactly as a reload of an existing profile finds it.
+      for(const key of [...phoneFixture.store.keys()])if(key.startsWith(prefix))phoneFixture.store.delete(key);
+      let seq=0;
+      for(;;) {
+        const messageUuid='33333333-3333-4333-8333-'+String(++seq).padStart(12,'0');
+        const key=prefix+messageUuid,value=JSON.stringify({...template,messageUuid,createdAt:phoneFixture.now+seq,
+          state:'settled',handledAck:true,receipt:{durable:true,acknowledged:true}});
+        if(breakdown().totalBytes+2*(key.length+value.length)>5*1024*1024) break;
+        phoneFixture.store.set(key,value);
+      }
+      phoneFixture.quota=5*1024*1024;
+      storageMeasurements.beforeLongSend=breakdown();
+      const before=phoneFixture.posts.length;
+      await api.send();
+      storageMeasurements.afterLongSend=breakdown();
+      check('Measured old-profile storage is dominated by finished phone Send journals',
+        storageMeasurements.beforeLongSend.kinds['Phone Send journals'].bytes>4*1024*1024);
+      if(BASELINE) {
+        check('Baseline reproduces quota refusal before POST and keeps the complete long draft',
+          phoneFixture.posts.length===before&&box.value===long&&el('status').textContent.includes('storage is full or unavailable'));
+      } else {
+        check('A long Send into a full finished-journal profile saves and reads its journal before exactly one POST',
+          phoneFixture.posts.length===before+1&&phoneFixture.posts.at(-1).journalBeforePost&&phoneFixture.posts.at(-1).body.original===long);
+        check('The exact ACK clears only the sent draft and Last original stays byte-for-byte intact',
+          box.value===''&&draftsBefore===long&&phoneFixture.store.get('pane_m_v1:original')===originalBefore);
+        check('Finished history stays within its byte budget after repeated long Sends',
+          breakdown().kinds['Phone Send journals'].bytes<=512*1024);
+        // Force a real quota exception after ordinary retention, then prove a single recovery retry, not merely
+        // startup cleanup. Everything besides finished journals and this exact attempt remains protected.
+        edit(long+' A second Send.');
+        const attempts=phoneFixture.storage.length,postCount=phoneFixture.posts.length;
+        phoneFixture.quota=breakdown().totalBytes+1024;
+        await api.send();
+        check('Quota recovery removes finished journals and retries the same exact durable write before posting',
+          phoneFixture.posts.length===postCount+1&&phoneFixture.posts.at(-1).journalBeforePost&&
+          phoneFixture.storage.slice(attempts).filter(row=>row[0]==='set'&&row[1]===prefix+phoneFixture.posts.at(-1).body.messageUuid).length>=2);
+        phoneFixture.quota=1;edit('A final complete draft that cannot fit.');
+        const failedBefore=phoneFixture.posts.length;await api.send();
+        check('A remaining failure names storage kinds and sizes beside copy guidance without posting or losing Last original',
+          phoneFixture.posts.length===failedBefore&&box.value==='A final complete draft that cannot fit.'&&
+          phoneFixture.store.get('pane_m_v1:original')===originalBefore&&el('status').textContent.includes('Storage use (UTF-16')&&
+          el('status').textContent.includes('Note edit records')&&el('status').textContent.includes('Copy your draft'));
+      }
+      phoneFixture.quota=null;
+      report();return;
+    }
+    if(JOURNAL_ONLY) {
+      await api.selectManager(A.executionId);edit('First exact journaled Send.');await api.send();
+      await checkJournalRetention();report();return;
+    }
     if(RUNNING_ONLY) {
       await api.selectManager(A.executionId);edit('Running keeps this exact draft 雪');
       el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
@@ -1895,6 +1978,7 @@
     check('exact old receipt may clear identical restored same-Manager draft without resend, and unlocks Send',box.value===''&&phoneFixture.posts.length===postCount&&!el('send').disabled);
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);
 
+    async function checkJournalRetention() {
     // A months-old phone profile: clean its backlog even before a draft or setting is saved.
     const prefix='pane_m_v1:send:',template=phoneFixture.posts.at(-1).op;
     for(const key of [...phoneFixture.store.keys()])if(key.startsWith(prefix))phoneFixture.store.delete(key);
@@ -1923,7 +2007,7 @@
       phoneFixture.store.get(prefix+'invalid')===JSON.stringify({state:'settled',createdAt:0})&&[...otherKeys].every(([key,value])=>phoneFixture.store.get(key)===value));
     edit('Draft saves after backlog cleanup.');el('model').value='after-cleanup/model';el('model').dispatchEvent(new w.Event('change'));
     check('startup cleanup frees draft and Refine-settings saves under a 5 MiB quota',JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value&&
-      phoneFixture.store.get('refine_openrouter_model')==='after-cleanup/model');
+      phoneFixture.store.get('refine_'+el('provider').value+'_model')==='after-cleanup/model');
     const longRunPosts=phoneFixture.posts.length;
     for(let i=0;i<1050;i++){phoneFixture.now++;edit('Long-running phone Send '+i);await api.send();}
     check('1050 more deliberate Sends stay journaled, clear on exact ACK and retain only 50 finished records',phoneFixture.posts.length===longRunPosts+1050&&
@@ -1936,6 +2020,8 @@
       el('status').dataset.error==='true'&&el('status').textContent.includes('storage is full or unavailable')&&el('status').textContent.includes('Copy your draft')&&
       el('status').textContent.includes('do not clear site data while any Send is unresolved'));
     phoneFixture.quota=null;
+    }
+    await checkJournalRetention();
     // ---- usage-limit halt (host quota_halt): Chat's ⛔ banner under the state line and the ⛔ on the Manager's chip,
     // both gone when the next accepted input clears it or the halt names an older generation.
     const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};

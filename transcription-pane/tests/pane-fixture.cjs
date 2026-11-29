@@ -9,6 +9,7 @@ const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults
 const core = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
 const settings = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
 const ocManager = fs.readFileSync(path.join(__dirname, '../static/opencode-manager.js'), 'utf8');
+const browserStorage = fs.readFileSync(path.join(__dirname, '../static/browser-storage.js'), 'utf8');
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 function messageEvents(response) {
@@ -88,6 +89,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   };
   vm.createContext(ctx);
   vm.runInContext(defaults + '\n' + core + '\n' + settings, ctx);
+  vm.runInContext(browserStorage, ctx);
   vm.runInContext(ocManager, ctx);
   if (coreHook) coreHook(ctx);
   vm.runInContext(reader, ctx);

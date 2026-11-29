@@ -1825,10 +1825,18 @@ unchanged same target/draft and persisted original. Desktop reload keeps its dra
 its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
 older work monotonically. Another target's receipt cannot clear or hold the current draft.
 
-OpenCode original/journal slots retain full text without the native legacy recovery's rolling bounds.
-Browser storage failure prevents an unjournaled execution, never accepts a crop. Legacy Claude keys,
-originals and unresolved receipts remain; no site-storage clear is a recovery step. PC and phone
-drafts remain independent. OpenCode browser slots are `pane_manager_v1:opencode:*` on desktop and
+**Browser storage:** a Send keeps its complete text and exact draft witness; it is never cropped to fit.
+Finished history now has a **512 KiB / 50 whole-record budget per journal family**, rather than 50
+arbitrarily large phone Sends or unbounded OpenCode history. The desktop's native journal keeps one
+slot per execution/generation, not one per Send, and applies the same finished-history budget.
+Pending, uncertain and accepted operations, unreadable records, and ACKs still needing draft handling
+are never collected. On a quota error, the owning page frees finished journals oldest first and retries
+the exact write once; drafts, Last original and note recovery are untouched. If it still fails, Send
+does not POST and Status messages keeps the copy-your-draft guidance plus sizes by storage kind
+(UTF-16 key + value estimates, not message text). No new Send limit or confirmation is added.
+Reload `/m`, then tap Send; desktop browser assets also activate on reload, with no server restart.
+Legacy Claude keys, originals and unresolved receipts remain; no site-storage clear is a recovery step.
+PC and phone drafts remain independent. OpenCode browser slots are `pane_manager_v1:opencode:*` on desktop and
 `pane_m_v1:manager:opencode:*` on phone; the pane's private durable journal is
 `~/.local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3`.
 
@@ -5881,6 +5889,15 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+Send-storage checks: `node --test transcription-pane/tests/browser-storage.test.cjs` covers size-only
+diagnostics, byte budgets, one quota retry, desktop reference-index races and both OpenCode prefixes.
+The browser runner's `--suite phone-storage` measures the actual phone page with realistic synthetic
+records, fills a 5 MiB origin with finished journals, and proves a long Send saves before POST,
+preserves Last original and explains an unrecoverable failure. `--suite phone-journal` runs the existing
+retention/unresolved-ACK checks independently of account tests. `phone-storage-baseline` is opt-in
+before-fix evidence, not a current regression pass. These are isolated Chrome fixtures, not a reading
+of the iPhone's storage or a claim of native Safari acceptance.
 
 Scratch goes in `__repos/oc-scratch/opencode-companion/`, never inside a repository.
 Delete your own scratch when the job is done, keeping only receipts a record cites; browser runners delete their own Chrome profiles.

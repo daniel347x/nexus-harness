@@ -20,7 +20,8 @@ from urllib.parse import unquote, urlsplit
 
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
-FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1'}
+FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1', 'phone-storage': 'phone-manager.html?storage=1',
+                   'phone-storage-baseline': 'phone-manager.html?storage=1&baseline=1', 'phone-journal': 'phone-manager.html?journal=1'}
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 BASELINE_SUITES['u25-p55-piece-check-390'] = 'u25-p55-piece-check.html?width=390&settled=1'
@@ -28,8 +29,8 @@ BASELINE_SUITES['u25-p55-piece-control'] = 'u25-p55-piece-check.html?control=1'
 BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&width=390'
 BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
 # The original class-restoration controls remain opt-in evidence, never default acceptance.
-EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool')
-SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running',
+EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline')
+SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'refine-edited', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
           'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'tokens-view', 'running-gauges', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
@@ -51,7 +52,7 @@ SUITES += ('u25-p55-piece-check',)
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
-NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running')
+NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running', 'phone-storage', 'phone-storage-baseline', 'phone-journal')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line', 'refine-edited') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += ('u25-p55-piece-check',)
@@ -158,7 +159,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running selects the existing phone Manager fixture's focused Running path so unrelated account scenarios cannot hide its coverage. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

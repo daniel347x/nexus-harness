@@ -88,7 +88,13 @@ function windowOverBox() {
 }
 const ls = {
   get: (k, d = null) => { const v = localStorage.getItem(k); return v === null ? d : v; },
-  set: (k, v) => localStorage.setItem(k, v),
+  set: (k, v) => {
+    if(!globalThis.opcBrowserStorage) return localStorage.setItem(k,v);
+    return opcBrowserStorage.write(localStorage,k,v,keep=>{
+      pruneClaudeJournals({all:true,keep});
+      ocManagerJournal?.prune?.({all:true,keep});
+    });
+  },
   del: (k) => localStorage.removeItem(k),
 };
 // @beacon[
@@ -1860,7 +1866,7 @@ function endedManagerText(t) {
 // ---------------------------------------------------------------- OpenCode Manager device adapter (the same editor/viewer)
 let ocManagerJournal = null;
 function openCodeManagerApi() {
-  return ocManagerJournal ||= opcOpenCodeManager.create({prefix:'pane_manager_v1'});
+  return ocManagerJournal ||= opcOpenCodeManager.create({prefix:'pane_manager_v1',reclaim:keep=>pruneClaudeJournals({all:true,keep})});
 }
 // @beacon[
 //   id=opc-pane@acceptOpenCodeManager,
@@ -2958,6 +2964,16 @@ function readClaudeJournals(key) {
     if (!Array.isArray(saved.slots) || new Set(saved.slots).size !== saved.slots.length || saved.slots.some(s=>typeof s !== 'string' || !/^cc-[0-9a-f-]{36}\/[1-9][0-9]*$/.test(s))) throw new Error('invalid native journal references; preserve storage');
     return saved.slots.map(slot=>{const op=JSON.parse(ls.get(key+':'+slot,'null'));if(!op || claudeOperationKey(op.target)!==slot)throw new Error('native journal reference missing or changed; preserve storage');return op;});
   })() : [saved];
+  // A slot written by another tab while finished references were being retired is still authoritative even if
+  // its index update has not landed. Discover physical slots too, so cleanup can never hide that new pending Send.
+  const known=new Set(operations.map(op=>claudeOperationKey(op.target)));
+  for(let i=0;i<localStorage.length;i++) {
+    const name=localStorage.key(i);if(!name?.startsWith(key+':'))continue;
+    const slot=name.slice(key.length+1);if(known.has(slot))continue;
+    const op=JSON.parse(ls.get(name,'null'));
+    if(!op || claudeOperationKey(op.target)!==slot)throw new Error('native journal slot missing or changed; preserve storage');
+    operations.push(op);known.add(slot);
+  }
   for (const op of operations) {
     const t = op.target;
     if (op.schemaVersion !== 1 || !t || !isClaudeManager(t) || !targetRefValid(t.targetRef) ||
@@ -2970,45 +2986,95 @@ function readClaudeJournals(key) {
   return new Map(operations.map(op=>[claudeOperationKey(op.target),op]));
 }
 // @beacon[
+//   id=opc-pane@pruneClaudeJournals,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Budgets finished desktop generation slots to 512 KiB and 50 records per journal family. Writes the smaller reference index before removing exact unchanged slots, retaining unresolved operations and unhandled ACKs; quota recovery frees finished slots oldest first without touching drafts or originals.,
+// ]
+function pruneClaudeJournals({all=false,keep=null}={}) {
+  const budget=globalThis.opcBrowserStorage;if(!budget) return;
+  for(const key of [K.claudeSend,K.claudeControl]) {
+    const stored=readClaudeJournals(key),finished=[];
+    for(const [slot,op] of stored) {
+      const name=key+':'+slot,raw=localStorage.getItem(name);
+      if(!raw) continue; // Legacy inline records are migrated by their owner.
+      if(key===K.claudeSend && (op.acknowledged || op.receipt?.acknowledged || op.steer && op.receipt?.queued) && !op.handledAck) continue;
+      const done=key===K.claudeSend ? op.refused || op.released ||
+        op.handledAck && op.receipt?.acknowledged && !op.uncertain ||
+        op.receipt?.completed || op.receipt?.cancelled : op.refused || op.settled;
+      if(done) finished.push({key:name,raw,at:Number.isFinite(op.at)?op.at:0,slot});
+    }
+    const remove=budget.expired(finished,{all,keep}).filter(entry=>localStorage.getItem(entry.key)===entry.raw);
+    if(!remove.length) continue;
+    const removed=new Set(remove.map(entry=>entry.slot));
+    const index=JSON.stringify({schemaVersion:2,slots:[...stored.keys()].filter(slot=>!removed.has(slot))});
+    // Direct writes avoid a recursive quota-recovery attempt. A smaller index must stick before any slot leaves.
+    localStorage.setItem(key,index);
+    if(localStorage.getItem(key)!==index) throw new Error('native journal cleanup index readback failed');
+    for(const entry of remove) {
+      if(localStorage.getItem(entry.key)!==entry.raw) continue;
+      localStorage.removeItem(entry.key);journalMap(key).delete(entry.slot);
+      if(key===K.claudeSend && claudeOperationKey(state.claudeSend?.target)===entry.slot) state.claudeSend=null;
+      if(key===K.claudeControl && claudeOperationKey(state.claudeControl?.target)===entry.slot) state.claudeControl=null;
+    }
+  }
+}
+// @beacon[
 //   id=opc-pane@saveClaudeJournal,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Saves/readbacks bounded execution/generation journals and merged reference inventories. Only a new Send may replace a slot's UUID; stale updates adopt the current slot instead. Same-UUID checked release and handled ACK survive later writers in storage and the selected local map.,
+//   comment=Saves/readbacks execution/generation journals and merged reference inventories, with a byte budget for finished history and one finished-slot cleanup and retry on quota failure. Only a new Send may replace a slot's UUID; stale updates adopt the current slot instead. Same-UUID checked release and handled ACK survive later writers in storage and the selected local map; unresolved slots and unhandled ACKs never collect.,
 // ]
 function saveClaudeJournal(key, value, newSend=false) {
-  const slot = claudeOperationKey(value.target), storageKey = key+':'+slot;
-  const map = journalMap(key), stored = readClaudeJournals(key);
-  if (key === K.claudeSend) {
-    const prior=stored.get(slot) || map.get(slot);
-    if (prior && prior.messageUuid !== value.messageUuid && !newSend) {
-      map.set(slot,prior);
-      if (claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=prior;
-      return null; // An already-settled older UUID need not displace the newer recovery entry.
+  const budget=globalThis.opcBrowserStorage,keep=key+':'+claudeOperationKey(value.target);
+  const writeExact=(name,text)=>{
+    try {
+      localStorage.setItem(name,text);
+      if(localStorage.getItem(name)!==text) throw new Error('native journal write readback failed');
+    } catch(error) { error.storageWrite=true;throw error; }
+  };
+  const persist=()=>{
+    const slot = claudeOperationKey(value.target), storageKey = key+':'+slot;
+    pruneClaudeJournals({keep:storageKey});
+    const map = journalMap(key), stored = readClaudeJournals(key);
+    if (key === K.claudeSend) {
+      const prior=stored.get(slot) || map.get(slot);
+      if (prior && prior.messageUuid !== value.messageUuid && !newSend) {
+        map.set(slot,prior);
+        if (claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=prior;
+        return null; // An already-settled older UUID need not displace the newer recovery entry.
+      }
+      if (prior?.messageUuid === value.messageUuid) Object.assign(value,
+        prior.released ? {released:prior.released} : {}, prior.handledAck ? {handledAck:true} : {});
     }
-    if (prior?.messageUuid === value.messageUuid) Object.assign(value,
-      prior.released ? {released:prior.released} : {}, prior.handledAck ? {handledAck:true} : {});
+    const encoded = JSON.stringify(value);
+    if (encoded.length*2 + (!value.receipt ? 16384 : 0) > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
+    const merged = new Map([...map,...stored]); // Fresh stored dispositions win over a stale page's map.
+    const slots = [...new Set([...merged.keys(),slot])];
+    const index = JSON.stringify({schemaVersion:2,slots});
+    if (index.length*2 > 4*1024*1024) throw new Error('native journal reference index exceeds recovery bound; preserve storage');
+    // Migrate legacy entries before replacing their reference index. A failed
+    // migration leaves the old v1 recovery record in place and prevents the POST.
+    for (const [oldSlot,old] of merged) if (oldSlot !== slot && ls.get(key+':'+oldSlot) === null) writeExact(key+':'+oldSlot,JSON.stringify(old));
+    writeExact(storageKey,encoded);writeExact(key,index);
+    map.set(slot,value);
+    if (key === K.claudeSend && claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=value;
+    return value;
+  };
+  try { return persist(); }
+  catch(error) {
+    if(budget?.quota(error)) {
+      try {
+        pruneClaudeJournals({all:true,keep});ocManagerJournal?.prune?.({all:true,keep});
+        return persist(); // Rebuild references after collection; never republish an index naming removed slots.
+      } catch(retry) { throw budget.failure(localStorage,retry); }
+    }
+    throw budget && error.storageWrite ? budget.failure(localStorage,error) : error;
   }
-  const encoded = JSON.stringify(value);
-  if (encoded.length*2 + (!value.receipt ? 16384 : 0) > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
-  const merged = new Map([...stored,...map]);
-  const slots = [...new Set([...merged.keys(),slot])];
-  const index = JSON.stringify({schemaVersion:2,slots});
-  if (index.length*2 > 4*1024*1024) throw new Error('native journal reference index exceeds recovery bound; preserve storage');
-  // Migrate legacy entries before replacing their reference index. A failed
-  // migration leaves the old v1 recovery record in place and prevents the POST.
-  for (const [oldSlot,old] of merged) if (oldSlot !== slot && ls.get(key+':'+oldSlot) === null) {
-    const prior = JSON.stringify(old); ls.set(key+':'+oldSlot,prior);
-    if (ls.get(key+':'+oldSlot) !== prior) throw new Error('native legacy journal migration readback failed');
-  }
-  ls.set(storageKey, encoded);
-  if (ls.get(storageKey) !== encoded) throw new Error('native operation journal readback failed');
-  ls.set(key,index); if (ls.get(key) !== index) throw new Error('native journal index readback failed');
-  map.set(slot,value);
-  if (key === K.claudeSend && claudeOperationKey(state.claudeSend?.target) === slot) state.claudeSend=value;
-  return value;
 }
 function initializeClaudeJournal() {
   try {
+    pruneClaudeJournals();
     for (const [key,field] of [[K.claudeSend,'claudeSend'],[K.claudeControl,'claudeControl']]) {
       for (const op of readClaudeJournals(key).values()) {
       const t = op.target;

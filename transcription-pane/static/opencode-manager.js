@@ -20,11 +20,33 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
+  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Finished history is bounded by bytes and count and may free space before one quota-write retry; unhandled ACKs and unresolved intents never collect. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
   // ]
-  function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root)}={}) {
+  function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root),reclaim=null}={}) {
     const base=prefix+':opencode:', req=(path,body,signal,onTransport)=>request(path,body,signal,fetcher,onTransport);
     const executable=new Set(); // Only this page's successful begin may make its one execute POST.
+    function prune({all=false,keep=null}={}) {
+      if(!root.opcBrowserStorage) return;
+      const finished=[];
+      for(let i=0;i<storage.length;i++) {
+        const name=storage.key(i); if(!name?.startsWith(base)) continue;
+        const raw=storage.getItem(name);let record;
+        try { record=JSON.parse(raw); } catch(_) { continue; }
+        if(!record?.operationId || !record.intent || !['send','control','launch'].includes(record.kind) ||
+            record.intent.schemaVersion!==1 || record.intent.backend!=='opencode' ||
+            record.intent.operationId!==record.operationId || record.intent.kind!==record.kind ||
+            record.kind!=='launch' && !valid(record.intent.target) ||
+            key(record)!==name || !Number.isFinite(record.createdAt)) continue;
+        if(record.kind==='send' && acknowledged(record) && !record.handledAck) continue;
+        const done=record.kind==='send' ? record.notSent || record.releasedAt || record.receipt?.state==='failed' || record.receipt?.state==='delivered' && acknowledged(record) && record.handledAck :
+          record.kind==='launch' ? record.handledLaunch && (record.adopted || record.receiptMissingAt || ['failed','conflict'].includes(record.receipt?.state)) :
+          ['applied','failed'].includes(record.receipt?.state);
+        if(done) finished.push({key:name,raw,at:record.createdAt});
+      }
+      for(const entry of root.opcBrowserStorage.expired(finished,{all,keep})) {
+        if(storage.getItem(entry.key)===entry.raw) storage.removeItem(entry.key);
+      }
+    }
     function key(record) { return base+record.kind+':'+(record.intent.target?.sessionId || 'new')+':'+record.operationId; }
     function current(record) {
       const raw=storage.getItem(key(record)), saved=raw ? JSON.parse(raw) : record;
@@ -33,6 +55,7 @@
     }
     function save(record) {
       const name=key(record), old=storage.getItem(name), prior=old ? JSON.parse(old) : null;
+      prune({keep:name});
       if (prior) {
         if (canonical(prior.intent) !== canonical(record.intent)) throw new Error('OpenCode journal intent conflict; original retained');
         record={...record,...(prior.releasedAt ? {releasedAt:prior.releasedAt} : {}),
@@ -41,8 +64,12 @@
           ...(prior.notSent ? {notSent:prior.notSent,phase:'not-sent'} : {})};
       }
       const raw=JSON.stringify(record);
-      storage.setItem(name,raw);
-      if (storage.getItem(name) !== raw) throw new Error('OpenCode journal readback failed; full draft retained');
+      if(root.opcBrowserStorage) root.opcBrowserStorage.write(storage,name,raw,keep=>{prune({all:true,keep});reclaim?.(keep);});
+      else {
+        storage.setItem(name,raw);
+        if (storage.getItem(name) !== raw) throw new Error('OpenCode journal readback failed; full draft retained');
+      }
+      prune({keep:name});
       return record;
     }
     function entries(kind=null,target=null) {
@@ -153,7 +180,8 @@
         throw new Error('OpenCode Refine context identity/schema mismatch; original retained');
       return {...data,turns:data.historyBoundaries.length,lastTokens:[],at:new Date()};
     }
-    return {request:req,save,entries,begin,execute,poll,acknowledged,pending,release,notSent,validate,context,same,valid};
+    try { prune(); } catch(_) { /* Unavailable storage keeps its records; the next deliberate write reports why. */ }
+    return {request:req,save,entries,begin,execute,poll,acknowledged,pending,release,notSent,validate,context,same,valid,prune};
   }
   function contextLabel(c) {
     if (!c || c.usedTokens == null) return 'OpenCode context unknown';
