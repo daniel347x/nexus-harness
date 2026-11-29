@@ -4926,14 +4926,14 @@ class Host:
             return self.clear_infrastructure_error(**params)
         raise ValueError('unknown method')
 
-    async def connection(self, reader, writer):
+    async def connection(self, reader, writer, first=None):
         try:
             peer = writer.get_extra_info('socket')
             _, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != os.getuid():
                 return
-            while True:
-                packet = await read_packet(reader)
+            while True:  # first: the packet the front door's one-pass accept already read ([ap:BQKQDF] 133)
+                packet, first = (first, None) if first is not None else (await read_packet(reader), None)
                 if self.frontdoor is not None and self.frontdoor.take(packet, reader, writer):
                     return  # the front door took it: handed to the Reader, or answered (contract rev 1 §6)
                 timing = self.metrics.begin(packet) if self.metrics is not None else None
@@ -5037,7 +5037,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel, readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
+    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel (with a front door attached its listener accepts each connection in one pass, [ap:BQKQDF] 133), readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
     # ]
     async def serve(self):
         for part in self.serve_parts:
@@ -5059,6 +5059,8 @@ class Host:
             finally:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
+        if self.frontdoor is not None:
+            self.frontdoor.listen(self.server)  # every connection accepted in one pass ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
         self.resume_forgets()
         self.publish_start_receipt('bound')

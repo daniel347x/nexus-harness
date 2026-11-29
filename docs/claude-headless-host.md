@@ -1554,6 +1554,13 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   caller gets `{"ok": false, "error": "ReaderUnavailable"}` at once; bytes after the first packet get `one request per
   connection`. A handed-off connection stays the Reader's: a later packet on it, a Reader verb or a core verb alike,
   gets `one request per connection` and the connection is closed.
+- **One pass per connection** ([ap:BQKQDF] 133). A host with a front door accepts each connection in one pass of its
+  loop (`FrontDoor.listen` takes over the reader of `Host.serve`'s listening socket): the uid check and, when the
+  whole first packet is already there, that packet read exactly and routed in the same pass, handed off, answered at
+  once, or `Host.connection` started with it already read (`first`), so a core verb is dispatched in the next pass. A
+  packet not there yet takes today's path. asyncio's own server took five passes before the front door, and on a busy
+  loop each waited behind everything queued ahead of it. `health.reader.accepted` counts `in_pass`,
+  `handed_in_pass` and `read_later`.
 - **The Reader.** No two query workers share an interpreter (the contract's §6 as amended, DECISION [ap:SH1LT7]: 16
   threads in one process convoyed on the interpreter lock). The front is one thread and one loop and reads nothing
   itself: it takes the hand-offs, queues them (256 waiting, then `ReaderUnavailable: busy`), gives each to an idle

@@ -943,7 +943,8 @@ class ReaderLink(ChildLink):
         one: role, slot, state, pid, restarts, whether attached to the front, answered, CPU seconds and memory as the
         process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them.
         ``stages``: where each answered request's time went, per kind and stage (``STAGES``), as counts in the buckets
-        of ``bounds_ms`` since this core started, every front's (``stage_summary`` reads it, or a phase's delta)."""
+        of ``bounds_ms`` since this core started, every front's (``stage_summary`` reads it, or a phase's delta);
+        ``accepted``: how the front door's one-pass listener took connections (:meth:`_accepted`)."""
         status = self.status if self.state == 'serving' else {}
         front = {'role': 'front', 'slot': 0, 'state': self.state, 'pid': self.pid, 'restarts': self.restarts,
                  'attached': None, 'busy': None, 'answered': status.get('answered', 0), 'cpu_s': self.status.get('cpu_s'),
@@ -971,8 +972,18 @@ class ReaderLink(ChildLink):
                 'rss_mb': round(sum(row['rss_mb'] or 0 for row in processes), 1),
                 'stages': {'bounds_ms': list(STAGE_BOUNDS_MS), 'order': list(STAGES),
                            **stage_merge(self.ended_stages, self.stages)},
+                'accepted': self._accepted(),
                 'children': {link.name: link.describe() for link in self.fork.children
                              if link is not self and not isinstance(link, _WorkerLink)}}
+
+    def _accepted(self):
+        """``health.reader.accepted``: how the front door's listener took connections ([ap:BQKQDF] 133): ``one_pass``
+        (its listener is in place), ``in_pass`` (the first packet read in the accept's own pass), ``handed_in_pass``
+        (of those, handed off in it), ``read_later`` (not all there yet: today's path read it)."""
+        door = getattr(self.host, 'frontdoor', None)
+        counts = getattr(door, 'accepted', None) or {}
+        return {'one_pass': bool(getattr(door, 'listening', False)), 'in_pass': counts.get('in_pass', 0),
+                'handed_in_pass': counts.get('handed_in_pass', 0), 'read_later': counts.get('read_later', 0)}
 
     def health(self):
         answer = {'reader_handoff': 1, 'reader': self.describe()}
