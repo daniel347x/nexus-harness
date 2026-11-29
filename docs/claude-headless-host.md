@@ -1592,8 +1592,9 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
 - **Where a read's time goes:** `reader.stages` times every answered request, per kind (its verb; `inventory_all` on
   the bulk process), from the front door's `take` to its caller hanging up, as counts in the buckets of `bounds_ms`
   for each stage of `order` (`reader.STAGES`: `door`, `flush`, `transit`, `queue`, `to_worker`, `run`,
-  `from_worker`, `send`, `drain`, `total`), cumulative since the core started; a held request is counted in `held`,
-  never timed. `reader.stage_summary(stages, before)` gives each stage's p50 and p99, or a phase's own from two
+  `from_worker`, `send`, `drain`, `answer`, `total`), cumulative since the core started; a held request is counted
+  in `held`, never timed. `answer` is the host's own time for one request (`take` to its reply's last byte
+  written); `total` adds `drain`, the caller's own receive. `reader.stage_summary(stages, before)` gives each stage's p50 and p99, or a phase's own from two
   readings. What no host stamp sees is the caller's connect until `take` (the core's accept and first packet) and the
   caller's own work: a scratch host started with `CLAUDE_HOST_READER_TRACE=‹folder›` writes every request's stamps
   and caller pid there, to be matched with a caller's own.

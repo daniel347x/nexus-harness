@@ -11,7 +11,7 @@ import signal
 from claude_headless import reader
 from test_claude_reader_kit import call, exchange, health, seed_events, serving, start_host, stop_host, until
 
-TIMED = ('door', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'total')
+TIMED = ('door', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'answer', 'total')
 
 
 def _answers(sock, kind):

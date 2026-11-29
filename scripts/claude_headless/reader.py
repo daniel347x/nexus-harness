@@ -114,12 +114,13 @@ READ_BUSY_TIMEOUT = 0.05   # SQLite busy wait inside a statement: never longer t
 #   send        the front writing the reply into the caller's socket (a reply larger than the socket waits on the
 #               caller reading)
 #   drain       the last byte written, until the caller hung up (it read, parsed and closed: its receive)
-#   total       take() until the caller hung up
+#   answer      take() until the reply's last byte was written: the host's own time for the request, door to send
+#   total       take() until the caller hung up (answer, then drain)
 # What no host stamp sees: the caller's connect until take() (the core's accept and its first packet on its loop),
 # and the caller's own work after its close; a caller's probe measures those. A held request (subscribe, since and
 # wait) is counted in ``held``, never timed: it waits on purpose.
 STAGE_BOUNDS_MS = (0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000)
-STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'total')
+STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'answer', 'total')
 STAGES_EVERY = 1.0         # the front's histograms to the core at most once a second
 STAGE_KINDS = 64           # distinct kinds timed; the rest under '(other)'
 TRACE_ENV = 'CLAUDE_HOST_READER_TRACE'  # a scratch host's per-request trace directory (the rig's runs); never set live
@@ -1969,6 +1970,7 @@ class _Reader:
             'queue': ms(conn.received, conn.gave), 'to_worker': ms(conn.gave, conn.began),
             'run': ms(conn.began, conn.ended), 'from_worker': ms(conn.ended, conn.answered),
             'send': ms(conn.answered, conn.written), 'drain': ms(conn.written, closed),
+            'answer': ms(conn.took if conn.took is not None else conn.at, conn.written),
             'total': ms(conn.took if conn.took is not None else conn.at, closed)})
 
     def _stages_out(self):
