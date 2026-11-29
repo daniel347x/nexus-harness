@@ -23,7 +23,11 @@ attach clears exactly those before it adopts anything, so a restarted host never
 A store's first build, a repair after an older writer, and a rules-version restage run in background steps (B6: 12 ms of
 work and its commit's sync inline, about 28 ms; 6 ms and the log write under group sync, about 10 ms), never on the
 start-up path; until every record has its card the host does not announce ``catalog`` or
-``questions`` and v1 answers from the old path ([ap:BQKQDF] items 6, 24).
+``questions`` and v1 answers from the old path ([ap:BQKQDF] items 6, 24). A step owns its transaction, and its progress
+is commit-scoped: a pass's position, a finished pass leaving the queue and a repaired stale card's marker become the
+Catalog's only once the step's commit returns, so a step that fails anywhere, its commit included, leaves all three as
+they were and every card it wrote is written again ([ap:NJTCZZ] item 1). That holds in both sync modes: the step commits
+on the core's own connection, and only an error raised there rolls it back.
 """
 import asyncio
 import collections
@@ -250,7 +254,7 @@ class Cards:
             if through:
                 self.work.append({'kind': 'build', 'position': 0, 'through': through, 'force': False})
                 return False
-            self.finish({'kind': 'build', 'through': 0}, queued=False)  # nothing to build: complete at once
+            self.finish({'kind': 'build', 'through': 0})  # nothing to build: complete at once, committed by attach
             return True
         watermark, ready = int(watermark), True
         changed = self.db.execute('SELECT count(*) FROM sessions WHERE rowid > ?', (watermark,)).fetchone()[0]
@@ -517,28 +521,45 @@ class Cards:
 
     def step(self, budget=None):
         """One bounded slice of owed work on the core's thread (``budget`` seconds of work, else
-        :meth:`step_budget`'s); never while the store's transaction is open."""
+        :meth:`step_budget`'s); never while the store's transaction is open.
+
+        The step owns its transaction, and what it did becomes the Catalog's only once that transaction commits: the
+        stale markers it repaired are retired, its pass moves to the position reached, and a finished pass leaves the
+        queue, all after ``commit`` returns. Any failure (a row, a finished pass's facts, the commit itself) rolls the
+        transaction back and leaves the queue, every position and the stale set exactly as they were, so the next step
+        writes again every card that rolled back, and readiness, ``repaired_through`` and a restart never vouch for a
+        card that is not there ([ap:NJTCZZ] item 1)."""
         if self.store.depth or self.db.in_transaction:
             return False
         budget = self.step_budget() if budget is None else budget
         started = time.monotonic()
         self.flush()
+        repaired, current, reached = (), None, None
         try:
             if self.stale:
-                self.repair_stale(started, budget)
+                repaired = self.repair_stale(started, budget)
             elif self.work:
-                self.advance(self.work[0], started, budget)
+                current = self.work[0]
+                reached = self.advance(current, started, budget)
             if self.db.in_transaction:
                 self.db.commit()
-        except Exception as error:
+        except BaseException as error:
             try:
                 self.db.rollback()
             except Exception:
                 pass
             self.reload()
             self.memory.clear()
+            if not isinstance(error, Exception):
+                raise  # an interrupt: rolled back like any failure, then on its way
             self.failures[type(error).__name__] += 1
             return False
+        for sid in repaired:
+            self.stale.pop(sid, None)
+        if current is not None:
+            current['position'], finished = reached
+            if finished and self.work and self.work[0] is current:
+                self.work.popleft()
         self.ready = not self.stale and not any(work['kind'] in ('build', 'repair') for work in self.work)
         return True
 
@@ -556,6 +577,10 @@ class Cards:
         self.remember(sid, (signature(columns, body), columns['recency'], self.host.monotonic()))
 
     def repair_stale(self, started, budget):
+        """Restage stale cards from their records in the step's open transaction (a record that is gone loses its
+        card), oldest marker first, as many as the budget allows. Answers the sids repaired: :meth:`step` retires
+        their markers only once that transaction commits, so a rolled-back repair is repaired again."""
+        repaired = []
         for sid in list(self.stale):
             row = self.db.execute('SELECT rowid, CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
             if row is None:
@@ -563,31 +588,39 @@ class Cards:
                 self.track(sid, (0, None, 0, None))
             else:
                 self.restage_row(row[0], sid, row[1])
-            del self.stale[sid]
+            repaired.append(sid)
             if time.monotonic() - started > budget:
                 break
+        return repaired
 
     def advance(self, work, started, budget):
+        """One step of a pass over the rows in ``(position, through]``: each row whose card is missing or behind its
+        record (every row, when forced) restaged in the step's open transaction, with a restage's resume point
+        (``restage_through``) and a finished pass's facts (:meth:`finish`) written in that same transaction. Answers
+        ``(position reached, finished)`` and leaves ``work`` as it was: :meth:`step` moves the pass, or retires it, only
+        once that transaction commits."""
+        position = work['position']
         while time.monotonic() - started <= budget:
             rows = self.db.execute(
                 'SELECT s.rowid, s.sid, CAST(s.record AS BLOB), c.record_rowid FROM sessions s '
                 'LEFT JOIN cards c ON c.sid = s.sid WHERE s.rowid > ? AND s.rowid <= ? ORDER BY s.rowid LIMIT ?',
-                (work['position'], work['through'], STEP_ROWS)).fetchall()
+                (position, work['through'], STEP_ROWS)).fetchall()
             for rowid, sid, raw, card_rowid in rows:
                 if work['force'] or card_rowid != rowid:
                     self.restage_row(rowid, sid, raw)
-                work['position'] = rowid
+                position = rowid
                 if time.monotonic() - started > budget:
                     break
             if work['kind'] == 'restage':
-                schema.meta_set(self.db, 'restage_through', work['position'])
-            if len(rows) < STEP_ROWS and (not rows or work['position'] >= rows[-1][0]):
+                schema.meta_set(self.db, 'restage_through', position)
+            if len(rows) < STEP_ROWS and (not rows or position >= rows[-1][0]):
                 self.finish(work)
-                return
+                return position, True
+        return position, False
 
-    def finish(self, work, queued=True):
-        if queued:
-            self.work.popleft()
+    def finish(self, work):
+        """A finished pass's facts, in the open transaction: a build's or repair's ``repaired_through``, a build's or
+        restage's derivation stamp. A queued pass leaves the queue only once they commit (:meth:`step`)."""
         if work['kind'] in ('build', 'repair'):
             schema.meta_set(self.db, 'repaired_through', work['through'])
         if work['kind'] in ('build', 'restage'):

@@ -39,6 +39,14 @@ by rowid: ``INSERT OR REPLACE`` always takes a new, higher rowid, so the rows pa
 rowid (``meta.agenda_through``, [ap:BQKQDF] 87(3)) are exactly the rows another writer touched. ``due`` repairs from
 them first (one ``MAX(rowid)`` a table when nothing moved), and so does every start. A new or dropped table, or a
 failed agenda write, is rebuilt in full.
+
+**Only what committed is believed** ([ap:NJTCZZ] item 2). What this process remembers (the rowids it derived at their
+write point, which a repair need not derive again, and the position it last wrote) describes committed rows only: both
+are held for the open transaction and taken on when the store reports its commit (``Store.journal_commit_hook``, beside
+the Catalog's ``commit_hook``, at the commit or failure of ``Store.batch`` and of an unbatched journal ``put``); a
+rollback drops them. So a row another writer commits under a rowid an abandoned write had taken is derived like any
+other writer's, and a failed repair or rebuild leaves the remembered position where it committed. Either mode reaches
+this the same way: a rollback happens only in those two funnels, never in the Syncer, which syncs what committed.
 """
 import json
 import math
@@ -176,7 +184,7 @@ def derive(table, body):
 #   id=opc@agenda.attach,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start (deferred commits: derived, acknowledging nothing), install its hook at the journal tables' write point (Store.journal_hook, inside Store.put) and announce agenda: 1; a stand-in host with no store attaches nothing.,
+#   comment=Host.__init__'s seam, before the start walk: create the agenda table, rebuild it when it is new and repair it by rowid from the rows other writers touched since the last start (deferred commits: derived, acknowledging nothing), install its hooks at the journal tables' write point (Store.journal_hook, inside Store.put) and at the store's commit or rollback (Store.journal_commit_hook: what it remembers is taken on only when committed) and announce agenda: 1; a stand-in host with no store attaches nothing.,
 # ]
 def attach(host):
     """Attach the agenda to one core (``host.agenda``); a stand-in with no store answers None."""
@@ -186,16 +194,19 @@ def attach(host):
 
 
 class Agenda:
-    """The agenda attached to one core: its table, its write-point hook and its repair."""
+    """The agenda attached to one core: its table, its write-point and commit hooks, and its repair."""
 
     def __init__(self, host):
         self.host, self.store = host, host.store
         self.db = self.store.db
-        self.own = {table: set() for table in TABLES}  # rowids this process derived at their write point
+        self.own = {table: set() for table in TABLES}  # rowids this process derived at their write point: committed
         self.failures = 0
-        self.through = None
+        self.through = None  # the position as committed (None: rebuild before any pass)
+        self.held = []        # (table, rowid) derived at their write point in the open transaction
+        self.written = None   # the position written in the open transaction
         created = self.ensure()
         self.store.journal_hook = self.journal_hook  # Store.put's seam: each journal row's entry in its own transaction
+        self.store.journal_commit_hook = self.settle  # the store's commit or rollback: only a commit is believed
         if created or self.through is None:
             self.rebuild()
         else:
@@ -229,12 +240,32 @@ class Agenda:
                 for table in TABLES}
 
     def remember(self, heads):
-        """Inside the open transaction: the rowids derived through, and the kinds derived, persisted with the entries."""
+        """Inside the open transaction: the rowids derived through, and the kinds derived, persisted with the entries.
+        The agenda moves to that position only once the transaction commits (:meth:`settle`)."""
         self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
                         (THROUGH, json.dumps({**heads, 'kinds': list(KINDS)}, sort_keys=True)))
-        self.through = dict(heads)
-        for table, seen in self.own.items():
-            seen.difference_update([rowid for rowid in seen if rowid <= heads[table]])
+        self.written = dict(heads)
+
+    def settle(self, committed):
+        """``Store.journal_commit_hook``: the open transaction committed (True) or failed and rolled back (False). A
+        commit makes its write-point rowids this process's own and its written position the agenda's (the own rowids
+        it covers are then forgotten); a rollback drops both, so no rowid an abandoned write took is trusted, and the
+        position stays where it committed. Never raises into the store."""
+        if not self.held and self.written is None:
+            return
+        held, written, self.held, self.written = self.held, self.written, [], None
+        if not committed:
+            return
+        try:
+            for table, rowid in held:
+                self.own[table].add(rowid)
+            if written is not None:
+                self.through = written
+                for table, seen in self.own.items():
+                    seen.difference_update([rowid for rowid in seen if rowid <= written[table]])
+        except Exception:
+            self.own = {table: set() for table in TABLES}  # nothing it remembers is certain: every row re-derived
+            self.through = None
 
     # ------------------------------------------------------------------------------------------- §9's three calls
 
@@ -280,20 +311,22 @@ class Agenda:
             self.keep(table, sid, rid, body, rowid)
 
     def keep(self, table, sid, rid, body, rowid=None):
-        """One journal row written: its entries, inside the row's own transaction. Never raises into the write."""
+        """One journal row written: its entries, inside the row's own transaction. Never raises into the write. Its
+        rowid is held with the transaction and becomes this process's own only if that transaction commits
+        (:meth:`settle`)."""
         try:
             self.db.execute('SAVEPOINT agenda_keep')
         except Exception:
             self.failures += 1
-            self.through = None
+            self.through = self.written = None  # rebuilt next: a position this transaction wrote no longer covers it
             return
         try:
             self.write(table, sid, rid, derive(table, body))
             if rowid is not None:
-                self.own[table].add(rowid)
+                self.held.append((table, rowid))
         except Exception:
             self.failures += 1
-            self.through = None  # the next due() rebuilds: never a pass on a partial agenda
+            self.through = self.written = None  # the next due() rebuilds: never a pass on a partial agenda
             try:
                 self.db.execute('ROLLBACK TO agenda_keep')
             except Exception:
@@ -363,7 +396,8 @@ class Agenda:
 
     def catch_up(self):
         """Derive the rows another writer wrote since (the rows past each remembered highest rowid), skipping those this
-        process derived at their write point; a missing or broken agenda is rebuilt."""
+        process derived at their write point in a transaction that committed; a missing or broken agenda is rebuilt.
+        A catch-up that fails leaves the position where it committed, so the next one derives the same rows again."""
         if self.through is None:
             self.rebuild()
             return
@@ -386,10 +420,12 @@ class Agenda:
     #   id=opc@agenda.rebuild,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The agenda from the journal tables, whole: at attach for a new or dropped table (or a lost meta.agenda_through), and after a failed agenda write; every entry re-derived by the one rule and the remembered rowids reset, in one transaction.,
+    #   comment=The agenda from the journal tables, whole: at attach for a new or dropped table (or a lost meta.agenda_through), and after a failed agenda write; every entry re-derived by the one rule in one transaction, the position and the reset of the remembered rowids taken on only once it commits (a failed rebuild is owed again).,
     # ]
     def rebuild(self):
-        """Every entry from the journal tables, in one transaction (a new or dropped table, or a failed write)."""
+        """Every entry from the journal tables, in one transaction (a new or dropped table, or a failed write); once it
+        commits, the position is the heads it read and every remembered rowid at or below them is forgotten
+        (:meth:`settle`)."""
         exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agenda'").fetchone()
         with self.store.batch(defer_sync=True):  # derived, acknowledging nothing (R2.11)
             if not exists:
@@ -401,8 +437,6 @@ class Agenda:
                     kinds = derive(table, body)
                     if kinds:
                         self.write(table, sid, rid, kinds)
-            for seen in self.own.values():
-                seen.clear()
             self.remember(heads)
 
     def health(self):

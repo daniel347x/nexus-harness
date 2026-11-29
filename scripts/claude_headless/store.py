@@ -180,6 +180,7 @@ class Store:
     keep_record = None
     rows_open_mode = 'inline'
     journal_hook = None
+    journal_commit_hook = None
 
     def __init__(self, root):
         opened_at = time.monotonic()
@@ -271,8 +272,11 @@ class Store:
         self.commit_hook = None
         # Line E's seam (slice 9, contract rev 1 §9; None until the agenda attaches): journal_hook(table, sid, key, body,
         # rowid) runs inside a non-session row's own transaction, right after its write in put, the one write point of
-        # the journal tables the agenda derives from. It never raises.
+        # the journal tables the agenda derives from. It never raises. journal_commit_hook(committed), the agenda's own
+        # commit_hook ([ap:NJTCZZ] item 2), runs beside the Catalog's when a batch commits or rolls back, and when an
+        # unbatched journal put commits or fails: what the agenda remembers of a transaction is believed only then.
         self.journal_hook = None
+        self.journal_commit_hook = None
         # Line R2's seams (contract [ap:GVRRGJ] R2.3; None until syncer.attach installs group sync): commit_seq counts
         # the commits of the two funnels (batch, commit); sync_hook(deferred) runs after each, and raw_hook(path, stream)
         # returning True replaces append_bytes' fsync. defer > 0 is an open deferred() scope. record_filter(sid, record)
@@ -435,7 +439,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes its record writes (the old path's inventory while one is held, each live session's last write under group sync) and the row-health counters (commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the inventory and the kept last writes and calls commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes its record writes (the old path's inventory while one is held, each live session's last write under group sync) and the row-health counters (commit_hook True, then the agenda's journal_commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the inventory and the kept last writes and calls commit_hook False and journal_commit_hook False, and no later event reuses a rolled-back cursor.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -450,7 +454,8 @@ class Store:
         a gap once storage works again. The rollback also drops the inventory and the kept last writes, so the next
         read decodes the table as it now is. Cursors handed out inside a rolled-back batch are never reused
         (``seq_floor``). Row-health touches publish only after this commit; a rollback leaves their previously
-        committed counters/maps untouched.
+        committed counters/maps untouched. The two derived writers hear the outcome the same way, commit or rollback:
+        the Catalog by ``commit_hook``, the agenda by ``journal_commit_hook`` ([ap:NJTCZZ] item 2).
 
         Line R2 (contract [ap:GVRRGJ] R2.3): after those publications ``commit_seq`` counts the commit and
         ``sync_hook(deferred)`` runs, ``deferred`` being the outermost batch's ``defer_sync`` or an open
@@ -486,10 +491,14 @@ class Store:
                 pass
             if self.commit_hook is not None:
                 self.commit_hook(False)
+            if self.journal_commit_hook is not None:
+                self.journal_commit_hook(False)  # the agenda: nothing this transaction derived is believed
             raise
         else:
             if self.commit_hook is not None:
                 self.commit_hook(True)
+            if self.journal_commit_hook is not None:
+                self.journal_commit_hook(True)  # the agenda: what this transaction derived is now its own
             self.cache_sessions(written)
             if self._rows_counters is not None:
                 try:
@@ -587,7 +596,14 @@ class Store:
             written = self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
             if self.journal_hook is not None:
                 self.journal_hook(table, sid, key, body, written.lastrowid)  # the agenda's entry, in this transaction
-            self.commit()
+            try:
+                self.commit()
+            except BaseException:
+                if self.journal_commit_hook is not None and not self.depth:
+                    self.journal_commit_hook(False)  # inside a batch, the batch's own outcome tells the agenda
+                raise
+            if self.journal_commit_hook is not None and not self.depth:
+                self.journal_commit_hook(True)
             return
         try:
             self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
