@@ -39,6 +39,7 @@
   const PASSES = Object.freeze({ single: 1200, first: 700, second: 2000, max: 6000 });
   const FRAME_FULL = 16000, FRAME_TAIL = 3000, FRAME_AHEAD = 2000;
   const jobs = new Map(); // item key → the rewrite in flight; it outlives a closed player, and a reopen attaches to it
+  function liveJob(key) { const job = jobs.get(key); return job && !job.controller.signal.aborted ? job : null; }
   let current = null; // the one open player
 
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -440,12 +441,14 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One listening job outlives its player: capture native identity/context before awaits and preserve the original explicit before-cut even for section cache keys. Frozen prompt parts/short-first sizing and bounded large frames keep exact full words. A1 deltas materialize one full generation; gaps/replacements recover without since. Provider/cache/retry/lease remain Refine's; cancel/failure keeps last-good passes.,
+  //   comment=One listening job outlives its player: capture native identity/context before awaits and preserve the original explicit before-cut even for section cache keys. Frozen prompt parts/short-first sizing and bounded large frames keep exact full words. A1 deltas materialize one full generation; gaps/replacements recover without since. Provider/cache/retry/lease remain Refine's; cancel/failure keeps last-good passes; an aborted job is never reused, Regenerate aborts the held one first, and only the job still holding its key removes it.,
   // ]
-  function rewrite(spec, { noContext = false } = {}) {
+  function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
     const key = keyString(spec);
-    if (jobs.has(key)) return jobs.get(key);
+    const held = jobs.get(key);
+    if (held && !replace && !held.controller.signal.aborted) return held;
+    if (held && replace) held.controller.abort();
     // reply: the latest saved state (each pass is saved as it lands); replies: the open players to hand it to.
     const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set(), replies: new Set(), reply: null, handed: false };
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
@@ -541,7 +544,7 @@
       } catch (e) {
         if (job.controller.signal.aborted) throw plain(job.reply ? 'Cancelled · the rest of the message was not rewritten.' : 'Cancelled · nothing was saved.', { cancelled: true });
         throw e;
-      } finally { release(); jobs.delete(key); }
+      } finally { release(); if (jobs.get(key) === job) jobs.delete(key); }
     })();
     jobs.set(key, job);
     return job;
@@ -581,7 +584,7 @@
   //   id=opc-pane@readAloudPrepare,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One bounded future reading: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section and separate cache key. A complete old saved reading wins. Warm only part zero; done is first readiness while the existing rewrite continues all passes. No open/jump/mark/position mutation; cancel drops only unhanded preparation-started work.,
+  //   comment=One bounded future reading: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section and separate cache key. A complete old saved reading wins. Warm only part zero; done is first readiness while the existing rewrite continues all passes. No open/jump/mark/position mutation; cancel drops only unhanded preparation-started work; a live job at either key is reused, an aborted one never.,
   // ]
   function prepare(spec, active = () => true) {
     spec = captureSpec(spec);
@@ -598,7 +601,8 @@
       job.replies.add(land); job.promise.then(() => { job.replies.delete(land); resolve(job.reply); }, () => { job.replies.delete(land); resolve(null); });
     });
     const done = (async () => {
-      if (jobs.has(key)) return warm(await firstPass(jobs.get(key)));  // already rewriting (a player opened on it): its own
+      const held = liveJob(key);
+      if (held) return warm(await firstPass(held));  // already rewriting (a player opened on it): its own
       const got = spec.document && !spec[SECTION] ? { found: false } : await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)), null, controller.signal);
       if (controller.signal.aborted || !active()) return null;
       if (got.found && got.item.complete !== false) return warm(got);
@@ -610,7 +614,8 @@
       }
       if (controller.signal.aborted || !active()) return null;
       const actualKey = keyString(state.actual);
-      if (jobs.has(actualKey)) return warm(await firstPass(jobs.get(actualKey)));
+      const heldActual = liveJob(actualKey);
+      if (heldActual) return warm(await firstPass(heldActual));
       if (input) {
         const saved = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(state.actual)), null, controller.signal);
         if (controller.signal.aborted || !active()) return null;
@@ -1352,7 +1357,7 @@
       view.paint();
       try {
         if (target.document && !target[SECTION]) { await admit(target, generation); return; }
-        if (!regenerate && !jobs.has(keyString(target))) {
+        if (!regenerate && !liveJob(keyString(target))) {
           setState('Looking for a saved reading…');
           const got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(target)));
           if (generation !== view.generation) return;
@@ -1364,7 +1369,7 @@
           }
         }
         if (documentInput(target)) { await admit(target, generation); return; }
-        const job = rewrite(target, { noContext });
+        const job = rewrite(target, { noContext, replace: regenerate });
         job.handed = true; // Even an independently opened player takes a prepared rewrite over; close must not cancel it later.
         view.job = job;
         // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
