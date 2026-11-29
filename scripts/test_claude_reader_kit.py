@@ -155,6 +155,9 @@ def until(predicate, timeout=30.0, every=0.02, why=None):
         time.sleep(every)
 
 
+_STARTED = {}  # socket path -> the host pid its start answered: stop_host's way in when health no longer answers
+
+
 def serving(link):
     """A Reader whose every process serves and whose workers are attached to its front (health.reader)."""
     link = link or {}
@@ -176,6 +179,7 @@ def start_host(root, socket_path, reader='on', timeout=60.0, queries=None):
     started = subprocess.run(argv + ['start'], capture_output=True, text=True, timeout=timeout, env=env)
     assert started.returncode == 0, started.stderr
     pid = json.loads(started.stdout)['host_pid']
+    _STARTED[str(socket_path)] = pid
 
     def ready():
         answer = health(socket_path)
@@ -229,7 +233,13 @@ def stop_host(socket_path, timeout=30.0):
     try:
         answer = health(socket_path)
     except (OSError, RuntimeError):
+        pid = _STARTED.pop(str(socket_path), None)  # a host whose health fails is still stopped, by its start's pid
+        if pid and alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            until(lambda: not alive(pid), timeout)
+            return [pid]
         return []
+    _STARTED.pop(str(socket_path), None)
     link = answer.get('reader') or {}
     pids = [answer['host_pid'], link.get('fork_parent_pid'), *reader_pids(link)]
     pids = [pid for pid in pids if pid]

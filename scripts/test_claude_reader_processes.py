@@ -83,9 +83,9 @@ def test_a_crashed_query_process_leaves_the_others_answering_and_the_core_untouc
     root, sock = tmp_path / 'state', tmp_path / 'h.sock'
     seed_events(root, 2000, detail_bytes=1000)
     first = start_host(root, sock, queries=2)
-    core, front, victim, other = (first['host_pid'], first['reader']['pid'], _row(first['reader'], 'query', 0),
-                                  _row(first['reader'], 'query', 1))
     try:
+        core, front, victim, other = (first['host_pid'], first['reader']['pid'], _row(first['reader'], 'query', 0),
+                                      _row(first['reader'], 'query', 1))
         # The victim is frozen, then given a request (the front cannot tell), then killed while it holds it.
         os.kill(victim['pid'], signal.SIGSTOP)
         end = _asking(sock, {'method': 'replay', 'params': {'limit': 50}}, 6)
@@ -119,8 +119,8 @@ def test_a_frozen_query_process_never_holds_back_the_held_callers(tmp_path):
     root, sock = tmp_path / 'state', tmp_path / 'h.sock'
     seed_events(root, 10)
     first = start_host(root, sock, queries=2)
-    pids = [_row(first['reader'], 'query', slot)['pid'] for slot in (0, 1)]
     try:
+        pids = [_row(first['reader'], 'query', slot)['pid'] for slot in (0, 1)]
         head = call(sock, 'replay', limit=500)
         with socket.socket(socket.AF_UNIX) as waiting:
             waiting.connect(str(sock))
