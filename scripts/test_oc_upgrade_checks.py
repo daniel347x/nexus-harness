@@ -45,7 +45,7 @@ OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
-                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2")]
+                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
@@ -1029,6 +1029,88 @@ def test_v2_3_2_consumer_bypass_fails_its_group(consumers_v2_3_2, rel, old, new,
     assert text.count(old) == 1, rel
     path.write_text(text.replace(old, new, 1))
     output = run_checker(consumers_v2_3_2).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
+
+
+# ───────────────────────────── the v2.4.2 shapes: Code Mode, the active list's wording, the notice wrapper ─────────────────────────────
+
+V2_4_2_CODE_MODE = """              if (codemode && (name === "execute" || found)) {
+                // Like an execute program, it moves to the background when it runs long.
+                const run = (ctx: Tool.Context) =>
+                  found
+                    ? executeTool(found.registration, found.id, event.input, { ...ctx, codemode: true })
+                    : executeTool(codemode.tool, name, event.input, ctx)
+                const background = yield* CodeModeJob.Current
+                return yield* background
+                  ? background(context, run, full && !found ? executeOptions(event.input) : undefined)
+                  : run(context)
+              }
+"""
+
+
+@pytest.fixture
+def consumers_v2_4_2(consumers_v2_3_2):
+    """Overlay v2.4.2's rewritten loci (verbatim upstream excerpts) on the v2.3.2 consumer fixture: three are written
+    another way with the behaviour unchanged, and the shell notice moves into BackgroundResult.render's wrapper."""
+    packages = consumers_v2_3_2
+    changes = (
+        ("core/src/tool.ts",
+         """              if (name === "execute" && codeModeTool) {
+                const run = (ctx: Tool.Context) => executeTool(codeModeTool, name, event.input, ctx)
+                const background = yield* CodeModeJob.Current
+                return yield* background ? background(context, run) : run(context)
+              }
+""", V2_4_2_CODE_MODE),
+        ("protocol/src/groups/session.ts",
+         "Retrieve foreground Session drains currently owned by this OpenCode process. "
+         "Sessions absent from the result are inactive.",
+         "List the sessions whose agent is running right now in this server process. "
+         "Sessions missing from the result are idle."),
+        ("core/src/shell/result.ts",
+         'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">'
+         '\\n${input.text}\\n</shell>`,',
+         """text: BackgroundResult.render(
+      `kind="shell" id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}"`,
+      input.text,
+    ),"""),
+    )
+    for rel, old, new in changes:
+        path = packages / rel
+        text = path.read_text()
+        assert text.count(old) == 1, rel
+        path.write_text(text.replace(old, new, 1))
+    (packages / "core/src/session/background-result.ts").write_text(
+        "// ── excerpt · packages/core/src/session/background-result.ts lines 1–5 · upstream v2.4.2 ──\n"
+        'export * as BackgroundResult from "./background-result.js"\n\n'
+        "export function render(attributes: string, body: string) {\n"
+        "  return `<background-result ${attributes}>\\n${body}\\n</background-result>`\n}\n")
+    return packages
+
+
+def test_v2_4_2_shapes_pass(consumers_v2_4_2):
+    result = run_checker(consumers_v2_4_2)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    ("core/src/tool.ts", "executeTool(codemode.tool, name, event.input, ctx)",
+     "executeTool(codemode.tool, name, input.call.input, ctx)", "UP-14"),
+    ("core/src/tool.ts", "executeTool(found.registration, found.id, event.input,",
+     "executeTool(found.registration, found.id, input.call.input,", "UP-14"),
+    ("core/src/tool.ts", "background(context, run, full", "background(context, (ctx) => run(ctx), full", "UP-14"),
+    ("protocol/src/groups/session.ts", "Sessions missing from the result are idle",
+     "Sessions missing from the result may still be running", "UP-04"),
+    ("core/src/shell/result.ts", '`kind="shell" id=', '`kind="job" id=', "WR-02"),
+    ("core/src/session/background-result.ts", "<background-result ${attributes}>", "<result ${attributes}>", "WR-02"),
+])
+def test_v2_4_2_shape_change_fails_its_group(consumers_v2_4_2, rel, old, new, uid):
+    path = consumers_v2_4_2 / rel
+    text = path.read_text()
+    assert text.count(old) == 1, rel
+    path.write_text(text.replace(old, new, 1))
+    output = run_checker(consumers_v2_4_2).stdout
     assert row_marks(output)[uid] == "❌", output
     assert rel in output
 

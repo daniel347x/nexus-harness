@@ -57,7 +57,8 @@ BG_RX = re.compile(r"running in background with ID: (\w+)|moved to the backgroun
                    re.I)
 EXIT_RX = re.compile(r"\(exit code (-?\d+)\)|^Exit code (-?\d+)", re.M)
 TAG = lambda name, text: (re.search(rf"<{name}>([^<]*)</{name}>", text or "") or [None, None])[1]  # noqa: E731
-OC_NOTICE_ID = re.compile(r'^<shell id="([^"]+)"(?:[^>]*\bstate="([^"]*)")?')
+# An OpenCode shell notice's opening tag: `<shell id=…>` through 2.3, `<background-result kind="shell" id=…>` from 2.4.
+OC_NOTICE_ID = re.compile(r'^<(?:shell|background-result kind="shell") id="([^"]+)"(?:[^>]*\bstate="([^"]*)")?')
 
 # The label grammar the sending scripts write (oc_steer LABEL_HEAD / LABEL_TAIL, oc_ask) and the host's own texts,
 # lifted from leg 3's legs_wakes.py; read only for sends that carry no stamp.

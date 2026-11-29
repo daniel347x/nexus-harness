@@ -634,9 +634,13 @@ def check_up04(rep: Report, spec: Spec, src: SourceTree) -> None:
     src.need_in(c, "protocol/src/groups/session.ts",
                 ('HttpApiEndpoint.get("session.active", "/api/session/active"',
                  "Schema.Record(Session.ID, SessionActive)",
-                 "Sessions absent from the result are inactive",
                  'HttpApiEndpoint.get("session.inbox.list", "/api/session/:sessionID/inbox"',
                  "Schema.Array(PublicInboxInfo)"))
+    # The one promise the done inference rests on: a session the active list leaves out is not running
+    # (2.4 rewords "absent … inactive" as "missing … idle").
+    need_match(c, src.read("protocol/src/groups/session.ts"), "protocol/src/groups/session.ts",
+               r"Sessions (?:absent|missing) from the result are (?:inactive|idle)",
+               "the active list no longer says that a session it leaves out is not running")
 
 
 # ───────────────────────────── UP-05: fork surface and exclusive `before` ─────────────────────────────
@@ -1303,11 +1307,18 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         "input.call.input, context)", "event.tool",
     ))
     need_match(c, code_mode, "core/src/tool.ts: Code Mode input consumer",
-               r'(?m)^[ \t]*if \(name === "execute" && codeModeTool\)\s*(?:'
+               r'(?m)(?:^[ \t]*if \(name === "execute" && codeModeTool\)\s*(?:'
                r"return yield\* executeTool\(codeModeTool, name, event\.input, context\)"
                r"|\{\s*const run = \(ctx: Tool\.Context\) => executeTool\(codeModeTool, name, event\.input, ctx\)\s*"
                r"const background = yield\* CodeModeJob\.Current\s*"
-               r"return yield\* background \? background\(context, run\) : run\(context\)\s*\})",
+               r"return yield\* background \? background\(context, run\) : run\(context\)\s*\})"
+               # 2.4: a tool offered only inside Code Mode runs there too; both branches still take event.input.
+               r'|^[ \t]*if \(codemode && \(name === "execute" \|\| found\)\) \{.*?'
+               r"const run = \(ctx: Tool\.Context\) =>\s*found\s*"
+               r"\? executeTool\(found\.registration, found\.id, event\.input, [^\n]*\n\s*"
+               r": executeTool\(codemode\.tool, name, event\.input, ctx\)\s*"
+               r"const background = yield\* CodeModeJob\.Current\s*"
+               r"return yield\* background\s*\?\s*background\(context, run[,)][^\n]*\n\s*:\s*run\(context\))",
                "Code Mode must execute the hook's event.input directly or through the callback used on both job paths")
     src.need_window(c, "core/src/tool.ts", "const tool = direct.get(name)", 'message: `No tool named', (
         "executeTool(tool, name, event.input, context)",
@@ -1564,7 +1575,7 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-strand-sources,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses. OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
+#   comment=WR-02 SOURCE guard for the strand sweep: a cancelled job's settle still never persists its row (the live list says cancelled while the row stays running), restart recovery still holds the shell notice with resume false in the inbox, and the notice text and inbox table keep the shape oc_strands parses (the 2.3 shell tag or the 2.4 background-result wrapper). OpenCode 2.3 delivers a reload's shell notices itself; a restart without a PTY handoff still holds them.,
 # ]
 def check_strand_sources(rep: Report, src: SourceTree) -> None:
     """Qualify the two records oc_strands reads and the gap it covers; static evidence, not a binary proof."""
@@ -1584,8 +1595,15 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
                r'if \(status !== "cancelled"(?: && [^)\n]*)?\) yield\* persistBackground\(next\)',
                'a cancelled job may now persist its row: `if (status !== "cancelled") yield* persistBackground(next)` '
                'changed')
-    src.need_in(c, 'core/src/shell/result.ts', (
-        r'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">\n',))
+    # The held notice's opening line, the shape oc_strands.NOTICE parses; 2.4 wraps it in BackgroundResult.render.
+    src.need_either(c, 'core/src/shell/result.ts', (
+        (r'text: `<shell id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}">\n',),
+        ('BackgroundResult.render(',
+         r'`kind="shell" id="${input.jobID ?? input.shellID}" state="${input.state}" command="${input.command}"`'),
+    ))
+    if 'BackgroundResult.render(' in (src.read('core/src/shell/result.ts') or ''):
+        src.need_in(c, 'core/src/session/background-result.ts', (
+            r'return `<background-result ${attributes}>\n${body}\n</background-result>`',))
     src.need_in(c, 'core/src/session/execution/restart.ts', ('"Command cancelled because the server restarted"',))
     held, locus = src.window('core/src/session/execution/restart.ts', 'const recoverToolJob', 'const recoverSubagent')
     need_match(c, held, locus or 'core/src/session/execution/restart.ts',

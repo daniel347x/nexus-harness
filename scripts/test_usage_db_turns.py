@@ -256,6 +256,11 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"], bg["exit_code"], bg["exit_status"]),
                          (1, "sh_1", t0 + 60_000, 0, "ok"))
         self.assertEqual((bg["started_at"], bg["ended_at"]), (t0 + 500, t0 + 900))
+        # The notice text alone names the run, in both OpenCode shapes (2.4 wraps it as a background-result).
+        for text in ('<shell id="sh_1" state="completed" command="pytest -q">',
+                     '<background-result kind="shell" id="sh_1" state="completed" command="pytest -q">'):
+            self.assertEqual(T.OC_NOTICE_ID.match(text).groups(), ("sh_1", "completed"))
+        self.assertIsNone(T.OC_NOTICE_ID.match('<background-result kind="subagent" sessionID="ses_C" state="x">'))
         rows = facts["turns"]
         self.assertEqual([(r["kind"], r["absorbed"], r["leg"]) for r in rows],
                          [("launch", "first", 1), ("notice", "mid-turn", 1), ("follow-up", "after-turn", 2)])

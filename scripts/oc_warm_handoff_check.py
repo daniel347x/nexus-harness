@@ -117,7 +117,8 @@ class FakeModel:
         for body in self.requests:
             for m in body.get('messages') or []:
                 text = flat(m.get('content'))
-                if '<shell id=' in text and text not in found:
+                # `<shell id=…>` through OpenCode 2.3; 2.4 wraps it as `<background-result kind="shell" id=…>`.
+                if ('<shell id=' in text or '<background-result kind="shell" id=' in text) and text not in found:
                     found.append(text)
         return found
 

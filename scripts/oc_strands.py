@@ -65,7 +65,9 @@ FIRST_RUN_FRESH_S = 3600.0  # with no ledger, only losses this recent are acted 
 KEEP_S = 30 * 86400         # ledger entries outlive their evidence by this long
 MAX_WAKES = 50              # notices per sweep, a bound on any surprise
 EASTERN = ZoneInfo("America/New_York")
-NOTICE = re.compile(r'<shell id="([^"]+)" state="([a-z_]+)" command="(.*?)">\n', re.S)
+# A held shell notice's opening line: `<shell id=…>` through OpenCode 2.3, `<background-result kind="shell" id=…>` from 2.4.
+NOTICE = re.compile(r'<(?:shell|background-result kind="shell") id="([^"]+)" state="([a-z_]+)" command="(.*?)">\n',
+                    re.S)
 
 
 class Unreadable(RuntimeError):

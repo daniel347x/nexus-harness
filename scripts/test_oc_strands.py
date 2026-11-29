@@ -113,6 +113,18 @@ def test_held_notices_are_background_shell_notices_in_the_inbox(tmp_path):
         ("sh_1", "ses_A", "restart", 'while pgrep -f "x" >/dev/null; do sleep 20; done')]
 
 
+def test_held_notices_read_opencode_2_4s_background_result_wrapper(tmp_path):
+    """OpenCode 2.4 renders the same notice as `<background-result kind="shell" …>`; a subagent's is not ours."""
+    wrapped = ('<background-result kind="shell" id="sh_9" state="cancelled" command="bash oc_seat.sh wait ses_W">\n'
+               "Command cancelled because the server restarted\n</background-result>")
+    subagent = ('<background-result kind="subagent" sessionID="ses_C1" state="cancelled" description="x">\n'
+                "Cancelled\n</background-result>")
+    db = inbox_db(tmp_path, [("ses_A", "synthetic", wrapped, 60), ("ses_B", "synthetic", subagent, 60)])
+    got = S.held_notices(db, NOW_MS)
+    assert [(l.key, l.session, l.cause, l.state, l.command) for l in got] == [
+        ("sh_9", "ses_A", "restart", "cancelled", "bash oc_seat.sh wait ses_W")]
+
+
 def test_a_missing_inbox_table_is_unreadable(tmp_path):
     db = tmp_path / "opencode.db"
     sqlite3.connect(db).close()
