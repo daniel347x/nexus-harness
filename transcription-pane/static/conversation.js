@@ -401,7 +401,7 @@
     //   id=opc-conversation@resync,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner.,
+    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. A resident is located by its own names; then its aliases; then its generation-qualified identity (scope + uuid + task generation; the identity reconcile keys on); then the positional kind/UUID fast path for a row with no usable stable name (no rowId or only the excluded task stamp). Two answering residents or positions are the existing 409. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner.,
     // ]
     function resync(reason) {
       if (!binding) return Promise.resolve();
@@ -482,6 +482,17 @@
           if (!ownIndex.has(id)) ownIndex.set(id, new Set());
           ownIndex.get(id).add(row.key);
         }
+        // The generation-qualified identity reconcile.find keys on, in the old binding's scope namespace:
+        // a reissued scopeRef must not change a scope-less event's identity.
+        const identityIndex = new Map();
+        for (const row of residentList) {
+          const id = identityIn(row.event, base.scopeRef);
+          if (!id) continue;
+          if (!identityIndex.has(id)) identityIndex.set(id, new Set());
+          identityIndex.get(id).add(row.key);
+        }
+        // A resident with no usable stable own name: no rowId, or only the excluded task stamp.
+        const positionalOnly = row => row.event.rowId == null || !names(row.event).own.includes(row.event.rowId);
         const stalled = () => Object.assign(new Error('the repair read did not advance'), {stalled:true});
         const unproven = () => Object.assign(new Error('repair did not reach proof'), {unproven:true});
         const conflict = () => Object.assign(new Error('conflicting event identity; reload/reselect'), {code:409});
@@ -513,11 +524,17 @@
             if (alternateHits.size > 1) throw conflict();
             if (alternateHits.size === 1) key = [...alternateHits][0];
           }
+          if (!key) {
+            const identity = identityIn(event, base.scopeRef), identityHits = identity ? identityIndex.get(identity) : null;
+            if (identityHits && identityHits.size > 1) throw conflict();
+            if (identityHits && identityHits.size === 1) key = [...identityHits][0];
+          }
           if (!key) for (const row of residentList) {
-            // Legacy residents without a stable name are still found by their position.
-            if (row.event.rowId != null) continue;
+            // The contract's positional kind/UUID fast path, for a resident with no usable stable name.
+            if (!positionalOnly(row)) continue;
             if (row.seq === event.seq && row.event.kind === event.kind &&
-              (!row.event.uuid || !event.uuid || row.event.uuid === event.uuid)) { key = row.key; break; }
+              (!row.event.uuid || !event.uuid || row.event.uuid === event.uuid) &&
+              taskGeneration(row.event) === taskGeneration(event)) { key = row.key; break; }
           }
           if (!key) return null;
           if (located.has(key)) throw conflict();
