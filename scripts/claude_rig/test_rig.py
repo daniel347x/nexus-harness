@@ -126,6 +126,16 @@ def test_at_the_host_adds_the_accept_and_judges_each_budget():
     assert run.at_host_verdict(table) == 'missed: state 11.5, session 23.5'
     unmeasured = run.at_host({'list': {'answer': {'n': 3, 'p50': 7, 'p99': 30}}}, {}, {'accept_ms': {'n': 0}})
     assert unmeasured['rows'][0]['held'] is None and run.at_host_verdict(unmeasured) == 'unjudged'
+    from claude_headless import reader
+    edges = run.at_host({'state': {'answer': {'n': 80, 'p50': 3, 'p99': 10}},
+                         'inventory': {'answer': {'n': 40, 'p50': 15, 'p99': 50}},
+                         'quota': {'answer': {'n': 40, 'p50': 3, 'p99': 7}}},
+                        {}, {'accept_ms': {'n': 30, 'p99': 0.41}}, reader.STAGE_BOUNDS_MS)
+    edge = {row['kind']: row for row in edges['rows']}
+    assert edge['state']['held'] is None and edge['state']['edge'] == [7.41, 10.41]  # its p99 in (7, 10]: unknown
+    assert edge['inventory']['edge'] == [30.41, 50.41] and edge['quota']['held'] is True  # 7 + 0.41 <= 10
+    assert run.at_host_verdict(edges) == 'a bucket straddles the budget: state 7.41–10.41, inventory 30.41–50.41'
+    assert '| state | B3 10 | 80 | 3 / 10 | 0.41 | 10.41 | ≈ |' in run.at_host_md([{'name': 'tail', 'at_host': edges}], 'x')
     older = run.at_host(None, {'state': {'n': 5, 'p99': 9.0}, 'list': {'n': 5, 'p99': 80.0}}, None)
     assert older['source'].startswith('the callers')
     held = {row['kind']: row['held'] for row in older['rows']}

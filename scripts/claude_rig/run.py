@@ -1594,16 +1594,19 @@ def accept_window(requests, start, end):
 #   kind=ast,
 #   comment=§11's B3-B5 at the host for one phase (line B leg 4's recommendation): per kind the host's own answer stage p99 (take() to the reply's last byte, from that phase's health.reader.stages delta) plus the accept a one-thread probe in its own process measured (its packet sent until take(), matched to the scratch host's trace), judged against the kind's budget (AT_HOST), beside the callers' p99, the host's drain (the callers' own receive) and the probe's end to end; on a host with no stages every kind is judged at the callers and the source says so.,
 # ]
-def at_host(stages, callers, accept):
+def at_host(stages, callers, accept, bounds=()):
     """§11's B3-B5 "at the host" over one phase, per kind: the host's own ``answer`` (``stages``, that phase's
-    ``stage_delta``: take() until the reply's last byte written, every request the host timed, p99 as its bucket's
-    upper bound) plus the ``accept`` the one-thread probe measured in it (its p99 over every Reader request it sent:
-    the packet sent until take()), judged against each kind's budget (``AT_HOST``; a kind beyond them is shown,
-    unjudged). Beside it: ``callers`` (``{kind: spread}``, what the callers saw), the host's ``drain`` (the last byte
-    written until the caller hung up: its own receive), the queue, and the probe's own end to end and whole host time
-    for that kind. An answer already over its budget misses whatever the accept; one within it with no accept
-    measured in the phase is unjudged. With no stages (a host before line B's leg 4) every kind is judged at the
-    callers, as before, and ``source`` says so."""
+    ``stage_delta``: take() until the reply's last byte written, every request the host timed, its p99 the upper bound
+    of the histogram bucket holding it) plus the ``accept`` the one-thread probe measured in it (its p99 over every
+    Reader request it sent: the packet sent until take()), judged against each kind's budget (``AT_HOST``; a kind
+    beyond them is shown, unjudged). The answer's p99 lies in its bucket (the bound below it, the bound): ``held``
+    when the bucket's top plus the accept is within the budget, missed when even its bottom plus the accept is not,
+    and else ``edge`` (the bucket straddles the budget, which the histogram cannot tell; ``bounds``, the host's
+    ``bounds_ms``, name the buckets; without them the top is read as exact). An answer over its budget misses
+    whatever the accept; one within it with no accept measured in the phase is unjudged. Beside it: ``callers``
+    (``{kind: spread}``, what the callers saw), the host's ``drain`` (the last byte written until the caller hung up:
+    its own receive), the queue, and the probe's own end to end and whole host time for that kind. With no stages (a
+    host before line B's leg 4) every kind is judged at the callers, as before, and ``source`` says so."""
     budgets = {kind: (budget, limit) for kind, budget, limit in AT_HOST}
     accept = accept or {}
     acc = accept.get('accept_ms') or {}
@@ -1621,25 +1624,33 @@ def at_host(stages, callers, accept):
         timed = stages.get(kind) or {}
         answer = timed.get('answer') or {}
         budget, limit = budgets.get(kind, (None, None))
-        a99 = answer.get('p99')
+        a99, edge = answer.get('p99'), None
         if a99 is None:
             total = None
         elif isinstance(a99, str):  # beyond the last bucket
             total = a99
         else:
             total = None if acc99 is None else round(a99 + acc99, 2)
+        if isinstance(a99, (int, float)):
+            floor = max((bound for bound in bounds if bound < a99), default=0.0) if bounds else a99
         if limit is None or a99 is None:
             held = None
-        elif isinstance(a99, str) or a99 > limit:
+        elif isinstance(a99, str) or floor >= limit:  # the answer alone is over (its bucket's bottom is exclusive)
+            held = False
+        elif acc99 is None:
+            held = None  # within its budget, but no accept measured in the phase
+        elif a99 + acc99 <= limit:
+            held = True
+        elif floor + acc99 >= limit:
             held = False
         else:
-            held = None if acc99 is None else a99 + acc99 <= limit
+            held, edge = None, [round(floor + acc99, 2), total]
         seen, probe = (callers or {}).get(kind) or {}, probe_kinds.get(kind) or {}
         if not answer and not seen and not probe:
             continue
         rows.append({'kind': kind, 'budget': budget, 'limit_ms': limit, 'n': answer.get('n'),
                      'answer_p50': answer.get('p50'), 'answer_p99': a99, 'accept_p99': acc99, 'at_host_p99': total,
-                     'held': held, 'queue_p99': (timed.get('queue') or {}).get('p99'),
+                     'held': held, 'edge': edge, 'queue_p99': (timed.get('queue') or {}).get('p99'),
                      'drain_p50': (timed.get('drain') or {}).get('p50'), 'drain_p99': (timed.get('drain') or {}).get('p99'),
                      'callers_n': seen.get('n'), 'callers_p99': seen.get('p99'),
                      'probe_n': (probe.get('e2e') or {}).get('n'), 'probe_e2e_p99': (probe.get('e2e') or {}).get('p99'),
@@ -1650,13 +1661,20 @@ def at_host(stages, callers, accept):
 
 
 def at_host_verdict(table):
-    """One phase's at-the-host judgment in a few words: which budgeted kinds missed (their p99 at the host), else
-    held, unjudged or none timed."""
+    """One phase's at-the-host judgment in a few words: which budgeted kinds missed (their p99 at the host) and which
+    sit in a bucket straddling their budget, else held, unjudged or none timed."""
     rows = [row for row in (table or {}).get('rows') or () if row.get('limit_ms') is not None]
     missed = [row for row in rows if row.get('held') is False]
+    edges = [row for row in rows if row.get('edge')]
+    parts = []
     if missed:
-        return 'missed: ' + ', '.join(f"{row['kind']} {row.get('at_host_p99', row.get('callers_p99'))}"
-                                      for row in missed)
+        parts.append('missed: ' + ', '.join(f"{row['kind']} {row.get('at_host_p99', row.get('callers_p99'))}"
+                                            for row in missed))
+    if edges:
+        parts.append('a bucket straddles the budget: ' + ', '.join(f"{row['kind']} {row['edge'][0]}–{row['edge'][1]}"
+                                                                  for row in edges))
+    if parts:
+        return ' · '.join(parts)
     if any(row.get('held') for row in rows):
         unjudged = [row['kind'] for row in rows if row.get('held') is None and (row.get('n') or row.get('callers_n'))]
         return 'held' + (f" (unjudged: {', '.join(unjudged)})" if unjudged else '')
@@ -1674,7 +1692,10 @@ def at_host_md(phases, title):
              'packet sent until take(), measured by a one-thread probe in its own process, matched to the scratch '
              "host's trace), judged against the budget. Beside it: the callers' p99 (B10's probe for `session` and "
              "`live`), the host's `drain` (the callers' own receive: last byte written until they hung up) and the "
-             "accept probe's own end to end.", '']
+             "accept probe's own end to end. ✓ held, ✗ missed, ≈ the answer's bucket straddles the budget (its p99 "
+             'lies between the bound below and the bound shown; the histogram cannot tell), — unjudged. A request '
+             'counts when its caller hangs up, so the requests a frozen Reader held count in the phase after the '
+             'freeze.', '']
     for phase in phases:
         if phase.get('skipped'):  # a door phase on a host without the door: recorded, not run
             lines += [f"### {phase['name']} · not run: {phase['skipped']}", '']
@@ -1693,7 +1714,7 @@ def at_host_md(phases, title):
         lines += ['', '| kind | budget | n | answer p50 / p99 | + accept p99 | at the host p99 | held | callers p99 (n) '
                   '| drain p50 / p99 | queue p99 | probe end to end p99 (n) |', '|' + '---|' * 11]
         for row in table.get('rows') or ():
-            held = {True: '✓', False: '✗', None: '—'}[row.get('held')]
+            held = '≈' if row.get('edge') else {True: '✓', False: '✗', None: '—'}[row.get('held')]
             lines.append(f"| {row['kind']} | {cell(row.get('budget'))} {cell(row.get('limit_ms'))} | {cell(row.get('n'))} "
                          f"| {cell(row.get('answer_p50'))} / {cell(row.get('answer_p99'))} | {cell(row.get('accept_p99'))} "
                          f"| {cell(row.get('at_host_p99'))} | {held} | {cell(row.get('callers_p99'))} "
@@ -1910,7 +1931,8 @@ def b10_numbers(phase, answers, probed, calls, costs=None, accepted=()):
     for kind in ('session', 'live'):  # B10's own probe asks these; the mix does not
         seen.setdefault(kind, probe[kind])
     return {
-        'at_host': at_host(stages, seen, accept_window(accepted, t0, t1)), 'stages': stages,
+        'at_host': at_host(stages, seen, accept_window(accepted, t0, t1),
+                           (after.get('stages') or {}).get('bounds_ms') or ()), 'stages': stages,
         'B1': {'hook_ms': hook, 'permission_ms': permission},
         'B2': {'send_ms_caller': probe['send'], 'send_p99_ms_host': window_.get('send_p99_ms_host')},
         'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state'),
@@ -2199,6 +2221,8 @@ def report_b10(result):
               '| phase | answered / s | CPU Reader | the App\'s share | by kind (share) | largest parts (share) | '
               'unpriced |', '|---|---|---|---|---|---|---|']
     for phase in storm.get('phases') or []:
+        if phase.get('skipped'):
+            continue
         n = phase.get('numbers') or {}
         work, reader = n.get('work') or {}, n.get('reader') or {}
         kinds = ', '.join(f"{kind} {row['share']:.0%}" for kind, row in (work.get('by_kind') or {}).items()
@@ -2468,7 +2492,8 @@ def profile_phase(rig, kit, name, work):
                   'cpu_s': round((row.get('cpu_s') or 0) - ((rows0.get(row.get('pid')) or {}).get('cpu_s') or 0), 3)}
                  for row in after.get('processes') or ()]
     return {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case, 'reader_pid': pid,
-            'stages': stage_delta(after.get('stages'), before.get('stages')), 'restarted': not same, 'answered': answered,
+            'stages': stage_delta(after.get('stages'), before.get('stages')),
+            'stage_bounds': (after.get('stages') or {}).get('bounds_ms'), 'restarted': not same, 'answered': answered,
             'answers_per_s': round(answered / span, 1) if answered is not None else None,
             'reader_cores': round(cpu / span, 3) if cpu is not None else None, 'cpu_source': source,
             'reader_cores_proc_sum': proc_cores(procs0, procs1, span), 'rss_mb': after.get('rss_mb'),
@@ -2641,7 +2666,8 @@ def reader_profile(rig):
                     if not verb.startswith(('walk:', 'request:')) and verb != 'caller'}
         elif isinstance(phase.get('case'), dict) and 'by_call' in phase['case']:  # the sweep's own calls, by label
             seen = {labels.get(label, label): row for label, row in phase['case']['by_call'].items() if row}
-        phase['at_host'] = at_host(phase.get('stages'), seen, accept_window(accepted, phase['start'], phase['end']))
+        phase['at_host'] = at_host(phase.get('stages'), seen, accept_window(accepted, phase['start'], phase['end']),
+                                   phase.get('stage_bounds') or ())
     result['phases'] = phases
     result['machine'] = load_note(samples)
     result['budgets'] = {'reader': {phase['name']: {key: phase.get(key) for key in
