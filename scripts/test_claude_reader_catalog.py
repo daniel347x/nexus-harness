@@ -102,7 +102,7 @@ class Core:
         return answer
 
     def stop(self):
-        stop_host(self.sock)
+        stop_host(self.sock, pid=self.proc.pid)  # stopped by its pid even if its health does not answer
         self.proc.wait(30)
         self.log.close()
 

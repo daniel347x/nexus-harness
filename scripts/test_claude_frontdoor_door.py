@@ -172,9 +172,9 @@ host = Host(sys.argv[2], sys.argv[3], launch_builder=base.builder, auth_check=ba
 dispatch = host.dispatch
 
 
-async def tested(packet):
+async def tested(packet, *args, **kwargs):  # Host.dispatch's own signature passed through (R2's reply=, 125(b))
     if packet.get('method') != 'test_touch':
-        return await dispatch(packet)
+        return await dispatch(packet, *args, **kwargs)
     sid, hold = packet['params']['sid'], packet['params'].get('hold', 0)
     loop = asyncio.get_running_loop()
 
@@ -217,7 +217,7 @@ def test_a_touch_made_in_one_core_step_is_in_the_readers_answer_through_the_door
         assert seen == {'silence': 2}, seen           # the touch was committed by the end of the step that made it
         assert _door(sock)['to_reader'] >= door['to_reader'] + 1
     finally:
-        stop_host(sock)
+        stop_host(sock, pid=proc.pid)  # this test's own core: stopped by its pid even if its health never answered
         proc.wait(30)
         log.close()
 

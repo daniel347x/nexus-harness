@@ -241,13 +241,14 @@ def descriptors(pid):
     return found
 
 
-def stop_host(socket_path, timeout=30.0):
+def stop_host(socket_path, timeout=30.0, pid=None):
     """SIGTERM the exact core its health names (a warm stop: drain, then os._exit) and wait for the core, its fork
-    parent and every Reader process to be gone. Answers the pids it stopped."""
+    parent and every Reader process to be gone. Answers the pids it stopped. ``pid``: the core's own, for a core a test
+    started itself (not by ``start_host``), so it is stopped even when its health does not answer."""
     try:
         answer = health(socket_path)
     except (OSError, RuntimeError):
-        pid = _STARTED.pop(str(socket_path), None)  # a host whose health fails is still stopped, by its start's pid
+        pid = _STARTED.pop(str(socket_path), None) or pid  # a host whose health fails is still stopped, by its pid
         if pid and alive(pid):
             os.kill(pid, signal.SIGTERM)
             until(lambda: not alive(pid), timeout)
