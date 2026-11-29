@@ -258,7 +258,7 @@ with Reconnect; a view that stopped updating shows **Not updating** on the toggl
 and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
 finds the same conversation by its stable identity (host execution, a newer generation included; else the
 transcript; a subagent through its parent) or, with nothing selected, the newest Manager (a live one first),
-clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. The orange
+clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. If another conversation is opened while a Reconnect is still reading the list, that Reconnect stops: it never reopens the first one over the one chosen. The orange
 "Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
 pane server's memory: every pane-server restart re-issues them all; the sidebar keeps the selected row
 highlighted by identity.
@@ -271,7 +271,7 @@ row identity. Each survivor takes the fresh handle in place, so a reply cut off 
 nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Survivors keep their place;
 new rows join; a row leaves only when the fresh source proves it gone; a failed repair keeps the rows
-and retries by itself. The orange **⚠ Not updating …** line appears only when re-acquiring really fails
+and retries by itself. The renewed view takes the binding answer's recorded title, program and role provenance; its identity and role never change, and a fact the answer does not carry keeps its old value. The orange **⚠ Not updating …** line appears only when re-acquiring really fails
 (the server says the conversation is missing, or about 30 s of failed repair reads); a resync whose reads are only slow or unanswered (a slow host's
 read deadline included) stays *Reconnecting …* however long it
 takes, never ⚠. It keeps retrying by itself and clears on success. "Load earlier" reaches back by

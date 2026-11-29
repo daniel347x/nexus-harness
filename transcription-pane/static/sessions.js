@@ -5345,11 +5345,14 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback.,
+    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
+      // CV-215: the conversation this Reconnect stands for. If Dan opens another one while it awaits, it stops.
+      let shown=identityOf(was);
+      const departed=()=>identityOf(state.session)!==shown;
       try {
         if(isOpenCode(was) || archived(was)) {
           const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
@@ -5357,21 +5360,27 @@
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
           await browse(row);
+          if(departed())return;
           notice('Reconnected: '+sessionName(row)+' · its newest turn');
           return;
         }
         const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
-        const before=state.inventoryAt;await list(withHistory);if(state.inventoryAt===before)await list(withHistory); // one retry: another tab may hold the scan
+        const before=state.inventoryAt;await list(withHistory);
+        if(departed())return;
+        if(state.inventoryAt===before){await list(withHistory);if(departed())return;} // one retry: another tab may hold the scan
         const row=was?await sameSession(was):newestManager();
+        if(departed())return;
         if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
         // The fold's lines from the old handles start again from neutral; the orange subagent line
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
         model.setFollow(true);state.newCount=0;
+        shown=identityOf(row);
         await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
+        if(departed())return;
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
-      } catch(e) {notice('Reconnect failed: '+e.message,true);}
+      } catch(e) {if(!departed())notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
     }
     // The same conversation in the freshly read list: its host execution (a newer generation is the
@@ -6583,15 +6592,27 @@
     //   id=opc-pane@adoptRenewal,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=Adopts the model's single renewal commit: fresh handles and host facts into a new session object, renewal UI clears, the one status line; no paint of its own.,
+    //   comment=Adopts the model's single renewal commit into a new session object: fresh handles and host facts, and the binding's recorded descriptor (title, program, role provenance; a missing or bare-id fact keeps the old value; role value and identity never change); renewal UI clears, the one status line; no paint of its own.,
     // ]
     function adoptRenewal(patch) {
       const was = state.session;
       state.generation++;
-      state.session = {...was, sessionRef: patch.binding.sessionRef,
+      const d = patch.descriptor && typeof patch.descriptor === 'object' ? patch.descriptor : null;
+      // A recorded fact replaces the old one; a missing fact, or a title that only repeats the bare id, keeps the old value.
+      const recorded = v => typeof v === 'string' && !!v.trim() && v !== was.uuid && v !== was.id;
+      const facts = {};
+      if (d) {
+        facts.descriptor = {...d, ...(d.roleFacts && typeof d.roleFacts === 'object' && {roleFacts: {...d.roleFacts}})};
+        if (recorded(d.title)) facts.title = d.title;
+        if (recorded(d.label) && typeof was.sessionLabel === 'string' && was.sessionLabel === was.title) facts.sessionLabel = d.label;
+        if (typeof d.program === 'string' && /^[A-Z0-9]{6}$/.test(d.program)) facts.program = d.program;
+        if (typeof d.roleFacts?.provenance === 'string' && d.roleFacts.provenance) facts.roleSource = d.roleFacts.provenance;
+      }
+      state.session = {...was, ...facts, sessionRef: patch.binding.sessionRef,
         ...(patch.hostFacts?.executionId != null && {executionId: patch.hostFacts.executionId}),
         ...(patch.hostFacts?.generation != null && {generation: patch.hostFacts.generation})};
       state.scope = {...state.scope, scopeRef: patch.binding.scopeRef}; state.leaf = null; state.target = null;
+      $('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
       if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?state.session:state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
       state.subagentActivity.clear(); reveal(state.session); inventory();
       state.resyncWarn=null;state.catchingUp=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.renewalSince=null;
