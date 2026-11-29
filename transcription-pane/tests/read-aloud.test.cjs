@@ -335,7 +335,7 @@ test('a Read Aloud model override switches provider, model and that provider\'s 
   assert.deepEqual([s.provider, s.model, s.apiKey, s.thinking, s.outputTokens, s.readAloudModel],
     ['openrouter', 'x-ai/grok-5', 'k-or', 'high', null, true]);
   const first = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: null });
-  assert.equal(first.model, 'anthropic/claude-opus-5.5');           // provider only: the first model of Refine's list
+  assert.equal(first.model, 'anthropic/claude-opus-5.5');           // provider only: the resolver's model
   assert.deepEqual(plain(f.api.refineModels('deepinfra')), ['zai-org/GLM-5.2']);
 });
 
@@ -2578,4 +2578,606 @@ test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only sp
     for (let second = 0; second < 5; second++) await rig.countdownTick();
     assert.deepEqual(marks, [true], 'the existing explicit Auto-play opt-in still owns the eventual mark');
   } finally { rig.close(); }
+});
+
+// U60 uses the existing actual-module rig. These helpers schedule inert transport and page events only:
+// no replacement rewrite, player, playlist normalization or preference resolver is installed.
+const U60_LEAD_KEY = 'pane_read_aloud_lead_ins_v1';
+const U60_AUTO_KEY = 'pane_read_aloud_autoplay_v1';
+const U60_ITEMS_CUE = 'Next starred item in five seconds.';
+const u60Native = (message, text = 'An exact source message.') =>
+  ({ ...NATIVE, message, part: 'text', time: null, contextQuery: null, text });
+const u60Playing = (rig, view = rig.api.current) => !!view?.player?.playing &&
+  rig.urls.get(view.audio.src)?.role === 'reading' &&
+  /^Playing part/.test(rig.page.body.querySelector('.ra-state')?.textContent || '');
+async function u60Body(rig, view = rig.api.current) {
+  await until(() => u60Playing(rig, view) || rig.urls.get(view.audio.src)?.role === 'cue');
+  if (rig.urls.get(view.audio.src)?.role === 'cue') { endPageAudio(view.audio); await settle(); }
+  await until(() => u60Playing(rig, view));
+}
+async function u60Close(rig, gates = [], jobs = []) {
+  const pending = new Set([...rig.api.jobs.values(), ...jobs].filter(Boolean).map(job => job.promise));
+  rig.close();
+  for (const gate of gates) gate.resolve();
+  await Promise.allSettled([...pending]);
+  await settle();
+}
+function u60Playlist(rig, here, next, commands, { kind = 'items', prepare = true, publish = true } = {}) {
+  return {
+    kind,
+    state: () => ({ position: 1, count: next ? 2 : 1, previous: false, next: !!next,
+      more: kind === 'rounds' ? (next ? 1 : 0) : null, upcoming: next ? rig.api.itemKey(next) : null,
+      labels: { previous: kind === 'items' ? '◂ Previous' : null,
+        next: kind === 'items' ? (next ? 'Next ▸' : 'End of the list') : (next ? 'Next unread · 1 more' : 'No more unread'),
+        markNext: kind === 'rounds' ? '✓ Read & next' : null } }),
+    ...(prepare ? { prepare: () => next } : {}),
+    go({ direction, mark, open }) {
+      const command = { direction, mark, accepted: null };
+      commands.push(command);
+      if (publish && next) command.accepted = open(next, '');
+      return next ? '' : kind === 'items' ? 'End of the list' : 'All read';
+    },
+    leadIn: () => null,
+  };
+}
+
+test('U60 P1 withChoice uses the saved Refine model, not the catalogue head', () => {
+  const f = boot({ refine_provider: 'anthropic', refine_openrouter_api_key: ' inert fixture ',
+    refine_openrouter_models_list: '["fixture/catalogue-head","fixture/saved-model"]',
+    refine_openrouter_model: 'fixture/saved-model', refine_think_level: 'high' });
+  const chosen = f.api.withChoice(f.api.ownSettings(), { provider: 'openrouter', model: null });
+  assert.equal(chosen.model, 'fixture/saved-model', 'a provider-only choice uses the saved Refine model');
+  assert.deepEqual([chosen.provider, chosen.apiKey, chosen.thinking], ['openrouter', 'inert fixture', 'high']);
+});
+
+test('U60 P1 the settings panel shows the resolver model for a provider-only choice', async () => {
+  const rig = documentRig({ saved: {
+    refine_openrouter_models_list: '["fixture/catalogue-head","fixture/saved-model"]',
+    refine_openrouter_model: 'fixture/saved-model',
+  } });
+  const wire = rig.context.fetch;
+  rig.context.fetch = (url, init) => String(url) === '/api/read-aloud/settings' ?
+    Promise.resolve(rig.json({ ...VIEW, rewrite: { provider: 'openrouter', model: null } })) : wire(url, init);
+  try {
+    const panel = rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc, open: true });
+    await settle();
+    assert.equal(panel.box.querySelector('.ra-set-rewrite').value, 'openrouter|fixture/saved-model',
+      'the selected option is the resolver model, not the catalogue head');
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P2 a reopened item never reattaches an aborted job', async () => {
+  const rig = documentRig({ seconds: 30 }), oldSave = held(), newSave = held(), jobs = [];
+  const current = u60Native('u60-current'), target = u60Native('u60-aborted-preparation', LONG);
+  const key = readingKey(target), wire = rig.context.fetch, commands = [];
+  let oldRun = null, oldPending = false, newPending = false, retry = null;
+  rig.context.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (String(url) === '/api/read-aloud/item' && body?.key.message === target.message) {
+      if (body.segment === 0 && oldRun === null) oldRun = body.run;
+      const response = await wire(url, init);
+      if (body.segment === 1 && body.run === oldRun) {
+        assert.equal(body.done, false, 'the held save is not the final pass');
+        oldPending = true; await oldSave.promise;
+      } else if (body.segment === 1) { newPending = true; await newSave.promise; }
+      return response;
+    }
+    return wire(url, init);
+  };
+  rig.save(current);
+  try {
+    assert.ok(rig.api.splitPasses(target.text).length > 2, 'the fixture has a pending non-final save');
+    const owner = rig.api.open({ ...current, doc: rig.page.doc,
+      playlist: u60Playlist(rig, current, target, commands) });
+    await u60Body(rig, owner); await rig.tick();
+    await until(() => oldPending);
+    const old = rig.api.jobs.get(key); jobs.push(old);
+    assert.ok(old && !old.handed, 'the next reading belongs to unhanded preparation');
+    rig.api.close();
+    assert.equal(old.controller.signal.aborted, true, 'closing the owner cancels its preparation');
+    const reopened = rig.api.open({ ...target, doc: rig.page.doc });
+    await until(() => reopened.job);
+    assert.notEqual(reopened.job, old, 'reopening must not attach the still-mapped aborted job');
+    jobs.push(reopened.job);
+    assert.equal(reopened.job.controller.signal.aborted, false);
+    await until(() => newPending);
+    assert.equal(rig.api.jobs.get(key), reopened.job);
+    retry = rig.api.prepare(target); await retry.done;
+    assert.equal(rig.api.jobs.get(key), reopened.job, 'another preparation reuses the live replacement');
+    assert.deepEqual(commands, [], 'preparation and reopening do not advance the old playlist');
+  } finally {
+    retry?.cancel();
+    await u60Close(rig, [oldSave, newSave], jobs);
+  }
+  await u60AbortedPrepare(LONG, 'u60-aborted-native-prepare');
+  await u60AbortedPrepare(documentText(2, 26000), 'u60-aborted-section-prepare');
+});
+
+// Recheck both prepare guards without first opening the replacement: the raw key, and an admitted native
+// source whose actual section job has a different key. These use real unhanded preparation handles.
+async function u60AbortedPrepare(text, message) {
+  const rig = documentRig({ seconds: 30, holdProvider: 1, savedSections: false }), gate = held(), wire = rig.context.fetch, jobs = [];
+  const spec = u60Native(message, text);
+  let providerCalls = 0, first = null, second = null;
+  rig.context.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://openrouter.ai/') && ++providerCalls === 4) await gate.promise;
+    return wire(url, init);
+  };
+  try {
+    first = rig.api.prepare(spec);
+    await first.done;
+    await until(() => rig.providerWaits.length === 1);
+    const old = [...rig.api.jobs.values()][0]; jobs.push(old);
+    assert.ok(old && old.reply && !old.handed);
+    first.cancel();
+    assert.equal(old.controller.signal.aborted, true);
+    second = rig.api.prepare(spec);
+    await second.done;
+    const replacement = rig.api.jobs.get(old.key); jobs.push(replacement);
+    assert.ok(replacement && replacement !== old, 'prepare ignores the aborted job at its actual full key');
+    assert.equal(replacement.controller.signal.aborted, false);
+    assert.equal(rig.page.audios.length, 0, 'preparation alone creates no player audio element');
+  } finally {
+    first?.cancel(); second?.cancel();
+    await u60Close(rig, [gate], jobs);
+  }
+}
+
+// First-pass synthesis fails while the real rewrite's later pass is held. Regenerate is therefore an enabled
+// supported action, not a call forced through a disabled button. A second gate keeps its replacement observable.
+async function u60RunningReplacement() {
+  const rig = documentRig({ seconds: 30, holdProvider: 1, failAudio: () => true,
+    saved: { refine_openrouter_model: 'fixture/original-model' } });
+  const replacementGate = held(), providerRequests = [], wire = rig.context.fetch;
+  rig.context.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://openrouter.ai/')) {
+      providerRequests.push(JSON.parse(init.body));
+      if (providerRequests.length === 3) await replacementGate.promise;
+    }
+    return wire(url, init);
+  };
+  const spec = u60Native('u60-running-replacement', LONG);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => rig.providerWaits.length === 1 && view.player &&
+      !rig.page.body.querySelector('.ra-regenerate').disabled);
+    const old = rig.api.jobs.get(readingKey(spec));
+    assert.ok(old && old === view.job && !old.controller.signal.aborted);
+    return { rig, view, spec, old, replacementGate, providerRequests };
+  } catch (error) { await u60Close(rig, [replacementGate]); throw error; }
+}
+
+test('U60 P2 Regenerate replaces the running job', async () => {
+  const f = await u60RunningReplacement(), { rig, view, spec, old, replacementGate, providerRequests } = f;
+  const controller = old.controller, key = readingKey(spec);
+  try {
+    rig.context.localStorage.setItem('refine_openrouter_model', 'fixture/replacement-model');
+    rig.options.failAudio = null;
+    press(rig.page.body.querySelector('.ra-regenerate'));
+    assert.equal(controller.signal.aborted, true, 'Regenerate aborts the old controller before replacement');
+    const replacement = rig.api.jobs.get(key);
+    assert.ok(replacement && replacement !== old, 'a different job must hold the same full key');
+    assert.equal(view.job, replacement);
+    assert.equal(replacement.controller.signal.aborted, false);
+    await until(() => providerRequests.length === 3);
+    assert.equal(providerRequests[2].model, 'fixture/replacement-model',
+      'the replacement request captures the setting changed before Regenerate');
+    assert.equal(rig.page.audios.length, 1);
+  } finally { await u60Close(rig, [replacementGate], [old]); }
+});
+
+test("U60 P2 an old job's late finally keeps its replacement", async () => {
+  const f = await u60RunningReplacement(), { rig, spec, old, replacementGate, providerRequests } = f;
+  try {
+    rig.options.failAudio = null;
+    press(rig.page.body.querySelector('.ra-regenerate'));
+    const replacement = rig.api.jobs.get(readingKey(spec));
+    assert.ok(replacement && replacement !== old, 'a live replacement must exist before the old finally');
+    await until(() => providerRequests.length === 3);
+    rig.providerWaits[0].release();
+    await assert.rejects(old.promise, /Cancelled/);
+    await settle();
+    assert.equal(rig.api.jobs.get(readingKey(spec)), replacement,
+      'the old finally must not remove its pending replacement');
+    assert.equal(replacement.controller.signal.aborted, false);
+  } finally { await u60Close(rig, [replacementGate], [old]); }
+});
+
+async function u60EarnedCountdown({ pending = false } = {}) {
+  const rig = documentRig({ seconds: 30, ...(pending ? { holdProvider: 0 } : {}),
+    saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'off' } });
+  const spec = u60Native('u60-countdown-regenerate', LONG), commands = [];
+  rig.save(spec, 'The complete old saved reading.');
+  const next = u60Native('u60-next-round');
+  const view = rig.api.open({ ...spec, doc: rig.page.doc,
+    playlist: u60Playlist(rig, spec, next, commands, { kind: 'rounds', prepare: false, publish: false }) });
+  try {
+    await u60Body(rig, view);
+    rig.context.localStorage.setItem(U60_LEAD_KEY, 'on');
+    endPageAudio(view.audio);
+    await until(() => !rig.page.body.querySelector('.ra-countdown').hidden &&
+      String(rig.urls.get(view.audio.src)?.request?.id || '').includes('read-aloud-cue'));
+    return { rig, view, commands, audio: view.audio };
+  } catch (error) { await u60Close(rig); throw error; }
+}
+
+test('U60 P3 Regenerate during the countdown with a pending pass advances nothing', async () => {
+  const { rig, view, commands, audio } = await u60EarnedCountdown({ pending: true });
+  try {
+    press(rig.page.body.querySelector('.ra-regenerate'));
+    await until(() => rig.providerWaits.length === 1);
+    for (let second = 0; second < 6; second++) await rig.countdownTick();
+    await rig.tick();
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    assert.deepEqual(commands, [], 'the earned old countdown neither marks nor advances during the pending pass');
+    assert.equal(rig.api.current, view); assert.equal(view.audio, audio);
+    assert.equal(rig.page.audios.length, 1);
+    assert.ok(!String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'),
+      'the old cue no longer owns the element');
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P3 Regenerate during the countdown leaves no held cue handler', async () => {
+  const { rig, view, commands, audio } = await u60EarnedCountdown();
+  try {
+    const oldGeneration = view.item.createdAt;
+    press(rig.page.body.querySelector('.ra-regenerate'));
+    await until(() => view.item && view.item.createdAt !== oldGeneration && view.item.complete);
+    await u60Body(rig, view);
+    assert.ok(view.item.chunks.length > 1, 'the new reading has a real following part');
+    await rig.tick(); // The old cue must not restore a destroyed player's handlers on this later UI tick.
+    endPageAudio(audio);
+    await until(() => view.player.index === 1 && u60Playing(rig, view));
+    for (let second = 0; second < 6; second++) await rig.countdownTick();
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    assert.deepEqual(commands, []);
+    assert.equal(view.audio, audio); assert.equal(rig.page.audios.length, 1);
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P3 Cancel before Regenerate', async () => {
+  const { rig, view, commands, audio } = await u60EarnedCountdown();
+  try {
+    press(rig.page.body.querySelector('.ra-countdown-cancel'));
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    const oldGeneration = view.item.createdAt;
+    press(rig.page.body.querySelector('.ra-regenerate'));
+    await until(() => view.item && view.item.createdAt !== oldGeneration && view.item.complete);
+    await u60Body(rig, view); await rig.tick();
+    endPageAudio(audio);
+    await until(() => view.player.index === 1 && u60Playing(rig, view));
+    for (let second = 0; second < 6; second++) await rig.countdownTick();
+    assert.deepEqual(commands, []);
+    assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+    assert.equal(view.audio, audio); assert.equal(rig.page.audios.length, 1);
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P4 a lead-ins change repaints every mount in the document', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on',
+    pane_read_aloud_rate_v1: '1.75', pane_read_aloud_autoplay_v1: 'off' } });
+  try {
+    const panels = Array.from({ length: 3 }, () => rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc }));
+    const toggles = panels.map(panel => panel.box.querySelector('.ra-set-lead-ins'));
+    assert.ok(toggles.every(toggle => toggle.textContent === 'Spoken lead-ins: On' &&
+      toggle.getAttribute('aria-pressed') === 'true'));
+    press(toggles[1]);
+    assert.equal(rig.context.localStorage.getItem(U60_LEAD_KEY), 'off');
+    assert.deepEqual(toggles.map(toggle => [toggle.textContent, toggle.getAttribute('aria-pressed')]),
+      Array.from({ length: 3 }, () => ['Spoken lead-ins: Off', 'false']));
+    assert.equal(rig.context.localStorage.getItem('pane_read_aloud_rate_v1'), '1.75');
+    assert.equal(rig.context.localStorage.getItem(U60_AUTO_KEY), 'off');
+    assert.equal(rig.requests.length, 0, 'closed settings mounts and their local toggle make no server request');
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P4 a storage event repaints the lead-ins toggle', async () => {
+  const shared = storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'inert fixture',
+    pane_read_aloud_lead_ins_v1: 'on' }), seenOne = [], seenTwo = [];
+  const one = documentRig({ storage: shared, globals: { addEventListener: (type, fn) => seenOne.push([type, fn]) } });
+  const two = documentRig({ storage: shared, globals: { addEventListener: (type, fn) => seenTwo.push([type, fn]) } });
+  try {
+    const a = one.api.settingsPanel(one.page.body, { doc: one.page.doc }).box.querySelector('.ra-set-lead-ins');
+    const b = two.api.settingsPanel(two.page.body, { doc: two.page.doc }).box.querySelector('.ra-set-lead-ins');
+    press(a);
+    for (const [type, fn] of seenTwo) if (type === 'storage') fn({
+      key: U60_LEAD_KEY, oldValue: 'on', newValue: 'off', storageArea: shared,
+    });
+    assert.equal(b.textContent, 'Spoken lead-ins: Off', 'the receiving document paints the shared Off preference');
+    assert.equal(b.getAttribute('aria-pressed'), 'false');
+    assert.equal(seenOne.filter(([type]) => type === 'storage').length, 1);
+    assert.equal(seenTwo.filter(([type]) => type === 'storage').length, 1);
+  } finally { await u60Close(one); await u60Close(two); }
+});
+
+test('U60 P4 a stale mount cannot turn Off back On', async () => {
+  const rig = documentRig({ saved: { pane_read_aloud_lead_ins_v1: 'on' } });
+  try {
+    const A = rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
+    const B = rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
+    const a = A.box.querySelector('.ra-set-lead-ins'), b = B.box.querySelector('.ra-set-lead-ins');
+    for (const toggle of [a, b]) {
+      assert.equal(toggle.textContent, 'Spoken lead-ins: On');
+      assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+    }
+    press(a);
+    assert.equal(rig.context.localStorage.getItem(U60_LEAD_KEY), 'off');
+    assert.equal(b.textContent, 'Spoken lead-ins: Off', 'B must repaint before it is pressed');
+    assert.equal(b.getAttribute('aria-pressed'), 'false');
+    press(b);
+    assert.equal(rig.context.localStorage.getItem(U60_LEAD_KEY), 'on', 'B deliberately toggles the Off it showed');
+    for (const toggle of [a, b]) {
+      assert.equal(toggle.textContent, 'Spoken lead-ins: On');
+      assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+    }
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P5 a direct oversized native open keeps the outer conversation label', async () => {
+  const rig = documentRig({ seconds: 30, saved: { pane_read_aloud_lead_ins_v1: 'on' } }), commands = [];
+  const spec = { ...u60Native('u60-direct-native', documentText(2, 26000)), time: NATIVE.time };
+  const next = u60Native('u60-outer-next');
+  const outer = u60Playlist(rig, spec, next, commands, { kind: 'rounds', prepare: false, publish: false });
+  outer.leadIn = () => ({ time: spec.time, conversation: 'Manager-Session-256', document: null,
+    modifiedAt: null, section: null, transition: 'wrapped', below: 4 });
+  const view = rig.api.open({ ...spec, playlist: outer, doc: rig.page.doc });
+  try {
+    await until(() => view.plan && view.player && rig.requests.some(request => request.path === '/api/read-aloud/cue'));
+    assert.ok(view.plan.sections.length > 1);
+    const cue = rig.requests.find(request => request.path === '/api/read-aloud/cue').body.text;
+    assert.match(cue, /Manager-Session-256/, 'direct admission retains the supplied outer conversation label');
+    assert.match(cue, /Back to the oldest unread/, 'direct admission retains the supplied outer transition');
+    assert.match(cue, /Four more unread below\./);
+    await u60Body(rig, view);
+    const audio = view.audio;
+    while (view.player.index < view.item.chunks.length - 1) { endPageAudio(audio); await u60Body(rig, view); }
+    endPageAudio(audio);
+    await until(() => view.section === 1 && view.player);
+    await u60Body(rig, view);
+    assert.equal(rig.api.current, view); assert.equal(view.audio, audio);
+    assert.equal(rig.page.audios.length, 1);
+    assert.deepEqual(commands, [], 'a genuine internal section end calls no outer go or mark');
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P5 a successful next section clears the preparing notice', async () => {
+  const rig = documentRig({ seconds: 30 }), text = documentText(2, 26000);
+  const view = rig.api.open({ text, document: { identity: 'U60 successful section transition' }, doc: rig.page.doc });
+  try {
+    await until(() => view.plan);
+    press(rig.page.body.querySelector('.ra-section-row'));
+    await u60Body(rig, view);
+    const audio = view.audio, future = readingKey(view.plan.sections[1].key);
+    rig.options.holdAudio = body => body.id === future && !body.generation;
+    endPageAudio(audio);
+    await until(() => rig.audioWaits.length === 1);
+    assert.match(rig.page.body.querySelector('.ra-next-note').textContent, /Preparing the next section/);
+    rig.audioWaits[0].release();
+    await until(() => view.section === 1 && u60Playing(rig, view));
+    assert.equal(rig.page.body.querySelector('.ra-next-note').textContent, '',
+      'successful same-view publication clears the preparing notice');
+    assert.equal(rig.api.current, view); assert.equal(view.audio, audio);
+    assert.equal(rig.page.audios.length, 1);
+    assert.ok(!rig.requests.some(request => request.path.startsWith('/api/marks/')));
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P6 topic rows show minutes and state', async () => {
+  const texts = ['## First topic\n\nFirst exact words.', '### A subsection\n\nSubsection words.',
+    'More subsection words.', 'Still the same subsection.', 'The subsection ends here.',
+    '## Last topic\n\nLast topic words.', 'The final exact paragraph.'];
+  const chunks = texts.map((text, index) => ({ index, text, chars: text.length, seconds: 20, cached: true }));
+  const spec = u60Native('u60-topic-detail', texts.join('\n\n'));
+  const rig = documentRig({ seconds: 20 });
+  rig.save(spec, texts.join('\n\n'), chunks);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await u60Body(rig, view);
+    const rows = contentsRows(rig.page), details = rows.map(row => row.children.find(node => node.tagName === 'SPAN'));
+    assert.equal(rows.length, 3);
+    assert.ok(details.every(Boolean), 'every saved topic row has its detail span, not just its title');
+    assert.ok(details.every(node => node.className === ''), 'topic detail uses the same plain span as a section row');
+    assert.deepEqual(plain(view.contents.map(entry => entry.index)), [0, 1, 5]);
+    assert.deepEqual(details.map(node => node.textContent), [
+      '1 min · Playing', '2 min · Not started', '1 min · Not started',
+    ], 'flat topic spans are 20, 80 and 40 seconds, including the final topic');
+    await openContents(rig.page); press(rows[2]); await u60Body(rig, view);
+    assert.deepEqual(details.map(node => node.textContent), ['1 min · Heard', '2 min · Heard', '1 min · Playing']);
+    await openContents(rig.page); press(rows[1]); await u60Body(rig, view);
+    assert.deepEqual(details.map(node => node.textContent), ['1 min · Heard', '2 min · Playing', '1 min · Not started']);
+    await openContents(rig.page); press(rows[0]); await u60Body(rig, view);
+    assert.deepEqual(details.map(node => node.textContent), ['1 min · Playing', '2 min · Not started', '1 min · Not started']);
+    assert.equal(rig.page.audios.length, 1);
+    assert.equal(rig.posts.length, 0, 'topic navigation creates no rewritten item or timing store');
+  } finally { await u60Close(rig); }
+
+  const waiting = documentRig({ seconds: 20 }), wire = waiting.context.fetch;
+  waiting.save(spec, texts.join('\n\n'), chunks);
+  waiting.context.fetch = async (url, init) => {
+    const response = await wire(url, init);
+    if (!String(url).startsWith('/api/read-aloud/item?')) return response;
+    const data = await response.json(); data.config = { configured: false, error: 'Inert voice setup is absent.' };
+    return waiting.json(data);
+  };
+  const noPlayer = waiting.api.open({ ...spec, doc: waiting.page.doc });
+  try {
+    await until(() => noPlayer.item);
+    assert.equal(noPlayer.player, null);
+    assert.ok(contentsRows(waiting.page).every(row =>
+      row.children.find(node => node.tagName === 'SPAN')?.textContent === ''), 'no detail is painted before a player exists');
+  } finally { await u60Close(waiting); }
+});
+
+test('U60 P7 items readings show Auto-play and advance on a genuine end without a mark', async () => {
+  for (const leadIns of ['off', 'on']) {
+    const rig = documentRig({ seconds: 30, saved: {
+      pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: leadIns,
+    } }), commands = [];
+    const here = u60Native('u60-items-current'), next = u60Native('u60-items-next');
+    rig.save(here); rig.save(next);
+    const view = rig.api.open({ ...here, doc: rig.page.doc, playlist: u60Playlist(rig, here, next, commands) });
+    try {
+      await u60Body(rig, view);
+      const auto = rig.page.body.querySelector('.ra-auto');
+      assert.equal(visible(auto), true, 'items expose the existing Auto-play switch');
+      assert.equal(auto.getAttribute('aria-pressed'), 'true');
+      assert.equal(visible(rig.page.body.querySelector('.ra-read-next')), false, 'items offer no read-mark action');
+      const audio = view.audio;
+      view.player.toggle(); endPageAudio(audio); await settle();
+      assert.deepEqual(commands, [], 'a paused audio end is not a genuine played end');
+      assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, true);
+      view.player.toggle(); await u60Body(rig, view);
+      endPageAudio(audio); await settle();
+      assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false);
+      assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next starred item plays in 5 s');
+      if (leadIns === 'on') {
+        await until(() => rig.urls.get(audio.src)?.role === 'cue');
+        endPageAudio(audio); await settle();
+        assert.deepEqual(commands, [], 'ending the cue never advances an item');
+      }
+      for (let second = 0; second < 4; second++) await rig.countdownTick();
+      assert.deepEqual(commands, [], 'the advance waits for the full existing countdown');
+      await rig.countdownTick();
+      await until(() => rig.api.current !== view && u60Playing(rig));
+      assert.deepEqual(commands, [{ direction: 'next', mark: false, accepted: true }]);
+      assert.equal(rig.api.current.spec.message, next.message);
+      assert.equal(rig.api.current.audio, audio); assert.equal(rig.page.audios.length, 1);
+      assert.ok(!rig.requests.some(request => request.path.startsWith('/api/marks/')));
+    } finally { await u60Close(rig); }
+  }
+  const off = documentRig(), commands = [], here = u60Native('u60-auto-off'), next = u60Native('u60-auto-off-next');
+  off.save(here); off.save(next);
+  const view = off.api.open({ ...here, doc: off.page.doc, playlist: u60Playlist(off, here, next, commands) });
+  try {
+    await u60Body(off, view);
+    assert.equal(off.page.body.querySelector('.ra-auto').getAttribute('aria-pressed'), 'false');
+    endPageAudio(view.audio); await settle();
+    for (let second = 0; second < 6; second++) await off.countdownTick();
+    assert.equal(off.page.body.querySelector('.ra-countdown').hidden, true, 'items keep the default-off Auto-play opt-in');
+    assert.deepEqual(commands, []);
+    assert.equal(off.page.audios.length, 1);
+  } finally { await u60Close(off); }
+});
+
+test('U60 P7 the items countdown speaks the starred cue', async () => {
+  const rig = documentRig({ seconds: 30, saved: {
+    pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on',
+  } }), commands = [];
+  const here = u60Native('u60-items-cue-current'), next = u60Native('u60-items-cue-next');
+  rig.save(here); rig.save(next);
+  const view = rig.api.open({ ...here, doc: rig.page.doc, playlist: u60Playlist(rig, here, next, commands) });
+  try {
+    await u60Body(rig, view); await rig.tick(); await settle();
+    const beforeEnd = rig.requests.length;
+    endPageAudio(view.audio); await settle();
+    const cue = rig.requests.slice(beforeEnd).find(request =>
+      request.path === '/api/read-aloud/cue' && request.body?.text === U60_ITEMS_CUE);
+    assert.ok(cue, 'a genuine items end posts the starred countdown cue after any prefetch');
+    assert.deepEqual(plain(cue.body), { schemaVersion: 1, text: U60_ITEMS_CUE });
+    assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next starred item plays in 5 s');
+    await rig.countdownTick();
+    assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next starred item plays in 4 s');
+    assert.ok(!rig.requests.some(request => request.path.includes('conversation=read-aloud-cue')),
+      'the items speech does not use the fixed rounds cue item');
+    assert.equal(rig.page.audios.length, 1); assert.deepEqual(commands, []);
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P7 rounds Auto-play, marks and cue are unchanged', async () => {
+  const rig = documentRig({ seconds: 30, saved: {
+    pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on',
+  } }), commands = [];
+  const here = u60Native('u60-rounds-current'), next = u60Native('u60-rounds-next');
+  rig.save(here); rig.save(next);
+  const cueKey = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
+  const cueItem = rig.save({ ...cueKey, text: 'Next unread in five seconds.' }, 'Next unread in five seconds.');
+  const view = rig.api.open({ ...here, doc: rig.page.doc,
+    playlist: u60Playlist(rig, here, next, commands, { kind: 'rounds', prepare: false, publish: false }) });
+  try {
+    await u60Body(rig, view);
+    assert.equal(rig.page.body.querySelector('.ra-next-unread').textContent, 'Next unread · 1 more');
+    assert.equal(rig.page.body.querySelector('.ra-read-next').textContent, '✓ Read & next');
+    assert.equal(visible(rig.page.body.querySelector('.ra-auto')), true);
+    press(rig.page.body.querySelector('.ra-next-unread')); await settle();
+    press(rig.page.body.querySelector('.ra-read-next')); await settle();
+    assert.deepEqual(commands.map(command => command.mark), [false, true]);
+    commands.length = 0;
+    endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.request?.id === cueItem.id);
+    assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next unread plays in 5 s');
+    assert.ok(rig.requests.some(request => request.path.startsWith('/api/read-aloud/item?') &&
+      new URLSearchParams(request.path.split('?')[1]).get('message') === 'next-unread-v1'));
+    assert.equal(cueItem.text, 'Next unread in five seconds.');
+    assert.ok(!rig.requests.some(request => request.path === '/api/read-aloud/cue' && request.body?.text === U60_ITEMS_CUE));
+    endPageAudio(view.audio); await settle();
+    assert.deepEqual(commands, [], 'fixed cue end is not a second round end');
+    for (let second = 0; second < 5; second++) await rig.countdownTick();
+    assert.deepEqual(commands, [{ direction: 'next', mark: true, accepted: null }]);
+    assert.equal(rig.page.audios.length, 1);
+  } finally { await u60Close(rig); }
+});
+
+test('U60 P7 the items cue releases its blob URLs', async () => {
+  for (const schedule of ['played', 'interrupted', 'late after Cancel']) {
+    const rig = documentRig({ seconds: 30, holdCue: true, saved: {
+      pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on',
+    } }), commands = [];
+    const here = u60Native('u60-url-current'), next = u60Native('u60-url-next');
+    rig.save(here); rig.save(next);
+    const view = rig.api.open({ ...here, doc: rig.page.doc, playlist: u60Playlist(rig, here, next, commands) });
+    try {
+      await u60Body(rig, view); await rig.tick(); await settle();
+      assert.equal(rig.cueWaits.length, 1, 'items preparation requests one disposable starred cue clip');
+      rig.cueWaits[0].release(); await settle();
+      const cueURLs = () => [...rig.urls].filter(([, blob]) => blob.role === 'cue').map(([url]) => url);
+      const prefetch = cueURLs()[0];
+      assert.ok(prefetch);
+      assert.equal(rig.revoked.filter(url => url === prefetch).length, 1, 'the prefetch URL is revoked immediately');
+      const beforeEnd = rig.requests.length;
+      endPageAudio(view.audio);
+      await until(() => rig.cueWaits.length === 2);
+      assert.ok(rig.requests.slice(beforeEnd).some(request => request.body?.text === U60_ITEMS_CUE));
+      const source = view.audio.src;
+      if (schedule === 'late after Cancel') press(rig.page.body.querySelector('.ra-countdown-cancel'));
+      rig.cueWaits[1].release(); await settle();
+      const countdownURL = cueURLs().find(url => url !== prefetch);
+      assert.ok(countdownURL, 'the countdown response created its own URL');
+      if (schedule === 'late after Cancel') {
+        assert.equal(view.audio.src, source, 'a dropped late cue cannot take the element');
+      } else {
+        await until(() => view.audio.src === countdownURL);
+        assert.equal(rig.revoked.includes(countdownURL), false, 'an active owned cue remains usable');
+        if (schedule === 'played') endPageAudio(view.audio);
+        else press(rig.page.body.querySelector('.ra-countdown-cancel'));
+        await settle();
+      }
+      assert.ok(cueURLs().every(url => rig.revoked.filter(value => value === url).length === 1),
+        'every prefetch, played, interrupted or dropped items cue URL is released exactly once');
+      assert.deepEqual(commands, []); assert.equal(rig.page.audios.length, 1);
+    } finally { await u60Close(rig); }
+  }
+});
+
+test("U60 P7 the items Auto-play switch's title names no mark", async () => {
+  const rig = documentRig(), commands = [], here = u60Native('u60-title-items'), next = u60Native('u60-title-next');
+  // The minimal DOM rig does not reflect title properties by default; real HTMLElement does.
+  // Supply that platform reflection on this rig only, so either property or attribute writes are observed faithfully.
+  Object.defineProperty(rig.page.Node.prototype, 'title', {
+    configurable: true,
+    get() { return this.getAttribute('title') || ''; },
+    set(value) { this.setAttribute('title', value); },
+  });
+  rig.save(here); rig.save(next);
+  const view = rig.api.open({ ...here, doc: rig.page.doc, playlist: u60Playlist(rig, here, next, commands) });
+  try {
+    await u60Body(rig, view);
+    assert.equal(rig.page.body.querySelector('.ra-auto').title,
+      'When an item plays to its end, play the next one as the list shows it; nothing is marked (kept in this browser)');
+    const rounds = rig.api.open({ ...here, audio: view.audio, doc: rig.page.doc,
+      playlist: u60Playlist(rig, here, next, commands, { kind: 'rounds' }) });
+    await u60Body(rig, rounds);
+    assert.equal(rig.page.body.querySelector('.ra-auto').title,
+      'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)');
+    assert.equal(rounds.audio, view.audio); assert.equal(rig.page.audios.length, 1);
+  } finally { await u60Close(rig); }
 });
