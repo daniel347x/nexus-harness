@@ -3467,17 +3467,30 @@ class Host:
                 **({'admission_warning': _annual_fallback_warning(account['label'])} if warned else {}),
                 **({'fork_login': decision} if decision is not None else {})}
 
+    # @beacon[
+    #   id=opc@Host.expiry_peer,
+    #   slice_labels=opc-claude-seats,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The peer a login-expiry recovery resumes on: accounts.recovery_peer off the loop over the Catalog's quota candidates (each login's 4 newest frames) with every live session overlaid. While the Catalog builds its cards or repairs any it cannot vouch for it waits for it to serve (catalog_built, as v1 list does): no whole-history read or hold, the loop runs on, and cards not yet built never read as no healthy peer. Only a stand-in host with no Catalog reads the old inventory.,
+    # ]
     async def expiry_peer(self, failed):
-        """Resolve enrolled native identities off-loop; pass only local quota evidence: the Catalog's quota candidates
-        (contract rev 1 §4, item 78: each login's 4 newest frames, all ``recovery_peer``'s ``quota_snapshot`` can choose
-        from) while it serves, the old path's inventory otherwise (line E, [ap:BQKQDF] 87(1)); each live session as
-        this core holds it."""
+        """The peer a login-expiry recovery resumes on (``Supervisor.execute``), chosen off-loop by
+        ``accounts.recovery_peer`` from local quota evidence only: the Catalog's quota candidates (contract rev 1 §4,
+        item 78: each login's 4 newest frames, all its ``quota_snapshot`` can choose from) with each live session as
+        this core holds it. Asked while the Catalog builds its cards, repairs another writer's records or repairs a
+        card whose write failed, it waits for the Catalog to serve, as v1 ``list`` does (:meth:`catalog_built`;
+        Audit 1 F3 [ap:LMESYF]): the whole history is never read or held, the loop runs on meanwhile, and cards not
+        built yet are never read as "no healthy authorized peer". A Catalog not serving with nothing owed (a batch
+        open on this core, a Catalog held not ready) keeps it waiting too: with a Catalog attached the old path's
+        inventory is never its answer. A host that starts stopping mid-wait refuses, as :meth:`catalog_built` does
+        (its launch would refuse the resume). Only a stand-in host with no Catalog (a test's) reads the old path."""
         from .accounts import ANNUAL_OAUTH, known_login_expiry, recovery_peer
-        catalog_ = getattr(self, 'catalog', None)
-        if catalog_ is not None and catalog_.serving():
-            rows = {row.get('native_uuid'): row for row in catalog_.answer('quota', {})['stored']}
-        else:
+        if getattr(self, 'catalog', None) is None:  # a stand-in host: no Catalog, so the old path is all it has
             rows = {sid: record for sid, record, _ in self.store.cached_sessions()}
+        else:
+            while (built := await self.catalog_built()) is None:
+                await asyncio.sleep(CATALOG_WAIT_SECONDS)
+            rows = {row.get('native_uuid'): row for row in built.answer('quota', {})['stored']}
         rows.update((sid, session.record) for sid, session in self.sessions.items())
         frames = [{k: row.get(k) for k in ('execution_id', 'last_rate_limit_info', 'last_rate_limit_account',
                                            'last_rate_limit_at', 'last_rate_limit_cursor')}

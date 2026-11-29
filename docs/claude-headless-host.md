@@ -1665,8 +1665,9 @@ rebuild, another host's unfinished restage, records rewritten in place), or afte
 before (`load.startup.walk` says which), each record read by its key and kept nowhere. A folder removed under a settled record
 is marked at its next walk or write, not at start. `rows_backfill` no longer carries the per-conversation
 `built_through` map. **Memory holds what is live:** no record is held at open, and nothing in production reads the
-whole store. While the Catalog builds or repairs its cards, v1 `list` and `program_activity` wait for it
-(`Host.catalog_built`; `health`, `state` and sends answer meanwhile), and the card selections the core reads answer
+whole store. While the Catalog builds or repairs its cards, v1 `list`, `program_activity` and a login-expiry
+recovery's peer choice (`Host.expiry_peer`) wait for it (`Host.catalog_built`; `health`, `state` and sends answer
+meanwhile), and the card selections the core reads answer
 from the cards that follow their records plus what the start's whole walk noted (`Host.start_noted`, dropped with one
 `malloc_trim` once the Catalog serves). The old list path's inventory (`Store.cached_sessions`, the oracle's) is
 filled only by a stand-in host or a test's mid-batch read. Under group sync the store keeps each live session's last
