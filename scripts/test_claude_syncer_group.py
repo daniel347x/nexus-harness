@@ -1466,21 +1466,47 @@ def test_a_stalled_syncer_falls_back_after_its_limit(tmp_path, mode, monkeypatch
 
 # ------------------------------------------------------------------------------- item 94(a): the log restarts
 
+STREAM_ROUNDS = 20  # R2 leg 12: stream_until's hang guard (the fixture's), never the window a property is counted in
+
+
+async def stream_until(host, sessions, reached):
+    """R2 leg 12: the two tail tests below count events, never inside one stream's time. A round is the same
+    continuous write (three sessions each streaming 600 frames with their callbacks, every answer written once); the
+    rounds go on until ``reached(health)`` holds. Both tests make the core's checkpoint tail due at every commit past
+    RESTART_FRAMES (TAIL_FRAMES above any gap: whatever the checkpoint thread has left), so whether it runs is
+    decided by its holds alone (clarification 110(3)), never by the checkpoint thread's pace against this fixture's
+    write rate; a log round in flight at a commit is the Syncer thread's pace, so it decides how many rounds the events
+    take, never the verdict. Answers the ``sync`` health and the rounds taken (None: not reached in STREAM_ROUNDS, and
+    the caller's assertions fail on the health it saw)."""
+    for taken in range(1, STREAM_ROUNDS + 1):
+        await asyncio.gather(*(send(session, 'stream 600 300') for session in sessions))
+        for session in sessions:
+            await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
+        health = (await host.dispatch({'method': 'health'}))['sync']
+        if reached(health):
+            return health, taken
+    return health, None
+
+
 def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mode, monkeypatch):
+    """Item 94(a): under continuous writes the core's checkpoint tail copies what the checkpoint thread left, right
+    after a commit, so the log restarts again and again and stays bounded. On a device that keeps up: no sync counts
+    slow whatever this machine's load (the stalling device is the next test's), so only a log round in flight holds
+    the tail; the writes go on until it has run three times and the log restarted three times (stream_until)."""
     mode('group')
-    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)  # the fixture's scale; the host's own is 4096
-    monkeypatch.setattr(syncer, 'TAIL_FRAMES', 64)
+    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)             # the fixture's scale; the host's own is 4096
+    monkeypatch.setattr(syncer, 'TAIL_FRAMES', float('inf'))      # due at every commit past it (stream_until)
     monkeypatch.setattr(syncer, 'BULK_FRAMES', 16)
+    monkeypatch.setattr(syncer, 'TAIL_SLOW_MS', float('inf'))     # no wall-time verdict: the device keeps up
 
     async def scenario():
         async with hosted(tmp_path) as host:
             sessions = [await launch(host, tmp_path) for _ in range(3)]
-            await asyncio.gather(*(send(session, 'stream 600 300') for session in sessions))
-            for session in sessions:
-                await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
-            health = (await host.dispatch({'method': 'health'}))['sync']
+            health, rounds = await stream_until(host, sessions, lambda health: (
+                health['log_bytes']['restarts'] >= 3 and health['checkpoints']['tail']['count'] >= 3))
             sites, tail = health['core_syncs']['by_site'], health['checkpoints']['tail']
-            assert health['log_bytes']['restarts'] >= 3 and tail['count'] >= 3, health['log_bytes']
+            assert health['log_bytes']['restarts'] >= 3 and tail['count'] >= 3, (rounds, tail, health['log_bytes'])
+            assert tail['slow'] == 0 and 'recently_slow' not in tail['skipped_by'], tail  # the premise held
             assert any(site.startswith('checkpoint tail') for site in sites)
             assert any(site.startswith('log header (restart)') for site in sites)
             assert tail['ms']['max'] < 250, tail  # two syncs: a short step (B6 itself is the rig's, on a quiet disk)
@@ -1488,8 +1514,8 @@ def test_the_log_restarts_under_continuous_writes_and_stays_bounded(tmp_path, mo
             largest = (health['log_bytes']['largest'] - 32) / (page + 24)  # frames at the file's high-water mark
             written = health['log_bytes']['frames_written']
             # Bounded: it restarted (above), so the log is reused, never one log of the whole run. How large it grows
-            # between restarts is the fixture's write rate against its checkpoint pace on a loaded machine (2x missed
-            # by 4% beside other lanes), so no ratio is asserted, as on the slow-device test below.
+            # between restarts is how long rounds in flight hold the tail, the Syncer thread's pace on this machine,
+            # so no ratio is asserted, as on the slow-device test below.
             assert largest < written, (largest, health['log_bytes'])
     asyncio.run(scenario())
 
@@ -1516,10 +1542,13 @@ def test_the_core_tail_waits_while_a_log_round_syncs_or_after_a_slow_sync():
 
 def test_a_slow_device_holds_the_core_tail_and_the_log_still_restarts_within_its_bound(tmp_path, mode, monkeypatch):
     """Clarification 110(3) on a live host: with every sync counted slow the core's tail stays held, so no tail runs
-    below the log's bound; the log still restarts once it passes the bound, and is reused (bounded)."""
+    below the log's bound; the log still restarts once it passes the bound, and is reused (bounded). The tail is due at
+    every commit past RESTART_FRAMES (stream_until), so every one below the bound is held there: by the slowness, or
+    by a log round in flight (that reason is checked first); the writes go on until the slowness has held one, a tail
+    has run past the bound and the log has restarted twice."""
     mode('group')
-    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)  # the fixture's scale; the host's own is 4096
-    monkeypatch.setattr(syncer, 'TAIL_FRAMES', 64)
+    monkeypatch.setattr(syncer, 'RESTART_FRAMES', 64)          # the fixture's scale; the host's own is 4096
+    monkeypatch.setattr(syncer, 'TAIL_FRAMES', float('inf'))   # due at every commit past it (stream_until)
     monkeypatch.setattr(syncer, 'BULK_FRAMES', 16)
     monkeypatch.setattr(syncer, 'TAIL_SLOW_MS', 0.0)           # every tail and log round counts as slow ...
     monkeypatch.setattr(syncer, 'TAIL_QUIET_SECONDS', 3600.0)  # ... so the tail stays held all run ...
@@ -1528,20 +1557,23 @@ def test_a_slow_device_holds_the_core_tail_and_the_log_still_restarts_within_its
     async def scenario():
         async with hosted(tmp_path) as host:
             sessions = [await launch(host, tmp_path) for _ in range(3)]
-            await asyncio.gather(*(send(session, 'stream 600 300') for session in sessions))
-            for session in sessions:
-                await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
-            health = (await host.dispatch({'method': 'health'}))['sync']
+            page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
+
+            def high_water(log):  # frames at the file's high-water mark
+                return (log['largest'] - 32) / (page + 24)
+            health, rounds = await stream_until(host, sessions, lambda health: (
+                health['checkpoints']['tail']['skipped_by'].get('recently_slow', 0) > 0
+                and health['checkpoints']['tail']['bound_runs'] >= 1 and health['log_bytes']['restarts'] >= 2
+                and high_water(health['log_bytes']) >= 512))
             tail, log = health['checkpoints']['tail'], health['log_bytes']
-            assert tail['skipped_by'].get('recently_slow', 0) > 0 and tail['bound_runs'] >= 1, tail
+            assert tail['skipped_by'].get('recently_slow', 0) > 0 and tail['bound_runs'] >= 1, (rounds, tail)
             assert tail['slow'] >= tail['count'] >= 1 and health['log_round_ms']['count'] > 0, tail
             assert log['restarts'] >= 2, log
-            page = host.store.db.execute('PRAGMA page_size').fetchone()[0]
-            largest = (log['largest'] - 32) / (page + 24)  # frames at the file's high-water mark
+            largest = high_water(log)
             assert largest >= 512, (largest, log)  # held until it passed its bound
             # Bounded: the log restarted, so it is reused, never one log of the whole run (how far past its bound a
-            # log grows before a tail finds a commit with no sync in flight is the fixture's write rate against its
-            # checkpoint pace, so no ratio is asserted).
+            # log grows before a tail finds a commit with no log round in flight is the Syncer thread's pace, so no
+            # ratio is asserted).
             assert largest < log['frames_written'], (largest, log)
     asyncio.run(scenario())
 
