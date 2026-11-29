@@ -16,7 +16,7 @@
   //   id=opc-conversation@createConversation,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=Owns one contiguous resident run with exact row and item lookup, accounted payloads, page checkpoints, one publishing job and model-scoped navigation intents. First, Latest and Show extend the same run. Geometry and wire decoding stay outside.,
+  //   comment=Owns one contiguous resident run with exact row and item lookup, accounted payloads, page checkpoints, one publishing job, model-scoped navigation intents and the one in-place binding renewal. First, Latest and Show extend the same run. Geometry and wire decoding stay outside.,
   // ]
   function createConversation({reader, limits:overrides, clock = {now}, schedule = yieldTurn, anchorHost = {}}) {
     const limits = Object.freeze({...DEFAULT_LIMITS, ...overrides});
@@ -28,6 +28,7 @@
     let rowsAhead = null, dropped = false, tailEvicted = false, startKnown = false, earlierEvicted = false, newestKnown = null;
     let follow = Object.freeze({on:true, paused:false, selection:false});
     let observation = null, lastError = null, status = 'closed', reading = null;
+    let renewalWork = null, renewalSeq = 0;
 
     const lookupRow = id => rowsById.get(id) || rowsById.get(aliases.get(id));
     function lookupItem(key) {
@@ -49,11 +50,17 @@
         earlierKnown:lo > 0 || earlierEvicted, newerKnown:tailEvicted || dropped || newestKnown === true};
     }
     function accounting() { return {residentBytes:used, heldBytes, residentRows:order.length}; }
+    function renewalSnapshot() {
+      const work = renewalWork;
+      return work ? Object.freeze({oldBinding:work.oldBinding, desiredCoverage:work.desired,
+        checkedCoverage:work.checked, lastError:work.lastError}) : null;
+    }
     function snapshot() {
       // These are the owner's live collections; consumers must only read them.
       return {modelId, viewId, version, bindingRevision, binding, rowsById, order, pages, pageAt, aliases, identities,
         next, delta, indexingContinuation, rowsAhead, dropped, tailEvicted, epoch, limits, coverage:coverage(),
-        accounting:accounting(), follow, reading, observation, status, lastError, loading:!!job, loadingMode:job?.mode ?? null};
+        accounting:accounting(), follow, reading, observation, status, lastError, loading:!!job, loadingMode:job?.mode ?? null,
+        renewal:renewalSnapshot()};
     }
     function publish(detail = {}) {
       const patch = {modelId, viewId, version:++version, bindingRevision, prepend:[], append:[], upsert:[], remove:[],
@@ -79,6 +86,7 @@
       lastError = null;
     }
     function close() {
+      cancelRenewal();
       invalidate();
       const previousView = viewId, remove = order.map(rowId => ({rowId, reason:'close'}));
       rowsById.clear(); aliases.clear(); identities.clear(); items.clear(); order.length = 0;
@@ -90,12 +98,14 @@
       publish({phase:'close', viewId:previousView, remove});
     }
     function replaceBinding(value) {
+      cancelRenewal();
       invalidate();
       clearContinuations();
       binding = Object.freeze({...value});
       status = order.length ? 'ready' : 'loading';
     }
     function open({at = 'latest', binding: value, viewId: identity, navIntent} = {}) {
+      cancelRenewal();
       if (binding) close();
       replaceBinding(value);
       viewId = identity ?? binding.viewId ?? binding.sessionKey ?? binding.sessionRef ?? null;
@@ -106,14 +116,15 @@
     function taskGeneration(event) {
       return event.kind === 'task' && Number.isSafeInteger(event.generation) && event.generation >= 1 ? event.generation : null;
     }
-    function eventIdentity(event) {
+    function identityIn(event, scopeRef) {
       if (typeof event.uuid !== 'string' || !event.uuid) return null;
-      const identity = [event.scope ?? binding?.scopeRef, event.uuid];
+      const identity = [event.scope ?? scopeRef, event.uuid];
       // Native task IDs are generation local; replayed prose UUIDs are not.
       const generation = taskGeneration(event);
       if (generation !== null) identity.push(generation);
       return JSON.stringify(identity);
     }
+    function eventIdentity(event) { return identityIn(event, binding?.scopeRef); }
     function names(event) {
       // The host stamps rowId with the native task UUID, which can recur in another generation.
       // Keep that stamp on the event, but never index it as a canonical key or bare alias.
@@ -200,17 +211,22 @@
     //   id=opc-conversation@reconcileRun,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. Alternate names cannot merge split History turns and reused native task stamps stay generation qualified. A current navigation can anchor eviction toward its destination; otherwise a remembered reading point backs up missing geometry. Deferred paint stays charged; replacements cannot insert off-window rows.,
+    //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. Alternate names cannot merge split History turns and reused native task stamps stay generation qualified; an own name that resolves to two residents is refused before any commit. A current navigation can anchor eviction toward its destination; otherwise a remembered reading point backs up missing geometry. Deferred paint stays charged; replacements cannot insert off-window rows.,
     // ]
-    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, destination, beforePublish, result, startedAt} = {}) {
+    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], navIntent, readingAnchor, destination, beforePublish, result, startedAt} = {}) {
       const saved = readingAnchor ?? anchorHost.capture?.();
       const planned = new Map(), stagedOwnNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
-      const adopted = new Map((adoption?.matches || []).map(({row, event}) => [event.recordRef, row]));
       const rebound = new Set(), aliasesChanged = [];
       function find(event, {own, alternate} = names(event), identity = eventIdentity(event)) {
-        const match = adopted.get(event.recordRef);
-        if (match) return match;
-        for (const id of [...own, ...alternate]) {
+        // Two residents answering to one own name are a crossed identity: refuse before any commit.
+        const hits = [];
+        for (const id of own) {
+          const row = stagedOwnNames.get(id) || lookupRow(id);
+          if (row?.ownNames.includes(id) && !hits.includes(row)) hits.push(row);
+        }
+        if (hits.length > 1) throw Object.assign(new Error('conflicting event identity; reload/reselect'), {code:409});
+        if (hits.length === 1) return hits[0];
+        for (const id of alternate) {
           const row = stagedOwnNames.get(id) || lookupRow(id);
           if (row?.ownNames.includes(id)) return row;
         }
@@ -232,8 +248,8 @@
         const holding = held ? old.heldBytes || old.bodyBytes : 0;
         const row = {key, event, rendered:held ? old.rendered : event, renderedEpoch:held ? old.renderedEpoch : atEpoch,
           signature, identity, seq:prior?.seq ?? position(event), time:event.time,
-          from:adopted.has(event.recordRef) ? cursor : prior ? prior.from : cursor,
-          page:adopted.has(event.recordRef) ? checkpoint : prior?.page || checkpoint,
+          from:prior ? prior.from : cursor,
+          page:prior?.page || checkpoint,
           ownNames:[...new Set([...(prior?.ownNames || []), ...eventNames.own])],
           aliases:[...new Set([...(prior?.aliases || []), ...eventNames.own, ...eventNames.alternate])], items:itemKeys(event),
           deferred:held ? {event, epoch:atEpoch} : null, bodyBytes:size, heldBytes:holding, size:size + holding,
@@ -309,7 +325,7 @@
         append:keptTail.map(row => row.event), upsert, remove:remove.filter(row => !fresh.has(row.rowId)),
         aliases:aliasesChanged.filter(({alias, rowId}) => aliases.get(alias) === rowId),
         anchorAction:saved == null ? undefined : {type:'restore', anchor:saved}, rebound:[...rebound], paint,
-        head:keptHead.map(row => row.key), tail:keptTail.map(row => row.key), covered:adoption?.covered, result, startedAt});
+        head:keptHead.map(row => row.key), tail:keptTail.map(row => row.key), result, startedAt});
       return entering.length;
     }
     function reachUnloadedTail(cursor) {
@@ -333,25 +349,525 @@
       if (paint.length) publish({phase:'repaint', paint, epoch, anchorAction:{type:'restore', anchor:saved}});
     }
 
-    // Transitional positional witness for U22. It proposes matches; reconcile owns publication.
-    function adopt(events, cursor) {
-      const mismatch = message => Object.assign(new Error(message), {resyncMismatch:true});
-      const bySeq = new Map([...rowsById.values()].map(row => [row.seq, row])), matches = [];
-      let covered = -1;
-      for (const event of events) {
-        if (!event || !ref(event.recordRef) || position(event) === null) throw mismatch('a row came back without its position');
-        const row = bySeq.get(event.seq), identity = eventIdentity(event);
-        if (!row) {
-          if (identity && identities.has(identity)) throw mismatch('a message on screen moved to row ' + event.seq);
-        } else {
-          if (row.event.kind !== event.kind || (row.event.uuid && event.uuid && row.event.uuid !== event.uuid))
-            throw mismatch('row ' + event.seq + ' is a different message now');
-          matches.push({row, event});
-        }
-        covered = Math.max(covered, event.seq);
-      }
-      return {matches, cursor, covered};
+    function desiredCoverage() {
+      const firstKey = order[0] ?? null, lastKey = order.length ? order.at(-1) : null;
+      return {lo:firstKey == null ? null : rowsById.get(firstKey)?.seq ?? null,
+        hi:lastKey == null ? null : rowsById.get(lastKey)?.seq ?? null,
+        rows:order.length, firstKey, lastKey};
     }
+    function settleRenewal(work) {
+      const resolve = work.resolve;
+      work.resolve = null;
+      resolve?.();
+    }
+    function cancelRenewal() {
+      const work = renewalWork;
+      if (!work) return;
+      renewalWork = null;
+      work.attemptId++;
+      work.running = false;
+      work.controller?.abort();
+      settleRenewal(work);
+    }
+    function failRenewal(work, attempt, error) {
+      if (renewalWork !== work || work.attemptId !== attempt) return;
+      // A failed attempt stays visible with its last error; it never touches the model's own error.
+      work.lastError = error instanceof Error ? error : new Error(String(error));
+      work.running = false;
+      publish({phase:'renewal', mode:'renewal', renewal:renewalSnapshot()});
+      settleRenewal(work);
+    }
+    function startAttempt(work) {
+      const attempt = ++renewalSeq;
+      work.attemptId = attempt;
+      work.running = true;
+      work.checked = null;
+      work.desired = desiredCoverage();
+      work.controller = new AbortController();
+      work.promise = new Promise(resolve => { work.resolve = resolve; });
+      publish({phase:'renewal', mode:'renewal', renewal:renewalSnapshot()});
+      void runRenewal(work, attempt);
+    }
+    function restartRenewal(work) {
+      const settle = work.resolve;
+      work.attemptId++;
+      work.controller?.abort();
+      startAttempt(work);
+      // A joiner of the superseded attempt waits for its replacement.
+      settle?.(work.promise);
+    }
+
+    // @beacon[
+    //   id=opc-conversation@resync,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. A resident is located by its own names; then its aliases; then its generation-qualified identity (scope + uuid + task generation; the identity reconcile keys on); then the positional kind/UUID fast path for a row with no usable stable name (no rowId or only the excluded task stamp). Two answering residents or positions are the existing 409. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner. The one commit carries every page result its attempt read, in read order (pageResults; result stays the last page's for its single-valued facts); a pending, failed, cancelled or superseded attempt publishes none.,
+    // ]
+    function resync(reason) {
+      if (!binding) return Promise.resolve();
+      if (renewalWork?.running) return renewalWork.promise;
+      if (renewalWork) { startAttempt(renewalWork); return renewalWork.promise; }
+      const work = {oldBinding:binding, desired:desiredCoverage(), checked:null, lastError:null,
+        attemptId:0, running:false, promise:null, controller:null, resolve:null};
+      renewalWork = work;
+      startAttempt(work);
+      return work.promise;
+    }
+
+    async function runRenewal(work, attempt) {
+      let ended = false;
+      const live = () => renewalWork === work && work.attemptId === attempt;
+      const stop = () => ended || !live();
+      const fail = error => {
+        if (stop()) return;
+        ended = true;
+        failRenewal(work, attempt, error);
+      };
+      try {
+        await attemptRenewal(work, attempt, {live, stop, fail});
+      } catch (error) {
+        fail(error);
+      }
+
+      async function attemptRenewal(work, attempt, owner) {
+        const {live, stop, fail} = owner;
+        // a. Position-less residents have no address to reread from.
+        const residentList = order.map(key => rowsById.get(key));
+        const orderAtStart = [...order];
+        const orderChanged = () => order.length !== orderAtStart.length ||
+          order.some((key, index) => key !== orderAtStart[index]);
+        if (residentList.some(row => !row || !Number.isSafeInteger(row.seq)))
+          return fail(Object.assign(new Error('the rows on screen carry no positions'), {positionless:true}));
+        const base = work.oldBinding;
+        // b. The exact identity; never the session list.
+        const identity = {projection:base.projection, sessionKey:base.sessionKey};
+        const scope = {scope:base.scope || 'main'};
+        if (!base.projection || !base.sessionKey || typeof reader.resolveBinding !== 'function')
+          return fail(new Error('no exact identity for renewal'));
+        let answer;
+        try {
+          answer = await reader.resolveBinding(identity, scope);
+        } catch (error) {
+          return fail(error instanceof Error ? error : new Error(String(error)));
+        }
+        if (stop()) return;
+        if (!answer || answer.outcome !== 'ok')
+          return fail(Object.assign(new Error((answer && answer.error) || (answer && answer.outcome) || 'binding read failed'),
+            {outcome:answer && answer.outcome}));
+        if (orderChanged()) return restartRenewal(work);
+        const b = answer.binding || {};
+        // c. Fresh handles in the same view; host facts travel to the shell separately.
+        const fresh = Object.freeze({...base,
+          sessionRef:b.sessionRef ?? base.sessionRef,
+          scopeRef:b.scopeRef ?? base.scopeRef,
+          ...(Object.hasOwn(base, 'executionId') && b.executionId != null && {executionId:b.executionId}),
+          ...(Object.hasOwn(base, 'leafRef') && {leafRef:b.leaf ?? null})});
+        const hostFacts = {executionId:b.executionId ?? null,
+          generation:Number.isSafeInteger(b.generation) ? b.generation : null};
+        let attemptEpoch = b.fileEpoch ?? null;
+        const descriptor = answer.descriptor ?? null;
+
+        const stopJob = () => {
+          const previous = job;
+          job = null;
+          previous?.controller.abort();
+          previous?.finish();
+        };
+
+        // d. One ordinary read lane: a page on the fresh handles, checked as a page.
+        const knownPositions = new Set(), bySeq = new Map(), located = new Map(), matchedBySeq = new Map();
+        const ownIndex = new Map(), ranges = [], usedCursors = new Set();
+        let anchorSeq = null, endSeq = null, lastPage = null;
+        const pageResults = []; // every page this attempt read, in read order; the one commit carries them all (lastPage stays the last)
+        for (const row of residentList) for (const id of row.ownNames) {
+          if (!ownIndex.has(id)) ownIndex.set(id, new Set());
+          ownIndex.get(id).add(row.key);
+        }
+        // The generation-qualified identity reconcile.find keys on, in the old binding's scope namespace:
+        // a reissued scopeRef must not change a scope-less event's identity.
+        const identityIndex = new Map();
+        for (const row of residentList) {
+          const id = identityIn(row.event, base.scopeRef);
+          if (!id) continue;
+          if (!identityIndex.has(id)) identityIndex.set(id, new Set());
+          identityIndex.get(id).add(row.key);
+        }
+        // A resident with no usable stable own name: no rowId, or only the excluded task stamp.
+        const positionalOnly = row => row.event.rowId == null || !names(row.event).own.includes(row.event.rowId);
+        const stalled = () => Object.assign(new Error('the repair read did not advance'), {stalled:true});
+        const unproven = () => Object.assign(new Error('repair did not reach proof'), {unproven:true});
+        const conflict = () => Object.assign(new Error('conflicting event identity; reload/reselect'), {code:409});
+        const checkedRange = () => {
+          const chain = anchorSeq == null ? null : ranges.find(range => range.lo <= anchorSeq && anchorSeq <= range.hi);
+          return chain ? {lo:chain.lo, hi:chain.hi, located:located.size} : null;
+        };
+        const exhausted = () => endSeq !== null && checkedRange()?.hi === endSeq;
+        const noteRange = (lo, hi) => {
+          ranges.push({lo, hi});
+          ranges.sort((left, right) => left.lo - right.lo || left.hi - right.hi);
+          const merged = [];
+          for (const range of ranges) {
+            const last = merged.at(-1);
+            if (last && range.lo <= last.hi + 1) last.hi = Math.max(last.hi, range.hi);
+            else merged.push({...range});
+          }
+          ranges.length = 0;
+          ranges.push(...merged);
+        };
+        const matchEvent = event => {
+          const eventNames = names(event), ownHits = new Set();
+          for (const id of eventNames.own) for (const key of ownIndex.get(id) || []) ownHits.add(key);
+          if (ownHits.size > 1) throw conflict();
+          let key = ownHits.size === 1 ? [...ownHits][0] : null;
+          if (!key) {
+            const alternateHits = new Set();
+            for (const id of eventNames.alternate) for (const hit of ownIndex.get(id) || []) alternateHits.add(hit);
+            if (alternateHits.size > 1) throw conflict();
+            if (alternateHits.size === 1) key = [...alternateHits][0];
+          }
+          if (!key) {
+            const identity = identityIn(event, base.scopeRef), identityHits = identity ? identityIndex.get(identity) : null;
+            if (identityHits && identityHits.size > 1) throw conflict();
+            if (identityHits && identityHits.size === 1) key = [...identityHits][0];
+          }
+          if (!key) for (const row of residentList) {
+            // The contract's positional kind/UUID fast path, for a resident with no usable stable name.
+            if (!positionalOnly(row)) continue;
+            if (row.seq === event.seq && row.event.kind === event.kind &&
+              (!row.event.uuid || !event.uuid || row.event.uuid === event.uuid) &&
+              taskGeneration(row.event) === taskGeneration(event)) { key = row.key; break; }
+          }
+          if (!key) return null;
+          if (located.has(key)) throw conflict();
+          located.set(key, event);
+          matchedBySeq.set(event.seq, key);
+          return key;
+        };
+        const readFresh = async (cursor, range) => {
+          if (!live()) return null;
+          const startedAt = clock.now();
+          let result;
+          try {
+            result = await reader.read({binding:{...fresh, generation:undefined, fileEpoch:attemptEpoch},
+              viewId, cursor, range, purpose:'renewal', signal:work.controller.signal, limits});
+          } catch (error) {
+            if (ended || !live()) return null;
+            fail(error instanceof Error ? error : new Error(String(error)));
+            return null;
+          }
+          if (ended || !live()) return null;
+          if (!result || result.outcome !== 'ok') {
+            const message = (result && result.error && (result.error.message || result.error)) || (result && result.outcome) || 'read failed';
+            fail(Object.assign(new Error(message), {outcome:result && result.outcome}));
+            return null;
+          }
+          const actual = result.actualView || {};
+          for (const field of ['backend', 'source', 'sessionRef', 'scopeRef'])
+            if (fresh[field] && actual[field] != null && actual[field] !== fresh[field]) {
+              fail(changedBinding('response identity does not match the open conversation'));
+              return null;
+            }
+          const observed = result.epoch ?? actual.fileEpoch ?? null;
+          if (attemptEpoch && observed !== attemptEpoch) {
+            fail(changedBinding('response identity does not match the open conversation'));
+            return null;
+          }
+          if (!attemptEpoch) attemptEpoch = observed;
+          if (['indexing','validating'].includes(result.processObservation?.status)) {
+            fail(Object.assign(new Error('the pane server is still loading this conversation'), {resyncWait:true}));
+            return null;
+          }
+          const events = result.rows || [];
+          for (const event of events) {
+            if (!Number.isSafeInteger(event?.seq)) { fail(new Error('a source row came back without its position')); return null; }
+            try { validate(event); } catch (error) { fail(error); return null; }
+          }
+          lastPage = {result, events, startedAt};
+          pageResults.push(result);
+          return lastPage;
+        };
+
+        if (!residentList.length) {
+          const page = await readFresh(null, {fromSeq:0});
+          if (stop() || !page) return;
+          if (orderChanged()) return restartRenewal(work);
+          stopJob();
+          binding = fresh; epoch = attemptEpoch; pages.length = 0; pageAt = -1;
+          tailEvicted = dropped = earlierEvicted = false;
+          lastError = null;
+          if (!page.events.length) {
+            const result = page.result, raw = result.envelope;
+            startKnown = result.coverage.atStart === true;
+            next = result.coverage.atEnd ? null : result.forwardCursor;
+            delta = result.deltaCursor ?? null;
+            indexingContinuation = result.metadataContinuation ?? null;
+            rowsAhead = typeof raw?.rowsAhead === 'boolean' ? raw.rowsAhead : raw ? null : result.coverage.newerKnown;
+            newestKnown = result.coverage.newerKnown;
+            if (newestKnown === false) tailEvicted = false;
+          } else {
+            next = {fromSeq:0}; delta = indexingContinuation = null;
+            rowsAhead = newestKnown = true; startKnown = false;
+          }
+          renewalWork = null; status = 'ready';
+          publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert:[], remove:[],
+            aliases:[], rebound:[], paint:[], head:[], tail:[], order:[...order], inserted:[], binding, descriptor, hostFacts,
+            result:lastPage.result, pageResults:[...pageResults], startedAt:lastPage.startedAt});
+          return settleRenewal(work);
+        }
+
+        const note = page => {
+          let added = 0;
+          for (const event of page.events) {
+            if (knownPositions.has(event.seq)) { bySeq.set(event.seq, event); continue; }
+            knownPositions.add(event.seq);
+            added++;
+            bySeq.set(event.seq, event);
+            matchEvent(event);
+          }
+          const positions = [...new Set(page.events.map(event => event.seq))].sort((left, right) => left - right);
+          for (let index = 0; index < positions.length;) {
+            const lo = positions[index];
+            let hi = lo;
+            while (++index < positions.length && positions[index] === hi + 1) hi = positions[index];
+            noteRange(lo, hi);
+          }
+          work.checked = checkedRange();
+          publish({phase:'renewal', mode:'renewal', renewal:renewalSnapshot()});
+          return added;
+        };
+
+        // e. Forward from the old low edge, following that traversal's own cursors.
+        let forwardLast = null, forwardAtEnd = false;
+        const noteForward = page => {
+          forwardAtEnd = page.result.coverage.atEnd === true;
+          if (forwardAtEnd) endSeq = page.events.length ?
+            Math.max(...page.events.map(event => event.seq)) : checkedRange()?.hi ?? null;
+          const added = note(page);
+          forwardLast = page;
+          return added;
+        };
+        let page = await readFresh(null, {fromSeq:work.desired.lo});
+        if (stop() || !page) return;
+        if (page.events.length) anchorSeq = Math.min(...page.events.map(event => event.seq));
+        for (;;) {
+          const added = noteForward(page);
+          if (stop()) return;
+          if (located.has(work.desired.lastKey)) break;
+          if (forwardAtEnd || !page.result.forwardCursor) break;
+          if (!added) return fail(stalled());
+          const cursor = page.result.forwardCursor, mark = cursorKey(cursor);
+          if (usedCursors.has(mark)) return fail(stalled());
+          usedCursors.add(mark);
+          page = await readFresh(cursor, null);
+          if (stop() || !page) return;
+        }
+
+        // Extend the earlier edge with the same inner traversal in phases 2 and 3b.
+        const extendEarlier = async () => {
+          const target = checkedRange().lo;
+          let step = {fromSeq:Math.max(0, target - limits.pageRows)}, reached = false;
+          for (;;) {
+            if (stop()) return;
+            const mark = cursorKey(step);
+            if (usedCursors.has(mark)) return fail(stalled());
+            usedCursors.add(mark);
+            const earlier = await readFresh(step.cursor ?? null, step.fromSeq != null ? {fromSeq:step.fromSeq} : null);
+            if (stop() || !earlier) return;
+            const added = note(earlier);
+            if (stop()) return;
+            if (!added) return fail(stalled());
+            const hi = earlier.events.length ? Math.max(...earlier.events.map(event => event.seq)) : null;
+            if (hi != null && hi >= target - 1) { reached = true; break; }
+            if (earlier.result.coverage.atEnd || !earlier.result.forwardCursor) break;
+            step = {cursor:earlier.result.forwardCursor};
+          }
+          const after = checkedRange();
+          if (!reached || !after || after.lo >= target) return fail(stalled());
+        };
+
+        // f. Earlier edge: a resident before the first located resident that the forward run never reached.
+        while (!stop()) {
+          const chain = checkedRange();
+          if (!chain || chain.lo <= 0) break;
+          const firstLocatedIndex = orderAtStart.findIndex(key => located.has(key));
+          const unlocatedHead = firstLocatedIndex > 0 &&
+            orderAtStart.slice(0, firstLocatedIndex).some(key => !located.has(key));
+          if (!unlocatedHead) break;
+          await extendEarlier();
+        }
+        if (stop()) return;
+
+        // Relocation: an old-order bracket is not absence. Continue forward, then down to the source start.
+        while (located.size < residentList.length && !exhausted() && forwardLast.result.forwardCursor) {
+          const cursor = forwardLast.result.forwardCursor, mark = cursorKey(cursor);
+          if (usedCursors.has(mark)) return fail(stalled());
+          usedCursors.add(mark);
+          page = await readFresh(cursor, null);
+          if (stop() || !page) return;
+          const added = noteForward(page);
+          if (stop()) return;
+          if (located.size === residentList.length || exhausted() || !page.result.forwardCursor) break;
+          if (!added) return fail(stalled());
+        }
+        while (!stop() && located.size < residentList.length && checkedRange()?.lo > 0)
+          await extendEarlier();
+        if (stop()) return;
+
+        // The run itself must be the one this attempt matched against.
+        if (orderChanged()) return restartRenewal(work);
+
+        // g/h. The span and the removal proof, before anything is mutated.
+        const chain = checkedRange();
+        const locatedSeqs = [...located.values()].map(event => event.seq);
+        if (!locatedSeqs.length || !chain) return fail(unproven());
+        const firstLocated = Math.min(...locatedSeqs), lastLocated = Math.max(...locatedSeqs);
+        const spanHi = lastLocated;
+        const spanLo = work.desired.lo === 0 && chain.lo === 0 ? 0 : firstLocated;
+        if (chain.lo > spanLo || chain.hi < spanHi) return fail(unproven());
+        for (let seq = spanLo; seq <= spanHi; seq++) if (!bySeq.has(seq)) return fail(unproven());
+        const removed = [];
+        for (let index = 0; index < orderAtStart.length; index++) {
+          const key = orderAtStart[index];
+          if (located.has(key)) continue;
+          if (chain.lo !== 0 || !exhausted()) return fail(unproven());
+          removed.push(key);
+        }
+        const removedSet = new Set(removed), kept = new Set(orderAtStart.filter(key => !removedSet.has(key)));
+        const committedIdentities = new Map();
+        for (const [key, event] of located) {
+          const identity = identityIn(event, fresh.scopeRef);
+          if (!identity) continue;
+          if (committedIdentities.has(identity)) return fail(conflict());
+          committedIdentities.set(identity, key);
+        }
+        const spanKeys = [], insertedEvents = [], seenInserted = new Set();
+        for (let seq = spanLo; seq <= spanHi; seq++) {
+          const event = bySeq.get(seq), matched = matchedBySeq.get(seq);
+          if (matched) { spanKeys.push(matched); continue; }
+          const eventNames = names(event), key = eventNames.own[0];
+          if (!key) return fail(new Error('a fresh row carries no stable name'));
+          if (kept.has(key) || seenInserted.has(key) || spanKeys.includes(key)) return fail(conflict());
+          const identity = identityIn(event, fresh.scopeRef);
+          if (identity && committedIdentities.has(identity)) return fail(conflict());
+          if (identity) committedIdentities.set(identity, key);
+          seenInserted.add(key);
+          spanKeys.push(key);
+          insertedEvents.push({key, event});
+        }
+
+        // The commit: rebuilt matched rows keep their record objects; nothing is re-created.
+        const nextRows = new Map(), upsert = [], paint = [], rebound = [];
+        for (const [key, event] of located) {
+          const old = rowsById.get(key), eventNames = names(event);
+          const signature = JSON.stringify(event), same = signature === old.signature;
+          const held = same ? !!old.deferred : !!anchorHost.defer?.(key, event);
+          const size = same ? old.bodyBytes : bytes(signature);
+          const holding = held ? old.heldBytes || old.bodyBytes : 0;
+          const row = {key, event, rendered:held ? old.rendered : event,
+            renderedEpoch:held ? old.renderedEpoch : attemptEpoch,
+            signature, identity:identityIn(event, fresh.scopeRef) || old.identity, seq:event.seq, time:event.time,
+            from:null, page:null,
+            ownNames:[...new Set([old.key, ...eventNames.own])],
+            aliases:[...new Set([...eventNames.own, ...eventNames.alternate])],
+            items:itemKeys(event),
+            deferred:held ? {event, epoch:attemptEpoch} : null,
+            bodyBytes:size, heldBytes:holding, size:size + holding,
+            paint:(signature !== old.signature && !held) || (!!old.deferred && !held)};
+          if (held) {
+            let protectedBytes = 0;
+            for (const other of rowsById.values()) if (other !== old && anchorHost.protected?.(other.key))
+              protectedBytes += other.size;
+            if (row.size + protectedBytes > limits.maxWindowBytes) throw new Error(HELD_LIMIT);
+          }
+          nextRows.set(key, row);
+          rebound.push(key);
+          if (signature !== old.signature) upsert.push(event);
+          if (row.paint) paint.push(key);
+        }
+        for (const {key, event} of insertedEvents) {
+          const eventNames = names(event), signature = JSON.stringify(event);
+          nextRows.set(key, {key, event, rendered:event, renderedEpoch:attemptEpoch, signature,
+            identity:identityIn(event, fresh.scopeRef), seq:event.seq, time:event.time, from:null, page:null,
+            ownNames:[...eventNames.own], aliases:[...new Set([...eventNames.own, ...eventNames.alternate])],
+            items:itemKeys(event), deferred:null, bodyBytes:bytes(signature), heldBytes:0,
+            size:bytes(signature), paint:false});
+        }
+
+        if (stop()) return;
+        if (orderChanged()) return restartRenewal(work);
+
+        // The anchor and the reading point move to the nearest surviving neighbour when theirs left.
+        const nearest = id => {
+          const at = orderAtStart.indexOf(id);
+          if (at < 0) return null;
+          for (let index = at + 1; index < orderAtStart.length; index++)
+            if (!removedSet.has(orderAtStart[index])) return orderAtStart[index];
+          for (let index = at - 1; index >= 0; index--)
+            if (!removedSet.has(orderAtStart[index])) return orderAtStart[index];
+          return null;
+        };
+        let anchor = anchorHost.capture?.() ?? null, saved = anchor;
+        if (anchor) {
+          const id = anchor.key ?? anchor.rowId;
+          const neighbour = removedSet.has(id) ? nearest(id) : null;
+          if (neighbour) anchor = {...anchor, key:neighbour, replacedFrom:id};
+        }
+        if (reading) {
+          const id = reading.key ?? reading.rowId;
+          const neighbour = removedSet.has(id) ? nearest(id) : null;
+          if (neighbour) reading = {...reading, key:neighbour, replacedFrom:id};
+        }
+
+        // Apply.
+        stopJob();
+        for (const row of residentList) unindex(row);
+        for (const key of removed) rowsById.delete(key);
+        order.length = 0;
+        order.push(...spanKeys);
+        for (const [key, row] of nextRows) {
+          const old = rowsById.get(key);
+          if (old) Object.assign(old, row);
+          else rowsById.set(key, row);
+        }
+        used = heldBytes = 0;
+        for (const key of order) {
+          const row = rowsById.get(key);
+          index(row);
+          used += row.size;
+          heldBytes += row.heldBytes;
+        }
+
+        // Continuations and the binding.
+        binding = fresh;
+        epoch = attemptEpoch;
+        lastError = null;
+        pages.length = 0; pageAt = -1;
+        tailEvicted = dropped = false;
+        startKnown = spanLo === 0;
+        earlierEvicted = spanLo > 0;
+        if (forwardLast && forwardLast.events.length && forwardLast.events.at(-1).seq === spanHi) {
+          next = forwardAtEnd ? null : forwardLast.result.forwardCursor;
+          delta = forwardLast.result.deltaCursor ?? null;
+          indexingContinuation = forwardLast.result.metadataContinuation ?? null;
+          const envelopeRowsAhead = forwardLast.result.envelope?.rowsAhead;
+          rowsAhead = typeof envelopeRowsAhead === 'boolean' ? envelopeRowsAhead : forwardLast.result.coverage.newerKnown;
+          newestKnown = forwardLast.result.coverage.newerKnown;
+        } else {
+          next = {fromSeq:spanHi + 1};
+          delta = null; indexingContinuation = null;
+          rowsAhead = true; newestKnown = true;
+        }
+        renewalWork = null;
+        status = 'ready';
+        publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert,
+          remove:removed.map(rowId => ({rowId, reason:'sourceRemoved'})), aliases:[], rebound, paint,
+          head:[], tail:[], order:[...order], inserted:insertedEvents.map(entry => entry.key), binding, descriptor,
+          hostFacts, result:lastPage.result, pageResults:[...pageResults], startedAt:lastPage.startedAt,
+          anchorAction:saved ? {type:'restore', anchor} : undefined});
+        settleRenewal(work);
+      }
+    }
+
     function checkpointAt(checkpoint, bookmark) {
       if (bookmark === 'prepend') { pages.unshift(checkpoint); pageAt = 0; }
       else if (bookmark !== null) pageAt = bookmark;
@@ -369,7 +885,7 @@
     //   id=opc-conversation@readRunPage,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Reads one normalized page on the captured binding and epoch, then settles its waiters. An old intent may extend the same run without publishing its destination. Errors belong to this read, and leave last good rows and coverage readable.,
+    //   comment=Reads one normalized page on the captured binding and epoch, then settles its waiters. An old intent may extend the same run without publishing its destination. Errors belong to this read, and leave last good rows and coverage readable; a changed binding observed while a renewal attempt is running hands that second gap to the one renewal owner.,
     // ]
     async function readPage(cursor = null, mode = 'forward', bookmark = null, {navIntent, readingAnchor, destination, onPage, onError} = {}) {
       if (!binding) return 0;
@@ -377,6 +893,8 @@
       const controller = new AbortController();
       const token = {controller, revision:bindingRevision, mode};
       token.done = new Promise(resolve => { token.finish = resolve; });
+      // A renewal attempt running now owns a second service gap observed by this read.
+      const renewalAtStart = renewalWork?.attemptId ?? null;
       // A new generation is an observation, not by itself a different view or epoch.
       const expected = {...binding, generation:undefined, fileEpoch:epoch};
       const range = typeof cursor === 'object' && cursor ? cursor : null;
@@ -396,9 +914,7 @@
           if (expected[field] && actual[field] != null && actual[field] !== expected[field])
             throw changedBinding('response identity does not match the open conversation');
         if (epoch && observedEpoch !== epoch) throw changedBinding('response identity does not match the open conversation');
-        const raw = result.envelope, resyncing = mode === 'resync';
-        if (resyncing && ['indexing','validating'].includes(result.processObservation?.status))
-          throw Object.assign(new Error('the pane server is still loading this conversation'), {resyncWait:true});
+        const raw = result.envelope;
         if (result.residentReplacements?.length > 100 || result.residentReplacements?.some(event => !event || !ref(event.recordRef ?? event.rowId)))
           throw new Error('invalid live event update schema');
         if (raw?.indexingContinuation != null && (binding.projection !== 'host' || !ref(raw.indexingContinuation) ||
@@ -408,9 +924,8 @@
           lo:position(result.rows[0] || {}), hi:position(result.rows.at(-1) || {})};
         onPage?.(checkpoint);
         const tag = mode === 'delta' ? null : typeof bookmark === 'number' ? pages[bookmark] || checkpoint : checkpoint;
-        const adoption = resyncing ? adopt(result.rows, cursor) : null;
-        return reconcile(result.rows, resyncing ? 'forward' : mode, observedEpoch, {
-          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, adoption, readingAnchor,
+        return reconcile(result.rows, mode, observedEpoch, {
+          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, readingAnchor,
           destination:isCurrentNavigation(navIntent) ? destination : undefined, navIntent, result, startedAt,
           beforePublish() {
             epoch = observedEpoch;
@@ -431,6 +946,9 @@
         });
       } catch (error) {
         if (current()) {
+          // A second service gap observed by an ordinary read belongs to the running renewal.
+          if (renewalAtStart != null && renewalWork && renewalWork.running && renewalWork.attemptId === renewalAtStart &&
+            error?.outcome === 'changedBinding') restartRenewal(renewalWork);
           onError?.(error);
           lastError = error; status = 'unavailable';
           publish({phase:'error', mode, startedAt, error, navIntent});
@@ -603,11 +1121,11 @@
     // ]
     async function first(intent = beginNavigation(), options = {}) {
       const nav = navigation(intent, options);
-      if (!nav.current()) return {outcome:'superseded'};
+      if (!nav.current()) return {outcome:'superseded', navIntent:intent};
       setFollow(false, true);
       const result = await walk('head', {...nav, until:() => atPosition(0), destination:toward('head', row => row.seq === 0)});
-      if (!nav.current()) return {outcome:'superseded'};
-      return result.outcome === 'exhausted' ? {...result, outcome:'landed', row:null} : result;
+      if (!nav.current()) return {outcome:'superseded', navIntent:intent};
+      return result.outcome === 'exhausted' ? {...result, outcome:'landed', row:null, navIntent:intent} : {...result, navIntent:intent};
     }
 
     // @beacon[
@@ -620,8 +1138,8 @@
       intent ??= options.automatic ? navigationWitness() : beginNavigation();
       const nav = navigation(intent, options);
       const result = await walk('tail', {...nav, drain:true, toEnd:true, mode:'latest', destination:toward('tail', () => false)});
-      if (!nav.current()) return {outcome:'superseded'};
-      if (result.outcome !== 'exhausted') return result;
+      if (!nav.current()) return {outcome:'superseded', navIntent:intent};
+      if (result.outcome !== 'exhausted') return {...result, navIntent:intent};
       setFollow(true);
       return {...result, outcome:'landed', row:rowsById.get(order.at(-1)), navIntent:intent};
     }
@@ -647,9 +1165,9 @@
         const hinted = atPosition(seqHint);
         return hinted && matches(hinted) ? hinted : undefined;
       };
-      if (!nav.current()) return {outcome:'superseded'};
-      if (!current()) return {outcome:'unavailable'};
-      if (!itemKey && !rowId) return {outcome:'missing'};
+      if (!nav.current()) return {outcome:'superseded', navIntent:intent};
+      if (!current()) return {outcome:'unavailable', navIntent:intent};
+      if (!itemKey && !rowId) return {outcome:'missing', navIntent:intent};
       setFollow(false, true);
       const {lo, hi} = coverage(), hint = exactPosition ?? seqHint;
       const firstEdge = hint < lo || (hint <= hi && hint - lo < hi - hint) ? 'head' : 'tail';
@@ -659,12 +1177,12 @@
       let result;
       for (const edge of edges) {
         result = await walk(edge, {...nav, current, until, drain:true, toEnd:true, destination:toward(edge, matches)});
-        if (!nav.current()) return {outcome:'superseded'};
-        if (!current()) return {outcome:'unavailable'};
+        if (!nav.current()) return {outcome:'superseded', navIntent:intent};
+        if (!current()) return {outcome:'unavailable', navIntent:intent};
         if (result.outcome !== 'exhausted') break;
       }
-      if (result.outcome === 'exhausted') return {outcome:'missing'};
-      if (result.outcome !== 'landed' || !needsEarlier) return result;
+      if (result.outcome === 'exhausted') return {outcome:'missing', navIntent:intent};
+      if (result.outcome !== 'landed' || !needsEarlier) return {...result, navIntent:intent};
 
       const hitEpoch = epoch, stillCurrent = () => current() && epoch === hitEpoch;
       const head = await walk('head', {...nav, current:stillCurrent,
@@ -677,15 +1195,16 @@
             if (matches(candidate) && (candidate.seq ?? Infinity) < (row.seq ?? Infinity)) row = candidate;
           return {edge:'head', rowId:row?.key};
         }});
-      if (!nav.current()) return {outcome:'superseded'};
-      if (!stillCurrent()) return {outcome:'unavailable'};
+      if (!nav.current()) return {outcome:'superseded', navIntent:intent};
+      if (!stillCurrent()) return {outcome:'unavailable', navIntent:intent};
       const row = until();
-      if (!row) return {outcome:'missing'};
-      return {...head, count:result.count + head.count, ...(head.outcome === 'landed' && {row})};
+      if (!row) return {outcome:'missing', navIntent:intent};
+      return {...head, count:result.count + head.count, ...(head.outcome === 'landed' && {row}), navIntent:intent};
     }
 
     return {open, close, pageEarlier, pageLater, first, latest, ensureRow, lookupRow, lookupItem, snapshot, subscribe,
-      readPage, reconcile, flushRepaints, replaceBinding, setFollow, rememberReading, beginNavigation, isCurrentNavigation};
+      readPage, reconcile, flushRepaints, replaceBinding, setFollow, rememberReading, beginNavigation, isCurrentNavigation,
+      resync};
   }
 
   const api = {createConversation, DEFAULT_LIMITS};

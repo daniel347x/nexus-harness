@@ -101,13 +101,28 @@ class Binding(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join(timeout=5)
 
-    def get(self, query, method='GET'):
+    def get(self, query, method='GET', headers=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
-        connection.request(method, '/api/conversation/binding?' + urlencode(query))
+        connection.request(method, '/api/conversation/binding?' + urlencode(query), headers=headers or {})
         response = connection.getresponse()
         raw = response.read()
         connection.close()
         return response.status, json.loads(raw)
+
+    def test_u22_preserved_binding_origin_guard(self):
+        """U22-A50: the actual binding route retains its existing origin guard."""
+        query = {'projection': 'host', 'sessionKey': SESSION, 'scope': 'main'}
+        origin = 'http://127.0.0.1:' + str(self.httpd.server_address[1])
+        status, data = self.get(query, headers={'Origin': origin, 'Sec-Fetch-Site': 'same-origin'})
+        self.assertEqual((status, data['outcome']), (200, 'ok'))
+        self.host.calls.clear()
+        for headers in ({'Origin': 'http://foreign.fixture.invalid'}, {'Sec-Fetch-Site': 'cross-site'}):
+            with self.subTest(headers=headers):
+                status, data = self.get(query, headers=headers)
+                self.assertEqual((status, data['status']), (403, 'origin'))
+                self.assertEqual(self.host.calls, [], 'The existing guard runs before source lookup')
+                self.assertEqual(self.opencode.calls, [])
+                self.assertEqual(self.archive.calls, [])
 
     def test_host_binding_is_exact_and_keeps_recorded_role_and_program(self):
         status, data = self.get({'projection': 'host', 'sessionKey': SESSION, 'scope': 'main'})

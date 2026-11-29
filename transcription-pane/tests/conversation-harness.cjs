@@ -192,11 +192,33 @@
     return api;
   }
 
+  // Finite C2 fixture projection only. Keep this wire shape aligned with
+  // Handler._binding_reply/_binding_descriptor and the four binding builders.
+  // Lifecycle, capabilities, targetRef and storeRef are not binding reply facts.
+  function makeBindingReply(fixture, {projection, sessionKey, scope = 'main', leaf = null} = {}) {
+    const row = fixture.descriptor, native = projection === 'native', oc = projection === 'opencode';
+    const role = native || oc ? 'unknown' : typeof row.role === 'string' ? row.role : 'unknown';
+    const rawProgram = native ? null : row.program ?? row.lineage?.program;
+    const program = typeof rawProgram === 'string' && /^(?:program:)?[A-Z0-9]{6}$/.test(rawProgram) ?
+      rawProgram.replace(/^program:/, '') : null;
+    const scopeRef = oc ? 'main' : row.scopes?.find(item => item.label === scope)?.scopeRef ?? row.scopeRef;
+    const binding = {projection, sessionKey, sessionRef:oc ? row.id || row.sessionRef : row.sessionRef,
+      scopeRef, fileEpoch:projection === 'history' ? fixture.epoch ?? row.fileEpoch ?? null : null, leaf};
+    if (projection === 'host') Object.assign(binding, {executionId:row.executionId, generation:row.generation});
+    return {schemaVersion:1, backend:'conversation', outcome:'ok', status:'ok', error:null,
+      descriptor:{viewId:projection + ':' + sessionKey + ':' + scope + ':' + (leaf || ''), sessionKey,
+        roleFacts:{role, provenance:native ? 'native' : oc ? 'opencode' : row.roleSource || (projection === 'history' ? 'archive' : 'host'),
+          isManager:role.toLowerCase() === 'manager', isMain:scope === 'main'},
+        program, title:typeof row.title === 'string' ? row.title : null,
+        label:typeof row.title === 'string' ? row.title : null},
+      binding};
+  }
+
   // @beacon[
   //   id=opc-pane-tests@makeReader,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults. The item-favorites route projects the seeded Library and acknowledges exact keyed saves; request-time snapshots can be held or lost after commit. Old saved-body and direct fixture clients still use the same Library. Unknown routes and nonfixture origins never fall through to network.,
+  //   comment=Isolated in-memory Library and four protocol readers plus the finite exact-binding wire reply. Native transcript zero-start and other readers tail-start defaults remain. Request-time snapshots can be held with selected abort-ignoring faults or lost after commit. Unknown routes raise a named fixture error and nonfixture origins never fall through to network.,
   // ]
   function makeReader({fixtures = SOURCES.map(source=>makeScaleFixture({source})), clock = {now:()=>Date.now()},
       origin = 'http://127.0.0.1:18001', library = {schemaVersion:1,entries:{},bodies:{}}} = {}) {
@@ -320,6 +342,17 @@
     };
     const protocol = (request,rule) => {
       const {path,query:q,method,body} = request, f = request.source && datasets.get(request.source);
+      if (path === '/api/conversation/binding') {
+        if (method !== 'GET') return response({schemaVersion:1,backend:'conversation',outcome:'unavailable',
+          status:'method',error:'read-only binding fixture',descriptor:null,binding:null},405);
+        const source = [...datasets.values()].find(sample => sample.sessionKey === q.sessionKey &&
+          (q.projection === 'history' ? sample.source === 'history' :
+            q.projection === 'opencode' ? sample.source === 'opencode' :
+              q.projection === 'native' ? sample.source === 'host-replay' : sample.source === 'host-stored'));
+        if (!source) return response({schemaVersion:1,backend:'conversation',outcome:'missing',status:'missing',
+          error:'fixture exact identity is missing',descriptor:null,binding:null},404);
+        return response(makeBindingReply(source,q));
+      }
       if (path === '/api/claude/context') {
         // Refine's frozen context read (claude_live.py context@3256): freezes the eligible prose, mints the
         // leaf/fileEpoch/contextIdentity pin over this read's own tuple, and answers 'stored'.
@@ -454,7 +487,9 @@
       if (path === '/api/bookmarks') return response({schemaVersion:1,bookmarks:{}});
       if (path === '/api/session-notes') return response({schemaVersion:1,notes:{}});
       if (path === '/api/usage') return response({schemaVersion:1,error:'fixture usage unavailable'},403);
-      throw Error('No live transport permitted; unmodelled fixture route: ' + path);
+      const error = Error('FixtureProtocolError: No live transport permitted; unmodelled fixture route: ' + path);
+      error.name = 'FixtureProtocolError';
+      throw error;
     };
     const api = {
       origin:base.origin,datasets,requests,mutations,receipts,pending,library:{entries:itemEntries,bodies},marks,
@@ -472,6 +507,7 @@
         try {
           result=rule.reply !== undefined ? response(clone(rule.reply),rule.status || 200) : protocol(request,rule);
           if (result instanceof Promise) result=await result;
+          if (rule.rawText !== undefined) result={...result,rawText:String(rule.rawText)};
         }
         catch(error) { request.error=error.message; throw error; }
         if (rule.status) result.status=rule.status;
@@ -482,15 +518,15 @@
             if (rule.fail || override?.fail) { request.error=override?.fail || rule.fail; request.deliveredAt=stamp(); reject(new Error(request.error)); return; }
             const payload=override?.reply === undefined?result:response(clone(override.reply),override.status || 200);
             request.status=payload.status; request.deliveredAt=stamp(); request.reply=clone(payload.data);
-            receipts.push({request:request.id,status:payload.status,at:stamp()}); resolve(new Response(JSON.stringify(payload.data),{status:payload.status}));
+            receipts.push({request:request.id,status:payload.status,at:stamp()}); resolve(new Response(payload.rawText ?? JSON.stringify(payload.data),{status:payload.status}));
           };
           pending.set(request.id,{request,send});
           if (rule.fail && !rule.hold) send();
-          options.signal?.addEventListener('abort',()=>{pending.delete(request.id);request.error='AbortError';reject(new DOMException('fixture request aborted','AbortError'));},{once:true});
+          if (!rule.ignoreAbort) options.signal?.addEventListener('abort',()=>{pending.delete(request.id);request.error='AbortError';reject(new DOMException('fixture request aborted','AbortError'));},{once:true});
         });
         request.status=result.status; request.deliveredAt=stamp(); request.reply=clone(result.data);
         receipts.push({request:request.id,status:result.status,at:stamp()});
-        return new Response(JSON.stringify(result.data),{status:result.status});
+        return new Response(result.rawText ?? JSON.stringify(result.data),{status:result.status});
       },
       actor(host,tab='one') { return {fetch:(input,options)=>api.fetch(input,options,{host,tab})}; },
       release(id,override) { const p=pending.get(id) || [...pending.values()].find(x=>x.request.rule === id); if (!p) throw Error('held fixture request missing: '+id); p.send(override); },
@@ -586,5 +622,5 @@
       passed:observations.filter(o=>!trace[o.index].probe).every(o=>o.passed),
       requests:clone(reader?.requests.slice(started.requests) || []),mutations:clone(reader?.mutations.slice(started.mutations) || []),receipts:clone(reader?.receipts.slice(started.receipts) || [])};
   }
-  return {SOURCES,ITEM_FAVORITES,makeClock,makeReader,runTrace,observePresenter,makeScaleFixture,makeLibraryFixture,makeStorage,hashFixture,bytes};
+  return {SOURCES,ITEM_FAVORITES,makeClock,makeReader,makeBindingReply,runTrace,observePresenter,makeScaleFixture,makeLibraryFixture,makeStorage,hashFixture,bytes};
 });

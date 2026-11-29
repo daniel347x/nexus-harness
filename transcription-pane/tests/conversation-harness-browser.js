@@ -2,7 +2,7 @@
 (async function conversationFixtureScenario() {
   'use strict';
   const scenario=document.currentScript?.dataset.scenario || 'smoke';
-  const H=ConversationHarness, checks=[],observations=[],runs=[],timings=[],availability=[],errors=[];
+  const H=ConversationHarness, checks=[],observations=[],runs=[],timings=[],availability=[],errors=[],u22Evidence=[];
   const check=(name,passed,detail)=>{checks.push({name,passed:!!passed,...(detail===undefined?{}:{detail})});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,what,attempts=600)=>{for(let i=0;i<attempts;i++){const value=fn();if(value)return value;await sleep(5);}throw Error(what+' did not settle');};
@@ -1653,7 +1653,7 @@
           check(kept&&facts&&run.modelId===modelId&&run.epoch===actualData().epoch&&
             proseText(active)===renderedText(current.text)&&posts().length===before,
             {kept,facts,modelId,afterModel:run.modelId,epoch:run.epoch,expectedEpoch:actualData().epoch,
-              painted:active?proseText(active):null,resyncPending:!!actor.api.state.resync});
+              painted:active?proseText(active):null,resyncPending:!!actor.api.conversationSnapshot().renewal});
         });
       }
       await arm('P5.58','header and end dots write the same exact round once per tap',async check=>{
@@ -1711,6 +1711,395 @@
     window.testResults=result;document.getElementById('results').textContent=JSON.stringify(result,null,2);
     document.body.dataset.testPassed=String(result.failed===0);return;
   }
+
+  async function u22RenewalFaults() {
+    const observed=new WeakMap();
+    const clone=value=>JSON.parse(JSON.stringify(value));
+    const frame=async actor=>{for(let i=0;i<2;i++)await new Promise(resolve=>actor.w.requestAnimationFrame(resolve));};
+    const fixtureError=message=>{const error=Error(message);error.name='FixtureProtocolError';throw error;};
+    function onAsset(w,src) {
+      if(!/(?:^|\/)conversation\.js$/.test(src))return;
+      const factory=w.opcConversation,watch={model:null,patches:[],open:0,close:0,resync:0};
+      observed.set(w,watch);
+      w.opcConversation={...factory,createConversation(...args){
+        const model=factory.createConversation(...args);watch.model=model;
+        model.subscribe(patch=>watch.patches.push(patch));
+        const api={...model,open(...values){watch.open++;return model.open(...values);},
+          close(...values){watch.close++;return model.close(...values);}};
+        if(typeof model.resync==='function')api.resync=(...values)=>{watch.resync++;return model.resync(...values);};
+        return api;
+      }};
+    }
+    function sample(source,rows=1290,prepare) {
+      const value=H.makeScaleFixture({source,rows,seed:'u22-real-frame-acceptance-v1'});
+      for(const event of value.events) {
+        if(source==='history'){event.aliases=[event.uuid];event.uuid='h_bbbbbbbbbbbb_'+event.seq;}
+        event.rowId=event.uuid;event.recordRef='u22_wire_'+source.replaceAll('-','_')+'_'+event.seq;
+      }
+      prepare?.(value);return value;
+    }
+    async function setup(context,{source='host-stored',rows=1290,prepare,reader,storage,full=true,notes=false}={}) {
+      const input=sample(source,rows,prepare);
+      const library=notes?await H.makeLibraryFixture({count:8,fixture:input}):undefined;
+      const wire=reader || H.makeReader({fixtures:[input],origin:location.origin,...(library?{library}:{})});
+      const ancillary=[],transforms=[],nativeActor=wire.actor.bind(wire);
+      if(!reader)wire.actor=(host,tab)=>{
+        const transport=nativeActor(host,tab);
+        return {fetch:async(input,options={})=>{
+          const url=new URL(String(input),location.origin);
+          // Explicitly unavailable ancillary fixtures, never a catch-all route.
+          if(['/api/program-cards/progress','/api/history/trimmed'].includes(url.pathname)) {
+            ancillary.push({host,tab,path:url.pathname,query:Object.fromEntries(url.searchParams),method:options.method || 'GET',status:404});
+            return new Response(JSON.stringify({schemaVersion:1,status:'missing',error:'Fixture endpoint is unavailable'}),{status:404});
+          }
+          if((options.method || 'GET').toUpperCase()==='GET'&&
+            ['/api/backup/status','/api/standing-agents','/api/read-aloud/settings'].includes(url.pathname)) {
+            ancillary.push({host,tab,path:url.pathname,query:Object.fromEntries(url.searchParams),method:'GET',status:503});
+            return new Response(JSON.stringify({schemaVersion:1,available:false,status:'unavailable',
+              error:'Fixture ancillary endpoint is unavailable'}),{status:503});
+          }
+          const response=await transport.fetch(input,options),body=await response.text();
+          let reply;try{reply=JSON.parse(body);}catch(_){return new Response(body,{status:response.status});}
+          for(const transform of transforms){const changed=transform({path:url.pathname,query:Object.fromEntries(url.searchParams)},reply);if(changed!==undefined)reply=changed;}
+          return new Response(JSON.stringify(reply),{status:response.status});
+        }};
+      };
+      const settings={refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'};
+      const actor=await mountConversationShell({device:'desktop',id:'u22-'+context.id+'-'+context.actors.length,
+        reader:wire,storage:storage || H.makeStorage(settings),onAsset});
+      context.actors.push(actor);context.readers.add(wire);
+      const f={actor,wire,data:wire.datasets.get(source),source,ancillary,transforms,watch:observed.get(actor.w),
+        fixtureSha256:await H.hashFixture(input),box:actor.d.getElementById('history-viewport'),
+        path:'/api/'+(source==='host-stored'||source==='host-replay'?'claude':source)+'/events'};
+      context.fixtures.push(f);
+      await actor.dispatch({type:'open',source});
+      if(full){await actor.api.toFirst();await actor.api.latest();}
+      actor.api.setFollow(false,{byScroll:true});await frame(actor);
+      valid(f);
+      if(full&&actor.api.conversationSnapshot().order.length!==rows)fixtureError('The actual frame did not prepare the declared full resident load');
+      return f;
+    }
+    function valid(f) {
+      const bad=f.wire.requests.filter(request=>/FixtureProtocolError|unmodelled fixture route/.test(request.error || ''));
+      if(bad.length)fixtureError('An unmodelled fixture route was reached: '+bad.map(request=>request.path).join(', '));
+      const uncaught=errors.filter(error=>error.tab===f.actor.id);
+      if(uncaught.length)fixtureError('The actual frame reported an uncaught loader or fixture error: '+JSON.stringify(uncaught));
+    }
+    function capture(f) {
+      const run=f.actor.api.conversationSnapshot(),watch=f.watch;
+      return {actor:f.actor.id,modelId:run.modelId,viewId:run.viewId,coverage:clone(run.coverage),follow:clone(run.follow),
+        requestAt:f.wire.requests.length,patchAt:watch.patches.length,open:watch.open,close:watch.close,
+        rows:Array.from(run.order,key=>{const row=run.rowsById.get(key);return {key,rowId:row.event.rowId,seq:row.seq,
+          node:f.actor.api.state.rows.get(key)?.node};})};
+    }
+    function evidence(f,before) {
+      const run=f.actor.api.conversationSnapshot();
+      return {actor:f.actor.id,fixtureSha256:f.fixtureSha256,modelId:run.modelId,viewId:run.viewId,coverage:clone(run.coverage),follow:clone(run.follow),
+        originalRows:before.rows.length,residentRows:run.order.length,
+        survivingNodes:before.rows.filter(row=>{const current=run.rowsById.get(row.key);
+          return current?.event.rowId===row.rowId&&f.actor.api.state.rows.get(row.key)?.node===row.node&&row.node.isConnected;}).length,
+        calls:{open:f.watch.open-before.open,close:f.watch.close-before.close},
+        requests:f.wire.requests.slice(before.requestAt).map(request=>({path:request.path,query:request.query,method:request.method,
+          status:request.status,error:request.error,rule:request.rule})),
+        keys:before.rows.map(row=>({key:row.key,rowId:row.rowId,nodeId:nodeId(row.node)}))};
+    }
+    function survivors(f,before,removed=[]) {
+      const run=f.actor.api.conversationSnapshot(),gone=new Set(removed);
+      return run.modelId===before.modelId&&run.viewId===before.viewId&&before.rows.filter(row=>!gone.has(row.rowId)).every(row=>{
+        const current=run.rowsById.get(row.key);
+        return current&&current.event.rowId===row.rowId&&f.actor.api.state.rows.get(row.key)?.node===row.node&&row.node.isConnected;
+      });
+    }
+    function negatives(f,before) {
+      return f.watch.open===before.open&&f.watch.close===before.close&&
+        !f.watch.patches.slice(before.patchAt).some(patch=>patch.phase==='close'||patch.remove.some(row=>row.reason==='close'))&&
+        f.wire.requests.slice(before.requestAt).filter(request=>request.path===f.path&&request.status===200)
+          .every(request=>request.query.fromSeq!==undefined||request.query.cursor);
+    }
+    function renew(f,change,{generation}={}) {
+      f.wire.renew(f.source,{generation});
+      const d=f.data.descriptor;
+      if(d.backend==='claude'){d.sessionRef+='_fresh';d.scopeRef+='_fresh';d.scopes=[{label:'main',scopeRef:d.scopeRef}];}
+      change?.(f.data.events);
+      f.data.events.forEach((event,seq)=>{event.seq=seq;event.recordRef='u22_fresh_'+f.data.revision+'_'+seq;});
+    }
+    const pending=(f,id)=>[...f.wire.pending.values()].find(value=>value.request.rule===id);
+    async function start(f,plan) {
+      f.wire.plan({id:'u22-initial-gap',path:f.path,tab:f.actor.id,status:409,
+        reply:{schemaVersion:1,backend:f.data.descriptor.backend,status:'stale-epoch',error:'Fixture service handles were reissued'}});
+      plan?.();
+      await f.actor.api.page(f.actor.api.state.delta || {fromSeq:f.actor.api.conversationSnapshot().coverage.lo},'delta');
+      Promise.resolve(f.actor.api.resync()).catch(error=>errors.push({tab:f.actor.id,error:String(error)}));
+    }
+    async function complete(f) {
+      await until(()=>{valid(f);const run=f.actor.api.conversationSnapshot();return !run.loading&&run.epoch===f.data.epoch&&
+        (!Object.hasOwn(run,'renewal')||run.renewal===null);},'the actual frame renewal');
+      await frame(f.actor);valid(f);
+    }
+    const row=(f,id)=>{const run=f.actor.api.conversationSnapshot(),record=Array.from(run.rowsById.values()).find(record=>record.event.rowId===id);
+      return record?f.actor.api.state.rows.get(record.key):null;};
+    function textPoint(f,id) {
+      const view=row(f,id),body=view?.prose;
+      if(!body?.isConnected)return null;
+      const walker=f.actor.d.createTreeWalker(body,f.actor.w.NodeFilter.SHOW_TEXT);
+      let text;while((text=walker.nextNode()))if(text.textContent.trim())break;
+      if(!text)return null;
+      const range=f.actor.d.createRange();range.setStart(text,0);range.setEnd(text,Math.min(1,text.length));
+      const bounds=range.getBoundingClientRect(),box=f.box.getBoundingClientRect();
+      return {rowId:id,part:text.textContent,offset:0,y:bounds.top-box.top,height:bounds.height,
+        visible:bounds.height>0&&bounds.bottom>box.top&&bounds.top<box.bottom};
+    }
+    async function place(f,id) {
+      f.actor.api.setFollow(false,{byScroll:true});
+      f.actor.frame.scrollIntoView({block:'start'});
+      const view=row(f,id);if(!view?.node.isConnected)fixtureError('The declared semantic row is not mounted');
+      view.node.scrollIntoView({block:'center'});
+      await frame(f.actor);
+      await until(()=>view.prose?.textContent.trim(),'the actual lazy reading body');
+      const point=textPoint(f,id);if(!point)fixtureError('The declared semantic reading part is not painted');
+      f.box.dispatchEvent(new f.actor.w.WheelEvent('wheel',{deltaY:1,bubbles:true}));
+      f.box.scrollTop+=point.y-f.box.clientHeight/2;
+      f.box.dispatchEvent(new f.actor.w.Event('scroll'));
+      await frame(f.actor);
+      const placed=textPoint(f,id);if(!placed?.visible)fixtureError('The actual semantic reading line is not visible before renewal');
+      return placed;
+    }
+    function effects(f) {
+      const s=f.actor.snapshot(),entries=s.storage.entries;
+      return {target:s.target,draftText:s.draftText,draftRecords:s.draftRecords,
+        protectedStorage:Object.fromEntries(Object.entries(entries).filter(([key])=>/journal|draft|original|last.?sent/i.test(key))),
+        marks:clone([...f.wire.marks]),notes:clone(f.wire.library.entries)};
+    }
+    const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+    async function arm(id,title,body) {
+      const context={id,actors:[],readers:new Set(),fixtures:[],oracles:[]};
+      const entry={id,name:'U22-'+id+' · '+title,status:'running',startedMs:performance.now(),oracles:context.oracles};
+      u22Evidence.push(entry);
+      const report=(name,passed,detail,kind='behavioral red')=>{
+        const result={name:entry.name+' · '+name,passed:!!passed,...(detail===undefined?{}:{detail}),...(!passed?{failureKind:kind}:{})};
+        checks.push(result);context.oracles.push(result);return !!passed;
+      };
+      try{await body(context,report);for(const f of context.fixtures)valid(f);
+        entry.status=context.oracles.every(result=>result.passed)?'preserved behavior passed':'behavioral red';
+      }catch(error){entry.status='fixture failure';report('fixture boundary',false,String(error.stack || error),'fixture failure');}
+      finally {
+        entry.finishedMs=performance.now();
+        for(const f of context.fixtures)if(f.before)entry[f.actor.id]=evidence(f,f.before);
+        for(const wire of context.readers)for(const {request} of [...wire.pending.values()])wire.release(request.id,{fail:'Fixture cleanup'});
+        for(const actor of context.actors)actor.dispose();
+        window.conversationFixtureEvidence={...(window.conversationFixtureEvidence || {}),u22Renewal:u22Evidence};
+      }
+    }
+    async function ordinary(id,title,{source='host-stored',index=110,first=false,change,prepare,representation=false}={}) {
+      await arm(id,title,async(context,report)=>{
+        const f=await setup(context,{source,prepare});
+        if(first){await f.actor.api.toFirst();await frame(f.actor);}
+        const idBefore=f.data.events[index].rowId;
+        if(first)await until(()=>textPoint(f,idBefore)?.visible,'the actual First reading part');
+        const point=first?textPoint(f,idBefore):await place(f,idBefore);
+        if(!point?.visible)fixtureError('The original reading part is not visible');
+        if(id==='A41')f.actor.api.setFollow(false,{byScroll:true});
+        const before=f.before=capture(f);
+        renew(f,change,{generation:representation?2:undefined});
+        if(representation)f.transforms.push((request,reply)=>request.path===f.path&&reply.events?{...reply,rowSource:'fallback'}:undefined);
+        if(id==='A41'){
+          const follow=f.actor.api.conversationSnapshot().follow;
+          report('Following is paused immediately before the gap',follow.on===false&&follow.paused===true,{follow},'fixture failure');
+        }
+        await start(f);await complete(f);
+        report('every surviving model key and actual mounted node remains',survivors(f,before),evidence(f,before));
+        report('there is no close open reset or newest-page read',negatives(f,before));
+        const after=textPoint(f,idBefore);
+        report('the same unchanged semantic line keeps its whole-pixel position',!!after&&after.part===point.part&&Math.abs(after.y-point.y)<=1,
+          {before:point,after},after?'behavioral red':'unreached');
+        report('Following remains paused',f.actor.api.conversationSnapshot().follow.on===false);
+      });
+    }
+    const swap=events=>{[events[41],events[42]]=[events[42],events[41]];};
+    await arm('A31','a newer reading scroll is not undone by renewal',async(context,report)=>{
+      const f=await setup(context),early=await place(f,f.data.events[110].rowId),before=f.before=capture(f);
+      renew(f,swap);
+      await start(f,()=>f.wire.plan({id:'u22-held-scroll',tab:f.actor.id,path:f.path,match:request=>request.query.fromSeq!==undefined,hold:true,ignoreAbort:true}));
+      await until(()=>pending(f,'u22-held-scroll'),'the old repair page is held');
+      const chosen=await place(f,f.data.events[611].rowId);
+      if(chosen.rowId===early.rowId)fixtureError('The newer scroll must choose another semantic part');
+      f.wire.release('u22-held-scroll');await complete(f);
+      report('the original loaded survivor set stays mounted',survivors(f,before),evidence(f,before));
+      const after=textPoint(f,chosen.rowId);
+      report('the newer semantic line stays on its actual pixel',!!after&&after.part===chosen.part&&Math.abs(after.y-chosen.y)<=1,
+        {chosen,after},after?'behavioral red':'unreached');
+      report('the newer reading pause is not overwritten',!f.actor.api.conversationSnapshot().follow.on&&negatives(f,before));
+    });
+    await arm('A38','pure renewal makes no mark journal draft process provider or Send action',async(context,report)=>{
+      const f=await setup(context);
+      await f.actor.dispatch({type:'chooseManager'});await frame(f.actor);
+      await f.actor.dispatch({type:'draft',text:'Exact unsent words during a read-only renewal'});
+      await until(()=>{
+        const active=f.actor.editor.w.eval('drafts.activeId()'),record=f.actor.snapshot().draftRecords.find(record=>record.id===active);
+        let witness;try{witness=JSON.parse(f.actor.storage.getItem('pane_manager_draft_v1') || 'null');}catch(_){return false;}
+        return record?.text==='Exact unsent words during a read-only renewal'&&
+          f.actor.storage.getItem('pane_draft')===record.text&&witness?.page===record.owner;
+      },'the deliberately typed draft has completed its ordinary compatibility autosave');
+      const before=f.before=capture(f),owned=effects(f),at=f.wire.mutations.length;
+      renew(f);await start(f);await complete(f);
+      const afterEffects=effects(f);
+      report('the actual composer target drafts originals journals marks and notes are unchanged',same(afterEffects,owned),
+        {before:owned,after:afterEffects});
+      report('the interval contains only GET reads and no action command',f.wire.mutations.length===at&&
+        [...f.wire.requests.slice(before.requestAt),...f.ancillary].every(request=>request.method==='GET')&&
+        !f.wire.requests.slice(before.requestAt).some(request=>/\/(?:send|control|interrupt|launch|reconnect|target)$/.test(request.path)||request.path==='/__fixture__/refine'));
+      report('matching renewal retains every mounted row',survivors(f,before)&&negatives(f,before),evidence(f,before));
+    });
+    await ordinary('A39','an anchor more than 500 rows above the tail keeps its line',{change:events=>events.splice(41,0,
+      {...clone(events[41]),rowId:'u22_early_insert',uuid:'u22_early_insert',aliases:[]})});
+    await ordinary('A40','a middle reading part survives a host representation and generation renewal',{index:611,change:swap,representation:true});
+    await ordinary('A41','a paused newest row stays paused through OpenCode topology renewal',{source:'opencode',index:1289,change:swap,
+      prepare:value=>Object.assign(value.events[1289],{kind:'assistant',isMeta:false,receipt:null,text:'The newest genuine fixture reply.',
+        textBytes:H.bytes('The newest genuine fixture reply.')})});
+    await ordinary('A42','First stays at its first semantic part through a History epoch remap',{source:'history',index:0,first:true,change:swap});
+    await arm('A43','Following remains pinned while matching renewal and tail growth complete',async(context,report)=>{
+      const f=await setup(context);await f.actor.api.latest();await frame(f.actor);
+      const before=f.before=capture(f);renew(f);
+      let pages=0,metadata=null;
+      f.transforms.push((request,reply)=>{
+        if(metadata===null&&!request.query.lean&&!request.query.targetRef&&request.path===f.path&&reply.events?.at(-1)?.seq===1289) {
+          metadata=reply.deltaCursor;
+          if(!metadata)fixtureError('The matching tail must supply a real issued metadata cursor');
+          return {...reply,hasMore:true,rowsAhead:false,nextCursor:metadata};
+        }
+      });
+      await start(f,()=>f.wire.plan({id:'u22-follow-final',tab:f.actor.id,path:f.path,
+        match:request=>!request.query.lean&&++pages===13,hold:true,ignoreAbort:true}));
+      await until(()=>pending(f,'u22-follow-final'),'the final matching Following repair page is held');
+      report('the full original run remains readable while the page is held',survivors(f,before));
+      f.wire.release('u22-follow-final');await complete(f);
+      await f.actor.api.latest();
+      report('the actual metadata continuation is drained before the next row',!!metadata&&
+        f.wire.requests.slice(before.requestAt).some(request=>request.query.cursor===metadata),
+        {metadata,cursorReads:f.wire.requests.slice(before.requestAt).filter(request=>request.query.cursor).map(request=>request.query.cursor)});
+      const appended={...clone(f.data.events[1281]),seq:1290,rowId:'u22_follow_arrival',uuid:'u22_follow_arrival',
+        recordRef:'u22_follow_arrival_ref',text:'A genuine row after the matching renewal.'};
+      appended.textBytes=H.bytes(appended.text);
+      appended.star={...appended.star,key:'item:'+f.data.sessionKey+'@u22_follow_arrival'};
+      f.data.events.push(appended);
+      await f.actor.api.page(f.actor.api.state.delta,'delta');await frame(f.actor);
+      report('Following accepts the actual next row without a tail reopen',survivors(f,before)&&negatives(f,before)&&
+        !!row(f,appended.rowId)&&f.actor.api.conversationSnapshot().follow.on,evidence(f,before));
+      report('the actual viewport stays pinned to its last pixel',Math.abs(f.box.scrollHeight-f.box.scrollTop-f.box.clientHeight)<=1,
+        {top:f.box.scrollTop,height:f.box.scrollHeight,clientHeight:f.box.clientHeight});
+    });
+    await arm('A44','a proven removed anchor moves to its surviving semantic neighbour',async(context,report)=>{
+      const f=await setup(context);await f.actor.api.toFirst();await frame(f.actor);
+      const before=f.before=capture(f),removed=f.data.events[0].rowId,neighbour=f.data.events[1].rowId;
+      renew(f,events=>events.splice(0,1));await start(f);await complete(f);
+      report('only the proven removed row leaves and every other node survives',survivors(f,before,[removed])&&!row(f,removed),evidence(f,before));
+      report('the removal is published as sourceRemoved',f.watch.patches.slice(before.patchAt).flatMap(patch=>patch.remove)
+        .some(value=>value.rowId===before.rows[0].key&&value.reason==='sourceRemoved'));
+      const point=textPoint(f,neighbour);
+      report('the unique next semantic neighbour is visibly anchored',!!point?.visible,{neighbour,point},point?'behavioral red':'unreached');
+      report('the reading pause stays off Following',!f.actor.api.conversationSnapshot().follow.on&&negatives(f,before));
+    });
+    for(const remap of [false,true])await arm('A45','two desktop tabs renew independently without crossing their loads · '+(remap?'remap':'matching control'),async(context,report)=>{
+      const a=await setup(context,{rows:531}),b=await setup(context,{rows:531,reader:a.wire});
+      await place(a,a.data.events[111].rowId);await place(b,b.data.events[311].rowId);
+      a.before=capture(a);b.before=capture(b);
+      renew(a,remap?swap:null);
+      a.wire.plan({id:'u22-tab-A-held',tab:a.actor.id,path:a.path,match:request=>request.query.fromSeq!==undefined,hold:true,ignoreAbort:true});
+      await start(a);await until(()=>pending(a,'u22-tab-A-held'),'tab A is held while B renews');
+      await start(b);await complete(b);
+      const bFacts={viewId:b.actor.api.conversationSnapshot().viewId,epoch:b.actor.api.conversationSnapshot().epoch,
+        target:b.actor.snapshot().target,draft:b.actor.snapshot().draftText};
+      a.wire.release('u22-tab-A-held');await complete(a);
+      report('both independent model identities and complete node sets survive',a.watch.model!==b.watch.model&&
+        survivors(a,a.before)&&survivors(b,b.before)&&negatives(a,a.before)&&negatives(b,b.before),
+        {a:evidence(a,a.before),b:evidence(b,b.before)});
+      report('A late reply replaces no B view epoch target or draft',same(bFacts,{viewId:b.actor.api.conversationSnapshot().viewId,
+        epoch:b.actor.api.conversationSnapshot().epoch,target:b.actor.snapshot().target,draft:b.actor.snapshot().draftText}));
+    });
+    await arm('A46','independent host transports cannot exchange renewal facts',async(context,report)=>{
+      const a=await setup(context,{rows:531}),b=await setup(context,{rows:531,prepare:value=>{
+        const oldKey=value.sessionKey;
+        value.descriptor.uuid='55555555-5555-4555-8555-555555555555';value.descriptor.executionId='cc-'+value.descriptor.uuid;
+        value.sessionKey='claude:'+value.descriptor.executionId;
+        value.viewId=value.source+':'+value.sessionKey;
+        for(const event of value.events)for(const holder of [event,...event.calls])
+          if(holder.star)holder.star.key=holder.star.key.replace(oldKey,value.sessionKey);
+        value.descriptor.sessionRef='u22_second_host';value.descriptor.scopeRef='u22_second_host_scope';
+        value.descriptor.scopes=[{label:'main',scopeRef:value.descriptor.scopeRef}];
+      }});
+      a.before=capture(a);b.before=capture(b);
+      renew(a,null,{generation:2});renew(b,null,{generation:3});
+      b.wire.plan({id:'u22-host-B-held',tab:b.actor.id,path:b.path,match:request=>request.query.fromSeq!==undefined,hold:true,ignoreAbort:true});
+      await start(b);await until(()=>pending(b,'u22-host-B-held'),'the second host read is held');
+      await start(a);await complete(a);b.wire.release('u22-host-B-held');await complete(b);
+      report('each actual model retains only its own nodes binding and epoch',survivors(a,a.before)&&survivors(b,b.before)&&
+        a.actor.api.conversationSnapshot().binding.sessionRef===a.data.descriptor.sessionRef&&
+        b.actor.api.conversationSnapshot().binding.sessionRef===b.data.descriptor.sessionRef&&a.wire!==b.wire,
+        {a:evidence(a,a.before),b:evidence(b,b.before)});
+    });
+    await arm('A47','an existing background note save survives renewal without extra actions',async(context,report)=>{
+      const f=await setup(context,{rows:531,notes:true}),key=Object.keys(f.wire.library.entries)[1];
+      await f.actor.dispatch({type:'draft',text:'Unrelated exact dictation while the owned note refines'});
+      await f.actor.dispatch({type:'noteOpen',key,text:'An owned note awaiting its inert Refine'});
+      f.wire.plan({id:'u22-owned-refine',path:'/__fixture__/refine',tab:f.actor.id,hold:true});
+      await f.actor.dispatch({type:'noteRAS'});
+      await until(()=>pending(f,'u22-owned-refine'),'the actual note editor has a held inert Refine');
+      const before=f.before=capture(f),draft=f.actor.snapshot().draftText,target=f.actor.snapshot().target,at=f.wire.mutations.length;
+      renew(f);await start(f);await complete(f);f.wire.release('u22-owned-refine');
+      await until(()=>f.wire.library.entries[key].note==='Refined fixture note — complete inert response.','the captured note saves through its ordinary setter');
+      const mutations=f.wire.mutations.slice(at);
+      report('only the already requested owned note saves once',mutations.length===1&&mutations[0].kind==='item'&&mutations[0].key===key&&
+        f.wire.requests.filter(request=>request.path==='/__fixture__/refine').length===1);
+      report('renewal leaves the unrelated draft target marks and loaded nodes alone',f.actor.snapshot().draftText===draft&&
+        same(f.actor.snapshot().target,target)&&survivors(f,before)&&negatives(f,before)&&
+        !mutations.some(mutation=>mutation.kind==='round-reads'),evidence(f,before));
+    });
+    for(const hold of ['selected words','focused control and disclosure'])await arm('A48','existing selected words and focused controls survive remapping · '+hold,async(context,report)=>{
+      const f=await setup(context),event=f.data.events[hold==='selected words'?111:114],view=row(f,event.rowId);
+      await place(f,f.data.events[111].rowId);
+      let selected,words,anchor,offset,control,disclosure;
+      if(hold==='selected words'){
+        f.actor.w.focus();const range=f.actor.d.createRange();range.selectNodeContents(view.prose);
+        selected=f.actor.w.getSelection();selected.removeAllRanges();selected.addRange(range);
+        words=selected.toString();anchor=selected.anchorNode;offset=selected.anchorOffset;
+        if(!words)fixtureError('The selected-words fixture must hold a real native text selection');
+      }else{
+        control=view.calls[0]?.node;disclosure=row(f,f.data.events[112].rowId)?.thinking[0]?.node;
+        if(!control||!disclosure)fixtureError('The actual focused tool and disclosure controls must exist');
+        disclosure.open=true;control.focus();
+        if(f.actor.d.activeElement!==control)fixtureError('The actual tool control did not receive focus');
+      }
+      const before=f.before=capture(f);
+      renew(f,events=>{swap(events);if(hold==='selected words'){events[111].text='Current words after the held-row remap.';
+          events[111].textBytes=H.bytes(events[111].text);}
+        else events[114].calls[0].outputBytes++;});
+      await start(f);await complete(f);
+      report('every surviving row keeps its actual node through the remap',survivors(f,before)&&negatives(f,before),evidence(f,before));
+      if(selected){
+        report('the selected native words and exact selection endpoints remain',selected.toString()===words&&selected.anchorNode===anchor&&selected.anchorOffset===offset);
+        const current=row(f,event.rowId);
+        report('current facts are readable while old selected words are held',current?.facts.prose.source==='Current words after the held-row remap.',
+          undefined,current?'behavioral red':'unreached');
+        selected.removeAllRanges();f.actor.api.flushRepaints();await frame(f.actor);
+        report('release paints the current source words',!!current?.prose.textContent.includes('Current words after the held-row remap.'),
+          undefined,current?'behavioral red':'unreached');
+      }else report('the surviving focused tool and open disclosure stay mounted',f.actor.d.activeElement===control&&control.isConnected&&disclosure.isConnected&&disclosure.open);
+    });
+    await arm('A49','several rows sharing one item key keep their own identities during renewal',async(context,report)=>{
+      let key;
+      const f=await setup(context,{source:'history',prepare:value=>{
+        key='item:'+value.sessionKey+'@native_shared_message';
+        for(const event of value.events.slice(41,44)){event.aliases=['native_shared_message'];event.star={...event.star,key};}
+      }}),before=f.before=capture(f);
+      const first=f.watch.model.lookupItem(key).key;
+      renew(f,events=>events.splice(40,0,{...clone(events[40]),rowId:'u22_item_insert',uuid:'u22_item_insert',aliases:[]}));
+      await start(f);await complete(f);
+      report('all split parts keep distinct model keys and actual nodes',survivors(f,before)&&negatives(f,before),evidence(f,before));
+      report('item lookup still reaches its earliest resident carrier',f.watch.model.lookupItem(key)?.key===first);
+      report('renewal writes no mark or permanent key',f.wire.mutations.length===0);
+    });
+  }
+  if(scenario==='faults')await u22RenewalFaults();
 
   try{
     check('fixture origin is ephemeral loopback, never production',/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(location.origin)&&!['9911','9899'].includes(location.port));
@@ -3348,6 +3737,6 @@
     window.conversationFixtureEvidence={...evidence,u26Rounds:results};
   }
   const evidence=window.conversationFixtureEvidence,failed=checks.filter(c=>!c.passed).length;
-  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,...evidence},null,2);
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,...evidence,u22Renewal:u22Evidence},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&failed===0);
 })();

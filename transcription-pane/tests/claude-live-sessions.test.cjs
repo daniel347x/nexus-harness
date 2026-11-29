@@ -9,6 +9,7 @@ const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenom
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
 const shimSource=fs.readFileSync(path.join(__dirname,'marks-legacy-shim.js'),'utf8');
+const {makeBindingReply}=require('./conversation-harness.cjs');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,role:'manager',source:'host',title:'Manager',cwd:'fixture',state:{owner:'owned',retry:{active:true}},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
 const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(value).length,jsonCharacters:Array.from(JSON.stringify(value)).length,head:Array.from(value).slice(0,128).join(''),tail:Array.from(value).slice(-128).join('')}});
@@ -18,8 +19,8 @@ const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'
 // The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
 // work in its launch descendants, never presented as an explicit join.
 const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,trimmed,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[],trimmedRequests=[];let selection=null,clock=null,familyPending=false;
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,trimmed,bindingRead,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[],trimmedRequests=[],bindingRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -43,6 +44,12 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   if(storage)doc.defaultView={localStorage:storage};
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URL,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
+    if(url.startsWith('/api/conversation/binding?')){
+      bindingRequests.push([url,opts]);const data=await bindingRead?.(url,opts);
+      if(data!==undefined)return data instanceof Response?data:new Response(JSON.stringify(data));
+      return new Response(JSON.stringify({schemaVersion:1,backend:'conversation',outcome:'unavailable',
+        status:'unavailable',descriptor:null,binding:null,error:'Fixture exact binding source is unavailable'}),{status:503});
+    }
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
     if(url==='/api/showcase'){showcaseRequests.push([url,opts]);const d=await showcase?.(url,opts) ?? {schemaVersion:1,showcase:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
@@ -81,7 +88,16 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // without also erasing the already-browsing fold bookkeeping these legacy cases start from.
   if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;if(!ocCold)api.state.oc.status='complete';
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
-  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,trimmedRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,trimmedRequests,bindingRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+}
+function assertRenewalObserved(f,before){
+  const run=f.api.conversationSnapshot();
+  if(Object.hasOwn(run,'renewal')){
+    assert.ok(run.renewal!==null || (run.binding?.sessionRef!==before.binding?.sessionRef || run.epoch!==before.epoch),
+      'The model owns the pending renewal or has settled the fresh identity');
+    if(run.renewal)for(const field of ['oldBinding','desiredCoverage','checkedCoverage','lastError'])
+      assert.ok(Object.hasOwn(run.renewal,field));
+  }else assert.equal(run.lastError?.outcome,'changedBinding','The actual refused read starts the base repair path');
 }
 test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
   const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
@@ -397,7 +413,8 @@ test('empty delta pages retain bounded incident evidence; repeats deduplicate an
 });
 test('replayed records are deduplicated; an identity gap keeps the view and resyncs it by position instead of splicing',async()=>{
   let changed=false;const f=fixture(()=>page([tool(1)],changed?{fileEpoch:'replacement',change:'gap',diagnostics:[{status:'gap'}]}:{}));await f.api.browse(host);const row=f.api.state.rows.get('r1');await f.api.page('delta','delta');assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,1);
-  changed=true;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync,'an identity gap starts a checked resync, never a splice');
+  const before=f.api.conversationSnapshot();
+  changed=true;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assertRenewalObserved(f,before);
   assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,1);assert.match(f.el('history-status').textContent,/Reconnecting: the server no longer knows this view’s handles/);
 });
 test('backend eventUpdates completes a mounted partial event without duplicate rows or off-viewport replacements',async()=>{
@@ -1785,12 +1802,19 @@ test('Reconnect: with nothing selected it opens the newest live Manager; with a 
     if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]);reads.push(q.get('sessionRef'));
       if(!q.get('sessionRef').endsWith('g'+gen))return new Response(JSON.stringify(env({status:'stale',error:'host handle expired; reselect'})),{status:409});
       return page([event(1)],{sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef')});}
-  });
+  },{bindingRead:url=>{
+    const q=Object.fromEntries(new URLSearchParams(url.split('?')[1]));
+    const row=rows().find(row=>'claude:'+row.executionId===q.sessionKey);
+    return row?makeBindingReply({descriptor:row,epoch:'epoch'},q):
+      new Response(JSON.stringify({schemaVersion:1,backend:'conversation',outcome:'missing',status:'missing',
+        descriptor:null,binding:null,error:'Fixture exact identity is missing'}),{status:404});
+  }});
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionLabel,'Manager-Session-184','nothing selected: the newest live Manager, not the newest ended one');
   // A real 409 starts the existing in-place resync (the fixture used to JSON-encode Response as {},
   // accidentally testing a schema failure). Manual Reconnect still finds the same new handle.
-  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync);
+  const before=f.api.conversationSnapshot();
+  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assertRenewalObserved(f,before);
   await f.api.reconnect();
   assert.equal(f.api.state.session.sessionRef,'s4g2');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.follow,true);
   assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'true');assert.equal(reads.at(-1),'s4g2');
