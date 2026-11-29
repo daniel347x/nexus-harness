@@ -121,8 +121,11 @@ def test_nothing_recorded_and_nothing_with_a_core_is_an_empty_answer():
 # ---------------------------------------------------------------------------- the host's own path, and what it may cost
 
 class CacheOnly:
-    """A store stand-in with exactly what `program_activity` may read: the cached records. Anything else -- a SQL
+    """A store stand-in with exactly what `program_activity` may read: the cached records, and `depth` (no batch
+    open on the core), the one routing fact `Host.catalog_built` reads before the old path. Anything else -- a SQL
     query, `Store.get`, `records`, `sessions`, a copy through `Store.fresh` -- fails loudly instead."""
+
+    depth = 0  # Store.depth: open batch() levels (an int attribute, never SQL, a decode or a copy)
 
     def __init__(self, entries):
         self.entries, self.calls = entries, 0
