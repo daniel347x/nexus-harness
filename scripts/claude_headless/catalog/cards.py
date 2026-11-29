@@ -13,8 +13,10 @@ body key) is deferred, and written by that session's next other change or by the
 The live fields ``Host.state`` adds ride on the card (§2): ``resident`` (the core holds the session's owner),
 ``settled_at`` (wall clock, from the monotonic ``settled_since``, anchored once at attach so an age read back equals
 ``monotonic() - settled_since``), ``collecting`` and ``attention``. ``touch(sid)`` writes them when they change with no
-record write: inside an open batch at once, into its transaction; otherwise at the end of the event-loop step, all
-pending touches in one small commit, unless a record write covered the session first. They are one core's memory:
+record write, committed by the end of the core step that made the change (line B leg 5, DECISION [ap:QEPPTB] term 1:
+a read the Reader's door hands off after that step sees it, with no flush at the hand-off): inside an open batch at
+once, into its transaction (committed when the batch closes, in that same step); otherwise at once, in one small
+commit. They are one core's memory:
 catalog_meta lists the cards carrying one (``LIVELY``, kept in each card write's transaction), and the next core's
 attach clears exactly those before it adopts anything, so a restarted host never answers its predecessor's fields.
 
@@ -428,12 +430,19 @@ class Cards:
     # ----------------------------------------------------------------------------------------------- touches
 
     def touch(self, sid):
-        """A live field (resident, settled_at, collecting, attention) changed with no record write in this step."""
+        """A live field (resident, settled_at, collecting, attention) changed with no record write in this step:
+        committed by the end of this core step (DECISION [ap:QEPPTB] term 1), so a read the Reader's door hands off
+        after it sees it with no flush. Inside an open batch it is written into the batch's transaction, committed when
+        the batch closes in this same step (production never awaits inside one); otherwise written and committed now,
+        in one small transaction (a touch that changes nothing writes nothing). Only a connection busy with another
+        transaction (never at a touch in practice) leaves it pending for the next step's flush."""
         if self.store.depth:
             self.write_live(sid)  # into the open batch's transaction: no commit of its own
         else:
             self.pending.add(sid)
-            self.schedule_flush()
+            self.flush()
+            if self.pending:
+                self.schedule_flush()
 
     def write_live(self, sid):
         live = self.live_of(sid)
