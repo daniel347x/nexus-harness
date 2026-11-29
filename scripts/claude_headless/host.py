@@ -918,7 +918,10 @@ class NativeSession:
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
         only once the sync covering its intent and the channel bytes it was decided from holds, by the barrier's own
-        release when it has to wait (line R2, clarification 121); then drained, and its evidence journaled."""
+        release when it has to wait (line R2, clarification 121); then drained, and its evidence journaled. The storage
+        guard (no input while ``infrastructure_error`` is set) is checked again at the actual write, the release's and
+        a met-at-call one alike, so a failure during the barrier's wait withholds the input exactly as one found before
+        it (Audit 3 F3, clarification 141)."""
         if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
@@ -975,14 +978,27 @@ class NativeSession:
                     # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit,
                     # nor before this session's channel bytes it was decided from are synced (clarification 105, as
                     # kept at decision time: 121). Waiting, the barrier's release writes the bytes itself the moment
-                    # both hold (one crossing of the loop fewer) and answers 'written' or the write's own error.
+                    # both hold (one crossing of the loop fewer) and answers 'written', 'withheld' or the write's own
+                    # error.
+                    def write():
+                        # Audit 3 F3: the guard above, again at the actual write. A storage failure while this
+                        # input waited (failed_storage, from any read) withholds it as one found before the wait.
+                        if self.infrastructure_error:
+                            return 'withheld'
+                        self.process.stdin.write(data)
+                        return 'written'
                     try:
-                        outcome = await barrier.durable(session=self, intent=cursor,
-                                                        write=lambda: self.process.stdin.write(data))
+                        outcome = await barrier.durable(session=self, intent=cursor, write=write)
                     except OSError:
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
                         raise
+                    if outcome is None:
+                        outcome = write()  # met at the call (or outside a run): the same guard, at the same point
+                if outcome == 'withheld':
+                    if kind == 'user':
+                        self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                    continue  # no input with false durable acceptance, as above
                 if isinstance(outcome, BaseException):
                     raise outcome  # the release's write failed as this one would have: stdin_uncertain below
                 if outcome != 'written':

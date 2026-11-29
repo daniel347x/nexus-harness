@@ -884,6 +884,7 @@ class Syncer:
         # waiter yet, so the sync runs while the writer is on its way; and how the writers' barriers ended.
         self.intents, self.prepared, self.wanted, self.kick_after = {}, [], 0, False
         self.met_at_call = self.written_in_release = self.prepares = 0
+        self.withheld_in_release = 0        # Audit 3 F3: writes the writer's storage guard held back at the release
         self.replied_in_release = 0         # clarification 125(b): Send and steer replies written by the release
         # Clarification 123(1): an input decided inside a read's batch has that batch's commit as its writer's log
         # target (sealing: its intents, until the commit names its seq); how many barriers took it, and how many
@@ -1434,7 +1435,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written' or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones (a launch's new files handed over before it synced then: clarification 134(2)(ii)).,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones (a launch's new files handed over before it synced then: clarification 134(2)(ii)).,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1443,8 +1444,9 @@ class Syncer:
         ``session``, its channel files through the bytes its input was decided from: the needs :meth:`prepare` kept
         for ``intent`` (its stdin_intent cursor; clarification 121), else everything its readers have read now
         (clarification 105). ``write``, the writer's stdin write, is made by :meth:`_release` the moment both hold, on
-        the loop's thread, before the waiter resumes: the answer is then ``'written'`` or the write's own exception
-        (returned, never raised, so a broken pipe stays the writer's stdin_uncertain, never a fall back's withheld).
+        the loop's thread, before the waiter resumes: the answer is then ``'written'``, ``'withheld'`` (the write's own
+        storage guard held the input back: Audit 3 F3) or the write's own exception (returned, never raised, so a
+        broken pipe stays the writer's stdin_uncertain, never a fall back's withheld).
         ``reply``, a Send's or steer's answer to its caller (clarification 125(b): the connection's one-shot, which
         never raises and keeps its own error for the connection), is made by the release the same way, so the caller
         is answered in that callback rather than after the Send's task resumes. Met at the call (or outside a run, or
@@ -1485,8 +1487,10 @@ class Syncer:
         through the bytes its input was decided from goes on; the loop's thread. A waiter that brought its write
         (clarification 121) has it made here, under exactly that condition and before its future resolves, so the
         bytes reach the CLI in this callback and the writer resumes only to drain and journal them; waiters are
-        released in the order they came (one session's writer holds one at a time). A cancelled writer's waiter is
-        skipped and writes nothing; a write's error is its future's result, for the writer's stdin_uncertain. A Send's
+        released in the order they came (one session's writer holds one at a time). The write is the writer's own: it
+        answers 'withheld' when the session's storage guard holds the input back (a failure while it waited: Audit 3
+        F3), and that is its future's result. A cancelled writer's waiter is skipped and writes nothing; a write's
+        error is its future's result, for the writer's stdin_uncertain. A Send's
         waiter that brought its caller's reply (clarification 125(b)) has it written here the same way: the caller is
         answered in this callback, its connection writes no second packet, and a cancelled Send's waiter answers
         nothing. ``info``, the releasing cycle's times (a log round's wake), splits each waiter's time (clarification
@@ -1501,9 +1505,13 @@ class Syncer:
                 outcome = None
                 if write is not None:
                     try:
-                        write()
-                        outcome = 'written'
-                        self.written_in_release += 1
+                        # The writer's own write answers 'withheld' when its storage guard holds the input back
+                        # (Audit 3 F3: a failure while it waited); anything else it answers counts as written.
+                        outcome = 'withheld' if write() == 'withheld' else 'written'
+                        if outcome == 'written':
+                            self.written_in_release += 1
+                        else:
+                            self.withheld_in_release += 1
                     except Exception as error:  # e.g. BrokenPipeError: the writer journals it as it would its own
                         outcome = error
                 elif len(waiter) > 6 and waiter[6] is not None:
@@ -1764,6 +1772,7 @@ class Syncer:
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
                 'barrier': {'met_at_call': self.met_at_call, 'written_in_release': self.written_in_release,
+                            'withheld_in_release': self.withheld_in_release,
                             'replied_in_release': self.replied_in_release,
                             'prepared': self.prepares, 'intents_kept': len(self.intents),
                             'decided_targets': self.decided_targets, 'target_gap_commits': self.target_gap.view()},

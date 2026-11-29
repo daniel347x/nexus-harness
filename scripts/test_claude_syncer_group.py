@@ -420,10 +420,14 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
             cancelled.cancel()                                                      # its writer went away
             first, second = waiter(durable, 'first'), waiter(durable, 'second')
             broken = waiter(durable, 'broken', fail=BrokenPipeError(32, 'Broken pipe'))
-            before = sync.written_in_release
+            # Audit 3 F3: a write whose own storage guard holds its input back answers 'withheld', writing nothing.
+            future = loop.create_future()
+            sync.waiters.append((durable, future, time.monotonic(), (), lambda: 'withheld'))
+            before, held_back = sync.written_in_release, sync.withheld_in_release
             sync._release(durable)
             assert made == ['first', 'second'] and first.result() == second.result() == 'written'
             assert isinstance(broken.result(), BrokenPipeError) and sync.written_in_release == before + 2
+            assert future.result() == 'withheld' and sync.withheld_in_release == held_back + 1
             assert not later.done() and not blocked.done()
             sync._release(durable + 1)  # the round that makes its commit durable
             assert made == ['first', 'second', 'later'] and later.result() == 'written' and not blocked.done()
@@ -876,6 +880,119 @@ def test_a_write_error_in_the_barrier_release_is_the_writer_s_stdin_uncertain(tm
             await until(lambda: any(item.get('intent_kind') == 'permission' for item in uncertain()))
             assert session.infrastructure_error is None and not session.withheld
             assert not answers(session)  # nothing reached the stand-in
+    asyncio.run(scenario())
+
+
+def test_a_writer_waiting_at_its_barrier_stays_withheld_after_a_storage_failure(tmp_path, mode):
+    """Audit 3 F3, the auditor's reproduction (WorkOrder [ap:8G00K9] item 3, clarification 141): a Send's line waits
+    at its writer's barrier with the Syncer held; a later read fails storage meanwhile (failed_storage); once the
+    Syncer runs again the release finds the writer's storage guard set and writes nothing. The line never reaches the
+    CLI, the input is withheld as one found before the wait, and the failure's release marks its receipt withheld:
+    never written, never replayed."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            mid, held_back = str(uuid.uuid4()), sync.withheld_in_release
+            sending = asyncio.create_task(session.send(mid, 'Audit storage failure', 'Audit storage failure'))
+            await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))  # the writer at its barrier
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+            session.failed_storage(OSError(errno.EIO, 'A later read failed while the writer waited'))
+            sync.hold.clear()
+            receipt = await asyncio.wait_for(sending, 10)
+            assert receipt['status'] == 'accepted'  # its admission was on disk before the failure, as inline answers
+            await until(lambda: mid in session.withheld or mid in [frame.get('uuid') for frame in seen(session)])
+            await asyncio.sleep(.3)  # a line the release had written would have reached the stand-in by now
+            assert mid not in [frame.get('uuid') for frame in seen(session)], (
+                'The barrier release wrote the input after failed_storage had withheld new input.')
+            assert mid in session.withheld and sync.withheld_in_release == held_back + 1
+            assert session.infrastructure_error == 'OSError' and session.process.paused
+            # The failure's release (storage works again) treats it as one found before the wait: withheld.
+            session.clear_infrastructure_error('fixture: storage works again')
+            stored = host.store.get('receipts', session.sid, mid)
+            assert stored['status'] == 'withheld' and stored['withheld'] and not stored['written']
+            assert await session.send(mid, 'Audit storage failure', 'Audit storage failure') == stored  # no replay
+            await asyncio.sleep(.3)
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+            assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
+                                             "json_extract(detail,'$.message_uuid')=?", (session.sid, mid)).fetchone()[0]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('way', ['release', 'met_at_call'])
+@pytest.mark.parametrize('kind', ['user', 'permission', 'control'])
+def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write(tmp_path, mode, monkeypatch, kind, way):
+    """Audit 3 F3, every input kind and both write points: a storage failure while a user line, a callback answer or a
+    control waits at its writer's barrier, then the write made by the barrier's release (its commit covered by the
+    failure's own inline sync) or by the writer after a met-at-call barrier. The writer's existing guard holds it back
+    at that write, with the treatment a failure found before the wait gets: the stand-in never sees it, a user line is
+    withheld (its receipt marked so at the release), a callback request stays pending, a control's row stays pending."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync, real, armed, caught = host.syncer, host.syncer.durable, [kind], []
+            loop = asyncio.get_running_loop()
+
+            def intent_detail(intent):
+                row = host.store.db.execute('SELECT detail FROM events WHERE seq=?',
+                                            (host.store.parse_cursor(intent),)).fetchone()
+                return json.loads(row[0]) if row else {}
+
+            async def failing(seq=None, session=None, intent=None, write=None, reply=None):
+                if write is None or not armed or intent_detail(intent).get('intent_kind') != armed[0]:
+                    return await real(seq, session, intent, write, reply)
+                armed.clear()
+                caught.append({**intent_detail(intent), 'intent_cursor': intent})
+                error = OSError(errno.EIO, f'a read failed while the {kind} input waited')
+                if way == 'met_at_call':
+                    session.failed_storage(error)
+                    return await real(0, None, None, write)  # met at its call: None, and the writer makes the write
+                future = loop.create_future()
+                sync.waiters.append((host.store.commit_seq + 1, future, time.monotonic(), (), write))
+                session.failed_storage(error)  # its incident's inline sync covers the waiter: the release writes
+                return await future
+            monkeypatch.setattr(sync, 'durable', failing)
+            held_back, met = sync.withheld_in_release, sync.met_at_call
+            control = None
+            if kind == 'user':
+                mid = str(uuid.uuid4())
+                receipt = await asyncio.wait_for(session.send(mid, 'hello', 'hello'), 10)
+                assert receipt['status'] == 'accepted'
+            elif kind == 'permission':
+                await send(session, 'script 1', done=False)  # a hook request, its answer awaited by the stand-in
+            else:
+                from claude_headless.controls import dispatch_control
+                control = asyncio.create_task(dispatch_control(session, 'get_settings', {}))
+            await until(lambda: caught and session.infrastructure_error and not session.writer_busy)
+            await asyncio.sleep(.3)  # bytes the write had made would have reached the stand-in by now
+            if way == 'release':
+                assert sync.withheld_in_release == held_back + 1
+            else:
+                assert sync.met_at_call == met + 1 and sync.withheld_in_release == held_back
+            detail = caught[0]
+            if kind == 'user':
+                assert detail['message_uuid'] not in [frame.get('uuid') for frame in seen(session)]
+                assert detail['message_uuid'] in session.withheld
+            elif kind == 'permission':
+                assert detail['request_id'] not in answers(session)
+                assert detail['request_id'] in (session.record.get('pending_native_requests') or {})
+            else:
+                assert detail['request_id'] not in [frame.get('request_id') for frame in seen(session)]
+                assert host.store.get('controls', session.sid, detail['request_id'])['status'] == 'pending'
+                assert detail['request_id'] in session.record.get('pending_control_requests', [])
+                assert not control.done()  # its caller waits for a reply, as for a control withheld before the wait
+                control.cancel()
+                await asyncio.gather(control, return_exceptions=True)
+            assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
+                                             "json_extract(detail,'$.intent_cursor')=?",
+                                             (session.sid, detail['intent_cursor'])).fetchone()[0]
     asyncio.run(scenario())
 
 
