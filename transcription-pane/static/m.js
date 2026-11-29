@@ -5532,8 +5532,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if(!source.getAttribute('src'))source.src='/sessions?embedded=1';
     phoneRunningPane?.tick(true);
   }
-  // The scroll positions the ★ view had as it left the screen: a box that stops rendering loses them (WebKit keeps none).
-  let starredPlaces=[];
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
   // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
   // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
@@ -5549,7 +5547,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
     if (view !== state.view) $('draft').blur();
     if (state.view === 'starred' && view !== 'starred') {
-      const box=$('starred'); starredPlaces=[...box.querySelectorAll('*')].filter(n=>n.scrollTop || n.scrollLeft).map(n=>[n,n.scrollTop,n.scrollLeft]);
       globalThis.opcItemStars?.listShown?.(false);
     }
     state.view=view; document.body.dataset.view=view;
@@ -6199,7 +6196,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStarredList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's ★ view, its own tab beside Chat and Programs with the one composer under it: the shared list (item-stars.js openList) mounted in #m-starred on the first show and left mounted, #m-stars its large reader's full-screen overlay, its maximize in the list's head; shown again it comes back where it was (showPhoneView's starredPlaces), caught up (listShown). This conversation is the conversation in Chat (conversationKey: a viewed session while one is open, else the selected Manager), named under it as Chat's title names it; This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal, which goes to Chat. The tab is hidden while the pane server has no item stars.,
+  //   comment=The phone's ★ view, its own tab beside Chat and Programs with the one composer under it: the shared list (item-stars.js openList) mounted in #m-starred on the first show and left mounted, #m-stars its large reader's full-screen overlay, its maximize in the list's head; the browser keeps its mounted scrollers without capture or replay; shown again it catches up (listShown). This conversation is the conversation in Chat (conversationKey: a viewed session while one is open, else the selected Manager), named under it as Chat's title names it; This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal, which goes to Chat. The tab is hidden while the pane server has no item stars.,
   // ]
   function starredList() {
     const stars=globalThis.opcItemStars; if (!stars?.available) return false;
@@ -6207,8 +6204,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const name=()=>{ const t=state.target; return state.viewing ? state.viewing.title : t ? t.title || t.sessionLabel || mid(t) : null; };
     if (!stars.listOpen()) return stars.openList({host:$('starred'),overlay:$('stars'),corner:$('starred-max'),
       here:()=>({session:conversationKey(),program:state.viewing?.program || null,title:name()}),show:(key,entry)=>phoneShowItem(key,entry)});
-    for (const [node,top,left] of starredPlaces) if (node.isConnected) { node.scrollTop=top; node.scrollLeft=left; }
-    starredPlaces=[]; stars.listShown(true);
+    stars.listShown(true);
     return true;
   }
   // @beacon[

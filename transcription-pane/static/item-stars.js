@@ -945,7 +945,7 @@
     if (list !== open || open.dirty || holdsList(open)) return;
     const {items, rows} = open, edge = items.getBoundingClientRect().top, bottom = edge + items.clientHeight;
     const visible = row => {
-      if (!row?.noteText || !row.note || row.noteText._noteSource === row.note ||
+      if (!row?.noteText || (row.li.noteFold && !row.li.noteFold.open) || !row.note || row.noteText._noteSource === row.note ||
           row.note !== noteOf(row.key, row.entry.note) || row.li.parentNode !== items) return false;
       const note = row.noteText.getBoundingClientRect();
       return note.height > 0 && note.bottom > edge && note.top < bottom;

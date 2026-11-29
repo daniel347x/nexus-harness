@@ -909,25 +909,22 @@ function renderClaudeLayout(native) {
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
   paneToggles();
 }
-const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'rounds', 'stars', 'view'], paneScroll = new Map();
+const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'rounds', 'stars', 'view'];
 // The panes added later keep their own key, hidden unless it says shown, so a layout saved before them is unchanged.
 const OWN_KEY_PANES = {view: 'viewPane', stars: 'starsPane', rounds: 'roundsPane'};
 // @beacon[
 //   id=opc-pane@paneToggles,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The header's seven remembered pane toggles mark visibility without remounting and restore pane scrolls. Programs tells opcSidebar.shown its on-screen state; opcDesktopView.changed resumes View and Starred and re-hosts the one Rounds list. View Starred and Rounds have hidden-unless-shown keys; Rounds owns its opening placement. In OpenCode mode only View opens its sheet.,
+//   comment=The header's seven remembered pane toggles mark visibility without remounting; the browser keeps hidden panes' mounted scrollers without capture or replay. Programs tells opcSidebar.shown its on-screen state; opcDesktopView.changed resumes View and Starred and re-hosts the one Rounds list. View Starred and Rounds have hidden-unless-shown keys; Rounds owns its opening placement. In OpenCode mode only View opens its sheet.,
 // ]
 function paneToggles(flip = null, show = null) {
   let stored = null; try { stored = JSON.parse(ls.get(K.hiddenPanes, '[]')); } catch (_) { /* unreadable: every pane shown */ }
   let hidden = PANES.filter(pane => OWN_KEY_PANES[pane] ? ls.get(K[OWN_KEY_PANES[pane]], 'hidden') !== 'shown' : Array.isArray(stored) && stored.includes(pane));
   const native = !!document.body?.classList?.contains?.('claude-mode');
   let inner = null; try { inner = $('claude-sessions-frame')?.contentDocument || null; } catch (_) { /* not same-origin yet */ }
-  const root = pane => pane === 'dictation' ? $('editor-main') : pane === 'tool' ? $('tool-column') : inner?.querySelector?.({sidebar: 'main > aside', conversation: 'main > #history', rounds: 'main > #rounds-pane', view: 'main > #desktop-view', stars: 'main > #stars-pane'}[pane]);
   if (native && PANES.includes(flip) && (show === null ? true : show === hidden.includes(flip))) {
-    const hide = !hidden.includes(flip), box = hide && root(flip);
-    // A box that stops rendering loses its scroll positions: note them now, put them back when it shows again.
-    if (box) paneScroll.set(flip, [box, ...box.querySelectorAll('*')].filter(n => n.scrollTop || n.scrollLeft).map(n => [n, n.scrollTop, n.scrollLeft]));
+    const hide = !hidden.includes(flip);
     hidden = hide ? [...hidden, flip] : hidden.filter(pane => pane !== flip);
     try { if (OWN_KEY_PANES[flip]) ls.set(K[OWN_KEY_PANES[flip]], hide ? 'hidden' : 'shown'); else ls.set(K.hiddenPanes, JSON.stringify(hidden.filter(pane => !OWN_KEY_PANES[pane]))); } catch (_) { /* display preference only */ }
   }
@@ -943,7 +940,6 @@ function paneToggles(flip = null, show = null) {
     button.title = native ? button.dataset.title : sheet ? 'View over this pane, with Close (OpenCode mode); dictation stays as it is' : 'Pane toggles apply to the Managers (Claude) surface';
     button.disabled = !native && !sheet; button.setAttribute('aria-pressed', String(!sheet && !hidden.includes(pane)));
   }
-  if (flip && !hidden.includes(flip)) { for (const [n, top, left] of paneScroll.get(flip) || []) if (n.isConnected && flip !== 'rounds') { n.scrollTop = top; n.scrollLeft = left; } paneScroll.delete(flip); }
   try { const frame=$('claude-sessions-frame')?.contentWindow;frame?.opcSidebar?.shown?.(native && !hidden.includes('sidebar'));frame?.opcDesktopView?.changed?.(); } catch (_) { /* not loaded yet: its load redraws */ }
 }
 // The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'stars' for a way into ★ Starred,
