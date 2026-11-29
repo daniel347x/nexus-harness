@@ -1582,6 +1582,14 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   `slot`, `state`, `pid`, `restarts`, `attached`, `busy`, `answered`, `cpu_s`, `rss_mb`), and `cpu_s` / `rss_mb`
   summed over them; `state: failed` with `error` when the fork parent could not be forked); `since_wait`. A request the
   front door takes never reaches the metrics timer: these are its counts.
+- **Where a read's time goes:** `reader.stages` times every answered request, per kind (its verb; `inventory_all` on
+  the bulk process), from the front door's `take` to its caller hanging up, as counts in the buckets of `bounds_ms`
+  for each stage of `order` (`reader.STAGES`: `door`, `flush`, `transit`, `queue`, `to_worker`, `run`,
+  `from_worker`, `send`, `drain`, `total`), cumulative since the core started; a held request is counted in `held`,
+  never timed. `reader.stage_summary(stages, before)` gives each stage's p50 and p99, or a phase's own from two
+  readings. What no host stamp sees is the caller's connect until `take` (the core's accept and first packet) and the
+  caller's own work: a scratch host started with `CLAUDE_HOST_READER_TRACE=‹folder›` writes every request's stamps
+  and caller pid there, to be matched with a caller's own.
 - **Seams for line R1** (its contract's R1.10): `reader.child(host, name, 'module:function', comm=…)` keeps a second
   kind of child of the fork parent alive with the Reader's life (its `describe()` is `{state, pid, restarts}`, also
   under `health.reader.children`); `catalog.set_rows_ready(fn)` makes a held `rows_changed` ask `fn(store, params,
