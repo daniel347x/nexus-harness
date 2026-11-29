@@ -353,7 +353,7 @@ test('U22-A24 · an old binding page cannot publish into the renewed state', asy
 });
 
 test('U22-A25 · an older renewal reply cannot overwrite a newer renewal', async t => {
-  const f = await setup(t), original = capture(f);
+  const f = await setup(t,{rows:220,full:false}), original = capture(f);
   owner(f); fresh(f);
   f.wire.plan({id:'repair-one-page',lane:'read',hold:true,ignoreAbort:true});
   begin(f);
