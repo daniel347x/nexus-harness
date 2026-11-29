@@ -484,6 +484,24 @@ the 3.4 ms the cached repeats reported, within its §8 allowance (a·W·log₂W 
 item 79(3)); its later pages 3.2–3.3 ms (4,440 steps each). The sparse window's (W = 10) is 0.48 ms uncached, 0.45
 cached. 11 passed, 1 strict known failure (the refusal case), 129 s. Evidence: `leg7/cost-leg7.log`, `cost-leg7.xml`.
 
+## The whole Reader, counted; crash and powercut on merge 29 (leg 8, 2026-11-29)
+
+Line B leg 3's Reader is a front and N=4 single-threaded query processes plus a bulk one. The rig now reads the whole
+Reader from `health.reader` (`cpu_s` deltas for cores and, over `answered`, CPU per answer; `rss_mb`; the `processes`
+rows), `/proc` of `health.reader.pid` only on an older host, the source named, and a `/proc` sum over every Reader
+process alive through the span beside it; `ReaderProfile` instruments every Reader process (`_reader_main` and
+`_worker_main`), one file per process, and the report merges the query processes' per-call-kind table beside the
+front's own. **Proof, toy smokes on `be74e8e7`** (driver `05efbde6`, under the lane lock, load 9–14): `reader` — the
+whole Reader's cores match the `/proc` sum within 0.01 in every span (2.265 against 2.267 at 8 callers), the table
+filled from the query processes (7–14 kinds, up to 3,859 requests a span; the front answered none), CPU an answer flat
+at 2.85–2.95 ms from 1 to 50 callers (290 → 769 answers a second); `b10` — within 0.05 in every phase but the 3 s toy
+flood (0.053 against 0.34: each process reports its CPU once a second) and `stopped` (every pid changes: no `/proc`
+sum). **`crash` and `powercut` on `5d03dd28`** (group, 16 senders, the kill at 30 s, alone, load 5–7): `crash` 3,027
+Sends acknowledged, every receipt `completed`, 0 never delivered, 0 Sends or callback answers twice, 0 callbacks
+unanswered, frames 151,276 written = indexed, 160 adopted in 3.6 s; `powercut` (the exact cut, 412 MB cut back, the
+log 431 MB to its durable 22 MB) 2,963 acknowledged, all `completed`, 0 never delivered, 0 twice, `store_epoch` 1,
+`quick_check` ok. Evidence: `oc-scratch/opencode-companion/host-architecture-f/leg8/`.
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
