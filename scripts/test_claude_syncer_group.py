@@ -433,26 +433,40 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
     asyncio.run(scenario())
 
 
-def test_a_round_s_file_syncs_run_one_at_a_time_and_a_scratch_host_s_wave_at_once(tmp_path, mode, monkeypatch):
-    """Clarification 123(1): by default a log round syncs its files one after another on the Syncer's thread (no
-    pool: concurrent syncs ran slower each on this device); a scratch host's CLAUDE_HOST_SYNC_WAVE runs them as one
-    wave on a pool of that width, and every answer is still written only after its bytes and its commit are synced."""
+def test_a_round_s_file_syncs_run_in_turn_and_a_burst_s_round_as_one_wave(tmp_path, mode, monkeypatch):
+    """Clarification 129, the adaptive wave: a log round with fewer than WAVE_FROM file syncs runs them one after
+    another on the Syncer's thread (two or three in flight each ran slower on this device), a burst's round of at least
+    WAVE_FROM as one wave on the pool, at most WAVE_WIDTH at once; a scratch host's CLAUDE_HOST_SYNC_WAVE=1 never makes
+    a wave (no pool). Every answer is still written only after its bytes and its commit are synced, either way."""
     mode('group')
 
-    async def scenario(width):
-        root = tmp_path / f'wave-{width}'
+    async def scenario(name, width, start):
+        root = tmp_path / name
         root.mkdir()
         async with hosted(root) as host:
             sync = host.syncer
-            assert sync.wave == width and (sync.pool is not None) == (width > 1)
+            assert (sync.wave, sync.wave_from) == (width, start) and (sync.pool is not None) == (width > 1)
             session = await launch(host, root)
             await send(session, 'stream 40 300')
             await until(lambda: all(answers(session).get(f['request_id']) == 1 for f in asked(session)))
             wave = (await host.dispatch({'method': 'health'}))['sync']['wave']
-            assert wave['pool'] == (width if width > 1 else 0) and wave['width']['count'] > 0
-    asyncio.run(scenario(1))
-    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE', '4')
-    asyncio.run(scenario(4))
+            assert wave['pool'] == (width if width > 1 else 0) and wave['from'] == start and wave['width']['count'] > 0
+            return wave['ways']
+    ways = asyncio.run(scenario('adaptive', syncer.WAVE_WIDTH, syncer.WAVE_FROM))
+    assert (syncer.WAVE_WIDTH, syncer.WAVE_FROM) == (16, 4)
+    # One session's rounds hold its stdin.bin and its channel file at most: below the threshold, all in turn.
+    assert ways['serial']['rounds'] > 0 and ways['wave']['rounds'] == 0, ways
+    assert set(ways['serial']['by_files']) <= {'1', '2-3'} and not ways['wave']['by_files'], ways
+    assert sum(size['rounds'] for size in ways['serial']['by_files'].values()) == ways['serial']['rounds'], ways
+    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE_FROM', '2')
+    ways = asyncio.run(scenario('from-2', syncer.WAVE_WIDTH, 2))
+    # A round of two or more is now a wave; a round of one is synced in turn (counted by size either way).
+    assert ways['wave']['rounds'] > 0 and ways['wave']['files'] >= 2 * ways['wave']['rounds'], ways
+    assert ways['serial']['files'] == ways['serial']['rounds'], ways
+    assert set(ways['serial']['by_files']) <= {'1'} and '1' not in ways['wave']['by_files'], ways
+    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE', '1')
+    ways = asyncio.run(scenario('never', 1, 2))
+    assert ways['wave']['rounds'] == 0 and ways['serial']['rounds'] > 0, ways  # no pool: never a wave
 
 
 def test_the_barrier_wake_jumps_the_loop_queue_and_falls_back_to_its_back(tmp_path, mode):
@@ -1008,6 +1022,84 @@ def test_a_record_flush_step_writes_about_its_time_budget_and_the_overdue_first(
     assert records.flush(sessions) == 3 and not records.due_left
     assert records.record_ms > .5                 # measured: the next step's count follows (about 8 now, not 500)
     assert max(1, int(syncer.FLUSH_BUDGET_MS / records.record_ms)) <= 9
+
+
+def test_a_record_flush_step_ends_at_its_time_budget_when_its_writes_run_slower_than_estimated():
+    """Clarification 129: the flush step's time check, record by record as Store.batch asks the filter before each
+    write. Once the step's writes so far and its commit (the measured cost set aside, at most half the budget) reach
+    FLUSH_BUDGET_MS, the remaining due records are held again exactly as they were (first-held time and record kept),
+    due_left says the next step comes at once, and the step counts once as capped; a step's first record is always
+    written, so the flush always moves on; a clean stop's flush is never cut."""
+    cost, written, records = [0.0], [], None
+
+    class Store:
+        session_cache, depth = {}, 0
+
+        def __init__(self):
+            self.dirty = {}
+
+        @contextmanager
+        def batch(self, defer_sync=False):
+            assert defer_sync
+            yield
+            for sid, record in list(self.dirty.items()):  # as Store.batch: the filter, then the record's write
+                if records(sid, record):
+                    time.sleep(cost[0])
+                    written.append(sid)
+            self.dirty.clear()
+            if records.flush_began is not None:         # as Syncer._sync_hook, right after the commit
+                records.committed_at = time.monotonic()
+
+        def put(self, table, sid, record):
+            assert table == 'sessions'
+            self.dirty[sid] = record
+
+    class Session:
+        def __init__(self, sid):
+            self.record = {'native_uuid': sid}
+    records = syncer._Records(Store())
+    now = time.monotonic()
+    names = [f'r{n}' for n in range(10)]
+    sessions = {sid: Session(sid) for sid in names}
+    since = {sid: now - .4 + n * 1e-3 for n, sid in enumerate(names)}  # all overdue, r0 the oldest
+
+    def hold_all():
+        for sid in names:
+            records.held[sid] = (since[sid], sessions[sid].record)
+
+    def step():
+        records.record_ms = .01                  # pinned: the estimate allows 500 a step, so only the check stops it
+        return records.flush(sessions)
+    hold_all()
+    cost[0] = .002                               # each write takes 2 ms: about three fit in a 5 ms step
+    count = step()
+    assert 1 <= count < len(names) and written == names[:count], (count, written)
+    assert records.due_left and records.over_budget == len(names) - count and records.capped == 1
+    assert {sid: entry[0] for sid, entry in records.held.items()} == {sid: since[sid] for sid in names[count:]}
+    assert all(records.held[sid][1] is sessions[sid].record for sid in names[count:])
+    assert records.commit_ms > 0                 # measured from the last write's start to the commit's end
+    view = records.view()
+    assert view['slowest_flush']['written'] == count and view['slowest_flush']['left'] == len(names) - count
+    total = count
+    while records.held:                          # each next step goes on from the oldest left, at least one each
+        before = len(written)
+        total += step()
+        assert len(written) > before
+    assert total == len(names) and written == names and not records.due_left
+    # A write slower than the whole budget: still one record a step, the flush moves on.
+    written.clear()
+    hold_all()
+    cost[0] = .008
+    assert step() == 1 and records.due_left and written == names[:1]
+    # However large the commit's measured cost, at most half the budget is set aside for it: instant writes all go.
+    records.commit_ms = 1000.0
+    cost[0] = 0.0
+    assert step() == len(names) - 1 and not records.held and written == names
+    # A clean stop's flush writes every held record, whatever its time (20 ms here, four budgets).
+    written.clear()
+    hold_all()
+    cost[0] = .002
+    assert records.flush(sessions, everything=True) == len(names) and not records.held and written == names
 
 
 def test_the_record_is_written_when_it_changes_and_flushed_within_its_bound(tmp_path, mode, monkeypatch):

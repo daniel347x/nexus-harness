@@ -11,8 +11,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
   110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
-  so far and the channel files a waiting barrier needs (one at a time; a scratch host may run them as a wave:
-  clarification 123(1)), then one sync of the log covering every commit through
+  so far and the channel files a waiting barrier needs (one at a time, a burst's round of ``WAVE_FROM`` or more as
+  one wave: clarification 129), then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
   sync that covers it: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before
@@ -33,7 +33,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
 - **R2.13's second slice:** ``Store.batch`` writes a session record only when it changed beyond the volatile keys
   since its last write (:class:`_Records`); a held record is written once due (held 200 ms) by its session's own next
   batch, else by a flush step (about ``FLUSH_BUDGET_MS`` of writing a step, overdue records first: clarification
-  110(2)), so within about 250 ms; also by its next real change, or at a clean stop. :func:`rederive` restores those
+  110(2); checked record by record, so a step ends at its budget: clarification 129), so within about 250 ms; also by
+  its next real change, or at a clean stop. :func:`rederive` restores those
   keys from committed events after a crash or a rolled-back read.
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
@@ -102,13 +103,18 @@ RECENT_EVENTS = 256             # rederive: the newest events of a generation re
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
 COUNT_BUCKETS = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000)  # commits made between a decision and its barrier
-# Clarification 123(1): a log round's file syncs may run at once, at most this many (R2.4). Off by default (1: one
-# after another): over a full W1 two or three syncs in flight made each about 3.4 times slower on this device (6.1 ms
-# against 1.8), rounds longer and the log larger; a scratch host's CLAUDE_HOST_SYNC_WAVE still sets it, for measuring.
-WAVE_WIDTH = 1
+# Clarifications 123(1) and 129, the adaptive wave: a log round's file syncs run one after another on the Syncer's
+# thread while the round has fewer than WAVE_FROM (over a full W1 two or three syncs in flight made each about 3.4
+# times slower on this device, 6.1 ms against 1.8: leg 6), and as one wave of at most WAVE_WIDTH at once only for a
+# burst's round (R2.4: several at once), so such a round lasts about its waves' slowest syncs rather than their sum. A
+# scratch host's CLAUDE_HOST_SYNC_WAVE sets the width (1: never a wave, no pool) and CLAUDE_HOST_SYNC_WAVE_FROM the
+# threshold, for measuring.
+WAVE_WIDTH = 16
+WAVE_FROM = 4
 RING = 1024                     # clarification 123(1): the cycles kept for the barrier split (their start and end)
 SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, the slowest SLOWEST_KEPT their account
 SLOWEST_KEPT = 12
+SLOW_SECONDS_KEPT = 1200        # clarification 129: the seconds a slow waiter is counted by (a W1 run is 600 s)
 IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
 # R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
 # rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
@@ -244,6 +250,18 @@ def _fsync_channel(path):
 
 def _job(job):
     return job[0](job[1])
+
+
+SIZE_CLASSES = ('1', '2-3', '4-7', '8-15', '16-63', '64+')
+
+
+def _size_class(files):
+    """Clarification 129: a log round's file syncs counted by size, so a burst's round (``WAVE_FROM`` or more) can be
+    compared in turn and as a wave: one of ``SIZE_CLASSES``."""
+    for top, name in zip((1, 3, 7, 15, 63), SIZE_CLASSES):
+        if files <= top:
+            return name
+    return SIZE_CLASSES[-1]
 
 
 def _front(loop):
@@ -409,7 +427,7 @@ def _volatile_only(record, last):
 #   id=opc@syncer._Records,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, the count from the measured cost of a write) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write.,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
@@ -418,7 +436,9 @@ class _Records:
 
     A held record is due once held ``FLUSH_SECONDS - FLUSH_STEP`` (200 ms). Its session's own next batch then writes
     it (clarification 110(2): a streaming session's record never waits for a flush step, which a saturated loop runs
-    about once a turn); a session that stopped reading has it written by :meth:`flush`.
+    about once a turn); a session that stopped reading has it written by :meth:`flush`. Inside a flush step's batch
+    this filter is its time check too (clarification 129): it answers False for a due record once the step's writes
+    and its commit have reached ``FLUSH_BUDGET_MS``, and holds it again as it was, for the next step.
 
     ``last_subagent_cursor`` is held only between two non-null values. Its one reader, settlement's ``never_tasked``,
     decides only None against not-None, so a change from None to a cursor (or back) is written at once and that
@@ -435,6 +455,17 @@ class _Records:
         self.flush_ms = _Hist()
         self.record_ms = FLUSH_FIRST_MS  # one record write's cost in a flush step, a moving average
         self.oldest_ms = 0.0    # the longest a record stayed held before its write
+        # Clarification 129, the flush step's time check, record by record as Store.batch writes them (this filter is
+        # asked before each write): the step's start, the records it wrote, when its last write began, when its commit
+        # ended (_sync_hook notes it), and the commit's cost, a moving average kept for it; the due records the check
+        # left for the next step; the slowest step, by part.
+        self.flush_began = None
+        self.budgeted = False
+        self.flush_written = 0
+        self.last_write_at = self.committed_at = None
+        self.commit_ms = 0.0
+        self.over_budget = 0
+        self.slowest = None
 
     def __call__(self, sid, record):
         forcing = self.forcing
@@ -448,6 +479,19 @@ class _Records:
                     self.skipped += 1
                     return False
                 self.carried += 1           # due: this batch writes it (clarification 110(2))
+        else:
+            # Clarification 129: a flush step ends at its budget. Once its writes so far and the commit after them
+            # (at most half the budget is set aside for it) reach FLUSH_BUDGET_MS, this due record and the rest stay
+            # held as they were, for the next step, which comes at once; the step's first record is always written.
+            now = time.monotonic()
+            if (self.budgeted and self.flush_written
+                    and (now - self.flush_began) * 1000 + min(self.commit_ms, FLUSH_BUDGET_MS / 2) >= FLUSH_BUDGET_MS):
+                self.held[sid] = (forcing[sid], record)
+                self.over_budget += 1
+                self.due_left = True
+                return False
+            self.flush_written += 1
+            self.last_write_at = now
         entry = self.held.pop(sid, None)
         if entry is not None:
             self.oldest_ms = max(self.oldest_ms, (time.monotonic() - entry[0]) * 1000)
@@ -460,14 +504,16 @@ class _Records:
 
     def flush(self, sessions, everything=False):
         """Write the due records (held 200 ms), overdue ones first (oldest first), as many as about
-        ``FLUSH_BUDGET_MS`` of writing allows (clarification 110(2), for B6): the budget over the measured cost of one
-        record write, at least one record; ``due_left`` then says the next step comes at once. ``everything`` (a clean
-        stop, a fall back) writes all of them. One deferred batch, on the loop's thread. A record whose session is
-        gone or replaced is dropped: its own writes stand."""
+        ``FLUSH_BUDGET_MS`` of writing allows (clarification 110(2), for B6): at most the budget over the measured
+        cost of one record write, and (clarification 129) only while the step's own writes so far and its commit stay
+        within the budget, checked record by record as the batch writes them (:meth:`__call__`), so a step that runs
+        slower than its estimate still ends at its budget; at least one record. ``due_left`` then says the next step
+        comes at once. ``everything`` (a clean stop, a fall back) writes all of them. One deferred batch, on the
+        loop's thread. A record whose session is gone or replaced is dropped: its own writes stand."""
         self.due_left = False
         if not self.held or self.store.depth:
             return 0
-        now = time.monotonic()
+        now, count_capped = time.monotonic(), False
         if everything:
             chosen = list(self.held.items())
         else:
@@ -476,7 +522,7 @@ class _Records:
             limit = max(1, int(FLUSH_BUDGET_MS / max(self.record_ms, .001)))
             if len(chosen) > limit:
                 chosen = chosen[:limit]
-                self.due_left = True
+                self.due_left = count_capped = True
                 self.capped += 1
         due = []
         for sid, (since, record) in chosen:
@@ -489,7 +535,10 @@ class _Records:
         if not due:
             return 0
         started = time.monotonic()
-        self.forcing = {sid for sid, _, _ in due}
+        self.forcing = {sid: since for sid, _, since in due}
+        self.flush_began, self.budgeted, self.flush_written = started, not everything, 0
+        self.last_write_at = self.committed_at = None
+        left_before = self.over_budget
         try:
             with self.store.batch(defer_sync=True):
                 for sid, record, _ in due:
@@ -502,22 +551,40 @@ class _Records:
                   flush=True)
             return 0
         finally:
-            self.forcing = None
+            self.forcing, self.flush_began, self.budgeted = None, None, False
         done = time.monotonic()
         ms = (done - started) * 1000
-        self.flushed += len(due)
+        left = self.over_budget - left_before     # clarification 129: left by the time check for the next step
+        if left:
+            self.due_left = True
+            if not count_capped:
+                self.capped += 1                  # a step that stopped with due records left, counted once
+        written = [(sid, since) for sid, _, since in due if sid not in self.held]  # the re-held ones are back
+        count = len(written)
+        self.flushed += count
         self.flushes += 1
         self.flush_ms.add(ms)
-        self.record_ms = .7 * self.record_ms + .3 * ms / len(due)  # the next step's count follows the device
-        self.oldest_ms = max(self.oldest_ms, max((done - since) * 1000 for _, _, since in due))
-        return len(due)
+        self.record_ms = .7 * self.record_ms + .3 * ms / max(1, count)  # the next step's count follows the device
+        if self.last_write_at is not None and self.committed_at is not None:
+            commit_ms = (self.committed_at - self.last_write_at) * 1000
+            self.commit_ms = .7 * self.commit_ms + .3 * commit_ms
+        if written:
+            self.oldest_ms = max(self.oldest_ms, max((done - since) * 1000 for _, since in written))
+        if self.slowest is None or ms > self.slowest['ms']:
+            writing = (self.last_write_at - started) * 1000 if self.last_write_at is not None else None
+            committed = (self.committed_at - started) * 1000 if self.committed_at is not None else None
+            self.slowest = {'ms': round(ms, 3), 'written': count, 'left': left,
+                            'to_last_write_ms': round(writing, 3) if writing is not None else None,
+                            'to_commit_end_ms': round(committed, 3) if committed is not None else None}
+        return count
 
     def view(self):
         return {'written': self.written, 'held_writes': self.skipped, 'held_now': len(self.held),
                 'carried': self.carried, 'flushed': self.flushed, 'flushes': self.flushes,
                 'flush_budget_ms': FLUSH_BUDGET_MS, 'record_ms': round(self.record_ms, 4), 'capped': self.capped,
+                'over_budget': self.over_budget, 'commit_ms': round(self.commit_ms, 4),
                 'dropped': self.dropped, 'errors': self.errors, 'flush_ms': self.flush_ms.view(),
-                'longest_held_ms': round(self.oldest_ms, 3)}
+                'slowest_flush': self.slowest, 'longest_held_ms': round(self.oldest_ms, 3)}
 
 
 class _Hist:
@@ -559,7 +626,9 @@ class _Split:
     log round read its target; ``syncs``: the log round's host files, channel files and log; ``after``: the
     Syncer's bookkeeping until it scheduled the wake; ``crossing``: from that to the release running on the loop's
     thread. A waiter over ``SPLIT_SLOW_MS`` adds to the slow sums, and the slowest ``SLOWEST_KEPT`` keep their whole
-    account (with the covering cycle's syscall waits). Released by an inline sync: counted apart."""
+    account (with the covering cycle's syscall waits); clarification 129: it is counted too by the wall-clock second
+    of its registration (at most ``SLOW_SECONDS_KEPT`` seconds), so a window's tail shows whether it is one burst
+    (the rig's 150 Sends at once) or spread over the run. Released by an inline sync: counted apart."""
     PARTS = ('missed', 'restart', 'tail_work', 'syncs', 'after', 'crossing')
 
     def __init__(self):
@@ -569,6 +638,7 @@ class _Split:
         self.rounds_missed = [0, 0, 0, 0]   # 0, 1, 2, 3 or more cycles began before the covering one
         self.released = self.inline = 0
         self.slow, self.slow_sums, self.slowest = 0, dict.fromkeys(self.PARTS, 0.0), []
+        self.slow_seconds = {}              # the wall-clock second of a slow waiter's registration -> how many
 
     def add(self, registered, context, info, released, ring, queued=None):
         self.released += 1
@@ -594,8 +664,12 @@ class _Split:
             self.slow += 1
             for name, seconds in zip(self.PARTS, parts):
                 self.slow_sums[name] += seconds * 1000
+            at = time.time() - (time.monotonic() - registered)
+            second = int(at)
+            if second in self.slow_seconds or len(self.slow_seconds) < SLOW_SECONDS_KEPT:
+                self.slow_seconds[second] = self.slow_seconds.get(second, 0) + 1
             if len(self.slowest) < SLOWEST_KEPT or total > self.slowest[-1][0]:
-                record = {'at': round(time.time() - (time.monotonic() - registered), 3), 'ms': round(total, 3),
+                record = {'at': round(at, 3), 'ms': round(total, 3),
                           'missed_cycles': missed, 'in_cycle_at_registration': context[1],
                           **{name: round(seconds * 1000, 3) for name, seconds in zip(self.PARTS, parts)},
                           'covering_cycle_calls': {'cheap': calls[0], 'cheap_ms': round(calls[1], 3),
@@ -610,6 +684,7 @@ class _Split:
                 'idle_wake_ms': self.idle_wake.view(), 'ready_at_release': self.ready.view(),
                 'slow': {'over_ms': SPLIT_SLOW_MS, 'count': self.slow,
                          'sums_ms': {name: round(value, 1) for name, value in self.slow_sums.items()},
+                         'by_second': {str(second): count for second, count in sorted(self.slow_seconds.items())},
                          'slowest': [record for _, record in self.slowest]}}
 
 
@@ -745,6 +820,12 @@ class Syncer:
         self.round_parts = [0, 0.0, 0.0, 0.0]  # log rounds; ms opening the host files, their wave, the log's sync
         self.wave_width, self.pool = _Hist(COUNT_BUCKETS), None
         self.wave = _scratch_count(host, 'WAVE', WAVE_WIDTH)  # the wave's width (1: one sync at a time, no pool)
+        # Clarification 129: a round of at least wave_from file syncs runs them as a wave, a smaller one in turn; per
+        # way, the rounds, their files and the wall time of their file syncs (so a burst's wave and the serial sum
+        # can be compared from health alone).
+        self.wave_from = _scratch_count(host, 'WAVE_FROM', WAVE_FROM)
+        self.wave_ways = {'serial': [0, 0, 0.0], 'wave': [0, 0, 0.0]}
+        self.wave_sizes = {'serial': {}, 'wave': {}}  # the same by the round's file count (_size_class)
         self.wake_burst = _Hist(COUNT_BUCKETS)  # readers woken by one cycle (the reads the loop is handed at once)
         # Clarification 127: the barrier's wake goes to the front of the loop's ready queue when the loop allows it
         # (_front, decided at start), else to the back as any call_soon_threadsafe; how many went each way.
@@ -966,7 +1047,10 @@ class Syncer:
 
     def _sync_hook(self, deferred):
         """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.
-        Then the log's restart (item 94(a))."""
+        Then the log's restart (item 94(a)). A record flush's commit notes when it ended, before that (clarification
+        129: the flush step's time check sets aside what its commit costs)."""
+        if self.records.flush_began is not None:
+            self.records.committed_at = time.monotonic()
         if self.state == 'fallen_back':
             self.cover_ok = True            # SQLite synced this commit itself (FULL), and with it every earlier one
             return
@@ -1202,8 +1286,8 @@ class Syncer:
 
     def _flush_tick(self):
         """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms), about
-        ``FLUSH_BUDGET_MS`` of writing a step, overdue first (clarification 110(2)); while due records remain, the next
-        step comes at once."""
+        ``FLUSH_BUDGET_MS`` of writing a step, overdue first (clarification 110(2)), the step ending at its budget
+        (clarification 129: checked record by record); while due records remain, the next step comes at once."""
         if self.state != 'running':
             return
         self.records.flush(self.host.sessions)
@@ -1310,8 +1394,8 @@ class Syncer:
             sys.setswitchinterval(self.switch)  # the Syncer's thread gets the lock back soon after each sync
         self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
         self.checkpointer = threading.Thread(target=self._checkpoints, name='claude-checkpoint', daemon=True)
-        # Clarification 123(1): the log round's wave of file syncs, when wider than one (threads made at its first use,
-        # after the fork); one at a time, the Syncer's own thread syncs them in turn.
+        # Clarifications 123(1) and 129: the pool of a burst's wave of file syncs, when wider than one (its threads made
+        # as the first burst uses them, after the fork); a round of fewer files, the Syncer's own thread syncs in turn.
         if self.wave > 1:
             self.pool = ThreadPoolExecutor(max_workers=self.wave, thread_name_prefix='claude-syncer-wave')
         self.thread.start()
@@ -1422,7 +1506,14 @@ class Syncer:
                 'syscalls_ms': {'cheap': self.cheap_call_ms.view(), 'fsync': self.fsync_call_ms.view()},
                 'log_round_parts_ms': dict(zip(('rounds', 'opening', 'wave', 'log'),
                                                [self.round_parts[0], *(round(ms, 1) for ms in self.round_parts[1:])])),
-                'wave': {'width': self.wave_width.view(), 'pool': self.wave if self.pool is not None else 0},
+                'wave': {'width': self.wave_width.view(), 'pool': self.wave if self.pool is not None else 0,
+                         'from': self.wave_from, 'ways': {way: {
+                             'rounds': rounds, 'files': files, 'ms': round(ms, 1),
+                             'by_files': {size: dict(zip(('rounds', 'files', 'ms'),
+                                                         (*self.wave_sizes[way][size][:2],
+                                                          round(self.wave_sizes[way][size][2], 1))))
+                                          for size in SIZE_CLASSES if size in self.wave_sizes[way]}}
+                             for way, (rounds, files, ms) in self.wave_ways.items()}},
                 'wake_burst': self.wake_burst.view(),
                 'barrier_wake': {'path': 'front' if self.front is not None else 'back',
                                  'front': self.wakes_front, 'back': self.wakes_back},
@@ -1520,7 +1611,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's wave runs them at once: 123(1)), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn, a burst's round of four or more as one wave of at most 16 at once (clarifications 105 and 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1643,20 +1734,29 @@ class Syncer:
             self.loop.call_soon_threadsafe(self._woken, later, now)
 
     def _wave(self, fds, paths):
-        """Clarification 123(1): a log round's file syncs, the host files' (open descriptors) and the channel files'
-        (``(key, path)``) a waiting barrier needs: one after another on this thread by default, or as one wave on the
-        Syncer's pool, at most ``self.wave`` at once (R2.4: several at once; a scratch host's knob), so a round would
-        last about its slowest sync rather than their sum, but over a full W1 concurrent syncs each ran about 3.4 times
-        slower on this device. The log's sync follows (files before the log). Each sync's wall time is kept; a channel
-        file's length is recorded as durable, a gone one needs nothing more. Answers the errors (none: all durable)."""
+        """Clarifications 123(1) and 129, the adaptive wave: a log round's file syncs, the host files' (open
+        descriptors) and the channel files' (``(key, path)``) a waiting barrier needs. Fewer than ``self.wave_from``
+        run one after another on this thread (two or three syncs in flight each ran about 3.4 times slower on this
+        device over a full W1); a burst's round, at least ``self.wave_from`` (a burst of answers or Sends dirties a
+        ``stdin.bin`` each and needs its session's channel file), runs as one wave on the Syncer's pool, at most
+        ``self.wave`` at once (R2.4: several at once), so it lasts about its waves' slowest syncs rather than the sum of
+        them all. The log's sync follows either way (files before the log). Each sync's wall time is kept, and each
+        way's rounds, files and wall time; a channel file's length is recorded as durable, a gone one needs nothing
+        more. Answers the errors (none: all durable)."""
         jobs = [(_fsync_fd, fd) for fd in fds] + [(_fsync_channel, path) for _, path in paths]
         if not jobs:
             return []
         self.wave_width.add(len(jobs))
-        if len(jobs) == 1 or self.pool is None:
-            results = [_job(job) for job in jobs]
+        began = time.monotonic()
+        if len(jobs) == 1 or len(jobs) < self.wave_from or self.pool is None:
+            way, results = 'serial', [_job(job) for job in jobs]
         else:
-            results = list(self.pool.map(_job, jobs))
+            way, results = 'wave', list(self.pool.map(_job, jobs))
+        ms = (time.monotonic() - began) * 1000
+        for ways in (self.wave_ways[way], self.wave_sizes[way].setdefault(_size_class(len(jobs)), [0, 0, 0.0])):
+            ways[0] += 1
+            ways[1] += len(jobs)
+            ways[2] += ms
         errors, calls, synced = [], self.calls, 0
         for ms, _, error in results:
             self.fsync_call_ms.add(ms)
@@ -1695,7 +1795,8 @@ class Syncer:
 
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it and the channel files waiting barriers need
-        (clarification 105), as one wave (clarification 123(1)), then the log: every commit through ``target``.
+        (clarification 105), in turn or, for a burst's round, as one wave (:meth:`_wave`, clarification 129), then the
+        log: every commit through ``target``.
         While its syncs run the core's checkpoint
         tail waits, and a slow round makes it wait a while longer (clarification 110(3)). Answers when it read its
         target and when every sync was done, and times its phases and syscalls (clarification 123(1))."""
