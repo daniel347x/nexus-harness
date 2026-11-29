@@ -19,6 +19,8 @@
   const SECTION = Symbol('read-aloud section'), PREPARED = Symbol('read-aloud preparation');
   // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
   const CUE_TEXT = 'Next unread in five seconds.';
+  const ITEMS_CUE_TEXT = 'Next starred item in five seconds.';
+  const AUTO_TITLES = { rounds: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)', items: 'When an item plays to its end, play the next one as the list shows it; nothing is marked (kept in this browser)' };
   const CUE_KEY = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
@@ -1043,7 +1045,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
+  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds, and a direct oversized open keeps the outer conversation, transition and unread-below facts. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Regenerate aborts and replaces the held job. Items playlists share this one sheet, countdown and Auto-play switch but mark nothing, with their own starred cue and their own countdown wording; saved topic rows show their minutes and listening state. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1072,7 +1074,7 @@
     const previous = element(doc, 'button', 'Previous', 'ra-previous', { type: 'button' });
     // Auto-play's switch (this device; off by default) under the two, and its countdown that one large tap cancels.
     const autoToggle = element(doc, 'button', '', 'ra-auto', { type: 'button', 'aria-pressed': 'false',
-      title: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)' });
+      title: AUTO_TITLES.rounds });
     nextRow.append(previous, readNext, skipNext, autoToggle); nextRow.hidden = true;
     const sectionRow = element(doc, 'div', null, 'ra-section-nav');
     const sectionPrevious = element(doc, 'button', 'Previous section', 'ra-section-previous', { type: 'button' });
@@ -1288,7 +1290,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; Only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1428,7 +1430,8 @@
       readNext.disabled = nextBusy; skipNext.disabled = nextBusy || !now?.next;
       const label = now?.labels.next || 'Next';
       if (skipNext.textContent !== label) skipNext.textContent = label;
-      autoToggle.hidden = adapter?.kind !== 'rounds';
+      autoToggle.hidden = !['rounds', 'items'].includes(adapter?.kind);
+      const autoTitle = adapter?.kind === 'items' ? AUTO_TITLES.items : AUTO_TITLES.rounds; if (autoToggle.title !== autoTitle) autoToggle.title = autoTitle;
       const internal = view.plan ? playlistState(view.playlist) : null;
       sectionRow.hidden = !internal || internal.count < 2;
       sectionPrevious.disabled = nextBusy || !internal?.previous; sectionNext.disabled = nextBusy || !internal?.next;
@@ -1461,6 +1464,7 @@
       dropAhead();
       if (!want) return null;
       if (adapter.kind === 'rounds' && autoOn() && leadInsOn()) void cueAudio();
+      if (adapter.kind === 'items' && autoOn() && leadInsOn()) void cueAudio(ITEMS_CUE_TEXT).then(url => { if (url) URL.revokeObjectURL(url); });
       const mine = ahead = { key, adapter, source: reading.text, generation: view.generation, handle: null, spec: null, dropped: false, error: null };
       const valid = () => !mine.dropped && !view.closed && mine.generation === view.generation && mine.source === reading.text &&
         preparationOwner() === adapter && keyString(playlistState(adapter)?.upcoming || {}) === mine.key;
@@ -1580,16 +1584,16 @@
       if (view.plan && view.section !== null) { sectionStates[view.section] = 'Heard'; paintContents(); }
       if (view.playlist?.kind === 'sections' && playlistState(view.playlist)?.next) { goPlaylist(view.playlist, 'next', false, true); return; }
       const adapter = shownAdapter();
-      if (!autoOn() || adapter?.kind !== 'rounds' || nextRow.hidden) return;
+      if (!autoOn() || !['rounds', 'items'].includes(adapter?.kind) || nextRow.hidden) return;
       const now = playlistState(adapter);
       if (!now) return;
       if (!now.next) { goPlaylist(adapter, 'next', true); return; }
       let left = AUTO_SECONDS;
-      const say = () => { autoText.textContent = 'Next unread plays in ' + left + ' s'; };
+      const say = () => { autoText.textContent = (adapter.kind === 'items' ? 'Next starred item plays in ' : 'Next unread plays in ') + left + ' s'; };
       stopCountdown(); say(); autoRow.hidden = false; nextLine('');
-      countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); goPlaylist(adapter, 'next', true); }, 1000);
+      countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); if (adapter.kind === 'items') goPlaylist(adapter, 'next', false, true); else goPlaylist(adapter, 'next', true); }, 1000);
       const intent = playbackIntent;
-      if (leadInsOn()) cueAudio().then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent); });
+      if (leadInsOn() && adapter.kind === 'items') cueAudio(ITEMS_CUE_TEXT).then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent, true); else if (url) URL.revokeObjectURL(url); }); else if (leadInsOn()) cueAudio().then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent); });
     };
     autoCancel.onclick = () => { if (stopCountdown()) nextLine('Auto-play cancelled · this reply stays as it is'); };
     autoToggle.onclick = () => {
