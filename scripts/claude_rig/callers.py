@@ -647,7 +647,7 @@ def app_main(spec_path, out_path, scale):
 #   id=opc@rig.CallerProcesses,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's default callers' shape (line F leg 9): MIX unchanged, every caller in a process as the real ones are, so no caller's receive waits on another caller's interpreter lock. The Manager App's kinds are threads of one process sharing its held rows, warmed before the load (app_main); each script caller is a single-threaded process of its own living as its script does (SCRIPT_LIFE: a seat start and a view or tool run one process per run, a wait loop one per wait, a context reader and a timer or bell for the whole load), supervised by one thread a caller; each process writes its records to its own file, read into calls once all have stopped (stop closes their stdin, waits a page's deadline, ends a straggler by its exact pid). Same interface as Callers.,
+#   comment=The rig's default callers' shape (line F leg 9): MIX unchanged, every caller in a process as the real ones are, so no caller's receive waits on another caller's interpreter lock. The Manager App's kinds are threads of one process sharing its held rows, warmed before the load (app_main); each script caller is a single-threaded process of its own living as its script does (SCRIPT_LIFE: a seat start and a view or tool run one process per run, a wait loop one per wait, a context reader and a timer or bell for the whole load), supervised by one thread a caller; each process writes its records to its own file, read into calls once all have stopped (stop closes their stdin, waits a page's deadline, ends a straggler by its exact pid); their resident memory sampled every 5 s (describe's memory). Same interface as Callers.,
 # ]
 class CallerProcesses:
     """``MIX`` with every caller in a process as the real ones are (the module docstring): the App's process
@@ -670,6 +670,8 @@ class CallerProcesses:
         self.stop_event, self.lock = threading.Event(), threading.Lock()
         self.app, self.warmed, self.calls, self.slots, self.running = None, None, [], [], {}
         self.started_at, self.spawned = None, 0
+        self.memory = {'samples': 0, 'total_mb_max': 0.0, 'process_mb_max': 0.0, 'process_max_kind': None,
+                       'processes_max': 0}
 
     def counts(self):
         return {kind: max(1, round(count * self.scale)) for kind, count, _, _ in MIX}
@@ -678,7 +680,31 @@ class CallerProcesses:
         counts = self.counts()
         return {'shape': self.shape, 'app_threads': sum(counts[kind] for kind in APP_KINDS),
                 'script_callers': {kind: counts[kind] for kind in SCRIPT_LIFE}, 'life': dict(SCRIPT_LIFE),
-                'processes_started': self.spawned}
+                'processes_started': self.spawned, 'memory': dict(self.memory)}
+
+    def sample_memory(self, every=5.0):
+        """Every ``every`` seconds while the load runs: the resident memory of every caller process alive and the
+        App's (``/proc/PID/status`` VmRSS), kept as the largest total, the largest one process and its kind."""
+        while not self.stop_event.wait(every):
+            with self.lock:
+                procs = [(key.rsplit('-', 1)[0], proc.pid) for key, proc in self.running.items()]
+            if self.app is not None:
+                procs.append(('app', self.app.pid))
+            sizes = []
+            for kind, pid in procs:
+                try:
+                    status = Path(f'/proc/{pid}/status').read_text()
+                    sizes.append((int(next(line.split()[1] for line in status.splitlines()
+                                           if line.startswith('VmRSS'))) / 1024, kind))
+                except (OSError, StopIteration, ValueError, IndexError):
+                    continue
+            memory = self.memory
+            memory['samples'] += 1
+            memory['total_mb_max'] = round(max(memory['total_mb_max'], sum(size for size, _ in sizes)), 1)
+            memory['processes_max'] = max(memory['processes_max'], len(sizes))
+            biggest = max(sizes, default=(0.0, None))
+            if biggest[0] > memory['process_mb_max']:
+                memory['process_mb_max'], memory['process_max_kind'] = round(biggest[0], 1), biggest[1]
 
     def spawn(self, entry, args, name):
         with open(self.scratch / f'{name}.err', 'ab') as err:
@@ -738,6 +764,7 @@ class CallerProcesses:
                                           name=f'callers-{kind}-{index}')
                 self.slots.append(thread)
                 thread.start()
+        threading.Thread(target=self.sample_memory, daemon=True, name='callers-memory').start()
 
     def slot(self, kind, every, index):
         """One script caller's processes, one after another as its life says, until the load stops: starts spread
