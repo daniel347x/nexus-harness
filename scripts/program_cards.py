@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import textwrap
 import time
 import warnings
 from zoneinfo import ZoneInfo
@@ -33,6 +34,7 @@ GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
 GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
 PARTS = ('purpose', 'progress', 'result', 'owed')
 WARN_CHARS, MAX_CHARS = 700, 1400
+DONE_SUMMARY_CHARS = 240
 QUIET_GRACE = 600
 EASTERN = ZoneInfo('America/New_York')
 _CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
@@ -86,6 +88,17 @@ def _progress_text(value, warn):
     if not isinstance(value, str):
         raise ValueError('Progress needs non-empty text')
     return _text(' '.join(value.split()), 'Progress', warn)
+
+
+def _done_progress(text):
+    """Excerpt the agent's opening sentence; never invent or classify an outcome."""
+    text = ' '.join((text or '').split())
+    end = re.search(r'[.!?]["\'’”)\]]*(?=\s|$)', text)
+    if end:
+        text = text[:end.end()]
+    summary = textwrap.shorten(text, width=DONE_SUMMARY_CHARS, placeholder='…',
+                               break_long_words=False, break_on_hyphens=False)
+    return '100% · done' + (f' — {summary}' if summary and summary != '…' else '')
 
 
 def _owed(value):
@@ -171,7 +184,7 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Replace supplied card parts and stamp Progress as 100% · done with a done Result unless Progress was explicit; halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+#   comment=Replace supplied card parts and stamp omitted done Progress as 100% · done — an opening-sentence excerpt of the agent's Result; explicit Progress wins and halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
@@ -182,7 +195,8 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     A bare Result infers quick_state, which must already be done or halted;
     an explicit running Result is not a stop and does not prefill a halt question.
     Progress collapses whitespace to one line under the same part limits.
-    A done Result also stamps Progress as 100% · done unless Progress was supplied.
+    A done Result stamps omitted Progress as 100% · done with a short excerpt
+    of its opening sentence. Explicit Progress wins, including an authored summary.
     Halted and running Results leave an omitted Progress untouched.
     """
     updated = deepcopy(parts)
@@ -206,7 +220,7 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
             raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
         updated['result'] = {'text': _text(result, 'Result', warn), 'at': at, 'by': by, 'state': state}
         if state == 'done' and progress is None:
-            updated['progress'] = {'text': '100% · done', 'at': at, 'by': by}
+            updated['progress'] = {'text': _done_progress(updated['result']['text']), 'at': at, 'by': by}
         if owed is None:
             question = (state_seen or {}).get('question')
             if state == 'halted' and question:
@@ -231,21 +245,24 @@ def _current_done(result, resumed_at):
 #   id=program-cards@display_card,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The shared reader projection: copy a card and show 100% · done at the current done Result's stamp when stored Progress is older or absent. Reuse the writer's resume rule, preserve equal/newer explicit Progress, and never change stored text or clocks.,
+#   comment=The shared reader projection: copy a current done card and show 100% · done with the Result's opening-sentence excerpt when Progress is older, absent or the bare automatic done line. Older/absent Progress takes the Result's stamp; a bare line keeps its own. Reuse the writer's resume rule, preserve equal/newer authored words, and never change stored text or clocks.,
 # ]
 def display_card(card):
     """Project old finished cards for every reader without rewriting their record.
 
-    Equal-time Progress was supplied with the Result and wins. Strict store reads
-    bypass this view so sync, resume and unrelated writes preserve the raw parts.
+    Equal/newer authored words win; a bare automatic done line has no summary.
+    Strict store reads bypass this view so sync, resume and unrelated writes
+    preserve the raw parts.
     """
     if card is None:
         return None
     shown = deepcopy(card)
     result, progress = shown.get('result'), shown.get('progress')
-    if (_current_done(result, shown.get('resumed_at'))
-            and ((progress or {}).get('at') or 0) < (result.get('at') or 0)):
-        shown['progress'] = {'text': '100% · done', 'at': result['at'], 'by': result.get('by')}
+    if _current_done(result, shown.get('resumed_at')):
+        if ((progress or {}).get('at') or 0) < (result.get('at') or 0):
+            shown['progress'] = {'text': _done_progress(result.get('text')), 'at': result['at'], 'by': result.get('by')}
+        elif (progress or {}).get('text') == '100% · done':
+            shown['progress']['text'] = _done_progress(result.get('text'))
     return shown
 
 
@@ -524,7 +541,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including automatic done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
+    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including the Result-excerpt fallback for omitted done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
@@ -535,8 +552,9 @@ class ProgramCards:
         clocks. Supplied parts can repair their own damaged stamp syntax. Owed
         can be updated alone by the Manager. Unchanged progress-only text skips
         Workflowy writes and heals only a differing local projection.
-        replace_parts stamps omitted Progress on done; display_card heals older
-        finished cards for readers without feeding derived parts into storage.
+        replace_parts stamps omitted Progress on done with a Result excerpt;
+        display_card supplies the same fallback for readers without feeding
+        derived parts into storage.
         Birth may pass kind='quick' before oc_quick has written the root policy.
         Only a current quick profile's transition to done starts the queue remover;
         it does not wait on that child or change the acknowledged card on failure.

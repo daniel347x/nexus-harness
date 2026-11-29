@@ -47,22 +47,24 @@ def test_verbose_card_progress_is_printed_after_purpose():
     assert "📇 Progress · " in text and "Conductor -001" in text and "   ~40% · Leg 3 of 5" in text
 
 
-def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp_path):
+@pytest.mark.parametrize("legacy", ["~98% · report remains", "100% · done"])
+def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp_path, legacy):
     from test_program_cards import CORE, store
     current = card("done")
-    current.update(core=CORE, progress={"text": "~98% · report remains", "at": 1, "by": "C"})
+    current.update(core=CORE, progress={"text": legacy, "at": 2 if legacy == "100% · done" else 1, "by": "C"})
     cards = store(tmp_path)
     cards._save(current)
     path = cards._path(CORE)
     before = path.read_bytes()
     shown = cards.load(CORE)
-    assert "   100% · done" in N._card_lines(shown)
+    assert "   100% · done — Result text." in N._card_lines(shown)
     assert "~98%" not in "\n".join(N._card_lines(shown))
-    assert N.card_wire(shown)["progress"] == {"text": "100% · done", "at": N.wire_time(2, seconds=True), "by": "C"}
+    assert N.card_wire(shown)["progress"] == {"text": "100% · done — Result text.",
+                                              "at": N.wire_time(2, seconds=True), "by": "C"}
     assert path.read_bytes() == before
     resumed = cards.resume(CORE, at=3)
-    assert "   ~98% · report remains" in N._card_lines(resumed)
-    assert N.card_wire(resumed)["progress"]["text"] == "~98% · report remains"
+    assert "   " + legacy in N._card_lines(resumed)
+    assert N.card_wire(resumed)["progress"]["text"] == legacy
 
 
 @pytest.fixture

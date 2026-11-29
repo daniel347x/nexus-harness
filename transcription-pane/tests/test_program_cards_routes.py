@@ -165,7 +165,7 @@ class CardsRoutes(unittest.TestCase):
         path = self.cards.folder / 'CARD01.json'
         path.write_text(json.dumps(card), encoding='utf-8')
         before, stamp = path.read_bytes(), path.stat().st_mtime_ns
-        expected = {'text': '100% · done', 'at': card['result']['at'], 'by': card['result']['by']}
+        expected = {'text': '100% · done — A useful result', 'at': card['result']['at'], 'by': card['result']['by']}
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
         self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
         self.assertEqual(self.single()['program']['progress'], expected)
@@ -180,6 +180,17 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(self.single()['program']['progress'], card['progress'])
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
         self.assertEqual((code, answer['progress']['CARD01']), (200, card['progress']))
+
+    def test_bare_done_progress_gets_a_result_excerpt_in_both_routes(self):
+        card = self.seed('CARD01', progress='100% · done')
+        path = self.cards.folder / 'CARD01.json'
+        before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+        expected = {**card['progress'], 'text': '100% · done — A useful result'}
+        code, answer = self.request('/api/program-cards/progress?cores=CARD01')
+        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
+        self.assertEqual(self.single()['program']['progress'], expected)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, stamp))
+        self.assertEqual(self.calls, [])
 
     def test_known_quiet_grace_and_live_join_both_backends(self):
         self.seed('CARD01', None)

@@ -45,8 +45,16 @@ Kept by oc.sh card · a hand edit shows the next time the card is opened.
 Progress is the Conductor's rough estimate, written at worker returns: one line
 (whitespace, newlines included, collapses to single spaces) under the same 700/1,400
 limits. It is never cleared, and an unchanged line is not rewritten. A done Result
-automatically writes `100% · done` with the Result's time and writer unless the
-same write supplies Progress explicitly. Halted and running Results leave it alone.
+automatically writes `100% · done — ‹Result's opening sentence›` with the Result's
+time and writer unless the same write supplies Progress explicitly. The first-class
+done line is `100% · done — ‹the Conductor's one-sentence account of the outcome›`;
+the automatic excerpt is the best-effort fallback, not a composed or classified status.
+It collapses whitespace, ends at the first sentence-ending punctuation followed by
+whitespace or the end (including closing quotes/brackets), and shortens at a word
+boundary to 240 characters with an ellipsis. Dots inside versions and decimals do
+not end a sentence. With no excerpt that fits, the line is just `100% · done`.
+The excerpt budget does not limit explicit Progress. Halted and running Results
+leave an omitted Progress alone.
 
 Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
 above **700** characters and refuses above **1,400**, per supplied part. Reading
@@ -77,6 +85,9 @@ card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          result='…', state='running')  # full program, still going
 card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          progress='~40% · Leg 3 of 5')  # at a worker return
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001', state='done',
+                         result='The full account of what came out and what it means for Dan.',
+                         progress='100% · done — The local defect was fixed on desktop and phone.')
 
 cached = cards.load('ABC123')  # local only, deep copy or None
 selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
@@ -149,9 +160,11 @@ Otherwise a completely absent local copy has only the note's recorded minute.
 `sync` also updates observed quick_state/kind when the card itself did not change.
 A missing card or failed fresh read does not erase the last usable local file.
 Readers cache by mtime/size/inode, never age-expire or hide an older card.
-The shared `display_card` view presents older or absent Progress as `100% · done`,
-stamped like its done Result, unless `resumed_at` supersedes that Result.
-Equal/newer Progress remains explicit. `load` and returned write/sync/resume cards
+The shared `display_card` view presents older or absent Progress with the same
+done-line excerpt, stamped like its done Result, unless `resumed_at` supersedes
+that Result. A bare `100% · done` also gets the excerpt in the display copy, keeping
+its own time and writer. Equal/newer Progress with any other words remains explicit.
+`load` and returned write/sync/resume cards
 use this view; strict preservation reads and stored JSON keep the raw parts.
 Thus previously finished cards read as done in the App and `oc.sh view` without
 rewriting history or needing a sync.
@@ -266,7 +279,8 @@ Quick Result state is inferred (`done|halted` only). Full Result uses
 `--done`, `--halted` or `--running`; `--running` publishes a Result that is not
 yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
 or beside another part, and reports an unchanged line without rewriting it.
-A done Result supplies `100% · done` itself unless that call includes `--progress`.
+A done Result supplies the opening-sentence fallback itself unless that call
+includes `--progress`; an authored `100% · done — ‹one sentence›` wins.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
 running inventory as liveness input. `--clear` with no cores selects only
