@@ -502,6 +502,42 @@ unanswered, frames 151,276 written = indexed, 160 adopted in 3.6 s; `powercut` (
 log 431 MB to its durable 22 MB) 2,963 acknowledged, all `completed`, 0 never delivered, 0 twice, `store_epoch` 1,
 `quick_check` ok. Evidence: `oc-scratch/opencode-companion/host-architecture-f/leg8/`.
 
+## B3–B5 at the host; the callers in their own processes; the door's phases (leg 9, 2026-11-29)
+
+§11 measures "at the host". `b10` and `reader` now judge B3–B5 per phase and kind as line B leg 4 recommended: the
+host's own `answer` stage (take() until the reply's last byte, from that phase's `health.reader.stages` delta) plus
+the accept, which no host stamp sees. A one-thread probe in its own process measures the accept, from its packet sent
+until take(), matched to the scratch host's `CLAUDE_HOST_READER_TRACE`. Beside it: the callers' p99, the host's `drain`
+(the callers' own receive) and the probe's end to end (`at-host.md`). A p99 is its histogram bucket's top, so a bucket
+straddling a budget is shown as ≈, never as a miss. A request counts when its caller hangs up, so a frozen Reader's
+held requests count in the phase after the freeze. The mix's callers now run as the real ones do
+(`CLAUDE_RIG_CALLERS_SHAPE`, default `processes`): the App's kinds are threads of one process; each script caller is a
+process of its own (one per seat start or tool run, one per wait, and one for the whole load for a context reader or
+a bell). `threads` is the old shape. `b10` gains `door_stopped` and `door_frozen`, then `door_recovered`, where the
+host's `health.reader.door` names a door and the kit has both cases. Elsewhere they are recorded as "no door on this
+host".
+
+**Toy smokes** (leg 8's shapes: 2,000 records, 24 live, 4 streaming, 20 callers, hold and freeze 5 s; group sync, rows
+file). Driver and host `44a6f2a0`, each run alone under the lane lock, 05:38–05:50Z, load 9–22 mean.
+- `reader`: every span's table is filled (1,045 probe requests, 975 matched to the trace).
+  - `load` at the host: B3 state/session 2.55 ms, seat_facts 5.55, quota 7.55; B4 live 2.55; B5 list 30.55, inventory
+    20.55, changes 20.55, rows_changed 3.55; the accept p99 0.55 ms. All held.
+  - `sweep 50`: B3 at the host 15.3 ms (answer and queue p99 in (10, 15]), while its 50 threads, which share the rig's
+    interpreter, saw 105–131 ms with drain p99 70 ms.
+- `b10`: `baseline`, `tail` and `readers_only` held at the host, with the accept p99 0.4–0.75 ms. The exception is
+  `tail`'s inventory: its bucket, (30, 50], straddles its budget. The receipt on `44a6f2a0` reads it as missed; the
+  interval judgment (`4d8e7746`) came after. B1, B2 and B6 held in every phase that sampled them; the 0.2 s toy flood
+  sampled no B1 or B2. Both door phases were recorded as "no door on this host: the Reader kit has no
+  case_door_stopped or case_door_frozen".
+
+**The shape, before and after**, on the same head: drain is equal in both shapes. In the toy smokes (20 callers) it
+is equal within the histogram's 0.25–1 ms. With the whole mix's 200 callers on the toy store (`4d8e7746`, 06:09–06:14Z,
+load 7–24 mean, 162 caller processes started, 0 left in a call) the drain p99 is at most 0.5 ms for B3 kinds and at
+most 5 ms for pages. At 2,000 records the mix's about 58 calls a second decode too little to contend for one
+interpreter. Line B's drain p99 of 11.8–77 ms comes from the full store's walks (`view --running` decodes about
+1,000 pages a walk), so the shrink shows only at 100,000 records, in `before_main.sh`'s full-scale runs. Evidence:
+`oc-scratch/opencode-companion/host-architecture-f/leg9/`.
+
 ## The budgets, before
 
 | | Budget | Before | Where measured |
