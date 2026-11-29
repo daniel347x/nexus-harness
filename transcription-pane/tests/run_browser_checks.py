@@ -29,7 +29,7 @@ BASELINE_SUITES['u25-p55-piece-check-390'] = 'u25-p55-piece-check.html?width=390
 BASELINE_SUITES['u25-p55-piece-control'] = 'u25-p55-piece-check.html?control=1'
 BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&width=390'
 BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
-# The original class-restoration controls remain opt-in evidence, never default acceptance.
+# The original class-restoration controls and the native-anchor ablation are opt-in evidence, never default acceptance.
 EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline', 'starred-hide-witness-no-anchor')
 SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',

@@ -1338,7 +1338,8 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
 :is(#item-stars,#stars-pane) .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
 :is(#item-stars,#stars-pane) .opc-stars-caption:empty { display:none; }
-:is(#item-stars,#stars-pane) .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
+/* Saved readers keep their offsets; native anchoring must not advance them when their pane resumes. */
+:is(#item-stars,#stars-pane) .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
 :is(#item-stars,#stars-pane) .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
 /* tool-reading.js's blocks (the editor's style.css draws them in the inspector; this frame draws its own) */
 :is(#item-stars,#stars-pane) .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }

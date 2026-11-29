@@ -10,7 +10,8 @@
 // reader scrolls itself; an opened note's Markdown still paints. The witness wraps Element.prototype's scrollTop,
 // scrollLeft and getBoundingClientRect in each frame before product scripts load and counts only calls whose
 // receiver is inside .opc-stars-note under details.opc-note-fold[open] absent. It is an access count, never a time
-// threshold: the handler and settling times are recorded beside it as evidence, not as a pass condition.
+// threshold: the handler and settling times are recorded beside it as evidence, not as a pass condition. Reader writes
+// and mutations distinguish an application replay/repaint from native scroll anchoring; ?anchor=none is causal evidence only.
 (async()=>{
   const checks=[],record=(name,ok,extra={})=>{checks.push({name,passed:!!ok,...extra});return !!ok;},
     sleep=ms=>new Promise(r=>setTimeout(r,ms)),round=ms=>Math.round(ms*10)/10;
@@ -344,13 +345,14 @@
       record('desktop show '+i+': zero geometry reads of a note body inside a closed fold ['+countsText(shown)+'; handler '+round(shownHandler)+' ms, settled '+round(shownSettle)+' ms]',zeroCounts(shown),
         {phase:'desktop-show-'+i,counts:shown,handlerMs:round(shownHandler),settleMs:round(shownSettle),samples:shown.samples});
       const after={top:items.scrollTop,readers:readers.map(r=>r.scrollTop),open:opened(),keys:openKeys};
-      record('desktop hide/show '+i+': the list at '+after.top+'px and its three readers exactly as they were, the same three open entries and the same row and reader nodes',
+      const readerWrites=hw.__witness.readerWrites.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i),
+        readerMutations=hw.__witness.readerMutations.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i);
+      record('desktop hide/show '+i+': the list at '+after.top+' px and its three readers exactly as they were, the same three open entries and the same row and reader nodes, no reader replay or mutation',
         after.top===before.top&&after.readers.every((v,j)=>v===before.readers[j])&&after.open.join()===before.open.join()&&after.keys.every(key=>after.open.includes(key))&&
-        sameNodes()&&pane.getClientRects().length>0,
+        sameNodes()&&pane.getClientRects().length>0&&!readerWrites.length&&!readerMutations.length,
         {before,after,documentIdentity:sameNodes(),anchorAblation,
           readerAnchor:readers.map(reader=>hw.getComputedStyle(reader).overflowAnchor),
-          readerWrites:hw.__witness.readerWrites.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i),
-          readerMutations:hw.__witness.readerMutations.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i)});
+          readerWrites,readerMutations});
     }
 
     // ---------------------------------------------------------------- the visible-note predicate on show, and an opened note's Markdown
@@ -409,7 +411,7 @@
       await until(()=>again.querySelector('.opc-stars-note-text h3'),'the reopened note Markdown');
     }
     const againHeading=again?.querySelector('.opc-stars-note-text h3')?.textContent;
-    record('desktop repaint: the saved open override is applied to exactly that entry ('+tapKey+'), its note renders Markdown on that repaint ('+againHeading+'), and the other '+NOTED+' notes stay closed',
+    record('desktop repaint: the saved open override is applied to exactly that entry ('+tapKey+'), its note renders Markdown on that repaint ('+againHeading+'), and the other '+(NOTED-1)+' notes stay closed',
       again?.noteFold?.open===true&&againHeading==='Note '+tapSeq&&pane.querySelectorAll('.opc-note-fold[open]').length===1&&pane.querySelectorAll('.opc-note-fold').length===NOTED,
       {open:pane.querySelectorAll('.opc-note-fold[open]').length,notes:pane.querySelectorAll('.opc-note-fold').length,heading:againHeading});
 
