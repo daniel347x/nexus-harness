@@ -423,11 +423,11 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
             # Audit 3 F3: a write whose own storage guard holds its input back answers 'withheld', writing nothing.
             future = loop.create_future()
             sync.waiters.append((durable, future, time.monotonic(), (), lambda: 'withheld'))
-            before, held_back = sync.written_in_release, sync.withheld_in_release
+            before, held_back = sync.written_in_release, getattr(sync, 'withheld_in_release', 0)
             sync._release(durable)
+            assert future.result() == 'withheld' and sync.withheld_in_release == held_back + 1
             assert made == ['first', 'second'] and first.result() == second.result() == 'written'
             assert isinstance(broken.result(), BrokenPipeError) and sync.written_in_release == before + 2
-            assert future.result() == 'withheld' and sync.withheld_in_release == held_back + 1
             assert not later.done() and not blocked.done()
             sync._release(durable + 1)  # the round that makes its commit durable
             assert made == ['first', 'second', 'later'] and later.result() == 'written' and not blocked.done()
@@ -898,7 +898,7 @@ def test_a_writer_waiting_at_its_barrier_stays_withheld_after_a_storage_failure(
             with sync.lock:
                 sync.hold.set()
             await until(lambda: not sync.in_cycle)
-            mid, held_back = str(uuid.uuid4()), sync.withheld_in_release
+            mid, held_back = str(uuid.uuid4()), getattr(sync, 'withheld_in_release', 0)
             sending = asyncio.create_task(session.send(mid, 'Audit storage failure', 'Audit storage failure'))
             await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))  # the writer at its barrier
             assert mid not in [frame.get('uuid') for frame in seen(session)]
@@ -959,7 +959,7 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
                 session.failed_storage(error)  # its incident's inline sync covers the waiter: the release writes
                 return await future
             monkeypatch.setattr(sync, 'durable', failing)
-            held_back, met = sync.withheld_in_release, sync.met_at_call
+            held_back, met = getattr(sync, 'withheld_in_release', 0), sync.met_at_call
             control = None
             if kind == 'user':
                 mid = str(uuid.uuid4())
@@ -972,10 +972,6 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
                 control = asyncio.create_task(dispatch_control(session, 'get_settings', {}))
             await until(lambda: caught and session.infrastructure_error and not session.writer_busy)
             await asyncio.sleep(.3)  # bytes the write had made would have reached the stand-in by now
-            if way == 'release':
-                assert sync.withheld_in_release == held_back + 1
-            else:
-                assert sync.met_at_call == met + 1 and sync.withheld_in_release == held_back
             detail = caught[0]
             if kind == 'user':
                 assert detail['message_uuid'] not in [frame.get('uuid') for frame in seen(session)]
@@ -993,6 +989,10 @@ def test_a_storage_failure_while_an_input_waits_withholds_it_at_its_actual_write
             assert not host.store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_written' AND "
                                              "json_extract(detail,'$.intent_cursor')=?",
                                              (session.sid, detail['intent_cursor'])).fetchone()[0]
+            if way == 'release':  # held back at the release's write, or at the writer's own after a met-at-call one
+                assert sync.withheld_in_release == held_back + 1
+            else:
+                assert sync.met_at_call == met + 1 and sync.withheld_in_release == held_back
     asyncio.run(scenario())
 
 
