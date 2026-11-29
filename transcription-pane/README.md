@@ -3240,7 +3240,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   tool call, not a partly kept **oversize** copy) — reads on the one Read Aloud player and then goes on **through the list
   exactly as it shows**: the current scope, the ★/📝 switches, the text filter and the Manager-session or Date sort, the
   stars and then the 📝 group. **Desktop:** a 🔊 sits in the entry's top row between **Show ↗** and **⋯** (only on an entry
-  that can be read), and **🔊 Read aloud** is the first action of that entry's ⋯ and of its bottom ⋯ once opened. **Phone:**
+  that can be read); in a ★ column whose entries are narrower than 360 px it gives way, and **🔊 Read aloud**, the first
+  action of that entry's ⋯ and of its bottom ⋯ once opened, is the entrance there. **Phone:**
   a press and hold on the entry's head opens that same menu with **🔊 Read aloud** first; the one-line row gains no button.
   The player's own **Previous** and **Next** walk that order and its last entry says **End of the list** (no wrap to the
   top); Auto-play carries on by itself with **Next starred item plays in 5 s** and the spoken **Next starred item in five
