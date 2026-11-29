@@ -46,7 +46,7 @@ test('durable tail resync re-adopts every resident node after a handle-only rest
   const {srv,f,row}=tailFixture();await f.api.list();await f.api.browse(row);
   f.api.setFollow(false,{byScroll:true});const nodes=f.api.state.order.map(k=>f.api.state.rows.get(k).node);
   srv.restart();await f.tick(5);
-  assert.equal(f.api.state.resync,null);assert.equal(f.api.state.session.sessionRef,'sess2');
+  assert.equal(f.api.conversationSnapshot().renewal??null,null);assert.equal(f.api.state.session.sessionRef,'sess2');
   assert.deepEqual(f.api.state.order.map(k=>f.api.state.rows.get(k).node),nodes);
   assert.doesNotMatch(f.el('sessions-notice').textContent,/Reloaded/);
 });

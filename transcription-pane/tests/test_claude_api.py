@@ -139,7 +139,7 @@ class ApiTests(unittest.TestCase):
         program = r"""
 const fs=require('node:fs'),assert=require('node:assert/strict'),path=require('node:path');
 const dir=process.argv[1],base=process.argv[2];
-function helper(file,marker){const text=fs.readFileSync(path.join(dir,file),'utf8');return new Function('require','__dirname','process',text.slice(0,text.indexOf(marker))+'\nreturn {fixture};')(require,dir,process).fixture;}
+function helper(file,marker){const text=fs.readFileSync(path.join(dir,file),'utf8');return new Function('require','__dirname','process',text.slice(0,text.indexOf(marker))+'\nreturn {fixture};')(require('node:module').createRequire(path.join(dir,'helper.cjs')),dir,process).fixture;}
 const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=helper('tool-inspector.test.cjs',"test('native uses");
 (async()=>{
  let inventory;

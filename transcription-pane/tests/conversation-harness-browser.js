@@ -1653,7 +1653,7 @@
           check(kept&&facts&&run.modelId===modelId&&run.epoch===actualData().epoch&&
             proseText(active)===renderedText(current.text)&&posts().length===before,
             {kept,facts,modelId,afterModel:run.modelId,epoch:run.epoch,expectedEpoch:actualData().epoch,
-              painted:active?proseText(active):null,resyncPending:!!actor.api.state.resync});
+              painted:active?proseText(active):null,resyncPending:!!actor.api.conversationSnapshot().renewal});
         });
       }
       await arm('P5.58','header and end dots write the same exact round once per tap',async check=>{
