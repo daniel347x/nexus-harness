@@ -9,7 +9,9 @@
 # host (CLAUDE_RIG_HOST_REF=<sha>), so a branch that moves during the run changes nothing. Each run is one call of the
 # companion's test launcher; its receipt is <out>/<run>-<rows>-<sync>/<run>.json and .md (commit, tree and the
 # machine's load inside) beside its log. <out>/summary.md gets one row per run as it ends: when, the exit, the
-# machine's load, the overlap note and the run's budgets.
+# machine's load, the overlap note and the run's budgets; after the rows, each b10 (and reader) run's B3-B5 at the
+# host, phase by phase (the door's phases too: run, or "no door on this host"), gathered in <out>/at-host.md as
+# each ends.
 #
 # Narrow it with MODES (rows/sync pairs, default "inline/inline file/inline inline/group file/group"), RUNS (default
 # "w1 full b10": W1; B1-B7 and B9 under the whole load; B10), DURABILITY (default "crash/inline crash/group
@@ -115,6 +117,10 @@ one_run() {  # mode rows sync
     rc=$?
     echo "| $mode | $rows | $sync | $start | $(stamp) | $rc | $(load) | $note | $(budgets "$OUT/$name/$mode.json") |" \
         >> "$SUMMARY"
+    if [ -f "$OUT/$name/at-host.md" ]; then  # b10 and reader: B3-B5 at the host, every phase (the door's too)
+        { echo "### $name (exit $rc, ended $(stamp))"; echo; sed 's/^#/###/' "$OUT/$name/at-host.md"; echo; } \
+            >> "$OUT/at-host.md"
+    fi
 }
 
 for pair in $MODES; do
@@ -140,4 +146,8 @@ if [ "$COST" = 1 ]; then
 fi
 echo >> "$SUMMARY"
 echo "- ended $(stamp) · machine at the end: load $(load)" >> "$SUMMARY"
+if [ -f "$OUT/at-host.md" ]; then  # gathered as each b10 or reader run ended, so a run cut off keeps the earlier ones
+    { echo; echo "## B3–B5 at the host (§11: the 99th percentile at the host), each b10 and reader run"; echo
+      cat "$OUT/at-host.md"; } >> "$SUMMARY"
+fi
 echo "BEFORE_MAIN_DONE $OUT"

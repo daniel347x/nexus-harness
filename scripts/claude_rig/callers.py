@@ -60,12 +60,31 @@ first cadence), so what it offers is bounded by what the host answers. A **walk*
 the converted observers make it (a ``ReaderUnavailable`` is UNKNOWN to them, items 92-93); a failed call ends its
 unit, except where its source goes on (a seat start's run number and socket guard). When a line converts another
 caller, its row here changes to its question.
+
+**Where each caller runs** (line F leg 9): as the real ones do, so no caller's receive waits on another caller's
+interpreter lock (``CallerProcesses``, the rig's default shape). The Manager App is one process serving every tab, so
+its kinds (``APP_KINDS``) are threads of one process sharing its held rows (``app_main``). Each script caller is a
+single-threaded process of its own, living as its script does (``SCRIPT_LIFE``): a seat start and a view or tool run
+are one process per run (``oc_seat.sh quick``, ``oc.sh view|managers|usage``: a fresh process opens its connections,
+asks and exits); a wait loop is one process per wait (``oc_seat.sh wait`` connects once, polls its laps and ends with
+the quota question; the next wait is a new process); an agent's context reading and the timers', the inbox bell's and
+the doorbells' reads come from long-lived processes (the context server lives as long as its agent's session; a
+watcher polls from one process), one per caller for the whole load. The mix, its counts and its cadences are the same
+in either shape; ``Callers`` alone (every caller a thread of the rig's own process) stays selectable for a before and
+after.
 """
 import json
+import os
 import random
+import select
+import socket
 import statistics
+import struct
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from claude_headless.catalog import rules
 from claude_headless.client import Client, HostError
@@ -111,6 +130,11 @@ MIX = (
     ('timer_bell', 25, 5.0, "timers, the inbox bell and doorbells: one session's state"),
     ('agent_context', 50, 10.0, "an agent's own context reading from its live process"),
 )
+APP_KINDS = ('app_live', 'app_programs', 'app_managers', 'app_conversation', 'app_state')  # threads of the App's process
+# Each script caller's own process lives (the module docstring): 'run' one unit of work, 'wait' one wait of
+# QUOTA_EVERY laps, 'storm' the whole load.
+SCRIPT_LIFE = {'wait_loop': 'wait', 'seat_start': 'run', 'view_tool': 'run', 'timer_bell': 'storm',
+               'agent_context': 'storm'}
 
 
 class WalkFailed(Exception):
@@ -263,12 +287,14 @@ class HeldMirror:
 #   id=opc@rig.Callers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The rig's callers replaying the mix of reads after lines C and D (MIX: the App's live set, Managers, open conversation and state in v1, its Programs list on held rows (HeldMirror: the live set and changes, the window and programs read whole once, warmed before the load); wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call (a walk's pages named by their walk) and walk recorded; a line that converts a caller changes its row.,
+#   comment=The rig's callers replaying the mix of reads after lines C and D (MIX: the App's live set, Managers, open conversation and state in v1, its Programs list on held rows (HeldMirror: the live set and changes, the window and programs read whole once, warmed before the load); wait loops with their quota question; seat starts asking inventory by socket, seat_facts, quota and the live set; views and tools asking the NOW window, inventory by fault and by role, quota, or every record for view --running; timers; agents' context readings), closed-loop threads with walks of v1 pages or question pages bounded at 60 s, every host call (a walk's pages named by their walk) and walk recorded (in memory, or one JSON line each to a caller process's sink); a line that converts a caller changes its row. Every caller a thread of one process here: the old shape, kept for a before and after (CallerProcesses is the default).,
 # ]
 class Callers:
     """The mix's threads over one rig: ``warm()``, ``start()``, ``stop()``; ``calls`` holds one entry per host call
     (a walk's page also names its walk) and one per walk: ``{kind, verb, at, ms, ok, walk?, rows?, pages?,
-    complete?, error?}``."""
+    complete?, error?}``. In a caller process (``app_main``, ``caller_main``) each entry goes to ``sink`` instead, one
+    JSON line as it ends, so a process cut off keeps what it measured."""
+    shape = 'threads'
 
     def __init__(self, socket_path, sessions, *, streaming, managers, programs, sockets=(), scale=1.0, seed=7):
         self.socket_path = socket_path
@@ -285,6 +311,7 @@ class Callers:
         self.started_at = None
         self.held = HeldMirror()                  # the App's one mirror, every Programs caller's
         self.warmed = None
+        self.sink, self.sink_lock = None, threading.Lock()  # a caller process's record file (else calls, in memory)
 
     def warm(self):
         """One Programs request before the load, its calls recorded under kind ``app_programs_warm``: the App's held
@@ -304,9 +331,15 @@ class Callers:
     def counts(self):
         return {kind: max(1, round(count * self.scale)) for kind, count, _, _ in MIX}
 
-    def start(self):
+    def describe(self):
+        return {'shape': self.shape, 'threads': sum(self.counts().values())}
+
+    def start(self, kinds=None):
+        """A thread for every caller of the mix, or only of ``kinds`` (the App's process starts its own)."""
         self.started_at = time.time()
         for kind, _, every, _ in MIX:
+            if kinds is not None and kind not in kinds:
+                continue
             for index in range(self.counts()[kind]):
                 thread = threading.Thread(target=self.run, args=(kind, every, index), daemon=True,
                                           name=f'caller-{kind}-{index}')
@@ -338,8 +371,13 @@ class Callers:
             self.stop_event.wait(max(0.0, every * rng.uniform(.8, 1.2) - (time.monotonic() - began)))
 
     def note(self, kind, verb, began, ok, **extra):
-        self.calls.append({'kind': kind, 'verb': verb, 'at': time.time(), 'ms': round((time.monotonic() - began) * 1000, 3),
-                           'ok': ok, **extra})
+        entry = {'kind': kind, 'verb': verb, 'at': time.time(), 'ms': round((time.monotonic() - began) * 1000, 3),
+                 'ok': ok, **extra}
+        if self.sink is None:
+            self.calls.append(entry)
+            return
+        with self.sink_lock:  # the App's process: its threads share one file
+            self.sink.write(json.dumps(entry) + '\n')
 
     def call(self, client, kind, method, *, label=None, deadline=None, **params):
         """One host call, recorded; ``label`` names the walk it is a page of (its cost in the report is a page of
@@ -516,6 +554,270 @@ class Callers:
             self.call(client, 'agent_context', 'get_context_usage', execution_id=streamer[0], generation=streamer[1])
 
 
+# --- every caller in a process, as the real ones are (line F leg 9) ---------------------------------------------------
+_CHILD = ('import json, sys; sys.path[:0] = json.loads(sys.argv[1]); import callers; '
+          'callers.{entry}(*json.loads(sys.argv[2]))')
+
+
+class EndOfInput:
+    """A single-threaded caller process's stop: its stdin at end-of-file (the parent closed it), heard by ``select``
+    on its one thread. ``wait(timeout)`` is the cadence's sleep and ends early at end-of-file; it stands in for the
+    ``threading.Event`` the callers' code waits on."""
+
+    def __init__(self, fd=0):
+        self.fd, self.ended = fd, False
+
+    def is_set(self):
+        return self.ended or self.wait(0)
+
+    def set(self):
+        self.ended = True
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while not self.ended:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                break
+            try:
+                readable, _, _ = select.select([self.fd], [], [], left)
+            except InterruptedError:
+                continue
+            if not readable:
+                break
+            if not os.read(self.fd, 4096):
+                self.ended = True
+        return self.ended
+
+
+def _from_spec(spec_path, scale=1.0):
+    with open(spec_path) as handle:
+        spec = json.load(handle)
+    return Callers(spec['socket'], spec['sessions'], streaming=spec['streaming'], managers=spec['managers'],
+                   programs=spec['programs'], sockets=spec['sockets'], scale=scale)
+
+
+def caller_main(spec_path, kind, index, life, state, generation, out_path):
+    """One script caller in a process of its own (``SCRIPT_LIFE``), single-threaded: ``life`` 'run' does one unit of
+    work and exits (its cadence is the parent's, ``CallerProcesses.slot``); 'wait' one wait (each lap followed by its
+    cadence, until the lap that asks the quota question) and exits; 'storm' units at its cadence until its stdin
+    closes. Every call is one JSON line in ``out_path`` as it ends; ``state`` (a view's turn) is printed at exit for
+    the caller's next process."""
+    callers = _from_spec(spec_path)
+    callers.stop_event = EndOfInput()
+    callers.sink = open(out_path, 'a', buffering=1)
+    every = next(cadence for name, _, cadence, _ in MIX if name == kind)
+    rng = random.Random(f'{kind}:{index}:{generation}')
+    client = Client(callers.socket_path)
+    mine = callers.sessions[(index * 7919) % len(callers.sessions)] if callers.sessions else None
+    streamer = callers.streaming[index % len(callers.streaming)] if callers.streaming else None
+    work = getattr(callers, kind)
+    while not callers.stop_event.is_set():
+        began = time.monotonic()
+        try:
+            work(client, rng, mine, streamer, state)
+        except Exception as error:  # recorded, as a thread caller records it; a wait or a watcher goes on
+            callers.note(kind, 'caller', began, False, error=f'{type(error).__name__}: {str(error)[:120]}')
+        if life == 'run':
+            break
+        callers.stop_event.wait(max(0.0, every * rng.uniform(.8, 1.2) - (time.monotonic() - began)))
+        if life == 'wait' and state.get('polls') and state['polls'] % QUOTA_EVERY == 0:
+            break  # the wait ended with its quota question; the next wait is a new process
+    callers.sink.close()
+    print(json.dumps(state), flush=True)
+
+
+def app_main(spec_path, out_path, scale):
+    """The Manager App's callers in one process, as the App serves every tab from one: the threads of its kinds
+    (``APP_KINDS``, ``MIX``'s counts at ``scale``) sharing one ``HeldMirror``. Fills the held rows first and prints
+    what that took; starts its threads on the line ``start``; at end-of-file stops them (joined for a page's deadline)
+    and prints how many were still in a call. Each call is one JSON line in ``out_path``."""
+    callers = _from_spec(spec_path, scale)
+    callers.sink = open(out_path, 'a', buffering=1)
+    print(json.dumps({'warmed': callers.warm()}), flush=True)
+    if sys.stdin.readline().strip() == 'start':
+        callers.start(kinds=APP_KINDS)
+        sys.stdin.read()  # until end-of-file: the load is over
+    still = callers.stop()
+    callers.sink.close()
+    print(json.dumps({'still': still}), flush=True)
+
+
+# @beacon[
+#   id=opc@rig.CallerProcesses,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The rig's default callers' shape (line F leg 9): MIX unchanged, every caller in a process as the real ones are, so no caller's receive waits on another caller's interpreter lock. The Manager App's kinds are threads of one process sharing its held rows, warmed before the load (app_main); each script caller is a single-threaded process of its own living as its script does (SCRIPT_LIFE: a seat start and a view or tool run one process per run, a wait loop one per wait, a context reader and a timer or bell for the whole load), supervised by one thread a caller; each process writes its records to its own file, read into calls once all have stopped (stop closes their stdin, waits a page's deadline, ends a straggler by its exact pid). Same interface as Callers.,
+# ]
+class CallerProcesses:
+    """``MIX`` with every caller in a process as the real ones are (the module docstring): the App's process
+    (``app_main``) and one process at a time per script caller (``caller_main``, as its ``SCRIPT_LIFE`` says), each
+    started from this run's copy of ``callers.py`` with ``paths`` first on its path. The interface of ``Callers``:
+    ``warm()``, ``start()``, ``stop()`` (how many were still in a call), ``counts()``, ``warmed`` and ``calls``
+    (every process's records in time order, read once they stopped); scratch under ``scratch``."""
+    shape = 'processes'
+
+    def __init__(self, socket_path, sessions, *, streaming, managers, programs, sockets=(), scale=1.0, scratch,
+                 paths, python=None):
+        self.scale, self.scratch, self.python = scale, Path(scratch), python or sys.executable
+        self.paths = [str(path) for path in paths]
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.spec = self.scratch / 'spec.json'
+        self.spec.write_text(json.dumps({'socket': str(socket_path), 'sessions': [list(s) for s in sessions],
+                                         'streaming': [list(s) for s in streaming],
+                                         'managers': [list(s) for s in managers], 'programs': list(programs),
+                                         'sockets': list(sockets)}))
+        self.stop_event, self.lock = threading.Event(), threading.Lock()
+        self.app, self.warmed, self.calls, self.slots, self.running = None, None, [], [], {}
+        self.started_at, self.spawned = None, 0
+
+    def counts(self):
+        return {kind: max(1, round(count * self.scale)) for kind, count, _, _ in MIX}
+
+    def describe(self):
+        counts = self.counts()
+        return {'shape': self.shape, 'app_threads': sum(counts[kind] for kind in APP_KINDS),
+                'script_callers': {kind: counts[kind] for kind in SCRIPT_LIFE}, 'life': dict(SCRIPT_LIFE),
+                'processes_started': self.spawned}
+
+    def spawn(self, entry, args, name):
+        with open(self.scratch / f'{name}.err', 'ab') as err:
+            proc = subprocess.Popen([self.python, '-I', '-c', _CHILD.format(entry=entry), json.dumps(self.paths),
+                                     json.dumps(args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                    text=True)
+        with self.lock:
+            self.spawned += 1
+        return proc
+
+    @staticmethod
+    def end_input(proc):
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def finish(proc, deadline):
+        """Wait for one of this rig's own caller processes until ``deadline``; past it, end it by its exact pid."""
+        try:
+            proc.wait(max(0.0, deadline - time.monotonic()))
+            return True
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+            return False
+
+    def warm(self):
+        """The App's process started and its held rows filled before the load (as line D's four-tab proof warms
+        them); what it took is ``warmed``."""
+        self.app = self.spawn('app_main', [str(self.spec), str(self.scratch / 'app.jsonl'), self.scale], 'app')
+        line = self.app.stdout.readline()
+        try:
+            self.warmed = json.loads(line)['warmed']
+        except (ValueError, KeyError, TypeError):
+            self.warmed = {'error': f'the App process answered {line[:200]!r} (exit {self.app.poll()})'}
+        return self.warmed
+
+    def start(self):
+        self.started_at = time.time()
+        if self.app is None:
+            self.warm()
+        try:
+            self.app.stdin.write('start\n')
+            self.app.stdin.flush()
+        except (OSError, ValueError):
+            pass  # the App's process is gone: its records (and warmed) say so
+        for kind, _, every, _ in MIX:
+            if kind in APP_KINDS:
+                continue
+            for index in range(self.counts()[kind]):
+                thread = threading.Thread(target=self.slot, args=(kind, every, index), daemon=True,
+                                          name=f'callers-{kind}-{index}')
+                self.slots.append(thread)
+                thread.start()
+
+    def slot(self, kind, every, index):
+        """One script caller's processes, one after another as its life says, until the load stops: starts spread
+        over its first cadence, as a thread caller's; a 'run' caller's next run waits out its cadence from the start
+        of its last; a process that failed is recorded and the next waits its cadence."""
+        rng, life, key = random.Random(f'{kind}:{index}'), SCRIPT_LIFE[kind], f'{kind}-{index}'
+        out = self.scratch / f'{key}.jsonl'
+        state, generation = {'polls': 0, 'since': 0, 'after': -1, 'turn': 0}, 0
+        if self.stop_event.wait(rng.uniform(0, every)):
+            return
+        while not self.stop_event.is_set():
+            began = time.monotonic()
+            if life == 'wait':
+                state['polls'] = 0  # a new wait: health as it connects, its laps, the quota question at its end
+            proc = self.spawn('caller_main', [str(self.spec), kind, index, life, state, generation, str(out)], key)
+            with self.lock:
+                self.running[key] = proc
+                stopping = self.stop_event.is_set()
+            if stopping:
+                self.end_input(proc)
+            proc.wait()
+            with self.lock:
+                self.running.pop(key, None)
+            text = proc.stdout.read() or ''
+            proc.stdout.close()
+            generation += 1
+            try:
+                state.update(json.loads(text.strip().splitlines()[-1]))
+            except (ValueError, IndexError, TypeError, AttributeError):
+                pass
+            failed = proc.returncode != 0 and not self.stop_event.is_set()
+            if failed:
+                with open(out, 'a') as handle:
+                    handle.write(json.dumps({'kind': kind, 'verb': 'caller', 'at': time.time(), 'ok': False,
+                                             'ms': round((time.monotonic() - began) * 1000, 3),
+                                             'error': f'process exited {proc.returncode}'}) + '\n')
+            if life == 'run' or failed:
+                self.stop_event.wait(max(0.0, every * rng.uniform(.8, 1.2) - (time.monotonic() - began)))
+
+    def stop(self, join=PAGE_DEADLINE + 5):
+        """Every caller process told to stop (its stdin closed: it ends after the call in hand) and waited for up to
+        ``join`` seconds, the App's up to its own threads' join; one still in a call then is ended by its exact pid
+        and counted. Answers how many were still in a call; ``calls`` is then every process's records."""
+        self.stop_event.set()
+        deadline = time.monotonic() + join
+        with self.lock:
+            running = list(self.running.values())
+        for proc in running + ([self.app] if self.app is not None else []):
+            self.end_input(proc)
+        still = sum(not self.finish(proc, deadline) for proc in running)
+        if self.app is not None:
+            if self.finish(self.app, deadline + 5):  # the App joins its own threads for a page's deadline first
+                try:
+                    still += int(json.loads((self.app.stdout.read() or '').strip().splitlines()[-1]).get('still') or 0)
+                except (ValueError, IndexError, AttributeError, TypeError):
+                    pass
+            else:
+                still += sum(self.counts()[kind] for kind in APP_KINDS)
+        for thread in self.slots:
+            thread.join(max(0.0, deadline - time.monotonic()) + 5)
+        with self.lock:
+            late = list(self.running.values())  # started as the load stopped: told to stop, ended if it would not
+        for proc in late:
+            self.end_input(proc)
+            still += not self.finish(proc, time.monotonic() + 5)
+        self.calls = self.read_calls()
+        return still
+
+    def read_calls(self):
+        calls = []
+        for path in sorted(self.scratch.glob('*.jsonl')):
+            for line in path.read_text().splitlines():
+                try:
+                    calls.append(json.loads(line))
+                except ValueError:
+                    pass  # a line cut short by a process ended mid-write
+        calls.sort(key=lambda entry: entry.get('at') or 0)
+        return calls
+
+
 def probe_until_eof(socket_path, idle, live_ids, out_path, every=1.0, live_every=3.0):
     """B10's own probe, run in a process of its own (no caller thread shares its interpreter lock) until its stdin
     closes: one Send a second to the idle sessions in turn (B2 at the caller), one ``session`` question a second for a
@@ -567,6 +869,94 @@ def probe_until_eof(socket_path, idle, live_ids, out_path, every=1.0, live_every
         thread.join(PAGE_DEADLINE + 5)
     out.close()
     return {'ended': time.time(), 'still_running': sum(thread.is_alive() for thread in threads)}
+
+
+# line B leg 4's probe cycle ([ap:OWY4JF], its leg4/probe.py): B3's kinds most, a page of each B5 kind, B4's cards, a
+# core verb
+ACCEPT_KINDS = ('state', 'session', 'list', 'state', 'session', 'seat_facts', 'quota', 'inventory', 'state', 'session',
+                'changes', 'get_context_usage', 'state', 'session', 'live')
+
+
+def exchange(path, packet, timeout=PAGE_DEADLINE):
+    """One request on a fresh connection, raw frames, each step stamped on the machine's monotonic clock: ``t0``
+    before connect, ``tc`` connected, ``ts`` the packet sent, ``tf`` the reply's first byte, ``tl`` its last, ``tp``
+    parsed, ``tx`` closed. Answers ``(reply, stamps, reply bytes)``."""
+    stamps = {'t0': time.monotonic()}
+    data = json.dumps(packet).encode()
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(timeout)
+    try:
+        conn.connect(path)
+        stamps['tc'] = time.monotonic()
+        conn.sendall(struct.pack('!Q', len(data)) + data)
+        stamps['ts'] = time.monotonic()
+        head = b''
+        while len(head) < 8:
+            chunk = conn.recv(8 - len(head))
+            if not chunk:
+                raise ConnectionError('reply lost')
+            if not head:
+                stamps['tf'] = time.monotonic()
+            head += chunk
+        length, body = struct.unpack('!Q', head)[0], bytearray()
+        while len(body) < length:
+            chunk = conn.recv(min(1 << 16, length - len(body)))
+            if not chunk:
+                raise ConnectionError('reply lost')
+            body.extend(chunk)
+        stamps['tl'] = time.monotonic()
+        reply = json.loads(body)
+        stamps['tp'] = time.monotonic()
+    finally:
+        conn.close()
+        stamps['tx'] = time.monotonic()
+    if not isinstance(reply, dict):
+        raise ValueError('the reply is not an object')
+    return reply, stamps, len(body)
+
+
+def accept_probe_until_eof(socket_path, live_ids, idle, out_path, every=0.1):
+    """§11's "at the host" needs the one stretch no host stamp sees: a caller's packet sent until the core's front
+    door took it (``take()``: the core's accept and first packet on its loop). One thread, one request at a time, in a
+    process of its own (line B leg 4's probe), until its stdin closes: every ``every`` seconds the next kind of
+    ``ACCEPT_KINDS``, stamped by ``exchange``. A scratch host's trace (``CLAUDE_HOST_READER_TRACE``) names this
+    process's pid as each request's peer, so the rig matches each request to its row there (``run.accept_matched``).
+    The file's first line gives the pid; then one JSON line per request (``k`` kind, ``wall`` when it began, the
+    stamps, ``ok``, ``bytes``, ``e`` the error)."""
+    stop = EndOfInput()
+    out = open(out_path, 'a', buffering=1)
+    out.write(json.dumps({'probe_pid': os.getpid(), 'wall_minus_monotonic': time.time() - time.monotonic()}) + '\n')
+    version, socket_value, index = None, '[ap:RIGSKT]', 0
+    while not stop.is_set():
+        due = time.monotonic() + every
+        kind = ACCEPT_KINDS[index % len(ACCEPT_KINDS)]
+        eid = live_ids[(index * 7919) % len(live_ids)] if live_ids else None
+        params = {'state': {'execution_id': eid}, 'session': {'id': eid, 'fields': 'card'},
+                  'list': {'live': True, 'summary': True, 'paged': True}, 'seat_facts': {'socket': socket_value},
+                  'quota': {}, 'inventory': {'by': 'role', 'value': 'Manager', 'fields': 'summary'},
+                  'changes': {'since': max(0, (version or 0) - 100), 'fields': 'summary'},
+                  'live': {'fields': 'card', 'limit': 500}}.get(kind)
+        if kind == 'get_context_usage':
+            target = idle[index % len(idle)] if idle else [eid, 1]
+            params = {'execution_id': target[0], 'generation': target[1]}
+        entry = {'k': kind, 'wall': time.time()}
+        try:
+            reply, stamps, size = exchange(socket_path, {'method': kind, 'params': params})
+            entry.update(stamps, ok=bool(reply.get('ok')), bytes=size)
+            if not reply.get('ok'):
+                entry['e'] = f"{reply.get('error')}: {str(reply.get('message'))[:80]}"
+            result = reply.get('result') if isinstance(reply.get('result'), dict) else {}
+            if kind == 'live' and reply.get('ok'):
+                version = result.get('version', version)
+                socket_value = next((row['socket'] for row in result.get('rows') or ()
+                                     if isinstance(row, dict) and row.get('socket')), socket_value)
+        except (OSError, ValueError) as error:
+            entry.update(ok=False, e=f'{type(error).__name__}: {str(error)[:80]}')
+        out.write(json.dumps(entry) + '\n')
+        index += 1
+        stop.wait(max(0.0, due - time.monotonic()))
+    out.write(json.dumps({'ended_wall': time.time(), 'requests': index}) + '\n')
+    out.close()
 
 
 def summarize(calls, since=None, until=None):

@@ -34,7 +34,23 @@ App's held rows' ``changes`` pages beside v1's) and every verb there, B6 from th
 hand-offs, refusals, restarts and answers a second, where its work went by caller kind (count × quiet cost:
 ``work_share``), the CPU of the core, the Reader and the rig, and line B's own core probe beside it. Then the
 write-ahead log 20 and 30 s after the run (every frame checkpointed and the log still, item 33). ``b10.json``,
-``b10.md``.
+``b10.md``. After the Reader's own stopped, frozen and recovered phases come line B leg 5's door's (DECISION
+[ap:QEPPTB] postcondition 5): ``door_stopped`` and ``door_frozen`` (the kit's ``case_door_stopped(sock)`` and
+``case_door_frozen(sock, freeze, during=...)``), then one ``door_recovered``, B1, B2 and B6 judged in each and what
+each case stranded beside what the callers saw; a host whose ``health.reader.door`` names no door, or a kit without
+both cases, records both phases as "no door on this host" and runs neither.
+
+**B3-B5 at the host** (§11: "99th percentile at the host"; b10 and reader, per phase): the host's own ``answer``
+stage per kind from ``health.reader.stages`` (that phase's delta) plus the accept, its packet sent until the core's
+front door took it, which no host stamp sees: a one-thread probe in its own process (``AcceptProbe``) matched to the
+scratch host's per-request trace (``--trace on``, the default), as line B leg 4 measured it; beside it what the
+callers saw, the host's ``drain`` (the callers' own receive) and the probe's end to end (``at_host``; ``at-host.md``).
+On a host without stages each kind is judged at the callers, as before, and the table says so.
+
+**The callers' shape** (``--callers-shape``): ``processes`` (the default) runs the mix's callers as the real ones run:
+the Manager App's kinds as threads of one process, each script caller a single-threaded process of its own living as
+its script does (``callers.CallerProcesses``), so no caller's receive waits on another's interpreter lock;
+``threads`` is every caller a thread of the rig's own process, the shape before, kept for a before and after.
 
 **Which host is measured.** ``--host-ref REF`` (default ``HEAD``) extracts that commit's ``scripts``, ``config``,
 ``agents`` and ``packages`` with ``git archive`` into the run's scratch folder and runs the host from there, so a run
@@ -79,7 +95,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from claude_headless.client import Client, HostError  # noqa: E402
-from callers import HELD_PROBE_SINCE, MIX, NOW_DAYS, Callers, by_verb, spread, summarize  # noqa: E402
+from callers import (HELD_PROBE_SINCE, MIX, NOW_DAYS, CallerProcesses, Callers, by_verb, spread,  # noqa: E402
+                     summarize)
 
 BUDGET_MS = 50
 TREE_PARTS = ('scripts', 'config', 'agents', 'packages')  # what a host reads from its repository at run time
@@ -174,6 +191,11 @@ class Rig:
         self.reader_pids = set()  # the scratch host's fork parent and Readers, as its own health named them
         self.host_scripts, self.result['host_tree'] = host_tree(self.scratch, getattr(args, 'host_ref', None),
                                                                 getattr(args, 'host_scripts', None))
+        # b10 and reader: the scratch host's per-request trace (line B's CLAUDE_HOST_READER_TRACE), on ext4 beside the
+        # run, so the accept probe's requests are matched to the host's own stamps (at_host)
+        self.trace_dir = self.scratch / 'trace'
+        self.tracing = getattr(args, 'trace', 'off') == 'on' and args.mode in ('b10', 'reader')
+        self.callers = self.accept_probe = None  # the load's callers and the accept probe: stopped by close() too
 
     def call(self, method, **params):
         return self.client.call(method, **params)
@@ -193,8 +215,12 @@ class Rig:
                 *(['--profile-reader', str(self.profile_path)] if self.args.mode == 'reader' else []),
                 '--frame-rate', str(self.args.frame_rate), '--hook-every', str(self.args.hook_every),
                 '--permission-every', str(self.args.permission_every), *extra]
+        env = None
+        if self.tracing:  # read by the Reader's front, forked from this host's fork parent
+            self.trace_dir.mkdir(exist_ok=True)
+            env = {**os.environ, 'CLAUDE_HOST_READER_TRACE': str(self.trace_dir)}
         started = time.monotonic()
-        self.host = subprocess.Popen(argv, stdout=self.log, stderr=self.log, start_new_session=True)
+        self.host = subprocess.Popen(argv, stdout=self.log, stderr=self.log, start_new_session=True, env=env)
         client = Client(socket_path)
         while True:
             if self.host.poll() is not None:
@@ -320,6 +346,10 @@ class Rig:
         self.reader_pids.update(pid for pid in (reader.get('pid'), reader.get('fork_parent_pid')) if pid)
 
     def close(self):
+        if self.callers is not None and not self.callers.stop_event.is_set():  # a run that raised mid-load
+            self.callers.stop(join=5)
+        if self.accept_probe is not None:
+            self.accept_probe.stop()
         for eid, generation in self.sessions:
             try:
                 self.call('close_input', execution_id=eid, generation=generation)
@@ -1145,8 +1175,7 @@ def storm(rig, ctx):
     """The whole load at once for ``--seconds``: ``--streaming`` sessions streaming (started together), ``--idle``
     sessions taking one Send a second, and the 200 callers (callers.MIX)."""
     args = rig.args
-    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
+    callers = mix_callers(rig, ctx)
     held_warm = callers.warm()  # the App's held rows, filled before the load (line D's four-tab proof does so)
     before = rig.call('health')
     window_start = time.time()
@@ -1178,7 +1207,7 @@ def storm(rig, ctx):
     stop.set()
     sampling.join(10)
     return {'seconds': round(window_end - window_start, 1), 'callers': callers.counts(), 'callers_still_in_a_call': still,
-            'held_warm': held_warm,
+            'held_warm': held_warm, 'callers_shape': callers.describe(),
             'mix': [{'kind': kind, 'callers': count, 'every_s': every, 'what': what} for kind, count, every, what in MIX],
             'streams_started': started, 'stream_sends_ms': spread(stream_sends),
             'send_ms': spread([p for p in pings if p is not None]), 'send_failures': sum(p is None for p in pings),
@@ -1387,6 +1416,344 @@ def tally(errors):
     return dict(sorted(counts.items(), key=lambda item: -item[1]))
 
 
+def mix_callers(rig, ctx):
+    """The mix's callers in this run's shape (``--callers-shape``): ``processes`` (the default: each caller runs as
+    the real one does, ``callers.CallerProcesses``) or ``threads`` (every caller a thread of this process: the shape
+    before line F leg 9, kept for a before and after). Remembered on the rig, so ``close`` stops a load cut short."""
+    kwargs = {'streaming': ctx['streaming'], 'managers': ctx['managers'], 'programs': ctx['programs'],
+              'sockets': ctx.get('sockets', ()), 'scale': rig.args.callers / 200}
+    if getattr(rig.args, 'callers_shape', 'processes') == 'threads':
+        rig.callers = Callers(rig.socket, ctx['sessions'], **kwargs)
+    else:
+        rig.callers = CallerProcesses(rig.socket, ctx['sessions'], scratch=rig.scratch / 'callers',
+                                      paths=(rig.rig_dir, HERE.parent), **kwargs)
+    return rig.callers
+
+
+# --- B3-B5 at the host (§11: "99th percentile at the host unless said otherwise"; line F leg 9) ------------------------
+# The kinds B3-B5 bound, by the host's stage kinds (the request's verb): B3 one session, a count, a newest value; B4
+# the live set as cards; B5 any page of up to 100 rows (a v1 page, a question page, a changes page, a conversation's
+# rows_changed page of 100).
+AT_HOST = (('state', 'B3', 10), ('session', 'B3', 10), ('seat_facts', 'B3', 10), ('quota', 'B3', 10),
+           ('live', 'B4', 50), ('list', 'B5', 50), ('inventory', 'B5', 50), ('changes', 'B5', 50),
+           ('rows_changed', 'B5', 50))
+
+
+class AcceptProbe:
+    """``callers.accept_probe_until_eof`` in a process of its own beside the callers (b10 and reader, the trace on):
+    one thread, one request at a time, so the accept it measures carries no caller's interpreter-lock wait;
+    ``stop()`` closes its stdin; ``matched()`` pairs its requests with the scratch host's trace (``accept_matched``)."""
+
+    def __init__(self, rig, live_ids, idle, every=0.1):
+        self.path, self.trace_dir, self.result = rig.scratch / 'accept-probe.jsonl', rig.trace_dir, None
+        code = ('import json, sys; sys.path[:0] = [sys.argv[2], sys.argv[3]]; import callers; '
+                'callers.accept_probe_until_eof(*json.loads(sys.argv[1]))')
+        params = [str(rig.socket), list(live_ids), [list(entry) for entry in idle], str(self.path), every]
+        self.proc = subprocess.Popen([sys.executable, '-I', '-c', code, json.dumps(params), str(rig.rig_dir),
+                                      str(HERE.parent)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+
+    def stop(self, timeout=30):
+        if self.result is None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout)
+            except subprocess.TimeoutExpired:  # this rig's own probe, by its exact pid
+                self.proc.kill()
+                self.proc.wait(10)
+            self.result = {'pid': self.proc.pid, 'exit': self.proc.returncode}
+        return self.result
+
+    def matched(self, keep=None):
+        """Its requests, each with its trace row (``host``), and the summary; ``keep`` (a folder) gets a copy of them
+        (``accept-probe.jsonl``) for a later reading."""
+        pid, requests = accept_matched(self.trace_dir, self.path)
+        if keep is not None:
+            with open(Path(keep) / 'accept-probe.jsonl', 'w') as handle:
+                for entry in requests:
+                    handle.write(json.dumps(entry) + '\n')
+        summary = {**(self.result or {}), 'probe_pid': pid, 'requests': len(requests),
+                   'matched': sum(entry.get('host') is not None for entry in requests),
+                   'failed': sum(not entry.get('ok') for entry in requests)}
+        return requests, summary
+
+
+def stage_delta(after, before=None, fractions=(0.5, 0.99)):
+    """What ``health.reader.stages`` gained from ``before`` to ``after`` (one phase's requests), per kind and stage:
+    ``{n, p50, p99}``, each the upper bound in ms of the bucket holding it (``'>LAST'`` past the last bound): line B's
+    ``reader.stage_summary`` reading, kept here so the rig reads any host's histograms without importing its Reader
+    (``test_rig.py`` holds the two equal). None when ``after`` has no stages: a host before line B's leg 4."""
+    if not isinstance(after, dict) or not isinstance(after.get('by_kind'), dict) or not after.get('bounds_ms'):
+        return None
+    bounds = list(after['bounds_ms'])
+    old = (before.get('by_kind') or {}) if isinstance(before, dict) else {}
+    out = {}
+    for kind, rows in after['by_kind'].items():
+        for stage, counts in rows.items():
+            prior = (old.get(kind) or {}).get(stage) or []
+            counts = [count - (prior[index] if index < len(prior) else 0) for index, count in enumerate(counts)]
+            total = sum(counts)
+            if total <= 0:
+                continue
+            row = {'n': total}
+            for fraction in fractions:
+                need, seen = fraction * total, 0
+                for index, count in enumerate(counts):
+                    seen += count
+                    if seen >= need:
+                        row[f'p{round(fraction * 100):g}'] = bounds[index] if index < len(bounds) else f'>{bounds[-1]}'
+                        break
+            out.setdefault(kind, {})[stage] = row
+    return out
+
+
+def ms_between(begin, end):
+    return None if begin is None or end is None else round(max(0.0, (end - begin) * 1000), 3)
+
+
+def accept_matched(trace_dir, path):
+    """The accept probe's requests (its file at ``path``), each with the scratch host's trace row for it (``host``;
+    None for a core verb, a refusal, or a row the front never wrote): the rows of ``trace_dir``'s ``front-*.jsonl``
+    whose ``peer`` is the probe's pid, in order of ``took``, each matched to the probe's request it falls inside (one
+    thread, one request at a time; line B leg 4's matching). Answers ``(the probe's pid, its requests)``."""
+    pid, requests = None, []
+    if Path(path).exists():
+        for line in Path(path).read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if 'probe_pid' in row:
+                pid = row['probe_pid']
+            elif 'k' in row:
+                requests.append(row)
+    mine = []
+    if pid is not None and Path(trace_dir).is_dir():
+        needle = f'"peer":{pid},'
+        for found in sorted(Path(trace_dir).glob('front-*.jsonl')):
+            with open(found, errors='replace') as handle:
+                for line in handle:
+                    if needle in line:
+                        try:
+                            mine.append(json.loads(line))
+                        except ValueError:
+                            pass  # a line cut short by a front that was killed
+    def took(row):
+        return row.get('took') if row.get('took') is not None else row.get('at')
+    mine = sorted((row for row in mine if took(row) is not None), key=took)
+    index = 0
+    for entry in requests:
+        entry['host'] = None
+        if entry.get('t0') is None:
+            continue
+        while index < len(mine) and took(mine[index]) < entry['t0']:
+            index += 1
+        if index < len(mine) and took(mine[index]) <= (entry.get('tx') or entry['t0']):
+            entry['host'] = mine[index]
+            index += 1
+    return pid, requests
+
+
+def accept_window(requests, start, end):
+    """The accept probe's requests that began in ``[start, end)``: ``accept_ms``, its packet sent until the core took
+    it (every Reader request the trace matched: the accept does not depend on the kind, which is known only after
+    it), and per kind the probe's own end to end (connect to close, ``e2e``), the host's whole time for its requests
+    (sent until the last reply byte written: accept plus answer, ``host``) and its accept; ``core_ms``: a core verb's
+    packet sent until its first reply byte (the core's accept and answer, one stretch: never handed off, never traced)."""
+    inside = [entry for entry in requests if start <= (entry.get('wall') or 0) < end]
+    accepts, kinds, core, errors = [], {}, {}, []
+    for entry in inside:
+        if not entry.get('ok'):
+            errors.append(entry.get('e'))
+            continue
+        kind, host = entry['k'], entry.get('host')
+        slot = kinds.setdefault(kind, {'e2e': [], 'host': [], 'accept': []})
+        slot['e2e'].append(ms_between(entry.get('t0'), entry.get('tx')))
+        if host is not None:
+            accept = ms_between(entry.get('ts'), host.get('took') if host.get('took') is not None else host.get('at'))
+            accepts.append(accept)
+            slot['accept'].append(accept)
+            slot['host'].append(ms_between(entry.get('ts'), host.get('written')))
+        elif kind in CORE_VERBS:
+            core.setdefault(kind, []).append(ms_between(entry.get('ts'), entry.get('tf')))
+
+    def known(values):
+        return [value for value in values if value is not None]
+    return {'requests': len(inside), 'failed': len(errors), 'errors': tally(errors), 'matched': len(accepts),
+            'accept_ms': spread(known(accepts)),
+            'by_kind': {kind: {key: spread(known(values)) for key, values in slot.items()}
+                        for kind, slot in sorted(kinds.items())},
+            'core_ms': {kind: spread(known(values)) for kind, values in sorted(core.items())}}
+
+
+# @beacon[
+#   id=opc@rig.at_host,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=§11's B3-B5 at the host for one phase (line B leg 4's recommendation): per kind the host's own answer stage p99 (take() to the reply's last byte, from that phase's health.reader.stages delta) plus the accept a one-thread probe in its own process measured (its packet sent until take(), matched to the scratch host's trace), judged against the kind's budget (AT_HOST), beside the callers' p99, the host's drain (the callers' own receive) and the probe's end to end; on a host with no stages every kind is judged at the callers and the source says so.,
+# ]
+def at_host(stages, callers, accept):
+    """§11's B3-B5 "at the host" over one phase, per kind: the host's own ``answer`` (``stages``, that phase's
+    ``stage_delta``: take() until the reply's last byte written, every request the host timed, p99 as its bucket's
+    upper bound) plus the ``accept`` the one-thread probe measured in it (its p99 over every Reader request it sent:
+    the packet sent until take()), judged against each kind's budget (``AT_HOST``; a kind beyond them is shown,
+    unjudged). Beside it: ``callers`` (``{kind: spread}``, what the callers saw), the host's ``drain`` (the last byte
+    written until the caller hung up: its own receive), the queue, and the probe's own end to end and whole host time
+    for that kind. An answer already over its budget misses whatever the accept; one within it with no accept
+    measured in the phase is unjudged. With no stages (a host before line B's leg 4) every kind is judged at the
+    callers, as before, and ``source`` says so."""
+    budgets = {kind: (budget, limit) for kind, budget, limit in AT_HOST}
+    accept = accept or {}
+    acc = accept.get('accept_ms') or {}
+    acc99 = acc.get('p99')
+    probe_kinds = accept.get('by_kind') or {}
+    rows = []
+    if stages is None:
+        for kind, budget, limit in AT_HOST:
+            seen = (callers or {}).get(kind) or {}
+            p99 = seen.get('p99')
+            rows.append({'kind': kind, 'budget': budget, 'limit_ms': limit, 'callers_n': seen.get('n'),
+                         'callers_p99': p99, 'held': None if p99 is None else p99 <= limit})
+        return {'source': 'the callers: this host has no health.reader.stages', 'accept_ms': acc, 'rows': rows}
+    for kind in [kind for kind, _, _ in AT_HOST] + sorted(set(stages) - set(budgets)):
+        timed = stages.get(kind) or {}
+        answer = timed.get('answer') or {}
+        budget, limit = budgets.get(kind, (None, None))
+        a99 = answer.get('p99')
+        if a99 is None:
+            total = None
+        elif isinstance(a99, str):  # beyond the last bucket
+            total = a99
+        else:
+            total = None if acc99 is None else round(a99 + acc99, 2)
+        if limit is None or a99 is None:
+            held = None
+        elif isinstance(a99, str) or a99 > limit:
+            held = False
+        else:
+            held = None if acc99 is None else a99 + acc99 <= limit
+        seen, probe = (callers or {}).get(kind) or {}, probe_kinds.get(kind) or {}
+        if not answer and not seen and not probe:
+            continue
+        rows.append({'kind': kind, 'budget': budget, 'limit_ms': limit, 'n': answer.get('n'),
+                     'answer_p50': answer.get('p50'), 'answer_p99': a99, 'accept_p99': acc99, 'at_host_p99': total,
+                     'held': held, 'queue_p99': (timed.get('queue') or {}).get('p99'),
+                     'drain_p50': (timed.get('drain') or {}).get('p50'), 'drain_p99': (timed.get('drain') or {}).get('p99'),
+                     'callers_n': seen.get('n'), 'callers_p99': seen.get('p99'),
+                     'probe_n': (probe.get('e2e') or {}).get('n'), 'probe_e2e_p99': (probe.get('e2e') or {}).get('p99'),
+                     'probe_host_p99': (probe.get('host') or {}).get('p99')})
+    return {'source': "health.reader.stages' answer plus the accept probe's accept", 'accept_ms': acc,
+            'core_ms': accept.get('core_ms') or {}, 'probe_requests': accept.get('requests'),
+            'probe_failed': accept.get('failed'), 'rows': rows}
+
+
+def at_host_verdict(table):
+    """One phase's at-the-host judgment in a few words: which budgeted kinds missed (their p99 at the host), else
+    held, unjudged or none timed."""
+    rows = [row for row in (table or {}).get('rows') or () if row.get('limit_ms') is not None]
+    missed = [row for row in rows if row.get('held') is False]
+    if missed:
+        return 'missed: ' + ', '.join(f"{row['kind']} {row.get('at_host_p99', row.get('callers_p99'))}"
+                                      for row in missed)
+    if any(row.get('held') for row in rows):
+        unjudged = [row['kind'] for row in rows if row.get('held') is None and (row.get('n') or row.get('callers_n'))]
+        return 'held' + (f" (unjudged: {', '.join(unjudged)})" if unjudged else '')
+    return 'unjudged' if rows else 'none timed'
+
+
+def at_host_md(phases, title):
+    """The at-host table (``at_host``) of every phase as Markdown: what before_main.sh's summary carries for each b10
+    and reader run, and the run's own report."""
+    def cell(value):
+        return '' if value is None else value
+    lines = [f'## {title}', '',
+             "At the host = the host's own `answer` (take() until the reply's last byte written, every request it "
+             'timed; p99 as its histogram bucket\'s upper bound, `health.reader.stages`) **plus the accept** (the '
+             'packet sent until take(), measured by a one-thread probe in its own process, matched to the scratch '
+             "host's trace), judged against the budget. Beside it: the callers' p99 (B10's probe for `session` and "
+             "`live`), the host's `drain` (the callers' own receive: last byte written until they hung up) and the "
+             "accept probe's own end to end.", '']
+    for phase in phases:
+        if phase.get('skipped'):  # a door phase on a host without the door: recorded, not run
+            lines += [f"### {phase['name']} · not run: {phase['skipped']}", '']
+            continue
+        table = phase.get('at_host')
+        if not table:
+            continue
+        acc, core = table.get('accept_ms') or {}, table.get('core_ms') or {}
+        lines.append(f"### {phase['name']} · {phase.get('seconds')} s · {at_host_verdict(table)}")
+        lines.append('')
+        lines.append(f"- source: {table.get('source')} · the accept at the probe: n {acc.get('n')}, p50 "
+                     f"{acc.get('p50')}, p99 {acc.get('p99')}, max {acc.get('max')} ms · the probe's requests "
+                     f"{table.get('probe_requests')}, failed {table.get('probe_failed')}"
+                     + ''.join(f" · core verb {kind} sent→first byte p99 {row.get('p99')} ms (n {row.get('n')})"
+                               for kind, row in core.items()))
+        lines += ['', '| kind | budget | n | answer p50 / p99 | + accept p99 | at the host p99 | held | callers p99 (n) '
+                  '| drain p50 / p99 | queue p99 | probe end to end p99 (n) |', '|' + '---|' * 11]
+        for row in table.get('rows') or ():
+            held = {True: '✓', False: '✗', None: '—'}[row.get('held')]
+            lines.append(f"| {row['kind']} | {cell(row.get('budget'))} {cell(row.get('limit_ms'))} | {cell(row.get('n'))} "
+                         f"| {cell(row.get('answer_p50'))} / {cell(row.get('answer_p99'))} | {cell(row.get('accept_p99'))} "
+                         f"| {cell(row.get('at_host_p99'))} | {held} | {cell(row.get('callers_p99'))} "
+                         f"({cell(row.get('callers_n'))}) | {cell(row.get('drain_p50'))} / {cell(row.get('drain_p99'))} "
+                         f"| {cell(row.get('queue_p99'))} | {cell(row.get('probe_e2e_p99'))} ({cell(row.get('probe_n'))}) |")
+        lines.append('')
+    return '\n'.join(lines) + '\n'
+
+
+# --- line B leg 5's door (DECISION [ap:QEPPTB] postcondition 5; Conductor -008's steer to line F leg 9) ---------------
+DOOR_CASES = ('door_stopped', 'door_frozen')
+NO_DOOR = 'no door on this host'
+
+
+def door_named(health):
+    """The front-door process ``health.reader.door`` names (line B leg 5: its own process accepting beside the
+    core), or None for a host with none."""
+    door = ((health or {}).get('reader') or {}).get('door')
+    if isinstance(door, dict) and (door.get('pid') or door.get('state') not in (None, '', 'off', 'none')):
+        return door
+    return None
+
+
+def door_skip(kit, health):
+    """Why the door phases cannot run on this host (None when they can): a door case only when the Reader kit has
+    both functions (``case_door_stopped``, ``case_door_frozen``: line B's to build) and this host's
+    ``health.reader.door`` names a door."""
+    missing = [f'case_{case}' for case in DOOR_CASES if not callable(getattr(kit, f'case_{case}', None))]
+    if missing:
+        return f"{NO_DOOR}: the Reader kit has no {' or '.join(missing)}"
+    if door_named(health) is None:
+        return f'{NO_DOOR}: health.reader.door names none'
+    return None
+
+
+def skipped_phase(name, why):
+    """A door phase recorded, not run: no time spent, no budget judged."""
+    now = time.time()
+    return {'name': name, 'start': now, 'end': now, 'seconds': 0.0, 'skipped': why, 'case': {'skipped': why}}
+
+
+def stranded_of(case):
+    """What a door case says it stranded (its keys naming them), for the report beside what the callers saw."""
+    return {key: value for key, value in (case or {}).items() if 'strand' in key} if isinstance(case, dict) else {}
+
+
+def door_phases(run, kit, sock, root, hold, freeze, recovered, door):
+    """Line B leg 5's door under the whole load, after the Reader's own cases: with ``door`` None, ``door_stopped``
+    (``kit.case_door_stopped(sock)``, then a hold, as ``stopped``), ``door_frozen`` (``kit.case_door_frozen(sock,
+    freeze, during=...)``, the frozen phase's usual during: the freeze held, then the log's state) and one
+    ``door_recovered``, each through ``run(name, work, probe_s)`` (a B10 phase); else both door phases recorded as not
+    run, ``door`` saying why (``NO_DOOR``). Answers the phases, in order."""
+    if door:
+        return [skipped_phase(name, door) for name in DOOR_CASES]
+    return [run('door_stopped', lambda: {**kit.case_door_stopped(sock), 'then_s': (time.sleep(hold), hold)[1]}, 4),
+            run('door_frozen', lambda: kit.case_door_frozen(
+                sock, freeze, during=lambda: (time.sleep(freeze), kit.wal_state(root))[1]), freeze),
+            run('door_recovered', recovered, None)]
+
+
 def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     """One phase of B10: ``work()`` (line B's case, or a hold) with the host's ``health`` at both ends (its slow
     steps, verbs and Reader numbers), the core's, the whole Reader's (``health.reader.cpu_s``; ``/proc`` of the front's
@@ -1428,7 +1795,7 @@ def b10_phase(rig, kit, name, work, probe_s=None, last=None):
     out = {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case,
            'window': window(before, after, started), 'loop_lag_ms': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
            'reader_before': before.get('reader'), 'reader_after': after.get('reader'), 'cpu_share': share,
-           'wal_bytes': (after.get('load') or {}).get('wal_bytes')}
+           'wal_bytes': (after.get('load') or {}).get('wal_bytes'), 'door_after': door_named(after)}
     if side is not None:
         try:
             out['core_probe'] = side.result(timeout=probe_s + 120)
@@ -1501,13 +1868,17 @@ def work_share(calls, costs):
             'by_kind': ranked(kinds), 'parts': ranked(parts, 16), 'unpriced': unpriced}
 
 
-def b10_numbers(phase, answers, probed, calls, costs=None):
+def b10_numbers(phase, answers, probed, calls, costs=None, accepted=()):
     """One phase's budgets from the whole run's records: B1 at the stand-ins, B2/B3/B4 at the probe, B3-B5 at the
     callers (the mix after lines C and D, through the Reader: B3 its ``state``, ``seat_facts`` and ``quota``, B5 its
     v1 ``list`` pages, its question pages, ``inventory``, and the held rows' ``changes`` pages), B6 from the host's
     own slow steps; the Reader's hand-offs and refusals in the phase (the link's counts carry across a restart, the
     Reader's own start again) and the answers it gave a second; every verb at the callers (``callers_by_verb``) and
-    where the Reader's work went (``work``, by ``costs``: ``unit_costs`` of the quiet probes)."""
+    where the Reader's work went (``work``, by ``costs``: ``unit_costs`` of the quiet probes); B3-B5 at the host
+    (``at_host``: the phase's ``health.reader.stages`` delta, ``stages``, and the ``accepted`` probe's requests in
+    it). A door phase recorded as not run (``skipped``) has no numbers but that."""
+    if phase.get('skipped'):
+        return {'skipped': phase['skipped'], 'held': {}}
     t0, t1 = phase['start'], phase['end']
     inside = [entry for entry in probed if t0 <= entry['t'] < t1]
     probe = {}
@@ -1534,7 +1905,12 @@ def b10_numbers(phase, answers, probed, calls, costs=None):
 
     def held(value):
         return None if value is None else value <= BUDGET_MS
+    stages = stage_delta(after.get('stages'), before.get('stages'))
+    seen = {verb: row for verb, row in verbs.items() if not verb.startswith(('walk:', 'request:')) and verb != 'caller'}
+    for kind in ('session', 'live'):  # B10's own probe asks these; the mix does not
+        seen.setdefault(kind, probe[kind])
     return {
+        'at_host': at_host(stages, seen, accept_window(accepted, t0, t1)), 'stages': stages,
         'B1': {'hook_ms': hook, 'permission_ms': permission},
         'B2': {'send_ms_caller': probe['send'], 'send_p99_ms_host': window_.get('send_p99_ms_host')},
         'B3': {'session_ms': probe['session'], 'state_ms_callers': verbs.get('state'),
@@ -1556,21 +1932,26 @@ def b10_numbers(phase, answers, probed, calls, costs=None):
                  'B2': held(probe['send']['p99']), 'B6': held(longest)}}
 
 
-def b10_storm(rig, ctx, kit):
-    """The whole load (``--streaming`` streaming, started together; Sends from the probe; the 200 callers) while
-    line B's four cases run in turn, each in its own phase, then the write-ahead log 20 and 30 s after the run."""
+def b10_storm(rig, ctx, kit, door=None):
+    """The whole load (``--streaming`` streaming, started together; Sends from the probe; the 200 callers, in the
+    run's shape) while line B's four cases run in turn, each in its own phase, and, when ``door`` is None (this host
+    has line B leg 5's door and the kit its two door cases; else ``door`` says why not), the door stopped and frozen
+    after the Reader's own, then one recovery; the accept probe beside it all; then the write-ahead log 20 and 30 s
+    after the run."""
     args, sock, root = rig.args, str(rig.socket), rig.root
     hold, freeze = args.hold, args.freeze
     # Every streaming phase below, room for a slow flood, and 15 s a phase for its boundary's health (about 10 s
-    # each under the whole load at full scale); what is left over is the tail, still streaming.
-    stream_s = 6 * hold + freeze + max(30, 3 * hold) + 15 * 7
-    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
+    # each under the whole load at full scale); what is left over is the tail, still streaming. The door's three
+    # phases (stopped and its hold, frozen, recovered) add their own when they run.
+    stream_s = 6 * hold + freeze + max(30, 3 * hold) + 15 * 7 + (0 if door else 2 * hold + freeze + 15 * 3)
+    callers = mix_callers(rig, ctx)
     samples, stop = [], threading.Event()
     sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(root)})
-    out = {'stream_s': stream_s, 'wal_at_start': kit.wal_state(root)}
+    out = {'stream_s': stream_s, 'wal_at_start': kit.wal_state(root), 'door': door or 'run'}
     out['held_warm'] = callers.warm()  # the App's held rows, filled before the load (line D's four-tab proof does so)
     probe = Probe(rig, ctx['idle'], ctx['sessions'])
+    if rig.tracing:  # the accept no host stamp sees, beside the callers (B3-B5 at the host)
+        rig.accept_probe = AcceptProbe(rig, [eid for eid, _ in ctx['sessions']], ctx['idle'])
     stream_sends, out['streams_started'] = start_streams(rig, ctx['streaming'], stream_s)
     accepted = out['streams_started']
     streams_end = time.time() + stream_s  # the last stream accepted ends then; the first one this much earlier:
@@ -1596,6 +1977,8 @@ def b10_storm(rig, ctx, kit):
         phases.append(b10_phase(rig, kit, 'frozen', lambda: kit.case_frozen(
             sock, freeze, during=lambda: (time.sleep(freeze), kit.wal_state(root))[1]), freeze, last))
         phases.append(b10_phase(rig, kit, 'recovered', recovered, None, last))
+        phases += door_phases(lambda name, work, probe_s: b10_phase(rig, kit, name, work, probe_s, last), kit, sock,
+                              root, hold, freeze, recovered, door)
         phases.append(b10_phase(rig, kit, 'flooded', lambda: kit.Background('case_flooded', sock, FLOOD,
                                                                             args.flood).result(timeout=600), 8, last))
         phases.append(b10_phase(rig, kit, 'slow_and_abandoned', slow_and_abandoned, 5, last))
@@ -1613,7 +1996,10 @@ def b10_storm(rig, ctx, kit):
         phase['streams'] = ('all' if phase['end'] <= first_end else 'none' if phase['start'] >= streams_end
                             else 'partial')
     out['callers_still_in_a_call'] = callers.stop()
+    out['callers_shape'] = callers.describe()
     out['probe'] = probe.stop()
+    if rig.accept_probe is not None:
+        rig.accept_probe.stop()
     out['window_end'] = time.time()
     # The run is over: 30 s later every frame is checkpointed and the log no longer grows (item 33). The Reader's
     # numbers beside each look say whether a read it still runs holds the log back.
@@ -1630,8 +2016,12 @@ def b10_storm(rig, ctx, kit):
     while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
         time.sleep(1)
     answers, probed, costs = agent_answers(rig), probe.entries(), unit_costs(rig.result.get('quiet'))
+    accepted = []
+    if rig.accept_probe is not None:  # the trace is complete: every front flushed it a quarter-second at most later
+        accepted, out['accept_probe'] = rig.accept_probe.matched(keep=rig.args.out)
     for phase in phases:
-        phase['numbers'] = b10_numbers(phase, answers, probed, callers.calls, costs)
+        phase['numbers'] = b10_numbers(phase, answers, probed, callers.calls, costs, accepted)
+        phase['at_host'] = phase['numbers'].get('at_host')
     worst = max((s.get('wal_bytes') or 0 for s in samples), default=None)
     frozen = next((phase.get('case') or {} for phase in phases if phase['name'] == 'frozen'), {})
     out.update({
@@ -1674,7 +2064,7 @@ def serving(rig, health, limit=1800):
 #   id=opc@rig.b10,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 and every verb at the callers from the mix after lines C and D (its questions and the App's held rows, warmed first), B6 from the host's slow steps, the whole Reader's CPU (health.reader.cpu_s over every Reader process, /proc of the front on an older host, a /proc sum beside it), its answers a second and its work by caller kind (count × quiet cost), per phase; the write-ahead log 30 s after the run.,
+#   comment=B10 on the scale rig (contract rev 1 §11; [ap:BQKQDF] items 33, 36, 73): the full rig's history and 500 stand-ins on a host started with line B's Reader on, its cards built first; quiet probes with the questions; then the whole load while line B's four kit cases run in turn (stopped, frozen 60 s, then the door stopped and frozen where the host has line B leg 5's door and the kit its cases, else recorded as no door on this host; flooded, slow and abandoned callers), then the callers alone (readers_only), B1 at the stand-ins, B2-B4 from a probe process, B3-B5 and every verb at the callers from the mix after lines C and D (each caller in its own process as the real ones, the App's in one), B3-B5 at the host (the answer stage plus a one-thread probe's accept matched to the host's trace), B6 from the host's slow steps, the whole Reader's CPU (health.reader.cpu_s over every Reader process, /proc of the front on an older host, a /proc sum beside it), its answers a second and its work by caller kind (count × quiet cost), per phase; the write-ahead log 30 s after the run.,
 # ]
 def b10(rig):
     """B10: the Reader stopped, then frozen for 60 s, flooded and fed slow and abandoned callers, under the whole load
@@ -1705,24 +2095,34 @@ def b10(rig):
                       'launch_s': launch_s, **settle(rig)}
     result['quiet'], calls = quiet(rig, ctx, questions=True)
     result['quiet_calls'] = len(calls)
-    result['storm'] = b10_storm(rig, ctx, kit)
+    health = rig.call('health')
+    result['door'] = {'named': door_named(health), 'skipped': door_skip(kit, health)}
+    result['storm'] = b10_storm(rig, ctx, kit, door=result['door']['skipped'])
     result['budgets'] = b10_budgets(result)
 
 
 def b10_budgets(result):
+    """B10's verdict (B1, B2 and B6 held in every case that ran: the Reader's, and the door's where this host has
+    one), the write-ahead log after the run, which door phases ran, and B3-B5 at the host per phase."""
     storm = result.get('storm') or {}
     phases = {phase['name']: phase['numbers'] for phase in storm.get('phases') or []}
+    ran = {name: numbers for name, numbers in phases.items() if not (numbers or {}).get('skipped')}
     wal = storm.get('wal') or {}
-    held = {name: (phases.get(name) or {}).get('held') for name in B10_CASES}
-    # A phase that did not run, or one with no sample of a budget, holds nothing.
+    cases = [*B10_CASES, *(name for name in DOOR_CASES if name in ran)]
+    held = {name: (phases.get(name) or {}).get('held') for name in cases}
+    # A phase that did not run, or one with no sample of a budget, holds nothing; a door phase recorded as not run
+    # (no door on this host) is not a case of this run.
     every_case = all(flags and all(value is True for value in flags.values()) for flags in held.values())
-    return {'phases': {name: (numbers or {}).get('held') for name, numbers in phases.items()},
-            'B10': {'B1_B2_B6_held_in_every_case': every_case,
+    return {'phases': {name: (numbers or {}).get('held') for name, numbers in ran.items()},
+            'B10': {'B1_B2_B6_held_in_every_case': every_case, 'cases': cases,
+                    'door_phases': {name: (phases.get(name) or {}).get('skipped') or 'run' for name in DOOR_CASES
+                                    if name in phases},
                     'wal_checkpointed_and_still': bool(wal.get('checkpointed')) and not wal.get('growing'),
                     'wal_bytes_after_30s': (wal.get('after_30s') or {}).get('wal_bytes'),
                     'wal_bytes_max_during': wal.get('max_bytes_during'),
                     'reader_restarts': (storm.get('reader_final') or {}).get('restarts'),
-                    'reader_state_at_end': (storm.get('reader_final') or {}).get('state')}}
+                    'reader_state_at_end': (storm.get('reader_final') or {}).get('state')},
+            'B3_B5_at_host': {name: at_host_verdict((numbers or {}).get('at_host')) for name, numbers in ran.items()}}
 
 
 def report_b10(result):
@@ -1747,7 +2147,10 @@ def report_b10(result):
              f"- the core's garbage collections over the phases: {gc_line(gc_total(storm.get('phases') or []))}",
              f"- the Reader's CPU from {((storm.get('phases') or [{}])[0].get('cpu_share') or {}).get('reader_source')}"
              f" (the whole Reader on a host with line B's processes; in brackets a /proc sum over its processes alive"
-             f" through each phase)", '',
+             f" through each phase)",
+             f"- the callers: {json.dumps(storm.get('callers_shape'))} · the accept probe: "
+             f"{json.dumps(storm.get('accept_probe'))}",
+             f"- line B leg 5's door: {json.dumps(result.get('door'))}", '',
              '## Per phase (p99 ms; B1 at the stand-ins, B2-B4 at the probe, B3-B5 at the callers, B6 the host\'s)', '',
              '| phase | s | streams | B1 hook | B1 perm | B2 Send | B2 host | B6 longest (its GC) | >50 ms | busy | '
              'GC longest · ≥ 50 ms | B3 session | B3 state | B3 seat_facts · quota | B4 live cards | B4 live walk | '
@@ -1759,6 +2162,9 @@ def report_b10(result):
         return '' if not value else value.get('p99')
     for phase in storm.get('phases') or []:
         n = phase.get('numbers') or {}
+        if phase.get('skipped'):
+            lines.append(f"| {phase['name']} | 0 | — | {phase['skipped']} |" + ' |' * 19)
+            continue
         b1, b2, b3, b4, b5, b6 = (n.get(key) or {} for key in ('B1', 'B2', 'B3', 'B4', 'B5', 'B6'))
         reader, cpu, callers = n.get('reader') or {}, n.get('cpu_share') or {}, n.get('callers') or {}
         refused = sum(reader.get(f'refused_{key}') or 0 for key in ('not_running', 'not_answering', 'one_request'))
@@ -1779,7 +2185,16 @@ def report_b10(result):
             f"{json.dumps(callers.get('errors'))} | {reader.get('handed_off')} / {refused} / {reader.get('busy')} | "
             f"{cpu.get('core')} / {cpu.get('reader')} ({cpu.get('reader_proc_sum')}) / {cpu.get('rig')} | "
             f"{(n.get('core_probe') or {}).get('p99_ms')} | {json.dumps(case)[:160]} |")
-    lines += ['', f"- the App's held rows, filled before the load: {json.dumps(storm.get('held_warm'))}", '',
+    lines.append('')
+    for phase in storm.get('phases') or []:  # what a door case stranded, beside what the callers saw in it
+        if phase['name'] in DOOR_CASES and not phase.get('skipped'):
+            seen = (phase.get('numbers') or {}).get('callers') or {}
+            lines.append(f"- {phase['name']}: stranded {json.dumps(stranded_of(phase.get('case')))} · the callers "
+                         f"{seen.get('failed')} of {seen.get('calls')} failed {json.dumps(seen.get('errors'))} · the "
+                         f"door after it {json.dumps(phase.get('door_after'))}")
+    lines += ['', at_host_md(storm.get('phases') or [], 'B3–B5 at the host, per phase (§11: the 99th percentile at '
+                                                       'the host)'),
+              f"- the App's held rows, filled before the load: {json.dumps(storm.get('held_warm'))}", '',
               "## The Reader's work by caller kind (count × quiet cost; the probe's own reads not included)", '',
               '| phase | answered / s | CPU Reader | the App\'s share | by kind (share) | largest parts (share) | '
               'unpriced |', '|---|---|---|---|---|---|---|']
@@ -2053,7 +2468,7 @@ def profile_phase(rig, kit, name, work):
                   'cpu_s': round((row.get('cpu_s') or 0) - ((rows0.get(row.get('pid')) or {}).get('cpu_s') or 0), 3)}
                  for row in after.get('processes') or ()]
     return {'name': name, 'start': started, 'end': ended, 'seconds': round(span, 1), 'case': case, 'reader_pid': pid,
-            'restarted': not same, 'answered': answered,
+            'stages': stage_delta(after.get('stages'), before.get('stages')), 'restarted': not same, 'answered': answered,
             'answers_per_s': round(answered / span, 1) if answered is not None else None,
             'reader_cores': round(cpu / span, 3) if cpu is not None else None, 'cpu_source': source,
             'reader_cores_proc_sum': proc_cores(procs0, procs1, span), 'rss_mb': after.get('rss_mb'),
@@ -2148,7 +2563,7 @@ def tabs(rig, count, every, seconds):
 #   id=opc@rig.reader_profile,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Reader profiled at full scale (clarification 122): B10's history, 500 stand-ins and the Reader on with ReaderProfile inside it; the whole load (streams and the mix) then the callers alone (readers_only), then the same calls at 1, 8 and 50 callers, then the App's live poll from 8 tabs against one shared read; per span the whole Reader's cores and CPU per answer (health.reader.cpu_s, the source named, a /proc sum over its processes beside it), each process's answers and CPU, the front's threads (user, system, runnable, context switches) and the per-call-kind wall, CPU, SQLite, decoding and encoding merged over its query and bulk processes.,
+#   comment=The Reader profiled at full scale (clarification 122): B10's history, 500 stand-ins and the Reader on with ReaderProfile inside it; the whole load (streams and the mix, its callers in their own processes as the real ones) then the callers alone (readers_only), then the same calls at 1, 8 and 50 callers, then the App's live poll from 8 tabs against one shared read; per span the whole Reader's cores and CPU per answer (health.reader.cpu_s, the source named, a /proc sum over its processes beside it), each process's answers and CPU, the front's threads (user, system, runnable, context switches), the per-call-kind wall, CPU, SQLite, decoding and encoding merged over its query and bulk processes, and B3-B5 at the host (the answer stage plus the accept probe's accept, beside the callers).,
 # ]
 def reader_profile(rig):
     """Clarification 122: why the Reader's answers cost about 20 times their quiet CPU under concurrency. B10's
@@ -2179,9 +2594,10 @@ def reader_profile(rig):
     result['quiet'], _ = quiet(rig, ctx, questions=True)
     samples, stop = [], threading.Event()
     sampling = sampler(rig, samples, stop, every=2, extra=lambda: {'wal_bytes': wal_bytes(rig.root)})
-    callers = Callers(rig.socket, ctx['sessions'], streaming=ctx['streaming'], managers=ctx['managers'],
-                      programs=ctx['programs'], sockets=ctx.get('sockets', ()), scale=args.callers / 200)
+    callers = mix_callers(rig, ctx)
     result['held_warm'] = callers.warm()
+    if rig.tracing:  # the accept no host stamp sees, through every span (B3-B5 at the host)
+        rig.accept_probe = AcceptProbe(rig, [eid for eid, _ in ctx['sessions']], ctx['idle'])
     phases = []
     if ctx['streaming'] and args.seconds > 0:
         streams_s = args.seconds
@@ -2194,6 +2610,7 @@ def reader_profile(rig):
         callers.start()
     phases.append(profile_phase(rig, kit, 'readers_only', lambda: time.sleep(2 * args.hold)))
     result['callers_still_in_a_call'] = callers.stop()
+    result['callers_shape'] = callers.describe()
     try:
         version = rig.call('changes', since=HELD_PROBE_SINCE, fields='card', limit=1).get('version') or 0
     except (OSError, HostError):
@@ -2208,17 +2625,29 @@ def reader_profile(rig):
                                     lambda: tabs(rig, count, 3.0, args.sweep_seconds)))
     stop.set()
     sampling.join(10)
+    accepted = []
+    if rig.accept_probe is not None:
+        rig.accept_probe.stop()
+        accepted, result['accept_probe'] = rig.accept_probe.matched(keep=args.out)
     costs = unit_costs(result['quiet'])
+    labels = {'live cards': 'live', 'v1 live page': 'list', 'question page': 'inventory', 'changes page': 'changes'}
     for phase in phases:
+        seen = {}
         if phase['name'] in ('load', 'readers_only'):
             mine = [entry for entry in callers.calls if phase['start'] <= entry['at'] < phase['end']]
             phase['callers'] = {'calls': len(mine), 'failed': sum(not entry['ok'] for entry in mine),
                                 'by_verb': by_verb(mine), 'work': work_share(mine, costs)}
+            seen = {verb: row for verb, row in phase['callers']['by_verb'].items()
+                    if not verb.startswith(('walk:', 'request:')) and verb != 'caller'}
+        elif isinstance(phase.get('case'), dict) and 'by_call' in phase['case']:  # the sweep's own calls, by label
+            seen = {labels.get(label, label): row for label, row in phase['case']['by_call'].items() if row}
+        phase['at_host'] = at_host(phase.get('stages'), seen, accept_window(accepted, phase['start'], phase['end']))
     result['phases'] = phases
     result['machine'] = load_note(samples)
     result['budgets'] = {'reader': {phase['name']: {key: phase.get(key) for key in
                                                     ('answers_per_s', 'reader_cores', 'cpu_ms_per_answer')}
-                                    for phase in phases}}
+                                    for phase in phases},
+                         'B3_B5_at_host': {phase['name']: at_host_verdict(phase['at_host']) for phase in phases}}
 
 
 def report_reader(result):
@@ -2231,7 +2660,12 @@ def report_reader(result):
              f"{(result.get('cold') or {}).get('start_s')} s · first build {(result.get('cold') or {}).get('first_build_s')} s"
              f" · live {(result.get('live') or {}).get('count')} · the App's held rows: {json.dumps(result.get('held_warm'))}",
              f"- machine: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · all cores busy "
-             f"{load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}", '',
+             f"{load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
+             f"- the callers (load, readers_only): {json.dumps(result.get('callers_shape'))} · the sweep's callers and "
+             f"the live poll's tabs: threads of the rig's own process · the accept probe (every span): "
+             f"{json.dumps(result.get('accept_probe'))}", '',
+             at_host_md(result.get('phases') or [], 'B3–B5 at the host, per span (§11: the 99th percentile at the '
+                                                     'host)'),
              '## Per span: the Reader process', '',
              '| span | s | answers / s | Reader cores (its /proc sum) | CPU ms an answer | source | RSS MB | query '
              'processes | front threads | queued at end | log frames before → after |',
@@ -2325,6 +2759,12 @@ def main(argv=None):
     parser.add_argument('--slow', type=int, default=16, help='b10: callers that never read their reply')
     parser.add_argument('--abandoned', type=int, default=64, help='b10: callers that hang up after sending')
     parser.add_argument('--sweep-seconds', type=float, default=30, help='reader: seconds of each sweep and live-poll span')
+    parser.add_argument('--callers-shape', choices=('processes', 'threads'), default='processes',
+                        help="the mix's callers each as the real one runs (the App's process, each script's own), or "
+                             "every caller a thread of the rig's process (the shape before line F leg 9)")
+    parser.add_argument('--trace', choices=('on', 'off'), default='on',
+                        help="b10, reader: the scratch host's per-request trace and the accept probe (B3-B5 at the "
+                             "host); off keeps the stages alone")
     args = parser.parse_args(argv)
     if args.mode in ('b10', 'reader'):
         if args.reader == 'off':
@@ -2345,6 +2785,9 @@ def main(argv=None):
         if 'budgets' in rig.result:
             (out / f'{args.mode}.md').write_text({'full': report_full, 'b10': report_b10,
                                                   'reader': report_reader}.get(args.mode, report)(rig.result))
+        if args.mode in ('b10', 'reader') and 'budgets' in rig.result:  # before_main.sh's summary carries it
+            spans = (rig.result.get('storm') or {}).get('phases') if args.mode == 'b10' else rig.result.get('phases')
+            (out / 'at-host.md').write_text(at_host_md(spans or [], f'B3–B5 at the host · {args.mode}'))
         elif 'verdict' in rig.result:
             (out / f'{args.mode}.md').write_text(f"# Rig {args.mode}\n\n- host: {rig.result.get('host_tree')}\n- kill: "
                                                  f"{rig.result.get('kill')} · machine at the kill "
