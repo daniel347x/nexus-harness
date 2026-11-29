@@ -11,8 +11,8 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   and a 50 ms sweep; a reader whose file grew is woken when a ``COALESCE_SECONDS`` read-coalescing window ends, at
   once when the new bytes hold a control frame or a turn's result, so one read pays its fixed cost for several frames: clarification
   110(5)) and syncs the log: after ``target = store.commit_seq`` is read, the host-appended files dirtied
-  so far and the channel files a waiting barrier needs (one at a time, a burst's round of ``WAVE_FROM`` or more as
-  one wave: clarification 129), then one sync of the log covering every commit through
+  so far and the channel files a waiting barrier needs (one at a time; a scratch host's adaptive wave runs a burst's
+  round of ``WAVE_FROM`` or more at once: clarification 129), then one sync of the log covering every commit through
   ``target`` (and any commit made on the connection outside the store's two funnels); at once when a barrier waits,
   else at least every 25 ms while commits are pending; then one wake of the loop. Nothing is acknowledged before the
   sync that covers it: the converted paths commit deferred and wait at :meth:`Syncer.durable` (the barrier) before
@@ -103,13 +103,14 @@ RECENT_EVENTS = 256             # rederive: the newest events of a generation re
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
 COUNT_BUCKETS = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000)  # commits made between a decision and its barrier
-# Clarifications 123(1) and 129, the adaptive wave: a log round's file syncs run one after another on the Syncer's
-# thread while the round has fewer than WAVE_FROM (over a full W1 two or three syncs in flight made each about 3.4
-# times slower on this device, 6.1 ms against 1.8: leg 6), and as one wave of at most WAVE_WIDTH at once only for a
-# burst's round (R2.4: several at once), so such a round lasts about its waves' slowest syncs rather than their sum. A
-# scratch host's CLAUDE_HOST_SYNC_WAVE sets the width (1: never a wave, no pool) and CLAUDE_HOST_SYNC_WAVE_FROM the
-# threshold, for measuring.
-WAVE_WIDTH = 16
+# Clarifications 123(1) and 129, the adaptive wave: with a width over one, a log round's file syncs run one after
+# another on the Syncer's thread while the round has fewer than WAVE_FROM (two or three syncs in flight made each about
+# 3.4 times slower on this device: leg 6), and as one wave of at most that width only for a burst's round (R2.4:
+# several at once). Off by default (1: one after another, no pool): over W1 (leg 7, B C B C, no device stall) a wave of
+# 16 at four or more shortened those rounds (4-7 files 4.2 ms a round, 8-15 files 6.1 ms, against about 1.8 ms a file
+# in turn) and kept B1, but cost B2 about 20 ms at p99 in both runs (91-93 ms against 64-76), so it stays a scratch
+# host's CLAUDE_HOST_SYNC_WAVE (the width) and CLAUDE_HOST_SYNC_WAVE_FROM (the threshold), for measuring.
+WAVE_WIDTH = 1
 WAVE_FROM = 4
 RING = 1024                     # clarification 123(1): the cycles kept for the barrier split (their start and end)
 SPLIT_SLOW_MS = 50.0            # ... a waiter this slow keeps its parts' sums, the slowest SLOWEST_KEPT their account
@@ -1611,7 +1612,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn, a burst's round of four or more as one wave of at most 16 at once (clarifications 105 and 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a control frame or a turn's result (clarification 110(5): one read, and its fixed cost, for the frames of a window); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
     # ]
     def _cycle(self, woke=None):
         self.in_cycle = True
@@ -1735,12 +1736,13 @@ class Syncer:
 
     def _wave(self, fds, paths):
         """Clarifications 123(1) and 129, the adaptive wave: a log round's file syncs, the host files' (open
-        descriptors) and the channel files' (``(key, path)``) a waiting barrier needs. Fewer than ``self.wave_from``
-        run one after another on this thread (two or three syncs in flight each ran about 3.4 times slower on this
-        device over a full W1); a burst's round, at least ``self.wave_from`` (a burst of answers or Sends dirties a
-        ``stdin.bin`` each and needs its session's channel file), runs as one wave on the Syncer's pool, at most
-        ``self.wave`` at once (R2.4: several at once), so it lasts about its waves' slowest syncs rather than the sum of
-        them all. The log's sync follows either way (files before the log). Each sync's wall time is kept, and each
+        descriptors) and the channel files' (``(key, path)``) a waiting barrier needs, one after another on this thread
+        by default (``WAVE_WIDTH`` 1, no pool: a wave cost B2 about 20 ms at p99 over W1). With a scratch host's wave
+        wider than one, fewer than ``self.wave_from`` still run in turn (two or three syncs in flight each ran about 3.4
+        times slower on this device), and a burst's round, at least ``self.wave_from`` (a burst of answers or Sends
+        dirties a ``stdin.bin`` each and needs its session's channel file), runs as one wave on the Syncer's pool, at
+        most ``self.wave`` at once (R2.4: several at once), so it lasts about its waves' slowest syncs rather than the
+        sum of them all. The log's sync follows either way (files before the log). Each sync's wall time is kept, and each
         way's rounds, files and wall time; a channel file's length is recorded as durable, a gone one needs nothing
         more. Answers the errors (none: all durable)."""
         jobs = [(_fsync_fd, fd) for fd in fds] + [(_fsync_channel, path) for _, path in paths]

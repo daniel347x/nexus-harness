@@ -434,10 +434,11 @@ def test_the_barrier_release_writes_only_under_its_condition_in_order_and_hands_
 
 
 def test_a_round_s_file_syncs_run_in_turn_and_a_burst_s_round_as_one_wave(tmp_path, mode, monkeypatch):
-    """Clarification 129, the adaptive wave: a log round with fewer than WAVE_FROM file syncs runs them one after
-    another on the Syncer's thread (two or three in flight each ran slower on this device), a burst's round of at least
-    WAVE_FROM as one wave on the pool, at most WAVE_WIDTH at once; a scratch host's CLAUDE_HOST_SYNC_WAVE=1 never makes
-    a wave (no pool). Every answer is still written only after its bytes and its commit are synced, either way."""
+    """Clarification 129, the adaptive wave: by default (WAVE_WIDTH 1, no pool) a log round's file syncs run one after
+    another on the Syncer's thread (the wave cost B2 about 20 ms at p99 over W1). With a scratch host's wave wider than
+    one, a round with fewer than WAVE_FROM still runs them in turn (two or three in flight each ran slower on this
+    device), and a burst's round of at least WAVE_FROM as one wave on the pool. Every answer is still written only
+    after its bytes and its commit are synced, either way; each way's rounds are counted by size."""
     mode('group')
 
     async def scenario(name, width, start):
@@ -452,21 +453,21 @@ def test_a_round_s_file_syncs_run_in_turn_and_a_burst_s_round_as_one_wave(tmp_pa
             wave = (await host.dispatch({'method': 'health'}))['sync']['wave']
             assert wave['pool'] == (width if width > 1 else 0) and wave['from'] == start and wave['width']['count'] > 0
             return wave['ways']
-    ways = asyncio.run(scenario('adaptive', syncer.WAVE_WIDTH, syncer.WAVE_FROM))
-    assert (syncer.WAVE_WIDTH, syncer.WAVE_FROM) == (16, 4)
+    assert (syncer.WAVE_WIDTH, syncer.WAVE_FROM) == (1, 4)
+    ways = asyncio.run(scenario('default', 1, 4))
+    assert ways['wave']['rounds'] == 0 and ways['serial']['rounds'] > 0, ways  # no pool: never a wave
+    assert sum(size['rounds'] for size in ways['serial']['by_files'].values()) == ways['serial']['rounds'], ways
+    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE', '16')
+    ways = asyncio.run(scenario('adaptive', 16, 4))
     # One session's rounds hold its stdin.bin and its channel file at most: below the threshold, all in turn.
     assert ways['serial']['rounds'] > 0 and ways['wave']['rounds'] == 0, ways
     assert set(ways['serial']['by_files']) <= {'1', '2-3'} and not ways['wave']['by_files'], ways
-    assert sum(size['rounds'] for size in ways['serial']['by_files'].values()) == ways['serial']['rounds'], ways
     monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE_FROM', '2')
-    ways = asyncio.run(scenario('from-2', syncer.WAVE_WIDTH, 2))
+    ways = asyncio.run(scenario('from-2', 16, 2))
     # A round of two or more is now a wave; a round of one is synced in turn (counted by size either way).
     assert ways['wave']['rounds'] > 0 and ways['wave']['files'] >= 2 * ways['wave']['rounds'], ways
     assert ways['serial']['files'] == ways['serial']['rounds'], ways
     assert set(ways['serial']['by_files']) <= {'1'} and '1' not in ways['wave']['by_files'], ways
-    monkeypatch.setenv('CLAUDE_HOST_SYNC_WAVE', '1')
-    ways = asyncio.run(scenario('never', 1, 2))
-    assert ways['wave']['rounds'] == 0 and ways['serial']['rounds'] > 0, ways  # no pool: never a wave
 
 
 def test_the_barrier_wake_jumps_the_loop_queue_and_falls_back_to_its_back(tmp_path, mode):
