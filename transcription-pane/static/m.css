@@ -918,7 +918,7 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-show { grid-area: 1 / 2; align-self: center; z-index: 1; min-height: 44px; padding-inline: 6px; white-space: nowrap; }
 /* The one-line top row has no room for the entry's ⋯: a press and hold on the head opens that same menu (item-stars.js
    holdEntries), with no text selection or iOS callout for that press; once held, the entry lights until the lift. */
-:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-entry-more { display: none; }
+:is(#m-stars, #m-starred) .opc-stars-heading > :is(.opc-stars-entry-more, .opc-stars-entry-listen) { display: none; }
 :is(#m-stars, #m-starred) .opc-stars-head[data-stars-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 :is(#m-stars, #m-starred) .opc-stars-item[data-held] { background: #26324a; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-when { white-space: nowrap; }

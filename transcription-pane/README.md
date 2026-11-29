@@ -3236,6 +3236,20 @@ program ★ and trimming: a starred item never keeps its program or conversation
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
   **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show and ⋯ (the phone: press and hold) are already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
+- **🔊 Read aloud.** Any entry that can be read aloud — a message whose key is a reading key, with a whole saved copy (not a
+  tool call, not a partly kept **oversize** copy) — reads on the one Read Aloud player and then goes on **through the list
+  exactly as it shows**: the current scope, the ★/📝 switches, the text filter and the Manager-session or Date sort, the
+  stars and then the 📝 group. **Desktop:** a 🔊 sits in the entry's top row between **Show ↗** and **⋯** (only on an entry
+  that can be read), and **🔊 Read aloud** is the first action of that entry's ⋯ and of its bottom ⋯ once opened. **Phone:**
+  a press and hold on the entry's head opens that same menu with **🔊 Read aloud** first; the one-line row gains no button.
+  The player's own **Previous** and **Next** walk that order and its last entry says **End of the list** (no wrap to the
+  top); Auto-play carries on by itself with **Next starred item plays in 5 s** and the spoken **Next starred item in five
+  seconds.**, and the switch's hover text names no mark for these readings. Before each entry the lead-in says its
+  conversation and the message's date and time. Listening reads a saved copy only for the entry it opens and the one
+  prepared ahead, and it marks, stars, unstars, notes and reorders nothing: your own ★ Unstar, note or filter change during
+  a reading stays yours, and the walk follows it (an entry that leaves the list leaves the walk, Next being the entry that
+  took its place, while an entry you unstar here stays dimmed in the list and keeps its place). The saved copy, never the
+  conversation, is what is spoken; a tool call and a partly saved copy are skipped.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
   with ★ Starred beside it; the phone goes to Chat, and the ★ tab comes back to the list), without ever changing the Send
@@ -3724,7 +3738,9 @@ and read by ElevenLabs in a pop-over player.
   generation partial on later ends and replay: already playing audio can finish and available blocks/Copy still work,
   but neither an automatic read mark nor a countdown is created;
   Cancel, either button or switching it off stops the countdown. It acts only where the two buttons show, in the same
-  unlocked audio element (no new tap needed).
+  unlocked audio element (no new tap needed). An `items` reading (the ★ list's walk, above) shares this switch: its
+  countdown says **Next starred item plays in N s**, its cue says **Next starred item in five seconds.** (its own cue
+  clip, synthesized once), and it marks nothing, there being no round to mark.
 - **Pre-fetching, one bounded reading ahead** (so ✓ Read & next, Next unread and ordered sections can start promptly): once a round reading is under
   way, the player makes ready the reply Next unread would play (the normalized playlist's full four-field `upcoming`, built by the page's
   `prepare`: nothing marked, no ↩, no jump) with the player's own calls unchanged (`read-aloud.js` `prepare`): a saved,
@@ -3931,13 +3947,13 @@ and read by ElevenLabs in a pop-over player.
   `{position, count, previous, next, more, upcoming, labels: {previous, next, markNext}}`: position/count are nullable
   one-based integers; `upcoming` is a full ReadingKey or null; `more` is the owner's unread count besides this reply,
   never parsed from a notice. Null previous/markNext labels hide those actions; booleans only describe availability.
-  `LeadIn` is `{time, conversation, document, modifiedAt, section, transition, more}`, with nullable raw Unix seconds,
+  `LeadIn` is `{time, conversation, document, modifiedAt, section, transition, below}`, with nullable raw Unix seconds,
   nullable labels, nullable `{position, count, title}`, and `transition: 'start' | 'next' | 'wrapped'`. A document's
   `modifiedAt` is a known source fact, never render time. Generic documents do not fabricate a native message identity.
   The supplied `open(nextSpec, notice?) -> boolean` reuses this player's audio and refuses publication after close or a
   newer playback/navigation intent. Previous/ordinary Next/internal moves pass mark false; only explicit Read & next
-  or the existing opted-in genuine outer-round end passes true to a rounds adapter. Items is playback-only for a later
-  saved-order consumer, not a Starred feature here. Legacy `next` becomes rounds with no Previous/unsupported count or
+  or the existing opted-in genuine outer-round end passes true to a rounds adapter. Items is playback-only for the ★ list's
+  own walk (above), that saved-order consumer: it marks nothing and its Next never passes a mark. Legacy `next` becomes rounds with no Previous/unsupported count or
   position, full scope-qualified upcoming text key, preserved null state/counts/notices, and exactly
   `next.go({markCurrent: mark, open})` — never a new mark field sent to that old callback. Preparation rechecks current
   full key, captured source and intent before warming/handover, retaining its requested key separately from any first
