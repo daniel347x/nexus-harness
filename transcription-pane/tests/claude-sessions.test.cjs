@@ -7,13 +7,14 @@ const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirn
 const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
+const {makeBindingReply}=require('./conversation-harness.cjs');
 const env=(fields={})=>({schemaVersion:1,backend:'claude',...fields});
 const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown',source:'windows-history',scopes:[{scopeRef:'scope',label:'main'},{scopeRef:'trace',label:'agent:a'}]};
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true,opencode,family,storage,limits={maxResidentRows:200}}={}) {
-  const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[];let time=100000,timerId=0,familyPending=false;
+function fixture(transport,{embedded=true,opencode,family,storage,bindingRead,limits={maxResidentRows:200}}={}) {
+  const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[],bindingRequests=[];let time=100000,timerId=0,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read (role=Manager) is its own lane, never counted as a
   // conversation page or a windowed inventory read. Its paired OpenCode programs read keeps the test's rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -40,6 +41,13 @@ function fixture(transport,{embedded=true,opencode,family,storage,limits={maxRes
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
+      if(url.startsWith('/api/conversation/binding?')){
+        bindingRequests.push([url,options]);
+        const data=await bindingRead?.(url,options);
+        if(data!==undefined)return data instanceof Response?data:new Response(JSON.stringify(data));
+        return new Response(JSON.stringify({schemaVersion:1,backend:'conversation',outcome:'unavailable',
+          status:'unavailable',descriptor:null,binding:null,error:'Fixture exact binding source is unavailable'}),{status:503});
+      }
       if(url==='/api/showcase')return new Response(JSON.stringify({schemaVersion:1,showcase:{}}));
       if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
       if(url==='/api/history/trimmed')return new Response(JSON.stringify({error:'older fixture server'}),{status:404}); // loadTrimmed's own lane
@@ -54,8 +62,22 @@ function fixture(transport,{embedded=true,opencode,family,storage,limits={maxRes
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+presenterSource+'\n'+source,ctx);
   ctx.document=doc;
-  const api=ctx.opcClaudeHistory.create(doc,{limits});return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+  const api=ctx.opcClaudeHistory.create(doc,{limits});return {api,ctx,el,requests,ocRequests,familyRequests,bindingRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
+function assertRenewalObserved(f,before){
+  const run=f.api.conversationSnapshot();
+  if(Object.hasOwn(run,'renewal')){
+    assert.ok(run.renewal!==null || (run.binding?.sessionRef!==before.binding?.sessionRef || run.epoch!==before.epoch),
+      'The model owns the pending renewal or has settled the fresh identity');
+    if(run.renewal)for(const field of ['oldBinding','desiredCoverage','checkedCoverage','lastError'])
+      assert.ok(Object.hasOwn(run.renewal,field));
+  }else assert.equal(run.lastError?.outcome,'changedBinding','The actual refused read starts the base repair path');
+}
+const renewalSettled=(f,sessionRef,epoch)=>{
+  const run=f.api.conversationSnapshot();
+  return !run.loading && run.binding?.sessionRef===sessionRef && run.epoch===epoch &&
+    (!Object.hasOwn(run,'renewal') || run.renewal===null);
+};
 // A page starts with its program/home sections collapsed (3dabcd2); a case that inspects rows inside a
 // section opens it first, exactly as a heading click does.
 const openSections=f=>{for(let pass=0;pass<4;pass++){const shut=[...f.el('sessions-list').children].filter(g=>g.dataset.group && g.children.length===1 && String(g.children[0]?.textContent||'').startsWith('▸'));if(!shut.length)return;for(const g of shut)g.children[0].onclick();}};
@@ -204,7 +226,7 @@ test('U12.13 CSS: larger blue-purple headers are scoped to top-level sections, n
   assert.ok(users.every(m=>!/(?:padding|margin|background|border|opacity|font-size):/.test(m[2].replace('opacity:1;','').replace(/font-size:var\(--section-heading-(?:toggle-)?fs\);/,''))),'only header type and colour, no section contents or spacing');
 });
 test('U12.12 gauge: a stale-generation resync keeps the same conversation last figure across fresh handles, with its unknown/as-of disclosure',async()=>{
-  const old={...session,source:'host',role:'Manager',executionId:'cc-gauge-one',generation:1},fresh={...old,sessionRef:'fresh',generation:2},
+  const old={...session,uuid:'00001212-0000-4000-8000-000000000001',source:'host',role:'Manager',executionId:'cc-00001212-0000-4000-8000-000000000001',generation:1},fresh={...old,sessionRef:'fresh',generation:2},
     measured={state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:50},
     unknown={state:'unavailable',reason:'no completed model call yet in this generation'};
   const events=[{...event(1),seq:0},{...event(2),seq:1}];let stale=false;
@@ -213,15 +235,20 @@ test('U12.12 gauge: a stale-generation resync keeps the same conversation last f
     const q=new URLSearchParams(url.split('?')[1]);
     if(stale && q.get('sessionRef')===old.sessionRef)return new Response(JSON.stringify({error:'host generation changed; reselect',status:'stale-generation'}),{status:409});
     return page(events,{sessionRef:q.get('sessionRef'),contextReadout:stale?unknown:measured});
-  },{embedded:false});
+  },{embedded:false,bindingRead:url=>makeBindingReply({descriptor:fresh,epoch:'epoch'},
+    Object.fromEntries(new URLSearchParams(url.split('?')[1])))});
   await f.api.browse(old);const node=f.api.state.rows.get('r1').node;
   assert.equal(f.el('context-gauge').dataset.known,'true');stale=true;
-  await f.api.page('delta','delta');assert.ok(f.api.state.resync);await f.api.resync();
-  assert.equal(f.api.state.resync,null);assert.equal(f.api.state.session.sessionRef,'fresh');assert.equal(f.api.state.rows.get('r1').node,node,'resync still checks and retains the resident rows');
+  const before=f.api.conversationSnapshot();
+  await f.api.page('delta','delta');assertRenewalObserved(f,before);
+  const operation=f.api.resync();Promise.resolve(operation).catch(()=>{});
+  for(let i=0;i<30 && !renewalSettled(f,'fresh','epoch');i++)await f.flush();
+  assert.ok(renewalSettled(f,'fresh','epoch'));
+  assert.equal(f.api.state.session.sessionRef,'fresh');assert.equal(f.api.state.rows.get('r1').node,node,'resync still checks and retains the resident rows');
   assert.equal(f.el('context-gauge').dataset.known,'true','a reissued handle must not orphan the same conversation figure');
   assert.match(f.el('context-gauge').title,/294,246 tokens.*29\.4%.*as of.*newest read unknown: no completed model call yet in this generation.*showing the last known figure/);
   assert.match(f.el('history-activity').textContent,/context unknown/,'the banner never claims a new-generation measurement');
-  await f.api.browse({...fresh,sessionRef:'different',executionId:'cc-gauge-two'});
+  await f.api.browse({...fresh,sessionRef:'different',uuid:'00001212-0000-4000-8000-000000000002',executionId:'cc-00001212-0000-4000-8000-000000000002'});
   assert.equal(f.el('context-gauge').dataset.known,'false','no figure leaks to a different execution');
 });
 test('U12.12 gauge identity: native handle reissues and child handle reissues retain only their own last figure',async()=>{
@@ -346,7 +373,8 @@ test('wrong FileEpoch/permanent response retains old view, blocks polls and requ
   let wrong=false;const f=fixture(()=>page([event(wrong?2:1)],{fileEpoch:wrong?'replacement':'epoch'}));await f.api.browse(session);wrong=true;
   // FMPZO7: a changed FileEpoch means the server rebuilt its index (a restart, an eviction): the old view
   // stays, nothing is spliced, and a resync re-reads it by position instead of stopping for a reselect.
-  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync,'a resync starts');
+  const before=f.api.conversationSnapshot();
+  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assertRenewalObserved(f,before);
   assert.ok(f.api.state.rows.has('r1'));assert.equal(f.api.state.rows.has('r2'),false);
   assert.match(f.el('history-status').textContent,/Reconnecting: the server no longer knows this view’s handles \(history identity\/FileEpoch changed/);
 });

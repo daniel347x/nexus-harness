@@ -157,7 +157,7 @@
       };
       const anchor=(node,row)=>({key:row.key,recordRef:row.speakEvent.recordRef,seq:row.seq,
         offset:node.getBoundingClientRect().top-viewport.getBoundingClientRect().top});
-      const idle=()=>!state.loading&&!state.edgeBusy&&!state.navPending&&!state.blocked&&!state.resync;
+      const idle=()=>!state.loading&&!state.edgeBusy&&!state.navPending&&!state.blocked&&!api.conversationSnapshot().renewal;
       const managerReads=requests=>requests.filter(url=>{
         const u=new URL(url,location.href);
         return u.pathname==='/api/claude/events'&&u.searchParams.get('sessionRef')===t.sessionRef&&u.searchParams.get('cursor')!==ref('D');

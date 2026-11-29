@@ -10,6 +10,7 @@ const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversatio
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
+const {makeBindingReply}=require('./conversation-harness.cjs');
 const PAGE=JSON.parse(fs.readFileSync(path.join(__dirname,'opencode-conversation-events.json'),'utf8'));
 const SID=PAGE.sessionRef,EPOCH=PAGE.fileEpoch,CHILD='ses_child000001';
 const clone=v=>JSON.parse(JSON.stringify(v));
@@ -25,10 +26,19 @@ function rows(n,from=0) {
 // The U1 events/inspect routes, offline: newest ≤100 rows without a cursor, fromSeq/forward cursors, deltas with
 // replacement rows, an index-local epoch (stale → 409) and a cursor that requires the epoch.
 function ocServer(sessions) {
-  const srv={sessions,reads:[],inspects:[],fail:null,ack:null};
+  const srv={sessions,reads:[],inspects:[],bindings:[],fail:null,ack:null};
   const reply=(code,status,error)=>new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status,error}),{status:code});
   srv.handle=(url,body)=>{
     const u=new URL(url,'http://pane'),q=Object.fromEntries(u.searchParams);
+    if(u.pathname==='/api/conversation/binding'){
+      srv.bindings.push(q);
+      const id=q.sessionKey?.replace(/^opencode:/,''),session=sessions[id];
+      if(q.projection!=='opencode' || !q.sessionKey?.startsWith('opencode:') || !session)
+        return new Response(JSON.stringify({schemaVersion:1,backend:'conversation',outcome:'missing',status:'missing',
+          descriptor:null,binding:null,error:'fixture OpenCode identity is missing'}),{status:404});
+      return makeBindingReply({descriptor:{id,sessionRef:id,scopeRef:'main',scopes:[{label:'main',scopeRef:'main'}],
+        title:session.title || id,program:session.program || null}},q);
+    }
     if(u.pathname==='/api/opencode/inspect'){srv.inspects.push(body);return srv.ack?srv.ack(body):undefined;}
     if(u.pathname!=='/api/opencode/events')return undefined;
     srv.reads.push(q);
@@ -87,7 +97,14 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
       const body=options?.body?JSON.parse(options.body):null;requests.push([url,options?.method || 'GET',body]);
       let data;
       if(url.split('?')[0]==='/api/pins')return new Response(JSON.stringify({schemaVersion:1,pins:{}}));
-      if(url.split('?')[0]==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:ocRows};
+      if(url.split('?')[0]==='/api/conversation/binding'){
+        const q=new URL(url,'http://fixture').searchParams;
+        data=q.get('projection')==='opencode'?await oc?.handle(url,body):await claude?.(url,body);
+        if(data===undefined)data=new Response(JSON.stringify({schemaVersion:1,backend:'conversation',
+          outcome:'unavailable',status:'unavailable',descriptor:null,binding:null,
+          error:'Fixture exact binding is unavailable for this declared source'}),{status:503});
+      }
+      else if(url.split('?')[0]==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:ocRows};
       else if(url==='/api/opencode/activity')data=await activity?.() ?? {schemaVersion:1,backend:'opencode',status:'complete',observedAt:time/1000,active:ocRows.filter(r=>r.busy).map(r=>r.id),sessions:[]};
       else if(url.startsWith('/api/opencode/glance?'))data=glance?.(url) ?? {schemaVersion:1,backend:'opencode',status:'complete',id:new URL(url,'http://p').searchParams.get('id'),messages:[]};
       else if(url.startsWith('/api/opencode/'))data=await oc?.handle(url,body);
@@ -112,6 +129,15 @@ const resident=f=>Array.from(f.api.state.order,k=>f.api.state.rows.get(k)); // a
 const roleText=row=>row.node.children[0].children[0].textContent;
 const ocReads=f=>f.requests.filter(([u])=>u.startsWith('/api/opencode/events')).map(([u])=>Object.fromEntries(new URL(u,'http://p').searchParams));
 const claudeForbidden=(f,from=0)=>f.requests.slice(from).filter(([u])=>FORBIDDEN.test(u)).map(([u])=>u);
+const renewalPending=(f,epoch)=>{
+  const run=f.api.conversationSnapshot();
+  return run.loading || run.epoch!==epoch || (Object.hasOwn(run,'renewal') && run.renewal!==null);
+};
+const assertRenewalComplete=(f,epoch,message='The actual expected repair reads settled')=>{
+  assert.equal(renewalPending(f,epoch),false,message);
+  const run=f.api.conversationSnapshot();
+  if(Object.hasOwn(run,'renewal'))assert.equal(run.renewal,null,message);
+};
 async function openListed(f) {
   await f.api.ocList();unfoldSections(f);const item=find(f.el('sessions-list'),'oc-item')[0];
   find(item,'session-conversation')[0].onclick();await f.flush();return item;
@@ -493,9 +519,11 @@ test('a pane restart (stale epoch) resyncs the SAME ses_ by position with no Cla
   f.api.setFollow(false,{byScroll:true});f.el('history-viewport').scrollTop=500;
   s.epoch='oc_22222222222222222222222222222222';s.rows.push(...rows(1,150));const from=f.requests.length;
   f.advance();await f.api.poll();await f.flush();
-  assert.ok(f.api.state.resync,'a 409 stale-epoch starts a resync, not a failure');
-  for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
-  assert.equal(f.api.state.resync,null);assert.equal(f.api.state.session.id,CHILD);assert.equal(f.api.state.epoch,s.epoch);
+  const started=f.api.conversationSnapshot();
+  if(Object.hasOwn(started,'renewal'))assert.ok(started.renewal!==null || !renewalPending(f,s.epoch));
+  else assert.equal(started.lastError?.outcome,'changedBinding','A 409 starts the actual base repair path');
+  for(let i=0;i<5 && renewalPending(f,s.epoch);i++){f.advance(20000);await f.api.poll();await f.flush();}
+  assertRenewalComplete(f,s.epoch);assert.equal(f.api.state.session.id,CHILD);assert.equal(f.api.state.epoch,s.epoch);
   const reread=ocReads(f).find(q=>q.fromSeq!==undefined);assert.deepEqual(reread,{id:CHILD,fromSeq:String(lo)},'re-read by the oldest resident position, the old epoch dropped');
   assert.deepEqual(resident(f).slice(0,nodes.length).map(r=>r.node),nodes,'unchanged rows keep their nodes');
   assert.equal(f.api.state.follow,false);assert.equal(f.el('history-viewport').scrollTop,500);
@@ -528,8 +556,8 @@ test('Inspect on unchanged resident OpenCode tools after resync posts the curren
     if(scenario==='changed-index')srv.fail={once:true,code:409,status:'changed-index',error:'index rebuilt; resident rows still match'};
     const from=ocReads(f).length;
     f.advance();await f.api.poll();await f.flush();
-    for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
-    assert.equal(f.api.state.resync,null,scenario);assert.equal(f.api.state.epoch,s.epoch,scenario);
+    for(let i=0;i<5 && renewalPending(f,s.epoch);i++){f.advance(20000);await f.api.poll();await f.flush();}
+    assertRenewalComplete(f,s.epoch,scenario);assert.equal(f.api.state.epoch,s.epoch,scenario);
     assert.equal(row.calls[0].node,button);assert.equal(row.prose,prose);assert.equal(row.thinking[0].node,thinking);assert.equal(thinking.open,true);
     assert.equal(f.api.state.follow,false);assert.equal(f.el('history-viewport').scrollTop,400);
     assert.deepEqual(ocReads(f).slice(from),[{id:SID,fileEpoch:EPOCH,cursor:'d_26'},{id:SID,fromSeq:'0'}],'only the existing poll and positional resync read');
@@ -557,16 +585,29 @@ test('Inspect on unchanged resident OpenCode tools after resync posts the curren
   }
 });
 
-test('a changed index reloads the same conversation\'s tail with a neutral notice; a vanished session stays selected and unavailable, never a Manager',async()=>{
+test('a changed index remaps in place; a vanished session stays selected and unavailable, never a Manager',async()=>{
   const s={...fixturePage(),rows:rows(40)},srv=ocServer({[SID]:s});
   const manager={sessionRef:'mgr',uuid:'u-mgr',title:'Manager-Session-1',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-mgr',generation:1,
     capabilities:{history:true,nativeInput:true,controls:true,subagents:true,reconnect:true},scopes:[{scopeRef:'scope-mgr',label:'main'}]};
   const f=fixture({oc:srv,claude:url=>url.startsWith('/api/claude/sessions')?env({sessions:[manager],hasMore:false,status:'complete'}):undefined});
   await f.api.list();await f.api.openOpenCode(SID);await f.flush();
+  const before=new Map(Array.from(f.api.state.order,key=>{
+    const row=f.api.state.rows.get(key);
+    return [JSON.parse(row.signature).rowId,{key,node:row.node}];
+  }));
   s.epoch='oc_33333333333333333333333333333333';s.rows[0]={...s.rows[0],kind:'assistant',recordRef:'x0',uuid:'x0',rowId:'x0'};const from=f.requests.length;
-  f.advance();await f.api.poll();await f.flush();for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
+  f.advance();await f.api.poll();await f.flush();for(let i=0;i<5 && renewalPending(f,s.epoch);i++){f.advance(20000);await f.api.poll();await f.flush();}
   assert.equal(f.api.state.session.id,SID,'the same OpenCode conversation, never the newest Manager');assert.equal(f.api.state.session.backend,'opencode');
-  assert.match(f.el('sessions-notice').textContent,/Reloaded .* at its newest turn: the rows on screen could not be matched .*nothing was lost/);
+  for(const [id,prior]of before){
+    if(id==='r0')continue;
+    assert.ok(f.api.state.rows.get(prior.key)?.node===prior.node,'The surviving model key and mounted node stay in place: '+id);
+  }
+  assert.ok(!resident(f).some(row=>JSON.parse(row.signature).rowId==='r0'));
+  assert.ok(resident(f).some(row=>JSON.parse(row.signature).rowId==='x0'));
+  assert.doesNotMatch(f.el('sessions-notice').textContent,/Reloaded .* at its newest turn/);
+  assert.ok(!f.requests.slice(from).filter(([url])=>url.startsWith('/api/opencode/events'))
+    .map(([url])=>Object.fromEntries(new URL(url,'http://fixture').searchParams))
+    .some(q=>q.fromSeq===undefined && !q.cursor),'The changed index never causes a newest-page reset');
   assert.deepEqual(claudeForbidden(f,from),[]);
   delete srv.sessions[SID];f.advance();await f.api.poll();await f.flush();
   assert.equal(f.api.state.session.id,SID);assert.equal(f.api.state.blocked,true);assert.match(f.el('history-status').textContent,/OpenCode session missing/);
@@ -609,7 +650,7 @@ test('Claude-path matrix: from a live targeted Manager with gauge, host evidence
   assert.equal(f.el('context-gauge').dataset.known,'false');assert.match(f.el('context-gauge').title,/unknown · OpenCode/);
   assert.match(f.el('history-live').textContent,/no host evidence/);assert.equal(find(find(f.el('sessions-list'),'oc-item')[0],'session-rename').length,0,'no rename pencil');
   // A resync and a Reconnect stay on OpenCode routes.
-  page.epoch='oc_44444444444444444444444444444444';f.advance();await f.api.poll();await f.flush();for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
+  page.epoch='oc_44444444444444444444444444444444';f.advance();await f.api.poll();await f.flush();for(let i=0;i<5 && renewalPending(f,page.epoch);i++){f.advance(20000);await f.api.poll();await f.flush();}
   await f.api.reconnect();await f.flush();
   assert.equal(f.api.state.session.backend,'opencode');assert.equal(f.api.state.session.id,SID,'no session substitution');
   assert.deepEqual(claudeForbidden(f,from),[],'no Claude events/subagents/rename/state/send/control/reconnect/incident/inspect route');
