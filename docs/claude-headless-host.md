@@ -1302,7 +1302,10 @@ parsed from its committed checkpoint. A storage failure
 inside a read rolls all of it back (never half a frame's projection), marks `infrastructure_error`, and
 its pipe bytes become the gap `clear_infrastructure_error` indexes, while channels rewind without
 an output gap; a cursor handed out inside a rolled-back
-read never names a different event later. The host keeps an in-memory copy of the committed session
+read never names a different event later, and a hook or permission answer it queued for the writer is retired with it,
+in either sync mode (`restore_committed`; clarification 145): the writer skips it and nothing resends it, so the CLI
+never gets an answer whose decision and intent rolled back, and the request is left to its existing recovery (the
+channel rewind reads it again; on pipes the gap's readback redelivers it). The host keeps an in-memory copy of the committed session
 records (`Store.cached_sessions`: filled once at start, after the store's migration and before
 reconstruction): a record write enters it only when it commits (a batch's records at its commit), a
 failed record write or any rollback drops it (the next read decodes the table again), and readers get

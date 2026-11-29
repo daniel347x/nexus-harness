@@ -640,6 +640,11 @@ class NativeSession:
         self.rows = SqliteRows(self.store, self.sid)
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
         self.writer_busy = False
+        # C1 (clarification 145): the intent cursors of the inputs enqueue queued inside a transaction still open (a
+        # read's batch) and the commit count they were queued at; restore_committed retires them when that transaction
+        # rolled back, and the writer skips a retired input: never written, never resent.
+        self.queued_in_transaction, self.queued_at = [], None
+        self.retired = set()
         self.command_lock = asyncio.Lock()
         self.control_start_lock = asyncio.Lock()
         self.workflowy_ready_lock = asyncio.Lock()
@@ -743,10 +748,27 @@ class NativeSession:
         self.host.changed.set()
         return result
 
+    # @beacon[
+    #   id=opc@NativeSession.restore_committed,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The rolled-back read's restore, in either sync mode: first the inputs it queued for the writer are retired (C1, clarification 145: never written, never resent, the request left to its existing recovery), then the live record returns to the last committed one and the row cache reloads.,
+    # ]
     def restore_committed(self):
         """After a rolled-back read the live record returns to the last committed one, so memory and the store agree
         again: nothing that read set (a cursor, an escalation key, a recovery id, an input marked answered) outlives
-        its rollback, and inputs its lost frames may have answered stay pending, as clear_infrastructure_error says."""
+        its rollback, and inputs its lost frames may have answered stay pending, as clear_infrastructure_error says.
+
+        First, what it queued for the writer is retired (C1, clarification 145, either sync mode): the inputs enqueue
+        queued inside that transaction, known by the commit count they were queued at, which no commit has passed
+        since. The writer skips them, so a hook or permission answer whose decision and intent rolled back never reaches
+        the CLI and is never resent; its request is left to its existing recovery (the channel rewind reads it again, a
+        pipe gap's readback redelivers it), as an unanswered one is. That needs no store, so it holds when the store
+        cannot even be read. Inside a transaction still open nothing is retired: it has not rolled back."""
+        if not self.store.depth:
+            if self.queued_in_transaction and self.queued_at == self.store.commit_seq:
+                self.retired.update(self.queued_in_transaction)
+            self.queued_in_transaction, self.queued_at = [], None
         try:
             stored = self.store.get('sessions', self.sid)
             self.rows.reload()
@@ -935,7 +957,10 @@ class NativeSession:
         """Journal one stdin input (its bytes in stdin.bin, its stdin_intent in the caller's transaction) and queue it for
         the writer; under group sync the Syncer also keeps the channel bytes it was decided from and starts their sync
         with the deciding commit (line R2, clarification 121). Answers the intent's cursor. ``queue=False`` leaves the
-        queuing to the caller (a Send's admission under group sync, once its transaction committed: R2 leg 13)."""
+        queuing to the caller (a Send's admission under group sync, once its transaction committed: R2 leg 13). An input
+        queued inside a transaction still open (a read's batch: its hook and permission answers) is queued as before and
+        noted with the commit count, so :meth:`restore_committed` retires it if that transaction rolls back (C1,
+        clarification 145)."""
         draining_close = (kind == 'control' and self.record.get('state') == 'input_closing'
             and self.tasks and asyncio.current_task() is self.tasks[0])
         if self.host.stopping and not draining_close:
@@ -950,6 +975,10 @@ class NativeSession:
             barrier.prepare(self, cursor)  # line R2 (clarification 121): decision-time channel needs; its sync starts now
         if queue:
             self.writes.put_nowait((data, cursor, kind, detail or {}))
+            if self.store.depth:  # C1: in an open transaction, retired by restore_committed if it rolls back
+                if self.queued_at != self.store.commit_seq:
+                    self.queued_in_transaction, self.queued_at = [], self.store.commit_seq
+                self.queued_in_transaction.append(cursor)
         return cursor
 
     async def writer(self):
@@ -958,7 +987,8 @@ class NativeSession:
         release when it has to wait (line R2, clarification 121); then drained, and its evidence journaled. The storage
         guard (no input while ``infrastructure_error`` is set) is checked again at the actual write, the release's and
         a met-at-call one alike, so a failure during the barrier's wait withholds the input exactly as one found before
-        it (Audit 3 F3, clarification 141)."""
+        it (Audit 3 F3, clarification 141). An input whose transaction rolled back (retired by :meth:`restore_committed`:
+        C1, clarification 145) is skipped before anything else: never written, never resent."""
         if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
@@ -987,6 +1017,10 @@ class NativeSession:
                     self.event('process_collected', proof)
                 continue
             data, cursor, kind, detail = item
+            retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
+            if retired and cursor in retired:
+                retired.discard(cursor)  # C1: its intent rolled back with its read; the request has its recovery
+                continue
             if self.infrastructure_error:
                 if kind == 'user':
                     self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
