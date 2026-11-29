@@ -213,14 +213,11 @@
     //   kind=ast,
     //   comment=Plans row identities and replacements before committing contiguous ends and byte charges. Alternate names cannot merge split History turns and reused native task stamps stay generation qualified; an own name that resolves to two residents is refused before any commit. A current navigation can anchor eviction toward its destination; otherwise a remembered reading point backs up missing geometry. Deferred paint stays charged; replacements cannot insert off-window rows.,
     // ]
-    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], adoption = null, navIntent, readingAnchor, destination, beforePublish, result, startedAt} = {}) {
+    function reconcile(events, mode, atEpoch = epoch, {checkpoint = null, cursor = null, replacements = [], summaries = [], navIntent, readingAnchor, destination, beforePublish, result, startedAt} = {}) {
       const saved = readingAnchor ?? anchorHost.capture?.();
       const planned = new Map(), stagedOwnNames = new Map(), stagedIdentities = new Map(), fresh = new Map();
-      const adopted = new Map((adoption?.matches || []).map(({row, event}) => [event.recordRef, row]));
       const rebound = new Set(), aliasesChanged = [];
       function find(event, {own, alternate} = names(event), identity = eventIdentity(event)) {
-        const match = adopted.get(event.recordRef);
-        if (match) return match;
         // Two residents answering to one own name are a crossed identity: refuse before any commit.
         const hits = [];
         for (const id of own) {
@@ -251,8 +248,8 @@
         const holding = held ? old.heldBytes || old.bodyBytes : 0;
         const row = {key, event, rendered:held ? old.rendered : event, renderedEpoch:held ? old.renderedEpoch : atEpoch,
           signature, identity, seq:prior?.seq ?? position(event), time:event.time,
-          from:adopted.has(event.recordRef) ? cursor : prior ? prior.from : cursor,
-          page:adopted.has(event.recordRef) ? checkpoint : prior?.page || checkpoint,
+          from:prior ? prior.from : cursor,
+          page:prior?.page || checkpoint,
           ownNames:[...new Set([...(prior?.ownNames || []), ...eventNames.own])],
           aliases:[...new Set([...(prior?.aliases || []), ...eventNames.own, ...eventNames.alternate])], items:itemKeys(event),
           deferred:held ? {event, epoch:atEpoch} : null, bodyBytes:size, heldBytes:holding, size:size + holding,
@@ -328,7 +325,7 @@
         append:keptTail.map(row => row.event), upsert, remove:remove.filter(row => !fresh.has(row.rowId)),
         aliases:aliasesChanged.filter(({alias, rowId}) => aliases.get(alias) === rowId),
         anchorAction:saved == null ? undefined : {type:'restore', anchor:saved}, rebound:[...rebound], paint,
-        head:keptHead.map(row => row.key), tail:keptTail.map(row => row.key), covered:adoption?.covered, result, startedAt});
+        head:keptHead.map(row => row.key), tail:keptTail.map(row => row.key), result, startedAt});
       return entering.length;
     }
     function reachUnloadedTail(cursor) {
@@ -852,25 +849,6 @@
       }
     }
 
-    // Transitional positional witness for U22. It proposes matches; reconcile owns publication.
-    function adopt(events, cursor) {
-      const mismatch = message => Object.assign(new Error(message), {resyncMismatch:true});
-      const bySeq = new Map([...rowsById.values()].map(row => [row.seq, row])), matches = [];
-      let covered = -1;
-      for (const event of events) {
-        if (!event || !ref(event.recordRef) || position(event) === null) throw mismatch('a row came back without its position');
-        const row = bySeq.get(event.seq), identity = eventIdentity(event);
-        if (!row) {
-          if (identity && identities.has(identity)) throw mismatch('a message on screen moved to row ' + event.seq);
-        } else {
-          if (row.event.kind !== event.kind || (row.event.uuid && event.uuid && row.event.uuid !== event.uuid))
-            throw mismatch('row ' + event.seq + ' is a different message now');
-          matches.push({row, event});
-        }
-        covered = Math.max(covered, event.seq);
-      }
-      return {matches, cursor, covered};
-    }
     function checkpointAt(checkpoint, bookmark) {
       if (bookmark === 'prepend') { pages.unshift(checkpoint); pageAt = 0; }
       else if (bookmark !== null) pageAt = bookmark;
@@ -917,9 +895,7 @@
           if (expected[field] && actual[field] != null && actual[field] !== expected[field])
             throw changedBinding('response identity does not match the open conversation');
         if (epoch && observedEpoch !== epoch) throw changedBinding('response identity does not match the open conversation');
-        const raw = result.envelope, resyncing = mode === 'resync';
-        if (resyncing && ['indexing','validating'].includes(result.processObservation?.status))
-          throw Object.assign(new Error('the pane server is still loading this conversation'), {resyncWait:true});
+        const raw = result.envelope;
         if (result.residentReplacements?.length > 100 || result.residentReplacements?.some(event => !event || !ref(event.recordRef ?? event.rowId)))
           throw new Error('invalid live event update schema');
         if (raw?.indexingContinuation != null && (binding.projection !== 'host' || !ref(raw.indexingContinuation) ||
@@ -929,9 +905,8 @@
           lo:position(result.rows[0] || {}), hi:position(result.rows.at(-1) || {})};
         onPage?.(checkpoint);
         const tag = mode === 'delta' ? null : typeof bookmark === 'number' ? pages[bookmark] || checkpoint : checkpoint;
-        const adoption = resyncing ? adopt(result.rows, cursor) : null;
-        return reconcile(result.rows, resyncing ? 'forward' : mode, observedEpoch, {
-          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, adoption, readingAnchor,
+        return reconcile(result.rows, mode, observedEpoch, {
+          checkpoint:tag, cursor, replacements:result.residentReplacements, summaries:result.summaryUpdates, readingAnchor,
           destination:isCurrentNavigation(navIntent) ? destination : undefined, navIntent, result, startedAt,
           beforePublish() {
             epoch = observedEpoch;

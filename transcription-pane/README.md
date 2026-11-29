@@ -264,15 +264,15 @@ pane server's memory: every pane-server restart re-issues them all; the sidebar 
 highlighted by identity.
 **Resync in place (FMPZO7).** When a read is refused because its handles no longer name anything (a
 pane-server restart, an evicted or rebuilt index, a newer generation: statuses `stale`, `stale-epoch`,
-`stale-generation`, `gap`, `reload-required`, `changed-index`), the view does not stop: it reads the list
-again, finds the same conversation by identity, and reads its window again from the oldest row on screen by
-position (`fromSeq`), checking each returned row against the row at that position (its kind, and its UUID
-wherever both have one). A match takes the fresh handle in place, so a reply cut off mid-stream completes;
+`stale-generation`, `gap`, `reload-required`, `changed-index`), the view does not stop: the one model owner
+re-reads the conversation's exact identity through the binding route (no session list needed; the list is
+only a legacy fallback when that read fails), re-reads the rows on screen, and matches them by their stable
+row identity. Each survivor takes the fresh handle in place, so a reply cut off mid-stream completes;
 nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
-*Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Rows that do not match
-(new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
-**⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
-or about 30 s of refused reads); a resync whose reads are only slow or unanswered (a slow host's
+*Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Survivors keep their place;
+new rows join; a row leaves only when the fresh source proves it gone; a failed repair keeps the rows
+and retries by itself. The orange **⚠ Not updating …** line appears only when re-acquiring really fails
+(the server says the conversation is missing, or about 30 s of failed repair reads); a resync whose reads are only slow or unanswered (a slow host's
 read deadline included) stays *Reconnecting …* however long it
 takes, never ⚠. It keeps retrying by itself and clears on success. "Load earlier" reaches back by
 position once the old checkpoints are gone.
@@ -392,7 +392,7 @@ background tasks show as a secondary `◌ N in background` on the sidebar row, n
 never triggers an action. Host assistant text and tool starts update the same keyed
 rows until their final replacements. A complete stored conversation opens at its newest ≤100 rows;
 scrolling up, Load earlier and ⤒ First still reach position zero. Its epoch survives a pane-server restart;
-process-local handles are re-adopted by position through the existing resync. Row bodies, tool witnesses,
+process-local handles are renewed in place by the one model owner. Row bodies, tool witnesses,
 subagent groups and Refine exclusions use the same renderer as replay. Activity is observed through a
 throwaway shared-projector tail starting at the newest main row, within the existing two-second budget;
 a permission request predating that row, an older-generation seed or an unfinished tail may stay unknown.
