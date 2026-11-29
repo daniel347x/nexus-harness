@@ -1744,10 +1744,16 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split.,
+    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set is taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split. A test's hold, set under the Syncer's lock, is re-checked under it here, so a held Syncer begins no cycle (clarification 136).,
     # ]
     def _cycle(self, woke=None):
-        self.in_cycle = True
+        with self.lock:
+            # Tests' hold, exact (clarification 136): set under this lock, it is seen here even when it came after the
+            # thread's own check in _run (in its 1 ms gap), so a held Syncer begins no cycle once the holder has read
+            # in_cycle False; a crash imitation's frozen lengths are then the last ones any release relied on.
+            if self.hold.is_set():
+                return
+            self.in_cycle = True
         try:
             self._round(woke)
         finally:

@@ -395,6 +395,8 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         harness.stop_sends.set()
         sender.join(10)
         durable = json.loads(frozen.read_text())['durable']
+        record = tmp_path / 'post_freeze.json'  # clarification 136: inline syncs the freeze made inert, and released
+        post = json.loads(record.read_text()) if record.exists() else {'inline_syncs': 0, 'released': 0}
         requests = {}  # each request frame as its stand-in wrote it: where its bytes end
         for _, _, run in harness.streaming:
             end = 0
@@ -430,8 +432,8 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         answered = 0
         for _, _, run in harness.streaming + harness.idle:
             users, answers, _ = counts(run)
-            assert set(users) <= intents | {None}      # no input written whose intent is gone
-            assert set(answers) <= decided | intents   # no answer written whose decision is gone
+            assert set(users) <= intents | {None}, (set(users) - intents, post)  # no input written whose intent is gone
+            assert set(answers) <= decided | intents, (set(answers) - decided - intents, post)  # nor answer, decision
             for rid in answers:                        # nothing acknowledged depended on a lost channel byte
                 if rid in requests:
                     where, end = requests[rid]
@@ -468,6 +470,7 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         harness.wait(lambda: not (harness.root / sid).exists(), 60)
         answers['forget'] = {'accepted': len(result.get('accepted', [])), 'files_removed': True}
         print('R2_POWERCUT ' + json.dumps({'acked': len(acked), 'answers_checked': answered, 'files_cut': cut,
+              'post_freeze': post,
               'epoch': health['epoch'], 'wal_cut_to': durable['host.sqlite3-wal'], 'events_resume_after': newest,
               'readers': answers}, default=str))
         db.close()

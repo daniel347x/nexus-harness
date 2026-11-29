@@ -1593,10 +1593,29 @@ def host_main(root, socket_path):
 
     def freeze():
         sync = host.syncer
-        sync.hold.set()
+        with sync.lock:  # exact (clarification 136): no cycle begins after in_cycle reads False below
+            sync.hold.set()
         sync.checkpoint_lock.acquire()
         while sync.in_cycle:
             time.sleep(.001)
+        # Clarification 136: from here the imitated machine is down. An inline commit's own sync on the core's thread
+        # would make later commits durable past the lengths written below and release barrier waiters (an answer, a
+        # Send) whose commits the cut then removes: a loss no real crash at this moment would show. So an inline sync
+        # after the freeze is inert (nothing synced or released, durable_seq unchanged), as the proof assumes, and
+        # counted beside the store; R2_FREEZE_INERT=0 keeps it syncing and releasing (the old harness), and counts
+        # the waiters it released.
+        after, inert = {'inline_syncs': 0, 'released': 0, 'sites': {}}, os.environ.get('R2_FREEZE_INERT', '1') == '1'
+        real, record = sync._inline, Path(root).parent / 'post_freeze.json'
+
+        def after_freeze(site, needs=()):
+            after['inline_syncs'] += 1
+            after['sites'][site] = after['sites'].get(site, 0) + 1
+            if not inert:
+                waiting = len(sync.waiters)
+                real(site, needs)
+                after['released'] += waiting - len(sync.waiters)
+            record.write_text(json.dumps({'inert': inert, **after}))
+        sync._inline = after_freeze
         path = Path(root).parent / 'durable.json'
         path.write_text(json.dumps({'durable': sync._durable(), 'commit_seq': host.store.commit_seq,
                                     'durable_seq': sync.durable_seq}))
