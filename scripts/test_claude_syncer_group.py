@@ -2193,7 +2193,7 @@ def test_a_reader_cannot_accept_the_first_receipt_before_its_input_intent_exists
             worker.start()
             enqueue = session.enqueue
 
-            def before_intent(data, kind, detail=None):
+            def before_intent(data, kind, detail=None, **options):
                 if kind == 'user' and (detail or {}).get('message_uuid') == mid:
                     start.set()
                     assert sampled.wait(5), 'the Reader took no snapshot inside the admission'
@@ -2203,7 +2203,7 @@ def test_a_reader_cannot_accept_the_first_receipt_before_its_input_intent_exists
                         "SELECT COUNT(*) FROM events WHERE kind='stdin_intent' AND json_extract(detail,'$.message_uuid')=?",
                         (mid,)).fetchone()[0]
                     observed['answer'] = dict(result)
-                return enqueue(data, kind, detail)
+                return enqueue(data, kind, detail, **options)
             monkeypatch.setattr(session, 'enqueue', before_intent)
             try:
                 receipt = await session.send(mid, 'The complete admission', 'The exact original text')
@@ -2314,8 +2314,8 @@ def test_a_fallen_back_barrier_does_not_pass_a_raw_file_still_syncing_in_settle(
             monkeypatch.setattr(syncer, '_fsync_path', delayed_sync)
             mid, enqueue = str(uuid.uuid4()), session.enqueue
 
-            def fall_back_before_writer(data, kind, detail=None):
-                cursor = enqueue(data, kind, detail)
+            def fall_back_before_writer(data, kind, detail=None, **options):
+                cursor = enqueue(data, kind, detail, **options)
                 if kind == 'user' and (detail or {}).get('message_uuid') == mid:
                     sync._fall_back('Fixture: the queued input precedes the fall back.')
                 return cursor
@@ -2334,4 +2334,350 @@ def test_a_fallen_back_barrier_does_not_pass_a_raw_file_still_syncing_in_settle(
             finally:
                 release.set()
                 await until(lambda: completed.is_set())
+    asyncio.run(scenario())
+
+
+# ---------------------- R2 leg 13 (Audit 3 check 3, WorkOrder [ap:NXP6NK]): raw ownership, recovery and the rollback
+
+def proc_path(fd):
+    return str(Path(f'/proc/self/fd/{fd}').resolve())
+
+
+def test_settle_cannot_overtake_the_failed_round_before_its_files_are_given_back(tmp_path, mode, monkeypatch):
+    """WorkOrder [ap:NXP6NK] §1, the auditor's reproduction (check 3 F1): a log round's sync of the admission's stdin.bin
+    stalls, the fall back begins meanwhile, then os.fsync fails, so the real _fsync_fd answers its ordinary error
+    result. The round gives the file back before it lets the raw owner go (a scheduling point is held right there), so
+    the waiting settle cannot take an empty set, publish inline and release the Reader: it syncs the file again first,
+    and only then does the Reader answer."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            raw = str(host.store.path(session.sid, session.generation, 'stdin'))
+            syncing, fail_now, giving_back, finish_return = (threading.Event() for _ in range(4))
+            real_sync, real_return, real_path = syncer.os.fsync, sync._give_back, syncer._fsync_path
+            retries = []
+
+            def stalled_failure(fd):
+                if threading.current_thread().name == 'claude-syncer' and proc_path(fd) == raw and not syncing.is_set():
+                    syncing.set()
+                    if not fail_now.wait(10):
+                        raise AssertionError('the fixture did not release its own stalled sync')
+                    raise OSError(errno.EIO, 'Fixture: the stalled raw sync failed.')
+                return real_sync(fd)
+
+            def delayed_return(files, created):
+                if raw in files and threading.current_thread().name == 'claude-syncer':
+                    giving_back.set()
+                    if not finish_return.wait(10):
+                        raise AssertionError('the fixture did not release its own ownership handoff')
+                return real_return(files, created)
+
+            def record_retry(path):
+                if str(path) == raw:
+                    retries.append(sync.boundary_inline)  # inline already published at the retry?
+                return real_path(path)
+            monkeypatch.setattr(syncer.os, 'fsync', stalled_failure)  # the real _fsync_fd makes it its error result
+            monkeypatch.setattr(sync, '_give_back', delayed_return)
+            monkeypatch.setattr(syncer, '_fsync_path', record_retry)
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            mid = str(uuid.uuid4())
+            sending = asyncio.create_task(session.send(mid, 'The round still owns this input', 'The exact original text'))
+            waiting = None
+            try:
+                await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))
+                waiting = asyncio.get_running_loop().run_in_executor(None, reads.answer, receipt_packet(session, mid))
+                sync.hold.clear()
+                await until(syncing.is_set)
+                sync._fall_back('Fixture: the raw round stalled with work waiting.')
+                fail_now.set()
+                await until(giving_back.is_set)
+                with pytest.raises(OSError):
+                    await asyncio.wait_for(sending, 10)  # the Send keeps today's error
+                await asyncio.sleep(.2)
+                early = waiting.done() and accepted(waiting.result(), mid)
+                assert not early or retries, 'The Reader was released while the failed round still owned an unsynced raw file.'
+                assert not sync.boundary_inline and not retries  # the settle waits for the handoff, under the raw owner
+                finish_return.set()
+                answer = await asyncio.wait_for(asyncio.shield(waiting), 10)
+                assert retries and retries[0] is False  # synced again before the inline boundary that released it
+                assert retries or not accepted(answer, mid)
+                assert sync.health()['boundary']['mode'] == 'inline'
+                assert mid not in [frame.get('uuid') for frame in seen(session)]  # withheld, as before
+            finally:
+                fail_now.set()
+                finish_return.set()
+                sync.hold.clear()
+                await asyncio.gather(sending, return_exceptions=True)
+                await until(lambda: not sync.thread.is_alive())
+                if waiting is not None:
+                    await asyncio.wait_for(asyncio.shield(waiting), 10)
+                reads.db.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('recovered', [True, False], ids=['storage-recovered', 'storage-still-failing'])
+def test_a_failed_settle_does_not_permanently_reject_a_healthy_session_after_storage_recovers(
+        tmp_path, mode, monkeypatch, recovered):
+    """WorkOrder [ap:NXP6NK] §2, the auditor's reproduction (check 3 F2): the fall back's settle fails on the first
+    session's raw file. That one attempt is not every later barrier's answer: once storage works, a healthy session's
+    ordinary Send is covered by an inline sync of the work the settle gave back, then answered and its line written
+    once; while storage still fails, it gets that attempt's own error, the work still owned, never a made-up success."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            first = await launch(host, tmp_path)
+            healthy = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=first)
+            await sync.durable(session=healthy)
+            with sync.lock:
+                sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            raw = str(host.store.path(first.sid, first.generation, 'stdin'))
+            real_sync, failures = syncer._fsync_path, []
+
+            def failing_storage(path):
+                settle = threading.current_thread().name == 'claude-syncer-settle'
+                if str(path) == raw and (not recovered or (settle and not failures)):
+                    failures.append(threading.current_thread().name)
+                    raise OSError(errno.EIO, 'Fixture: storage is unavailable for this raw file.')
+                return real_sync(path)
+            monkeypatch.setattr(syncer, '_fsync_path', failing_storage)
+            old_mid = str(uuid.uuid4())
+            sending = asyncio.create_task(first.send(old_mid, 'The input at the storage failure', 'The exact original text'))
+            await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))
+            sync._fall_back('Fixture: storage failed while inputs waited.')
+            with pytest.raises(OSError):
+                await asyncio.wait_for(sending, 10)
+            await until(lambda: sync.settled is not None and sync.settled.done())
+            settle_error = sync.settled.exception() or sync.settled.result()  # either representation of its failure
+            assert isinstance(settle_error, OSError) and failures
+            assert healthy.infrastructure_error is None
+            new_mid, error = str(uuid.uuid4()), None
+            try:
+                await host.dispatch(send_packet(healthy, new_mid, 'The healthy input after the failed settle'))
+            except OSError as caught:
+                error = caught
+            written = lambda: [frame.get('uuid') for frame in seen(healthy)]  # noqa: E731
+            if recovered:
+                assert error is None, 'The first failed settle permanently rejects later inputs after storage recovered.'
+                assert healthy.infrastructure_error is None and raw not in sync.dirty
+                await until(lambda: new_mid in written())
+                assert written().count(new_mid) == 1
+                assert sync.health()['boundary']['mode'] == 'inline'
+            else:
+                assert error is not None and error is not settle_error  # this attempt's own error, not the old one
+                assert raw in sync.dirty  # still owned, for the next covering attempt
+                await asyncio.sleep(.3)
+                assert new_mid not in written()  # withheld: nothing accepted early
+                assert sync.health()['boundary']['mode'] != 'inline'
+            assert old_mid not in [frame.get('uuid') for frame in seen(first)]  # withheld, never replayed
+    asyncio.run(scenario())
+
+
+def failing_final_receipt(host, mid, failed):
+    put = host.store.put
+
+    def failing(table, sid, body, key=None):
+        if table == 'receipts' and key == mid and body.get('intent_cursor') and not failed:
+            failed.append(mid)
+            raise sqlite3.OperationalError('Fixture: the final admission write failed.')
+        return put(table, sid, body, key)
+    return failing
+
+
+def test_a_rolled_back_admission_leaves_no_unreleasable_pending_message(tmp_path, mode, monkeypatch):
+    """WorkOrder [ap:NXP6NK] §3, the auditor's reproduction (check 3 F3, case A): the admission's last receipt write
+    fails after enqueue, so its one transaction rolls back, and its live state goes with it: nothing of it is queued,
+    its UUID is pending neither in memory nor in any later persisted record, release_input has nothing to release (no
+    receipt), and after the storage release the next ordinary Send is answered and written once."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, failed = str(uuid.uuid4()), []
+            monkeypatch.setattr(host.store, 'put', failing_final_receipt(host, mid, failed))
+            with pytest.raises(sqlite3.Error):
+                await host.dispatch(send_packet(session, mid, 'The admission that rolls back'))
+            assert failed
+            await until(lambda: session.writes.empty() and not session.writer_busy)
+            session.clear_infrastructure_error('Fixture: storage has recovered.')
+            stored = host.store.get('sessions', session.sid)
+            assert host.store.get('receipts', session.sid, mid) is None
+            assert mid not in session.pending and mid not in (stored.get('pending_message_uuids') or []), (
+                'A rolled-back admission left a pending message with no receipt after storage release.')
+            with pytest.raises(ValueError, match='unknown message UUID'):
+                host.supervisor.release_input(session.sid, 'Fixture: nothing of it remains.', message_uuids=[mid])
+            following = str(uuid.uuid4())
+            await host.dispatch(send_packet(session, following, 'The next ordinary input'))
+            await until(lambda: following in [frame.get('uuid') for frame in seen(session)])
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+            assert [frame.get('uuid') for frame in seen(session)].count(following) == 1
+    asyncio.run(scenario())
+
+
+def test_a_rolled_back_input_is_not_written_when_storage_is_released_before_the_writer_resumes(
+        tmp_path, mode, monkeypatch):
+    """WorkOrder [ap:NXP6NK] §3, case B: the same rolled-back admission, the storage released before the writer's next
+    turn. Nothing the aborted admission queued can reach the CLI: no line without a committed admission and intent,
+    and no later error comes of it."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, failed = str(uuid.uuid4()), []
+            monkeypatch.setattr(host.store, 'put', failing_final_receipt(host, mid, failed))
+            with pytest.raises(sqlite3.Error):
+                await host.dispatch(send_packet(session, mid, 'The input whose admission was rolled back'))
+            session.clear_infrastructure_error('Fixture: storage has recovered before the writer resumes.')
+            await until(lambda: session.writes.empty() and not session.writer_busy)
+            await asyncio.sleep(.3)
+            intents = host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='stdin_intent' "
+                                            "AND json_extract(detail,'$.message_uuid')=?", (mid,)).fetchone()[0]
+            assert failed and intents == 0 and host.store.get('receipts', session.sid, mid) is None
+            assert mid not in [frame.get('uuid') for frame in seen(session)], (
+                'The CLI received an input whose admission and intent had rolled back.')
+            assert session.infrastructure_error is None and mid not in session.pending
+    asyncio.run(scenario())
+
+
+def test_an_admission_whose_intent_fails_leaves_no_pending_message(tmp_path, mode, monkeypatch):
+    """R2 leg 13, item 4 (a rollback after a live side effect, earlier in the admission): the input intent's own event
+    fails inside enqueue, after the receipt was written and the UUID made pending. The rollback takes that live state
+    with it: no pending UUID, nothing queued, and after the release the next Send goes through."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, event, failed = str(uuid.uuid4()), host.store.event, []
+
+            def failing(sid, generation, kind, detail=None, **raw):
+                if kind == 'stdin_intent' and (detail or {}).get('message_uuid') == mid and not failed:
+                    failed.append(mid)
+                    raise sqlite3.OperationalError('Fixture: the input intent could not be written.')
+                return event(sid, generation, kind, detail, **raw)
+            monkeypatch.setattr(host.store, 'event', failing)
+            with pytest.raises(sqlite3.Error):
+                await host.dispatch(send_packet(session, mid, 'The admission whose intent fails'))
+            assert failed and session.writes.empty()
+            assert mid not in session.pending and mid not in (session.record.get('pending_message_uuids') or [])
+            session.clear_infrastructure_error('Fixture: storage has recovered.')
+            assert mid not in (host.store.get('sessions', session.sid).get('pending_message_uuids') or [])
+            following = str(uuid.uuid4())
+            await host.dispatch(send_packet(session, following, 'The next ordinary input'))
+            await until(lambda: following in [frame.get('uuid') for frame in seen(session)])
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+    asyncio.run(scenario())
+
+
+def test_an_admission_committed_before_its_sync_hook_fails_keeps_its_input(tmp_path, mode, monkeypatch):
+    """R2 leg 13, item 4 (an error after the commit): the admission's transaction commits, then its sync hook fails.
+    Nothing rolled back, so nothing is undone: the receipt and its pending UUID stay as committed, and its input is
+    queued, then withheld by the storage guard like any input after a storage failure (so marked at the release, and
+    released by release_input), never a pending UUID no writer holds."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            mid, failed, hook = str(uuid.uuid4()), [], host.store.sync_hook
+
+            def failing_hook(deferred):
+                hook(deferred)
+                if not failed and (host.store.get('receipts', session.sid, mid) or {}).get('intent_cursor'):
+                    failed.append(mid)
+                    raise OSError(errno.EIO, 'Fixture: the commit is made, then its sync hook fails.')
+            monkeypatch.setattr(host.store, 'sync_hook', failing_hook)
+            with pytest.raises(OSError):
+                await host.dispatch(send_packet(session, mid, 'The admission committed before the error'))
+            assert failed and mid in session.pending
+            assert host.store.get('receipts', session.sid, mid)['intent_cursor']
+            await until(lambda: mid in session.withheld)  # queued, and withheld by the writer's guard
+            session.clear_infrastructure_error('Fixture: storage has recovered.')
+            assert host.store.get('receipts', session.sid, mid)['status'] == 'withheld'
+            released = host.supervisor.release_input(session.sid, 'Fixture: the withheld input.', message_uuids=[mid])
+            assert released['released'] == [mid]
+            assert mid not in [frame.get('uuid') for frame in seen(session)]
+    asyncio.run(scenario())
+
+
+def test_a_cancelled_barrier_never_cancels_the_settle_others_wait_on(tmp_path, mode, monkeypatch):
+    """R2 leg 13, item 4 (a cancellation): two barriers wait on one fall back's settle; cancelling one leaves the settle
+    and the other alone, and that one goes on once the settle is done."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            await launch(host, tmp_path)
+            sync = host.syncer
+            entered, release = threading.Event(), threading.Event()
+            real_sync = syncer.os.fsync
+
+            def held_settle(fd):
+                if threading.current_thread().name == 'claude-syncer-settle' and not release.is_set():
+                    entered.set()
+                    release.wait(10)
+                return real_sync(fd)
+            monkeypatch.setattr(syncer.os, 'fsync', held_settle)
+            try:
+                sync._fall_back('Fixture: a fall back with its settle held in a sync.')
+                await until(entered.is_set)
+                first, second = asyncio.create_task(sync.durable()), asyncio.create_task(sync.durable())
+                await asyncio.sleep(.1)
+                assert not first.done() and not second.done()
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+                assert first.cancelled() and not sync.settled.done()
+                release.set()
+                assert await asyncio.wait_for(second, 10) is None
+                assert sync.settled.done() and sync.health()['boundary']['mode'] == 'inline'
+            finally:
+                release.set()
+    asyncio.run(scenario())
+
+
+def test_a_settle_that_fails_unexpectedly_still_ends_its_waiters_and_later_barriers_recover(tmp_path, mode, monkeypatch):
+    """R2 leg 13, item 4 (an escaping exception on the settle's thread): the settle fails with an error that is no
+    OSError. Its waiters still end, with a storage error (their inputs withheld, as for any failed settle), never left
+    on a settle that died; a later barrier makes its own inline attempt and, storage working, goes on."""
+    mode('group')
+
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            await launch(host, tmp_path)
+            sync = host.syncer
+            entered, release = threading.Event(), threading.Event()
+            real_sync, raised = syncer.os.fsync, []
+
+            def broken_settle(fd):
+                if threading.current_thread().name == 'claude-syncer-settle' and not raised:
+                    entered.set()
+                    release.wait(10)
+                    raised.append(fd)
+                    raise RuntimeError('Fixture: the settle failed unexpectedly.')
+                return real_sync(fd)
+            monkeypatch.setattr(syncer.os, 'fsync', broken_settle)
+            try:
+                sync._fall_back('Fixture: a fall back whose settle breaks.')
+                await until(entered.is_set)
+                waiting = asyncio.create_task(sync.durable())
+                await asyncio.sleep(.1)
+                release.set()
+                with pytest.raises(OSError):
+                    await asyncio.wait_for(waiting, 10)  # ended, never left hanging
+                assert raised and await asyncio.wait_for(sync.durable(), 10) is None  # a later barrier's own attempt
+                assert sync.health()['boundary']['mode'] == 'inline'
+            finally:
+                release.set()
     asyncio.run(scenario())
