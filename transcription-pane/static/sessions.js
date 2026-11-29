@@ -6488,7 +6488,7 @@
     function page(cursor=null,mode='forward',bookmark=null) {
       return state.blocked?0:model.readPage(cursor,mode,bookmark);
     }
-    function pageDisclosures(data) {
+    function pageDisclosures(data, activity=true) {
         const flat=isOpenCode(state.session) || archived(state.session);
         state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
         // This read's own damage witness (true only when the host's rows answer said unreadable): an ordinary page
@@ -6499,7 +6499,7 @@
         for(const b of flat?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=flat || data.status==='ambiguous'?'':data.leafRef;
         $('history-leaf').disabled=flat || state.scope.label!=='main';
-        if(!flat)ingestActivity(data);
+        if(!flat && activity)ingestActivity(data);
         state.indexLimit=data.indexLimit && typeof data.indexLimit==='object'?data.indexLimit:null;
     }
     // @beacon[
@@ -6592,7 +6592,7 @@
     //   id=opc-pane@adoptRenewal,
     //   slice_labels=opc-pane,opc-conversation,
     //   kind=ast,
-    //   comment=Adopts the model's single renewal commit into a new session object: fresh handles and host facts, and the binding's recorded descriptor (title, program, role provenance; a missing or bare-id fact keeps the old value; role value and identity never change); renewal UI clears, the one status line; no paint of its own.,
+    //   comment=Adopts the model's single renewal commit into a new session object: fresh handles and host facts, and the binding's recorded descriptor (title, program, role provenance; a missing or bare-id fact keeps the old value; role value and identity never change); empties the native activity store (the old binding's keys and anchors are void) and refills it from every page of the commit (pageResults) for the rows in its committed span, the source start included, through ingestActivity with each page's agent labels; renewal UI clears, the one status line; no paint of its own.,
     // ]
     function adoptRenewal(patch) {
       const was = state.session;
@@ -6614,7 +6614,17 @@
       state.scope = {...state.scope, scopeRef: patch.binding.scopeRef}; state.leaf = null; state.target = null;
       $('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
       if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?state.session:state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
-      state.subagentActivity.clear(); reveal(state.session); inventory();
+      // The old binding's activity keys and anchors are void: empty the store, then take every page of this one commit
+      // for the rows in its committed span (the source start included), through the one ordinary ingest.
+      state.subagentActivity.clear();
+      if(!isOpenCode(state.session) && !archived(state.session)) {
+        const {coverage}=snapshot(),inSpan=e=>!!e && (e.after==null?coverage.atStart===true:!!model.lookupRow(e.after));
+        for(const page of patch.pageResults || (patch.result?[patch.result]:[])) {
+          const data=page?.envelope;if(!data)continue;
+          ingestActivity({subagents:data.subagents,subagentActivity:Array.isArray(data.subagentActivity)?data.subagentActivity.filter(inSpan):data.subagentActivity});
+        }
+      }
+      reveal(state.session); inventory();
       state.resyncWarn=null;state.catchingUp=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.renewalSince=null;
       state.nextPoll=0;state.failures=0;
       message('history-status','Resynced after a pane-server restart: the '+state.order.length+' rows on screen were checked against the server and continue in place (nothing lost or doubled).');
@@ -6636,7 +6646,7 @@
       } else if(patch.phase==='rows' || patch.phase==='repaint') {
         if(patch.mode==='renewal')adoptRenewal(patch);
         const data=patch.result?.envelope;
-        if(data)pageDisclosures(data);
+        if(data)pageDisclosures(data,patch.mode!=='renewal');
         adoptFacts(patch);
         presentRun(patch);
         if(data && patch.mode!=='renewal')pageStatus(data,patch.startedAt);

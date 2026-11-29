@@ -401,7 +401,7 @@
     //   id=opc-conversation@resync,
     //   slice_labels=opc-conversation,opc-pane,
     //   kind=ast,
-    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. A resident is located by its own names; then its aliases; then its generation-qualified identity (scope + uuid + task generation; the identity reconcile keys on); then the positional kind/UUID fast path for a row with no usable stable name (no rowId or only the excluded task stamp). Two answering residents or positions are the existing 409. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner.,
+    //   comment=Renews the current binding inside the same model through the reader's exact binding route and stable row identities. A resident is located by its own names; then its aliases; then its generation-qualified identity (scope + uuid + task generation; the identity reconcile keys on); then the positional kind/UUID fast path for a row with no usable stable name (no rowId or only the excluded task stamp). Two answering residents or positions are the existing 409. Unlocated residents extend the contiguous traversal to find relocated survivors; removal requires absence from the whole fresh source. A page hole or the old order proves nothing. A failed or stalled repair keeps every last-good row readable and pending for the next call; a newer gap supersedes it. Never a newest-page read and never a second repair owner. The one commit carries every page result its attempt read, in read order (pageResults; result stays the last page's for its single-valued facts); a pending, failed, cancelled or superseded attempt publishes none.,
     // ]
     function resync(reason) {
       if (!binding) return Promise.resolve();
@@ -478,6 +478,7 @@
         const knownPositions = new Set(), bySeq = new Map(), located = new Map(), matchedBySeq = new Map();
         const ownIndex = new Map(), ranges = [], usedCursors = new Set();
         let anchorSeq = null, endSeq = null, lastPage = null;
+        const pageResults = []; // every page this attempt read, in read order; the one commit carries them all (lastPage stays the last)
         for (const row of residentList) for (const id of row.ownNames) {
           if (!ownIndex.has(id)) ownIndex.set(id, new Set());
           ownIndex.get(id).add(row.key);
@@ -582,6 +583,7 @@
             try { validate(event); } catch (error) { fail(error); return null; }
           }
           lastPage = {result, events, startedAt};
+          pageResults.push(result);
           return lastPage;
         };
 
@@ -609,7 +611,7 @@
           renewalWork = null; status = 'ready';
           publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert:[], remove:[],
             aliases:[], rebound:[], paint:[], head:[], tail:[], order:[...order], inserted:[], binding, descriptor, hostFacts,
-            result:lastPage.result, startedAt:lastPage.startedAt});
+            result:lastPage.result, pageResults:[...pageResults], startedAt:lastPage.startedAt});
           return settleRenewal(work);
         }
 
@@ -860,7 +862,7 @@
         publish({phase:'rows', mode:'renewal', epoch:attemptEpoch, prepend:[], append:[], upsert,
           remove:removed.map(rowId => ({rowId, reason:'sourceRemoved'})), aliases:[], rebound, paint,
           head:[], tail:[], order:[...order], inserted:insertedEvents.map(entry => entry.key), binding, descriptor,
-          hostFacts, result:lastPage.result, startedAt:lastPage.startedAt,
+          hostFacts, result:lastPage.result, pageResults:[...pageResults], startedAt:lastPage.startedAt,
           anchorAction:saved ? {type:'restore', anchor} : undefined});
         settleRenewal(work);
       }
