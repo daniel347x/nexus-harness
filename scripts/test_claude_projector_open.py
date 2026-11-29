@@ -129,7 +129,7 @@ def test_a_big_rows_file_delays_neither_the_bind_nor_the_projector_on_the_fork_p
                 part = poll(lambda: (lambda p: p if p['state'] == 'serving' else None)(projector_part(sock)), 30,
                             every=0.005)
                 serving, pid = time.time() - invoked, part['pid']
-                times[name].append((health(sock)['startup']['bound_at'] - invoked, serving))
+                times[name].append((health(sock)['load']['startup']['bound_at'] - invoked, serving))
                 if name == 'big':
                     first = part.get('check')
                     last = first if first is None else poll(
@@ -219,11 +219,28 @@ async def served(state, during=None):
         close(host)
 
 
+def test_a_big_rows_file_delays_neither_the_bind_nor_serving_from_disk(big, tmp_path):
+    """W1's own measure, from ``Host.serve``'s entry, on an in-process host (no fork parent: the Projector's disk start,
+    never awaited either): the big file against a new one, the better of two serves each."""
+    new = without_rows_file(big, tmp_path / 'new' / 'state')
+    times = {'new': [], 'big': []}
+    for _ in range(2):
+        for name, state in (('new', new), ('big', big)):
+            for path in new.glob('rows.sqlite3*'):  # the last serve's own file
+                path.unlink()
+            times[name].append(asyncio.run(served(state)))
+    best = {name: (min(b for b, _ in runs), min(s for _, s in runs)) for name, runs in times.items()}
+    print('SERVE TIMES (bind, serving) from Host.serve, seconds:', times, 'GiB', GIB)
+    assert best['big'][0] - best['new'][0] < NOISE, times
+    assert best['big'][1] - best['new'][1] < NOISE, times
+    assert not list(big.glob('rows.sqlite3.bad-*'))
+
+
 def test_a_slow_check_that_fails_holds_up_neither_the_start_nor_a_projection_nor_a_forget(big, tmp_path):
     """Clarification 140's proof: the big file with its freelist damaged where only the whole-file check looks, served
-    in-process (the disk start, never awaited either). The bind and the Projector's serving take no longer than with a
-    new file. While the slow check runs, a new frame is projected and a forget is confirmed. Then the check fails, the
-    file is set aside whole, never deleted, and made again from the store's history; the forgotten one stays gone."""
+    in-process. The bind and the Projector's serving take no longer than with a new file. While the slow check runs,
+    a new frame is projected and a forget is confirmed. Then the check fails, the file is set aside whole, never
+    deleted, and made again from the store's history; the forgotten one stays gone."""
     bad = tmp_path / 'bad' / 'state'
     shutil.copytree(big, bad)
     damage_last_freelist_trunk(bad / 'rows.sqlite3')
