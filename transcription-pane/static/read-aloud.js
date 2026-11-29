@@ -15,9 +15,12 @@
   // Auto-play the next unread reply when one plays to its end: this browser's choice ('on'; off by default), and its countdown.
   const AUTO_KEY = 'pane_read_aloud_autoplay_v1', AUTO_SECONDS = 5;
   const LEAD_KEY = 'pane_read_aloud_lead_ins_v1';
+  const leadPainters = new Set();
   const SECTION = Symbol('read-aloud section'), PREPARED = Symbol('read-aloud preparation');
   // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
   const CUE_TEXT = 'Next unread in five seconds.';
+  const ITEMS_CUE_TEXT = 'Next starred item in five seconds.';
+  const AUTO_TITLES = { rounds: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)', items: 'When an item plays to its end, play the next one as the list shows it; nothing is marked (kept in this browser)' };
   const CUE_KEY = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
@@ -39,6 +42,7 @@
   const PASSES = Object.freeze({ single: 1200, first: 700, second: 2000, max: 6000 });
   const FRAME_FULL = 16000, FRAME_TAIL = 3000, FRAME_AHEAD = 2000;
   const jobs = new Map(); // item key → the rewrite in flight; it outlives a closed player, and a reopen attaches to it
+  function liveJob(key) { const job = jobs.get(key); return job && !job.controller.signal.aborted ? job : null; }
   let current = null; // the one open player
 
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -150,7 +154,7 @@
     if (!choice) return s;
     let out = s;
     if (Object.hasOwn(DEFAULT_MODELS, choice.provider || '')) {
-      const p = choice.provider, model = choice.model || refineModels(p)[0];
+      const p = choice.provider, model = choice.model || opcRefineResolver.modelFor(resolverStorage, p).model;
       if (p !== s.provider || model !== s.model)
         out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
     }
@@ -440,12 +444,14 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One listening job outlives its player: capture native identity/context before awaits and preserve the original explicit before-cut even for section cache keys. Frozen prompt parts/short-first sizing and bounded large frames keep exact full words. A1 deltas materialize one full generation; gaps/replacements recover without since. Provider/cache/retry/lease remain Refine's; cancel/failure keeps last-good passes.,
+  //   comment=One listening job outlives its player: capture native identity/context before awaits and preserve the original explicit before-cut even for section cache keys. Frozen prompt parts/short-first sizing and bounded large frames keep exact full words. A1 deltas materialize one full generation; gaps/replacements recover without since. Provider/cache/retry/lease remain Refine's; cancel/failure keeps last-good passes; an aborted job is never reused, Regenerate aborts the held one first, and only the job still holding its key removes it.,
   // ]
-  function rewrite(spec, { noContext = false } = {}) {
+  function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
     const key = keyString(spec);
-    if (jobs.has(key)) return jobs.get(key);
+    const held = jobs.get(key);
+    if (held && !replace && !held.controller.signal.aborted) return held;
+    if (held && replace) held.controller.abort();
     // reply: the latest saved state (each pass is saved as it lands); replies: the open players to hand it to.
     const job = { key, phase: 'start', text: 'Starting…', controller: new AbortController(), listeners: new Set(), replies: new Set(), reply: null, handed: false };
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
@@ -541,7 +547,7 @@
       } catch (e) {
         if (job.controller.signal.aborted) throw plain(job.reply ? 'Cancelled · the rest of the message was not rewritten.' : 'Cancelled · nothing was saved.', { cancelled: true });
         throw e;
-      } finally { release(); jobs.delete(key); }
+      } finally { release(); if (jobs.get(key) === job) jobs.delete(key); }
     })();
     jobs.set(key, job);
     return job;
@@ -581,7 +587,7 @@
   //   id=opc-pane@readAloudPrepare,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One bounded future reading: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section and separate cache key. A complete old saved reading wins. Warm only part zero; done is first readiness while the existing rewrite continues all passes. No open/jump/mark/position mutation; cancel drops only unhanded preparation-started work.,
+  //   comment=One bounded future reading: preserve the full requested key/source while a long uncached native source normalizes once to A4's first section and separate cache key. A complete old saved reading wins. Warm only part zero; done is first readiness while the existing rewrite continues all passes. No open/jump/mark/position mutation; cancel drops only unhanded preparation-started work; a live job at either key is reused, an aborted one never.,
   // ]
   function prepare(spec, active = () => true) {
     spec = captureSpec(spec);
@@ -598,7 +604,8 @@
       job.replies.add(land); job.promise.then(() => { job.replies.delete(land); resolve(job.reply); }, () => { job.replies.delete(land); resolve(null); });
     });
     const done = (async () => {
-      if (jobs.has(key)) return warm(await firstPass(jobs.get(key)));  // already rewriting (a player opened on it): its own
+      const held = liveJob(key);
+      if (held) return warm(await firstPass(held));  // already rewriting (a player opened on it): its own
       const got = spec.document && !spec[SECTION] ? { found: false } : await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)), null, controller.signal);
       if (controller.signal.aborted || !active()) return null;
       if (got.found && got.item.complete !== false) return warm(got);
@@ -610,7 +617,8 @@
       }
       if (controller.signal.aborted || !active()) return null;
       const actualKey = keyString(state.actual);
-      if (jobs.has(actualKey)) return warm(await firstPass(jobs.get(actualKey)));
+      const heldActual = liveJob(actualKey);
+      if (heldActual) return warm(await firstPass(heldActual));
       if (input) {
         const saved = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(state.actual)), null, controller.signal);
         if (controller.signal.aborted || !active()) return null;
@@ -889,7 +897,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice, a provider-only choice showing the resolver's saved model. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; every mounted switch shows the stored value (a press and a storage event repaint them all); the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -914,11 +922,12 @@
     leadToggle.className = 'ra-set-lead-ins';
     const paintLead = () => { const on = leadInsOn(); leadToggle.textContent = 'Spoken lead-ins: ' + (on ? 'On' : 'Off'); leadToggle.setAttribute('aria-pressed', String(on)); };
     paintLead();
+    leadPainters.add(paintLead);
     leadToggle.onclick = () => {
       const on = !leadInsOn();
       try { store()?.setItem(LEAD_KEY, on ? 'on' : 'off'); } catch (_) {}
       if (!on) current?.interruptCue?.(false);
-      paintLead();
+      for (const paint of leadPainters) paint();
     };
     const status = element(doc, 'div', '', 'ra-set-status', { role: 'status' });
     body.append(
@@ -940,7 +949,7 @@
     function paint() {
       const v = view; if (!v) return;
       const groups = [option('', 'Same as Refine')];
-      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || refineModels(v.rewrite.provider)[0] || '') : '';
+      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || opcRefineResolver.modelFor(resolverStorage, v.rewrite.provider).model || '') : '';
       for (const p of Object.keys(DEFAULT_MODELS)) {
         const g = element(doc, 'optgroup', null, null, { label: PROVIDER_LABEL[p] });
         const models = refineModels(p);
@@ -1036,7 +1045,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
+  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds, and a direct oversized open keeps the outer conversation, transition and unread-below facts. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Regenerate aborts and replaces the held job. Items playlists share this one sheet, countdown and Auto-play switch but mark nothing, with their own starred cue and their own countdown wording; saved topic rows show their minutes and listening state. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1065,7 +1074,7 @@
     const previous = element(doc, 'button', 'Previous', 'ra-previous', { type: 'button' });
     // Auto-play's switch (this device; off by default) under the two, and its countdown that one large tap cancels.
     const autoToggle = element(doc, 'button', '', 'ra-auto', { type: 'button', 'aria-pressed': 'false',
-      title: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)' });
+      title: AUTO_TITLES.rounds });
     nextRow.append(previous, readNext, skipNext, autoToggle); nextRow.hidden = true;
     const sectionRow = element(doc, 'div', null, 'ra-section-nav');
     const sectionPrevious = element(doc, 'button', 'Previous section', 'ra-section-previous', { type: 'button' });
@@ -1182,6 +1191,7 @@
               const entry = { index: i, title: h[2], level: h[1].length };
               const row = element(doc, 'button', entry.title, 'ra-contents-row', { type: 'button', 'data-index': String(i), 'data-level': String(entry.level) });
               row.onclick = () => { if (view.player && !selection()) { textTouched = false; closeContents(); view.player.jump(i); } };
+              entry.detail = element(doc, 'span'); row.append(entry.detail);
               entry.node = row; view.contents.push(entry); topicEntries.append(row);
             }
           }
@@ -1222,6 +1232,13 @@
       let topicAt = -1;
       for (let i = 0; i < view.contents.length; i++) if (view.contents[i].index <= index) topicAt = i;
       for (const [i, entry] of view.contents.entries()) entry.node.setAttribute('aria-current', String(i === topicAt));
+      for (const [i, entry] of view.contents.entries()) {
+        if (!view.player) { entry.detail.textContent = ''; continue; }
+        const next = view.contents[i + 1], end = next ? next.index : view.item.chunks.length;
+        const seconds = (next ? view.player.startOf(end) : view.player.total()) - view.player.startOf(entry.index);
+        const state = entry.index <= index && index < end ? 'Playing' : end <= index ? 'Heard' : 'Not started';
+        entry.detail.textContent = Math.max(1, Math.ceil(seconds / 60)) + ' min · ' + state;
+      }
       for (const [i, row] of sectionNodes.entries()) {
         const s = plan.sections[i], state = sectionStates[i] || 'Not started';
         row.title.textContent = (i + 1) + '. ' + s.title;
@@ -1273,7 +1290,7 @@
     //   id=opc-pane@readAloudAdmit,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
+    //   comment=Consumes A4's returned fixed plan once for generic documents or uncached/regenerated oversized native sources; publishes Contents before titled without rewriting every section. Keys/offsets/text remain A4's; label-only updates are fenced to this live plan. The section buttons show the rewrite thinking warning. Ordered internal sections retain captured native context and distinct outer-round commands; only the first section's lead-in says the outer reading's conversation, transition and unread-below count (navigation facts, else its own round's); indivisible exceptions never readmit.,
     // ]
     async function admit(target, generation) {
       setState('Preparing document Contents…');
@@ -1300,11 +1317,11 @@
           if (i >= 0 && i < plan.sections.length) open(sectionSpec(spec, plan, i));
           return null;
         },
-        leadIn(next) { const section = plan.sections[next[SECTION].index], continuing = sectionStates.some(Boolean); return { time: spec.native?.time ?? null, conversation: incomingFacts?.conversation ?? null,
+        leadIn(next) { const section = plan.sections[next[SECTION].index], continuing = sectionStates.some(Boolean), outerFacts = incomingFacts || ownFacts(); return { time: spec.native?.time ?? null, conversation: outerFacts?.conversation ?? null,
           document: spec.document ? spec.title || null : null, modifiedAt: spec.document?.modifiedAt ?? null,
           section: { position: section.index + 1, count: plan.sections.length, title: section.title },
           // The first section says the reading's unread-below count: the navigation's facts, else (opened directly) its own round's.
-          transition: continuing ? 'next' : incomingFacts?.transition || 'start', below: continuing ? null : (incomingFacts || ownFacts())?.below ?? null }; } };
+          transition: continuing ? 'next' : outerFacts?.transition || 'start', below: continuing ? null : outerFacts?.below ?? null }; } };
       function ownFacts() { try { return outer?.leadIn?.(spec) || null; } catch (_) { return null; } }
       paintContents(); paintNext(); view.paint();
       plan.titled.then(() => { if (!view.closed && view.plan === plan) paintContents(); }, () => {});
@@ -1352,7 +1369,7 @@
       view.paint();
       try {
         if (target.document && !target[SECTION]) { await admit(target, generation); return; }
-        if (!regenerate && !jobs.has(keyString(target))) {
+        if (!regenerate && !liveJob(keyString(target))) {
           setState('Looking for a saved reading…');
           const got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(target)));
           if (generation !== view.generation) return;
@@ -1364,7 +1381,7 @@
           }
         }
         if (documentInput(target)) { await admit(target, generation); return; }
-        const job = rewrite(target, { noContext });
+        const job = rewrite(target, { noContext, replace: regenerate });
         job.handed = true; // Even an independently opened player takes a prepared rewrite over; close must not cancel it later.
         view.job = job;
         // Until the first pass lands the rewrite's progress is the status line; once the voice plays, the line beneath.
@@ -1413,7 +1430,8 @@
       readNext.disabled = nextBusy; skipNext.disabled = nextBusy || !now?.next;
       const label = now?.labels.next || 'Next';
       if (skipNext.textContent !== label) skipNext.textContent = label;
-      autoToggle.hidden = adapter?.kind !== 'rounds';
+      autoToggle.hidden = !['rounds', 'items'].includes(adapter?.kind);
+      const autoTitle = adapter?.kind === 'items' ? AUTO_TITLES.items : AUTO_TITLES.rounds; if (autoToggle.title !== autoTitle) autoToggle.title = autoTitle;
       const internal = view.plan ? playlistState(view.playlist) : null;
       sectionRow.hidden = !internal || internal.count < 2;
       sectionPrevious.disabled = nextBusy || !internal?.previous; sectionNext.disabled = nextBusy || !internal?.next;
@@ -1446,6 +1464,7 @@
       dropAhead();
       if (!want) return null;
       if (adapter.kind === 'rounds' && autoOn() && leadInsOn()) void cueAudio();
+      if (adapter.kind === 'items' && autoOn() && leadInsOn()) void cueAudio(ITEMS_CUE_TEXT).then(url => { if (url) URL.revokeObjectURL(url); });
       const mine = ahead = { key, adapter, source: reading.text, generation: view.generation, handle: null, spec: null, dropped: false, error: null };
       const valid = () => !mine.dropped && !view.closed && mine.generation === view.generation && mine.source === reading.text &&
         preparationOwner() === adapter && keyString(playlistState(adapter)?.upcoming || {}) === mine.key;
@@ -1476,7 +1495,7 @@
         const preparation = match ? ahead.handle?.[PREPARED] : null;
         if (match && ahead.handle) { ahead.handle.handOver(); ahead = null; }
         if (adapter === view.playlist && next[SECTION]?.plan === view.plan) {
-          nextBusy = false; return selectSection(next[SECTION].index, preparation);
+          nextBusy = false; nextLine(''); return selectSection(next[SECTION].index, preparation);
         }
         let facts = null;
         try { facts = adapter.leadIn?.(captureSpec(next)) || null; } catch (_) {}
@@ -1565,16 +1584,16 @@
       if (view.plan && view.section !== null) { sectionStates[view.section] = 'Heard'; paintContents(); }
       if (view.playlist?.kind === 'sections' && playlistState(view.playlist)?.next) { goPlaylist(view.playlist, 'next', false, true); return; }
       const adapter = shownAdapter();
-      if (!autoOn() || adapter?.kind !== 'rounds' || nextRow.hidden) return;
+      if (!autoOn() || !['rounds', 'items'].includes(adapter?.kind) || nextRow.hidden) return;
       const now = playlistState(adapter);
       if (!now) return;
       if (!now.next) { goPlaylist(adapter, 'next', true); return; }
       let left = AUTO_SECONDS;
-      const say = () => { autoText.textContent = 'Next unread plays in ' + left + ' s'; };
+      const say = () => { autoText.textContent = (adapter.kind === 'items' ? 'Next starred item plays in ' : 'Next unread plays in ') + left + ' s'; };
       stopCountdown(); say(); autoRow.hidden = false; nextLine('');
-      countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); goPlaylist(adapter, 'next', true); }, 1000);
+      countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); if (adapter.kind === 'items') goPlaylist(adapter, 'next', false, true); else goPlaylist(adapter, 'next', true); }, 1000);
       const intent = playbackIntent;
-      if (leadInsOn()) cueAudio().then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent); });
+      if (leadInsOn() && adapter.kind === 'items') cueAudio(ITEMS_CUE_TEXT).then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent, true); else if (url) URL.revokeObjectURL(url); }); else if (leadInsOn()) cueAudio().then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent); });
     };
     autoCancel.onclick = () => { if (stopCountdown()) nextLine('Auto-play cancelled · this reply stays as it is'); };
     autoToggle.onclick = () => {
@@ -1645,6 +1664,8 @@
   }
 
   function close() { const view = current; current = null; if (view) view.dispose(); }
+
+  globalThis.addEventListener?.('storage', e => { if (e.key === LEAD_KEY) for (const paint of leadPainters) paint(); });
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,

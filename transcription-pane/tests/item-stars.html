@@ -1015,7 +1015,7 @@
     // Its top row also carries the entry's ⋯ (hidden on the phone: press and hold instead), its menu closed.
     const topButtons=n=>[...n.querySelectorAll(':scope > .opc-stars-heading > button')].map(b=>b.className.split(' ').at(-1)).join();
     record('phone: a collapsed entry has only the head and Show ↗ on screen (its ⋯ hidden), no saved copy or bottom buttons ['+items().map(topButtons).join(' | ')+']',
-      items().every(n=>topButtons(n)==='opc-stars-head,opc-stars-show,opc-stars-entry-more'&&!n.querySelector('.opc-stars-entry-more').getClientRects().length&&
+      items().every(n=>topButtons(n)==='opc-stars-head,opc-stars-show,opc-stars-entry-listen,opc-stars-entry-more'&&!n.querySelector('.opc-stars-entry-more').getClientRects().length&&!n.querySelector('.opc-stars-entry-listen').getClientRects().length&&
         !n.querySelector('.opc-stars-menu:popover-open')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
     // A tap shows the saved copy, read as a tool view reads: a call's Input and Output as two regions, each exactly.
     await openItem(callKey);
@@ -1450,7 +1450,7 @@
     dscope('all').click();await sleep(20);
     const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');
     record('desktop: a collapsed entry has its head and sibling Show ↗ and ⋯, on screen',[...pop.querySelectorAll('.opc-stars-item')].every(n=>
-      [...n.querySelectorAll(':scope > .opc-stars-heading > button')].map(b=>b.className.split(' ').at(-1)).join()==='opc-stars-head,opc-stars-show,opc-stars-entry-more'&&
+      [...n.querySelectorAll(':scope > .opc-stars-heading > button')].map(b=>b.className.split(' ').at(-1)).join()==='opc-stars-head,opc-stars-show,opc-stars-entry-listen,opc-stars-entry-more'&&
       n.querySelector('.opc-stars-entry-more').getClientRects().length&&!n.querySelector('.opc-stars-actions')));
     ditem(d2Key).querySelector('.opc-stars-head').click();
     for(let i=0;i<120&&!ditem(d2Key)?.querySelector('.opc-stars-reader .inspector-md-rendered, .opc-stars-saved-text');i++)await sleep(5);await sleep(20);
