@@ -226,7 +226,7 @@ test('U12.13 CSS: larger blue-purple headers are scoped to top-level sections, n
   assert.ok(users.every(m=>!/(?:padding|margin|background|border|opacity|font-size):/.test(m[2].replace('opacity:1;','').replace(/font-size:var\(--section-heading-(?:toggle-)?fs\);/,''))),'only header type and colour, no section contents or spacing');
 });
 test('U12.12 gauge: a stale-generation resync keeps the same conversation last figure across fresh handles, with its unknown/as-of disclosure',async()=>{
-  const old={...session,source:'host',role:'Manager',executionId:'cc-gauge-one',generation:1},fresh={...old,sessionRef:'fresh',generation:2},
+  const old={...session,uuid:'00001212-0000-4000-8000-000000000001',source:'host',role:'Manager',executionId:'cc-00001212-0000-4000-8000-000000000001',generation:1},fresh={...old,sessionRef:'fresh',generation:2},
     measured={state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:50},
     unknown={state:'unavailable',reason:'no completed model call yet in this generation'};
   const events=[{...event(1),seq:0},{...event(2),seq:1}];let stale=false;
@@ -248,7 +248,7 @@ test('U12.12 gauge: a stale-generation resync keeps the same conversation last f
   assert.equal(f.el('context-gauge').dataset.known,'true','a reissued handle must not orphan the same conversation figure');
   assert.match(f.el('context-gauge').title,/294,246 tokens.*29\.4%.*as of.*newest read unknown: no completed model call yet in this generation.*showing the last known figure/);
   assert.match(f.el('history-activity').textContent,/context unknown/,'the banner never claims a new-generation measurement');
-  await f.api.browse({...fresh,sessionRef:'different',executionId:'cc-gauge-two'});
+  await f.api.browse({...fresh,sessionRef:'different',uuid:'00001212-0000-4000-8000-000000000002',executionId:'cc-00001212-0000-4000-8000-000000000002'});
   assert.equal(f.el('context-gauge').dataset.known,'false','no figure leaks to a different execution');
 });
 test('U12.12 gauge identity: native handle reissues and child handle reissues retain only their own last figure',async()=>{

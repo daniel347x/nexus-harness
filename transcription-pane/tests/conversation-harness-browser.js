@@ -1898,9 +1898,14 @@
         if(first)await until(()=>textPoint(f,idBefore)?.visible,'the actual First reading part');
         const point=first?textPoint(f,idBefore):await place(f,idBefore);
         if(!point?.visible)fixtureError('The original reading part is not visible');
+        if(id==='A41')f.actor.api.setFollow(false,{byScroll:true});
         const before=f.before=capture(f);
         renew(f,change,{generation:representation?2:undefined});
         if(representation)f.transforms.push((request,reply)=>request.path===f.path&&reply.events?{...reply,rowSource:'fallback'}:undefined);
+        if(id==='A41'){
+          const follow=f.actor.api.conversationSnapshot().follow;
+          report('Following is paused immediately before the gap',follow.on===false&&follow.paused===true,{follow},'fixture failure');
+        }
         await start(f);await complete(f);
         report('every surviving model key and actual mounted node remains',survivors(f,before),evidence(f,before));
         report('there is no close open reset or newest-page read',negatives(f,before));

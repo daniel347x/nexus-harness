@@ -195,28 +195,36 @@ test('📦 Earlier and First use the same epoch and retain the History tail; a 4
   await f.api.latest();await f.flush();
   assert.equal(hist.reads.length,beforeLatest,'terminal History Latest uses neither a history page nor a delta');
   // The conversation is archived again (a new body): the old epoch answers 409 and the viewer resyncs the same key by position.
-  const atNow=f.requests.length,onScreen=seqs(f);hist.convs[KEY].epoch='h_e2';
+  const handle=hist.handle,replies=[];
+  hist.handle=url=>{const reply=handle(url);replies.push(reply instanceof Response?reply.status:200);return reply;};
+  const atNow=f.requests.length,from=hist.reads.length,onScreen=seqs(f);hist.convs[KEY].epoch='h_e2';
   await f.api.page({fromSeq:0},'forward');await f.flush();
   const pending=f.api.conversationSnapshot();
   if(Object.hasOwn(pending,'renewal'))
     assert.ok(pending.renewal!==null || historyRepairDone(f,'h_e2'),'The refused page starts or completes model renewal');
   else assert.equal(pending.lastError?.outcome,'changedBinding','409 stale-epoch starts the real base repair path');
-  const from=hist.reads.length;
   const operation=f.api.resync();
   Promise.resolve(operation).catch(()=>{});
   for(let i=0;i<30 && !historyRepairDone(f,'h_e2');i++)await f.flush();
   assert.ok(historyRepairDone(f,'h_e2'),'The actual expected reads settled on the fresh History epoch');
   assert.equal(f.api.state.epoch,'h_e2');
   assert.deepEqual(seqs(f).slice(0,onScreen.length),onScreen,'the rows on screen stay in place');
-  const initial=hist.reads[from],expected=initial?.fileEpoch===undefined?
+  assert.deepEqual(hist.reads[from],{key:KEY,fileEpoch:'h_e1',fromSeq:'0'},'the observation starts with the stale-epoch request');
+  assert.equal(replies[0],409,'the stale-epoch request is refused with 409');
+  const initial=hist.reads[from+1],expected=initial?.fileEpoch===undefined?
     {key:KEY,fromSeq:String(onScreen[0])}:{key:KEY,fileEpoch:'h_e2',fromSeq:String(onScreen[0])};
   assert.deepEqual(initial,expected,
     'The positional reread omits epoch or uses exactly the fresh binding epoch, never the old one');
-  assert.ok(hist.reads.slice(from+1).every(q=>q.fileEpoch==='h_e2'),'then onward with the new epoch');
+  const onward=hist.reads.slice(from+2);
+  assert.ok(onward.length>0 && onward.every(q=>q.key===KEY && q.fileEpoch==='h_e2' && q.cursor!==undefined && q.fromSeq===undefined),
+    'then onward through continuations of the same key with the new epoch');
   const bindings=f.requests.slice(atNow).filter(u=>u.startsWith('/api/conversation/binding?'));
   assert.deepEqual(bindings.map(url=>{const q=new URL(url,'http://fixture').searchParams;
     return {projection:q.get('projection'),sessionKey:q.get('sessionKey'),scope:q.get('scope')};}),
     [{projection:'history',sessionKey:KEY,scope:'main'}],'One exact History binding read, independent of a list');
+  assert.deepEqual(f.requests.slice(atNow).map(url=>url.split('?')[0]),
+    ['/api/history/events','/api/conversation/binding','/api/history/events',...onward.map(()=>'/api/history/events')],
+    'the stale refusal precedes the exact binding, fresh positional reread and fresh continuations');
   assert.deepEqual(f.requests.slice(atNow).filter(u=>!u.startsWith('/api/history/events') &&
     !u.startsWith('/api/conversation/binding?')),[],'No session list, Manager, subagent or authority read during renewal');
   assert.deepEqual(f.live(),[]);
