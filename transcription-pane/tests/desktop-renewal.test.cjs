@@ -1146,3 +1146,252 @@ for (const cell of wo1OwnNameCases) for (const metadataOnly of [false,true])
   test('U22-WO-1 · ' + cell.name + ' survives reissued references · ' +
     (metadataOnly ? 'two metadata-only tail pages' : 'complete row tail'),
   t => wo1ResidentWitness(t,cell,metadataOnly));
+
+// WO-2 exercises the host's native activity sidecar, not task-shaped primary rows.
+// Activity keys and after anchors are process-local; agent call IDs are not.
+function wo2PageActivity(reply,onePage) {
+  const slots = onePage ? [{seq:440,agent:0},{seq:510,agent:1}] :
+    [{seq:null,agent:0},{seq:10,agent:0},{seq:510,agent:1}];
+  const subagentActivity = [];
+  for (const slot of slots) {
+    const turn = slot.seq === null ? null : reply.events.find(event => event.seq === slot.seq);
+    if (slot.seq === null ? reply.events[0]?.seq !== 0 : !turn) continue;
+    subagentActivity.push({
+      key:'wo2_native_record_' + reply.sessionRef + '_' + (slot.seq ?? 'before_first'),
+      after:turn?.recordRef ?? null,agent:'wo2_agent_call_' + slot.agent,
+      ordinal:slot.seq === null ? 0 : slot.seq * 2 + 1,generation:1,type:'task',
+      time:1792400000 + (slot.seq ?? -1),status:slot.agent ? 'task_notification' : 'task_started',
+      taskType:'local_agent',taskStatus:slot.agent ? 'completed' : 'running',
+      description:'Native helper work near ' + (slot.seq === null ? 'the source start' : 'turn ' + slot.seq),
+      summary:slot.agent ? 'The native helper completed its work.' : null,
+    });
+  }
+  const subagents = [0,1].map(index => ({
+    agent:'wo2_agent_call_' + index,generation:1,index,agentId:'wo2_child_' + index,
+    description:'Native helper ' + index + ' at ' + reply.sessionRef,
+    subagentType:'manager-quick',state:index ? 'completed' : 'running',
+    started:1792400000 + index,finished:index ? 1792400511 : null,
+  }));
+  return {subagentActivity,subagents};
+}
+
+function wo2AssertMounted(f,entries,labels,label) {
+  const host = f.el('history-events'), run = f.model.snapshot();
+  for (const entry of entries) {
+    const after = entry.after ?? '', activityRun = f.api.state.runs.get(after);
+    assert.ok(activityRun && host.contains(activityRun.node),label + ': each activity run is mounted');
+    const group = activityRun.groups.get(entry.agent), item = group?.entries.get(entry.key);
+    assert.ok(group && activityRun.node.contains(group.node),label + ': the agent group is in its run');
+    assert.ok(item && group.body.contains(item.node),label + ': the exact activity entry is in its group');
+    assert.equal(group.summary.children[1].textContent,labels.get(entry.agent).description,
+      label + ': the mounted group uses this attempt\'s agent label');
+    if (entry.after === null) {
+      const first = f.api.state.rows.get(run.order[0]).node;
+      assert.strictEqual(activityRun.node.nextSibling,first,label + ': source-start activity precedes the first turn');
+    } else {
+      const anchor = f.model.lookupRow(entry.after), node = f.api.state.rows.get(anchor?.key)?.node;
+      assert.ok(node && host.children.indexOf(node) < host.children.indexOf(activityRun.node),
+        label + ': the run follows its resident turn');
+      // Every chosen anchor is a user turn immediately followed by an assistant turn.
+      const next = f.model.lookupRow(f.data.events[anchor.seq + 1].recordRef);
+      assert.strictEqual(activityRun.node.nextSibling,f.api.state.rows.get(next.key).node,
+        label + ': the run stays between its turn and the next primary turn');
+    }
+  }
+}
+
+async function wo2Fixture(t,{onePage = false,activity = true} = {}) {
+  const f = await fixture(t,{source:'host-stored',rows:531,full:!onePage});
+  f.transforms.push((record,reply) => {
+    if (record.path !== pathFor(f) || !Array.isArray(reply?.events)) return;
+    return {...reply,rowSource:'host',...(activity ? wo2PageActivity(reply,onePage) :
+      {subagentActivity:[],subagents:[]})};
+  });
+  // Ordinary reads establish the same shell-owned activity that the renewal must adopt.
+  // The no-activity control makes these identical reads before its own restart.
+  for (const fromSeq of onePage ? [431] : [0,500]) await f.api.page({fromSeq},'older');
+  await f.pump(3);
+  const run = f.model.snapshot();
+  assert.equal(f.data.events.length,531,'Fixture precondition: the host source has 531 rows');
+  assert.equal(run.order.length,onePage ? 100 : 531,'Fixture precondition: the intended span is resident');
+  assert.deepEqual([run.coverage.lo,run.coverage.hi],onePage ? [431,530] : [0,530]);
+  if (!onePage) assert.ok(new Set(f.requests.filter(record => record.path === pathFor(f) &&
+    record.status === 200 && record.reply?.events?.length).map(record => record.reply.events[0].seq)).size >= 3,
+  'Fixture precondition: at least three host pages were loaded');
+  if (activity) {
+    assert.equal(f.api.state.subagentActivity.size,onePage ? 2 : 3,
+      'Fixture precondition: ordinary pages accumulate all native activity entries');
+    wo2AssertMounted(f,[...f.api.state.subagentActivity.values()],f.api.state.agents,'Ordinary page precondition');
+  }
+  return f;
+}
+
+function wo2Restart(f) {
+  // Unlike WO-1's single-restart fixture, this also supports a second reissue
+  // while the first attempt is pending; every attempt gets distinct references.
+  const prior = copy(f.data.descriptor), references = f.data.events.map(event => ({
+    recordRef:event.recordRef,calls:event.calls.map(call => call.callRef)})), epoch = f.data.epoch;
+  f.wire.restart(f.sample.source);
+  const descriptor = f.data.descriptor, suffix = '_wo2_' + f.data.revision;
+  descriptor.sessionRef += suffix; descriptor.scopeRef += suffix;
+  descriptor.scopes = descriptor.scopes.map(scope => ({...scope,scopeRef:scope.scopeRef + suffix}));
+  descriptor.storeRef = ('wo2_store_' + f.data.revision).padEnd(32,'s');
+  for (const event of f.data.events) {
+    event.recordRef = 'wo2_record_' + f.data.revision + '_' + event.seq;
+    for (const call of event.calls) call.callRef = 'wo2_call_' + f.data.revision + '_' + event.seq + '_' + call.block;
+    assert.notEqual(event.recordRef,references[event.seq].recordRef,'Fixture reissues every primary record reference');
+    event.calls.forEach((call,index) => assert.notEqual(call.callRef,references[event.seq].calls[index],
+      'Fixture reissues every primary call reference'));
+  }
+  for (const field of ['sessionRef','scopeRef','targetRef','storeRef'])
+    assert.notEqual(descriptor[field],prior[field],'Fixture reissues ' + field);
+  assert.equal(f.data.epoch,epoch,'The host\'s durable epoch survives a pane-only restart');
+  assert.equal(descriptor.generation,prior.generation,'The host generation survives a pane-only restart');
+  return descriptor.sessionRef;
+}
+
+function wo2ActivityState(f) {
+  return {entries:copy([...f.api.state.subagentActivity]),agents:copy([...f.api.state.agents]),
+    runs:[...f.api.state.runs].map(([after,run]) => ({after,node:run.node,
+      groups:[...run.groups].map(([agent,group]) => ({agent,node:group.node,
+        entries:[...group.entries].map(([key,item]) => ({key,node:item.node}))}))}))};
+}
+
+function wo2UnchangedActivity(f,prior,label) {
+  assert.deepEqual(copy([...f.api.state.subagentActivity]),prior.entries,label + ': no activity is adopted');
+  assert.deepEqual(copy([...f.api.state.agents]),prior.agents,label + ': no agent label is adopted');
+  assert.deepEqual([...f.api.state.runs.keys()],prior.runs.map(run => run.after),label + ': the old runs stay');
+  for (const run of prior.runs) {
+    const current = f.api.state.runs.get(run.after);
+    assert.strictEqual(current.node,run.node,label + ': the shown run is unchanged');
+    assert.ok(f.el('history-events').contains(run.node),label + ': the old run remains mounted');
+    for (const group of run.groups) {
+      const shown = current.groups.get(group.agent);
+      assert.strictEqual(shown?.node,group.node,label + ': the shown group is unchanged');
+      for (const item of group.entries) {
+        assert.strictEqual(shown.entries.get(item.key)?.node,item.node,label + ': the shown entry is unchanged');
+        assert.ok(group.node.contains(item.node),label + ': the old entry remains mounted');
+      }
+    }
+  }
+}
+
+function wo2ReadTrace(f,before) {
+  const reads = f.requests.slice(before.requestAt).filter(record =>
+    record.path === '/api/conversation/binding' || record.path.endsWith('/events'));
+  // Cursor tokens are opaque. Compare their actual predecessor links, not their spelling.
+  return reads.map(record => {
+    const {cursor,...query} = record.query;
+    return {path:record.path,method:record.method,status:record.status,query,
+      cursorFrom:cursor ? reads.findIndex(prior => prior.reply?.nextCursor === cursor ||
+        prior.reply?.deltaCursor === cursor) : null,
+      positions:record.reply?.events?.map(event => event.seq) ?? null};
+  });
+}
+
+for (const onePage of [false,true])
+  test('U22-WO-2 · every renewal page keeps its native activity · ' +
+    (onePage ? 'one-page preserved control' : 'several pages and the source start'),async t => {
+    const control = await wo2Fixture(t,{onePage,activity:false}), controlBefore = capture(control);
+    wo2Restart(control); await gap(control); await complete(control);
+    const ordinaryReads = wo2ReadTrace(control,controlBefore);
+    const f = await wo2Fixture(t,{onePage}), before = capture(f), old = wo2ActivityState(f);
+    wo2Restart(f); await gap(f); await complete(f);
+    const run = f.model.snapshot(), pages = f.requests.slice(before.requestAt).filter(record =>
+      record.path === pathFor(f) && record.status === 200 && Array.isArray(record.reply?.events));
+    const residentRefs = new Set(Array.from(run.order,key => f.model.lookupRow(key).event.recordRef));
+    const expected = new Map(), labels = new Map();
+    for (const page of pages) {
+      for (const entry of page.reply.subagentActivity)
+        if (residentRefs.has(entry.after) || (entry.after === null && run.coverage.atStart)) expected.set(entry.key,entry);
+      for (const agent of page.reply.subagents) labels.set(agent.agent,agent);
+    }
+    const commits = f.patches.slice(before.patchAt).filter(patch => patch.phase === 'rows' && patch.mode === 'renewal');
+    t.diagnostic(JSON.stringify({case:onePage ? 'One page' : 'Several pages',
+      sourceEntries:pages.map(page => ({positions:[page.reply.events[0]?.seq,page.reply.events.at(-1)?.seq],
+        keys:page.reply.subagentActivity.map(entry => entry.key)})),
+      expectedKeys:[...expected.keys()],actualKeys:[...f.api.state.subagentActivity.keys()],
+      mountedRuns:[...f.api.state.runs.keys()],renewalCommits:commits.length,
+      readsEqualWithoutActivity:JSON.stringify(wo2ReadTrace(f,before)) === JSON.stringify(ordinaryReads)}));
+    assert.equal(commits.length,1,'(iv) The shell adopts activity from one renewal commit');
+    assert.deepEqual(wo2ReadTrace(f,before),ordinaryReads,
+      '(iv) Native activity adds no page, desktop read, newest-page read or second traversal');
+    assert.ok(old.entries.every(([key]) => !f.api.state.subagentActivity.has(key)),
+      '(iii) No activity key from the old binding remains after the commit');
+    assert.ok([...f.api.state.subagentActivity.values()].every(entry => entry.after === null || residentRefs.has(entry.after)),
+      '(iii) Every non-null activity anchor belongs to the fresh committed span');
+    assert.equal(expected.size,onePage ? 2 : 3,'Fixture precondition: the committing pages returned all intended activity');
+    assert.ok(pages[0].reply.subagentActivity.length && pages.at(-1).reply.subagentActivity.length,
+      'Fixture precondition: the first and last renewal pages both carry native activity');
+    const first = pages[0].reply.subagentActivity.find(entry => entry.after !== null);
+    assert.deepEqual(copy(f.api.state.subagentActivity.get(first.key) ?? null),copy(first),
+      '(i) The first renewal page\'s native activity survives the commit');
+    assert.deepEqual([...f.api.state.subagentActivity.keys()].sort(),[...expected.keys()].sort(),
+      '(i) The commit retains exactly the activity returned for its committed span, including the source start');
+    for (const [key,entry] of expected)
+      assert.deepEqual(copy(f.api.state.subagentActivity.get(key)),copy(entry),'(i) Each entry keeps its returned key and facts');
+    for (const [agent,info] of labels)
+      assert.deepEqual(copy(f.api.state.agents.get(agent)),copy(info),'(i) The committing attempt supplies the agent labels');
+    // WO-2 promises ordinary placement, not preservation of activity-node identity (F1b).
+    wo2AssertMounted(f,[...expected.values()],labels,'(ii) Committed native activity');
+  });
+
+test('U22-WO-2 · pending and failed attempts keep the old activity and mounted groups',async t => {
+  const f = await wo2Fixture(t), before = capture(f), old = wo2ActivityState(f);
+  wo2Restart(f);
+  await gap(f,() => holdNext(f,'wo2-failed-second-page'));
+  await f.observe(() => held(f,'wo2-failed-second-page'),'the second renewal page is held after a fresh activity prefix');
+  assert.ok(f.requests.slice(before.requestAt).some(record => record.status === 200 &&
+    record.path === pathFor(f) && record.reply?.subagentActivity?.length),
+  'Fixture precondition: the pending attempt already returned native activity');
+  pendingRenewal(f); wo2UnchangedActivity(f,old,'(iv) Pending attempt');
+  f.wire.release('wo2-failed-second-page',{fail:'Fixture intended second-page failure'});
+  await f.observe(() => f.model.snapshot().renewal?.lastError,'the second-page failure remains pending');
+  wo2UnchangedActivity(f,old,'(iv) Failed attempt');
+  assert.equal(f.patches.slice(before.patchAt).filter(patch => patch.phase === 'rows' && patch.mode === 'renewal').length,0,
+    '(iv) A failed attempt publishes no activity commit');
+});
+
+test('U22-WO-2 · a cancelled attempt cannot adopt its staged or late activity',async t => {
+  const f = await wo2Fixture(t), before = capture(f), old = wo2ActivityState(f);
+  wo2Restart(f);
+  await gap(f,() => holdNext(f,'wo2-cancelled-second-page'));
+  await f.observe(() => held(f,'wo2-cancelled-second-page'),'the cancellable attempt has a held second page');
+  wo2UnchangedActivity(f,old,'(iv) Before cancellation');
+  // C3's existing same-view binding replacement cancels renewal without a shell reset.
+  f.model.replaceBinding({...before.binding});
+  assert.equal(f.model.snapshot().renewal,null,'Fixture precondition: the existing owner cancelled this attempt');
+  f.wire.release('wo2-cancelled-second-page'); await f.pump(20);
+  wo2UnchangedActivity(f,old,'(iv) Cancelled attempt and its late page');
+  assert.equal(f.patches.slice(before.patchAt).filter(patch => patch.phase === 'rows' && patch.mode === 'renewal').length,0,
+    '(iv) A cancelled attempt publishes no activity commit');
+});
+
+test('U22-WO-2 · a superseded attempt adopts nothing before or after the one current commit',async t => {
+  const f = await wo2Fixture(t), before = capture(f), old = wo2ActivityState(f);
+  const supersededRef = wo2Restart(f);
+  await gap(f,() => holdNext(f,'wo2-superseded-second-page'));
+  await f.observe(() => held(f,'wo2-superseded-second-page'),'attempt one has returned its prefix and parked its second page');
+  wo2UnchangedActivity(f,old,'(iv) First pending attempt');
+  const currentRef = wo2Restart(f);
+  f.wire.plan({id:'wo2-second-service-gap',path:pathFor(f),lane:'read',status:409,
+    reply:{schemaVersion:1,backend:'claude',status:'stale-epoch',
+      error:'Fixture handles were reissued again while native activity was staged'}});
+  holdNext(f,'wo2-current-second-page',{match:request => !!request.query.cursor && request.query.sessionRef === currentRef});
+  await f.api.page(f.api.state.delta,'delta');
+  await f.observe(() => held(f,'wo2-current-second-page'),'the second service gap starts the replacement attempt');
+  wo2UnchangedActivity(f,old,'(iv) Superseded prefix and current pending prefix');
+  f.wire.release('wo2-current-second-page'); await complete(f);
+  assert.equal(f.model.snapshot().binding.sessionRef,currentRef,'Only the current attempt commits');
+  assert.equal(f.patches.slice(before.patchAt).filter(patch => patch.phase === 'rows' && patch.mode === 'renewal').length,1,
+    '(iv) The superseded attempt contributes no commit');
+  const supersededKeys = new Set(f.requests.slice(before.requestAt).filter(record => record.reply?.sessionRef === supersededRef)
+    .flatMap(record => record.reply.subagentActivity || []).map(entry => entry.key));
+  assert.ok([...f.api.state.subagentActivity.keys()].every(key => !supersededKeys.has(key)),
+    '(iv) No superseded activity enters the current store');
+  const committed = wo2ActivityState(f), version = f.model.snapshot().version;
+  assert.ok(committed.entries.length,'Fixture precondition: the current commit adopted native activity');
+  f.wire.release('wo2-superseded-second-page'); await f.pump(20);
+  assert.equal(f.model.snapshot().version,version,'(iv) The late superseded page publishes nothing');
+  wo2UnchangedActivity(f,committed,'(iv) Late superseded page after the current commit');
+});
