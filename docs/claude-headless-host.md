@@ -1286,7 +1286,10 @@ or 60-second control wait. Subscribers pull the committed index; no viewer is a 
 there is no bounded raw-record eviction. On disk/index failure, state reports `infrastructure_error`,
 withholds new input/durable-acceptance claims. Pipes keep draining where possible and count lost bytes;
 channels pause and retain their unread suffix, with unknown loss if the native output disk was full.
-Neither is called silence or retried. Once storage works again, `clear_infrastructure_error`
+Neither is called silence or retried. The session's one writer never ends on it: a failure while it takes
+any item, a close's own writes and an uncertain write's evidence included, marks the session the same way,
+and a close it took is never re-attempted (unless its `stdin_closed` committed, the release returns the
+session to `ready`; clarification 146). Once storage works again, `clear_infrastructure_error`
 releases it with the gap journaled (above). Raw records contain **full private tool inputs**; do not publish them.
 
 **One transaction per read.** Each stdout or stderr read is fsynced first (appended by the host only on

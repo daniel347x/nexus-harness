@@ -981,6 +981,12 @@ class NativeSession:
                 self.queued_in_transaction.append(cursor)
         return cursor
 
+    # @beacon[
+    #   id=opc@NativeSession.writer,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close is never re-attempted: unless its stdin_closed commit counted, it is resolved as its revocation, and the release returns the session to ready.,
+    # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
         only once the sync covering its intent and the channel bytes it was decided from holds, by the barrier's own
@@ -988,112 +994,136 @@ class NativeSession:
         guard (no input while ``infrastructure_error`` is set) is checked again at the actual write, the release's and
         a met-at-call one alike, so a failure during the barrier's wait withholds the input exactly as one found before
         it (Audit 3 F3, clarification 141). An input whose transaction rolled back (retired by :meth:`restore_committed`:
-        C1, clarification 145) is skipped before anything else: never written, never resent."""
+        C1, clarification 145) is skipped before anything else: never written, never resent.
+
+        Every failure while it takes an item goes to its one failure handling, the close and an uncertain write's
+        evidence included (P1, clarification 146): the record back to the committed one, the session storage-failed and
+        the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
+        A close it took is never re-attempted. It stands once its ``stdin_closed`` commit is counted (the store's commit
+        witness; adoption likewise keeps a close only if ``stdin_closed`` is journaled). Before that it is resolved as
+        its revocation is: the release returns the session to ready with no close fields, and on channels its end
+        request is dropped (an end_session it queued is withheld by the storage guard in this same pass, never
+        written), so the next admitted close sends the only one. A close revoked while storage has failed leaves the
+        failed state standing and sets that release target instead."""
         if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
             except OSError as error:
                 self.failed_storage(error)
+        revoked = {'close_reason': None, 'collected_settled_age_seconds': None, 'collection_proof': None}
         while True:
             self.writer_busy = False
             item = await self.writes.get()
             if item is None:
                 return
             self.writer_busy = True
-            if item == 'close_input':
-                blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
-                if blockers or self.close_revision != self.work_revision:
-                    self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
-                    self.update(state='ready', close_reason=None, collected_settled_age_seconds=None,
-                                collection_proof=None)
-                    continue
-                self.process.end_input()
-                self.event('stdin_closed')
-                if self.record.get('close_reason') == 'collected':
-                    age = (max(0, self.host.monotonic() - self.close_settled_since)
-                        if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
-                    proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
-                    self.update(collection_proof=proof, collected_settled_age_seconds=age)
-                    self.event('process_collected', proof)
-                continue
-            data, cursor, kind, detail = item
-            retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
-            if retired and cursor in retired:
-                retired.discard(cursor)  # C1: its intent rolled back with its read; the request has its recovery
-                continue
-            if self.infrastructure_error:
-                if kind == 'user':
-                    self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
-                continue  # no input with false durable acceptance
+            ending = None  # P1: a close's commit count just before its stdin_closed, the witness that it stands
             try:
-                if kind == 'control':
-                    control = self.store.get('controls', self.sid, detail['request_id']) or {}
-                    if control.get('subtype') == 'stop_task':
-                        binding = control.get('qualified_owner') or {}
-                        task = (self.record.get('background_tasks') or {}).get(binding.get('task_id')) or {}
-                        tool_use_id = task.get('tool_use_id')
-                        if task and not tool_use_id:
-                            from .observations import full_task_input
-                            source, _ = full_task_input(self.host, self, {**task, 'task_id': binding.get('task_id')})
-                            tool_use_id = source.get('tool_use_id') if source else None
-                        if (binding.get('generation') != self.generation or binding.get('session') != self.record['execution_id']
-                                or task.get('run_id') != binding.get('run_id') or tool_use_id != binding.get('tool_use_id')):
-                            control.update(status='withheld', reason='exact task/run/tool-use changed before native stdin write')
-                            self.store.put('controls', self.sid, control, detail['request_id'])
-                            self.update(pending_control_requests=[rid for rid in self.record.get('pending_control_requests', [])
-                                                                 if rid != detail['request_id']])
-                            self.event('observer_stop_withheld', {'request_id': detail['request_id'], 'reason': control['reason']})
-                            continue
-                barrier, outcome = getattr(self.host, 'syncer', None), None
-                if barrier is not None:
-                    # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit,
-                    # nor before this session's channel bytes it was decided from are synced (clarification 105, as
-                    # kept at decision time: 121). Waiting, the barrier's release writes the bytes itself the moment
-                    # both hold (one crossing of the loop fewer) and answers 'written', 'withheld' or the write's own
-                    # error.
-                    def write():
-                        # Audit 3 F3: the guard above, again at the actual write. A storage failure while this
-                        # input waited (failed_storage, from any read) withholds it as one found before the wait.
-                        if self.infrastructure_error:
-                            return 'withheld'
-                        self.process.stdin.write(data)
-                        return 'written'
-                    try:
-                        outcome = await barrier.durable(session=self, intent=cursor, write=write)
-                    except OSError:
-                        if kind == 'user':
-                            self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
-                        raise
-                    if outcome is None:
-                        outcome = write()  # met at the call (or outside a run): the same guard, at the same point
-                if outcome == 'withheld':
+                if item == 'close_input':
+                    blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
+                    if blockers or self.close_revision != self.work_revision:
+                        self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
+                        if self.infrastructure_error:  # P1: it stays storage-failed; its release returns it to ready
+                            self.update(state_before_infrastructure_error='ready', **revoked)
+                        else:
+                            self.update(state='ready', **revoked)
+                        continue
+                    self.process.end_input()
+                    ending = self.store.commit_seq
+                    self.event('stdin_closed')
+                    if self.record.get('close_reason') == 'collected':
+                        age = (max(0, self.host.monotonic() - self.close_settled_since)
+                            if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
+                        proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
+                        self.update(collection_proof=proof, collected_settled_age_seconds=age)
+                        self.event('process_collected', proof)
+                    continue
+                data, cursor, kind, detail = item
+                retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
+                if retired and cursor in retired:
+                    retired.discard(cursor)  # C1: its intent rolled back with its read; the request has its recovery
+                    continue
+                if self.infrastructure_error:
                     if kind == 'user':
                         self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
-                    continue  # no input with false durable acceptance, as above
-                if isinstance(outcome, BaseException):
-                    raise outcome  # the release's write failed as this one would have: stdin_uncertain below
-                if outcome != 'written':
-                    self.process.stdin.write(data)
-                await self.process.stdin.drain()  # no control/send deadline
-                with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
-                    self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                    continue  # no input with false durable acceptance
+                try:
+                    if kind == 'control':
+                        control = self.store.get('controls', self.sid, detail['request_id']) or {}
+                        if control.get('subtype') == 'stop_task':
+                            binding = control.get('qualified_owner') or {}
+                            task = (self.record.get('background_tasks') or {}).get(binding.get('task_id')) or {}
+                            tool_use_id = task.get('tool_use_id')
+                            if task and not tool_use_id:
+                                from .observations import full_task_input
+                                source, _ = full_task_input(self.host, self, {**task, 'task_id': binding.get('task_id')})
+                                tool_use_id = source.get('tool_use_id') if source else None
+                            if (binding.get('generation') != self.generation or binding.get('session') != self.record['execution_id']
+                                    or task.get('run_id') != binding.get('run_id') or tool_use_id != binding.get('tool_use_id')):
+                                control.update(status='withheld', reason='exact task/run/tool-use changed before native stdin write')
+                                self.store.put('controls', self.sid, control, detail['request_id'])
+                                self.update(pending_control_requests=[rid for rid in self.record.get('pending_control_requests', [])
+                                                                     if rid != detail['request_id']])
+                                self.event('observer_stop_withheld', {'request_id': detail['request_id'], 'reason': control['reason']})
+                                continue
+                    barrier, outcome = getattr(self.host, 'syncer', None), None
+                    if barrier is not None:
+                        # Line R2 (R2.5 rule 1): no byte reaches the CLI before the log sync covering its intent's commit,
+                        # nor before this session's channel bytes it was decided from are synced (clarification 105, as
+                        # kept at decision time: 121). Waiting, the barrier's release writes the bytes itself the moment
+                        # both hold (one crossing of the loop fewer) and answers 'written', 'withheld' or the write's own
+                        # error.
+                        def write():
+                            # Audit 3 F3: the guard above, again at the actual write. A storage failure while this
+                            # input waited (failed_storage, from any read) withholds it as one found before the wait.
+                            if self.infrastructure_error:
+                                return 'withheld'
+                            self.process.stdin.write(data)
+                            return 'written'
+                        try:
+                            outcome = await barrier.durable(session=self, intent=cursor, write=write)
+                        except OSError:
+                            if kind == 'user':
+                                self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                            raise
+                        if outcome is None:
+                            outcome = write()  # met at the call (or outside a run): the same guard, at the same point
+                    if outcome == 'withheld':
+                        if kind == 'user':
+                            self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                        continue  # no input with false durable acceptance, as above
+                    if isinstance(outcome, BaseException):
+                        raise outcome  # the release's write failed as this one would have: stdin_uncertain below
+                    if outcome != 'written':
+                        self.process.stdin.write(data)
+                    await self.process.stdin.drain()  # no control/send deadline
+                    with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
+                        self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                        if kind == 'user':
+                            receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
+                            receipt['written'] = True
+                            self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
+                        elif kind == 'permission':
+                            pending = dict(self.record.get('pending_native_requests') or {})
+                            pending.pop(detail['request_id'], None)
+                            self.update(pending_native_requests=pending)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                     if kind == 'user':
                         receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
-                        receipt['written'] = True
+                        receipt['status'] = 'uncertain'
                         self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
-                    elif kind == 'permission':
-                        pending = dict(self.record.get('pending_native_requests') or {})
-                        pending.pop(detail['request_id'], None)
-                        self.update(pending_native_requests=pending)
-            except (BrokenPipeError, ConnectionResetError):
-                self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
-                if kind == 'user':
-                    receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
-                    receipt['status'] = 'uncertain'
-                    self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
             except Exception as error:
+                # The writer's one failure handling, for every item (P1: a close's writes and stdin_uncertain's too).
+                ended = ending is not None and self.store.commit_seq > ending  # read before this handling's own writes
                 self.restore_committed()
                 self.failed_storage(error)
+                if item == 'close_input' and not ended:
+                    # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
+                    # restore it; the release returns the session to ready.
+                    self.record.update(state_before_infrastructure_error='ready', **revoked)
+                    if getattr(self, 'on_channels', False):
+                        self.process.end_request = None  # an end_session it queued meets the storage guard next
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
