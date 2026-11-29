@@ -22,6 +22,7 @@ from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1', 'phone-storage': 'phone-manager.html?storage=1',
                    'phone-storage-baseline': 'phone-manager.html?storage=1&baseline=1', 'phone-journal': 'phone-manager.html?journal=1'}
+FIXTURE_ALIASES['starred-hide-witness-no-anchor'] = 'starred-hide-witness.html?anchor=none'
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 BASELINE_SUITES['u25-p55-piece-check-390'] = 'u25-p55-piece-check.html?width=390&settled=1'
@@ -29,7 +30,7 @@ BASELINE_SUITES['u25-p55-piece-control'] = 'u25-p55-piece-check.html?control=1'
 BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&width=390'
 BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
 # The original class-restoration controls remain opt-in evidence, never default acceptance.
-EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline')
+EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline', 'starred-hide-witness-no-anchor')
 SUITES = ('model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'refine-edited', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
@@ -64,7 +65,7 @@ CDP_SUITES += ('phone-glare',)
 CDP_SUITES += ('item-stars',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
-CDP_SUITES += ('starred-hide-witness',)
+CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.

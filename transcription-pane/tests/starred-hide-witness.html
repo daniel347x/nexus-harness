@@ -20,7 +20,15 @@
   // ---------------------------------------------------------------- the geometry witness (installed before product scripts)
   const witness=window.__starredWitness={phase:'setup',frames:{}};
   const witnessScript=owner=>`(()=>{
-    const top_=window.top, W=window.__witness={owner:${JSON.stringify(owner)},counts:{scrollTop:0,scrollLeft:0,rect:0},byPhase:{},samples:[]};
+    const top_=window.top, W=window.__witness={owner:${JSON.stringify(owner)},counts:{scrollTop:0,scrollLeft:0,rect:0},byPhase:{},samples:[],readerWrites:[],readerMutations:[]};
+    const phase=()=>top_.__starredWitness?.phase||'idle';
+    new MutationObserver(records=>{
+      for(const r of records){
+        const node=r.target.nodeType===1?r.target:r.target.parentElement,reader=node?.closest('.opc-stars-reader');
+        if(reader&&phase()!=='setup')W.readerMutations.push({phase:phase(),key:reader.closest('[data-key]')?.dataset.key,
+          type:r.type,attribute:r.attributeName,added:r.addedNodes.length,removed:r.removedNodes.length});
+      }
+    }).observe(document,{subtree:true,childList:true,characterData:true,attributes:true});
     const noteBody=node=>!!(node&&node.nodeType===1&&node.closest&&node.closest('.opc-stars-note'));
     const foldOf=node=>node&&node.closest?node.closest('details.opc-note-fold'):null;
     const bucket=()=>{const p=(top_.__starredWitness&&top_.__starredWitness.phase)||'idle';
@@ -41,7 +49,11 @@
     const P=Element.prototype;
     const st=Object.getOwnPropertyDescriptor(P,'scrollTop');
     if(st&&st.get)Object.defineProperty(P,'scrollTop',{configurable:true,enumerable:st.enumerable,
-      get(){const value=st.get.call(this);hit(this,'scrollTop');return value;},set:st.set});
+      get(){const value=st.get.call(this);hit(this,'scrollTop');return value;},set(value){
+        if(this.matches('.opc-stars-reader')&&phase()!=='setup')W.readerWrites.push({phase:phase(),key:this.closest('[data-key]')?.dataset.key,
+          from:st.get.call(this),to:value,site:String(new Error().stack).split('\\n').slice(2,6)});
+        st.set.call(this,value);
+      }});
     const sl=Object.getOwnPropertyDescriptor(P,'scrollLeft');
     if(sl&&sl.get)Object.defineProperty(P,'scrollLeft',{configurable:true,enumerable:sl.enumerable,
       get(){const value=sl.get.call(this);hit(this,'scrollLeft');return value;},set:sl.set});
@@ -140,7 +152,9 @@
       .replace('</body>',()=>[witnessScript('editor'),mock('editor'),defaults,refineCore,refineSettings,refineView,conversationReader,
         app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
-    const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+    // Opt-in causal ablation, never the normal acceptance path: switch off the reader's native scroll anchoring only.
+    const anchorAblation=new URLSearchParams(location.search).get('anchor')==='none';
+    const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+(anchorAblation?'#stars-pane .opc-stars-reader {overflow-anchor:none;}':'')+'</style>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>[witnessScript('viewer'),mock('viewer'),shared,preview,marked,purify,markdown,toolReading,marksJs,itemStars,seenLatest,managerOrder,conversationReader,
         historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
@@ -333,7 +347,10 @@
       record('desktop hide/show '+i+': the list at '+after.top+'px and its three readers exactly as they were, the same three open entries and the same row and reader nodes',
         after.top===before.top&&after.readers.every((v,j)=>v===before.readers[j])&&after.open.join()===before.open.join()&&after.keys.every(key=>after.open.includes(key))&&
         sameNodes()&&pane.getClientRects().length>0,
-        {before,after,documentIdentity:sameNodes()});
+        {before,after,documentIdentity:sameNodes(),anchorAblation,
+          readerAnchor:readers.map(reader=>hw.getComputedStyle(reader).overflowAnchor),
+          readerWrites:hw.__witness.readerWrites.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i),
+          readerMutations:hw.__witness.readerMutations.filter(r=>r.phase==='desktop-hide-'+i||r.phase==='desktop-show-'+i)});
     }
 
     // ---------------------------------------------------------------- the visible-note predicate on show, and an opened note's Markdown
