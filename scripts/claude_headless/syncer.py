@@ -71,6 +71,7 @@ import asyncio
 from bisect import bisect_left
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -1050,6 +1051,15 @@ def _gate(reader):
             return
 
 
+class _Taken:
+    """R2 leg 13 (WorkOrder [ap:NXP6NK] §1): the raw obligations one covering sync took (:meth:`Syncer._owned`): the
+    host-appended files and a launch's new files and directories, and whether their syncs completed."""
+    __slots__ = ('files', 'created', 'synced')
+
+    def __init__(self, files, created):
+        self.files, self.created, self.synced = files, created, False
+
+
 class Syncer:
     """Group sync for one host: the log's thread (also the channel files' tail), the checkpoints, the barrier, the
     record filter and the fall back."""
@@ -1063,6 +1073,9 @@ class Syncer:
         self.boundary, self.boundary_inline = (None, 0), False
         self.boundary_seq = self.boundary_errors = 0
         self.settled = None     # R2 leg 11: a fall back's settle, a future on the loop the barriers after it await
+        # R2 leg 13 (WorkOrder [ap:NXP6NK] §2): every raw obligation the fall back left is synced, then the log (by the
+        # settle, or after a failed one by a barrier's own inline sync); until then each barrier after it covers them.
+        self.settle_complete = False
         self.trusted = trusted              # the committed checkpoints are on disk (the last run inline or clean)
         self.root, self.next, self.epoch, self.crashed = Path(host.root), stored, epoch, crashed
         self.mode, self.state, self.reason = 'group', 'starting', None
@@ -1167,6 +1180,7 @@ class Syncer:
             self._restore_pragmas()
             self.mode, self.state, self.reason = 'inline', 'fallen_back', f'pragma readback {self.pragmas}'
             self._publish(inline=True)      # clarification 143: every commit of this run is synced as it is made
+            self.settle_complete = True     # nothing was ever left unsynced: no group commit was made
             return
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
         self.store.record_filter = self.records
@@ -1630,44 +1644,71 @@ class Syncer:
     def _give_back(self, files, created):
         """R2 leg 11 (WorkOrder [ap:KE8UDC] §2): host-appended files and a launch's new ones a sync took and did not
         complete (it failed, or never ran) return to the shared sets, so they stay owned until a sync covers them: an
-        empty shared set is never taken as proof they are on disk. Any thread."""
+        empty shared set is never taken as proof they are on disk. Called by :meth:`_owned` with ``raw_lock`` still
+        held (R2 leg 13), so no other covering sync can come in between."""
         with self.lock:
             self.dirty.update(files)
             self.created.update(created)
 
+    # @beacon[
+    #   id=opc@syncer.Syncer._owned,
+    #   slice_labels=opc-claude-restart,opc-basic,
+    #   kind=ast,
+    #   comment=R2 leg 13 (WorkOrder [ap:NXP6NK] §1), the one owner of the raw obligations a covering sync takes (a log round, an inline sync, the fall back's settle), entered with raw_lock held: the dirty host-appended files and a launch's new files are taken from the shared sets, and unless the caller marks them synced they are given back on the way out, whatever ends the block (an error result, an escaping exception), before raw_lock is released. So every covering operation, which takes raw_lock first, finds each obligation synced or in the shared sets: under raw_lock an empty set is a completion witness.,
+    # ]
+    @contextmanager
+    def _owned(self):
+        """R2 leg 13 (WorkOrder [ap:NXP6NK] §1): the raw obligations a covering sync takes, inside ``raw_lock`` (the
+        caller holds it): the dirty host-appended files and a launch's new files and directories, taken from the
+        shared sets as one :class:`_Taken`. Unless the caller marks it ``synced`` once its syncs completed, it is given
+        back on the way out, whatever ends the block (an error result, an escaping exception), before ``raw_lock`` is
+        released: so every covering operation, which takes ``raw_lock`` first, finds each obligation either synced or
+        back in the shared sets, and under ``raw_lock`` an empty set is a valid completion witness."""
+        with self.lock:
+            taken = _Taken(self.dirty, self.created)
+            self.dirty, self.created = set(), set()
+        try:
+            yield taken
+        finally:
+            if not taken.synced:
+                self._give_back(taken.files, taken.created)
+
     def _settle(self):
         """Clarification 143, after a fall back, on a thread of its own (a round stalled on the device may still hold
         ``raw_lock``, and the loop never waits on it): once any round in flight has ended (its files synced, or given
-        back if it failed: WorkOrder [ap:KE8UDC] §2), every host-appended file and launch file left unsynced, then the
-        log; only then is the boundary marked inline, every later commit being synced as it is made (FULL, and the
-        store's own appends), and the barriers after the fall back go on. A failed sync gives its files back, marks
-        nothing and fails those barriers with the OSError: a Reader waits on, never early; inputs are withheld."""
-        files = created = ()
+        back under ``raw_lock`` if it failed: :meth:`_owned`), every host-appended file and launch file left unsynced,
+        then the log; only then is the boundary marked inline, every later commit being synced as it is made (FULL, and
+        the store's own appends), and the barriers after the fall back go on. A failed attempt gives its files back,
+        marks nothing and ends the barriers waiting on it with that error (an unexpected one as an OSError: none is left
+        waiting on a settle that died); a Reader waits on, never early; inputs are withheld. It is no verdict for later
+        barriers: each covers the owned work itself (R2 leg 13, WorkOrder [ap:NXP6NK] §2)."""
         try:
             with self.raw_lock:
-                with self.lock:
-                    files, self.dirty = self.dirty, set()
-                    created, self.created = self.created, set()
-                for path in (*files, *created):
-                    _fsync_path(path)
-                os.fsync(self.log_fd)
-        except OSError as error:
-            self._give_back(files, created)
-            self._settled(error)
+                with self._owned() as taken:
+                    for path in (*taken.files, *taken.created):
+                        _fsync_path(path)
+                    os.fsync(self.log_fd)
+                    taken.synced = True
+        except Exception as error:
+            self._settled(error if isinstance(error, OSError) else
+                          OSError(f"the fall back's settle failed: {type(error).__name__}: {error}"))
             return
+        self.settle_complete = True
         self._publish(inline=True)
         self._settled(None)
 
     def _settled(self, error):
         """The fall back's settle ended (``error`` None: every raw obligation it took is on disk, then the log): the
-        barriers waiting on it go on, or answer that OSError (their input withheld, their Send an error). Any thread."""
+        barriers waiting on it go on, or answer that error (their input withheld, their Send an error). The error is the
+        future's result, never its exception (R2 leg 13): one attempt's outcome, which no later barrier takes for its
+        own. Any thread."""
         future, loop = self.settled, self.loop
         if future is None or loop is None or loop.is_closed():
             return
 
         def done():
             if not future.done():
-                future.set_result(None) if error is None else future.set_exception(error)
+                future.set_result(error)
         loop.call_soon_threadsafe(done)
 
     def _inline(self, site, needs=()):
@@ -1675,20 +1716,16 @@ class Syncer:
         directories (clarification 134(2)(ii)), and the channel files a barrier outside a run needs, then the log, on
         this thread. Counted by site with its wall time (clarification 132(2)(c): which launch-phase commits sync
         inline, and what they cost a step). Its log position is then the boundary a Reader may answer through
-        (clarification 143; inline once this run fell back or stopped)."""
+        (clarification 143; inline once this run fell back or stopped). After a fall back it covers whatever the fall
+        back left, a failed settle's given-back work included, so its success completes the settle's work (R2 leg 13)."""
         began = time.monotonic()
         try:
             with self.raw_lock:             # waits for a log round already syncing files this commit may need
                 target = self.store.commit_seq
-                with self.lock:
-                    files, self.dirty = self.dirty, set()
-                    created, self.created = self.created, set()
-                try:
-                    lengths = {path: _fsync_path(path) for path in files}
-                    made = sum(_fsync_path(path) is not None for path in created)
-                except OSError:
-                    self._give_back(files, created)  # WorkOrder [ap:KE8UDC] §2: still owed, never forgotten
-                    raise
+                with self._owned() as taken:  # R2 leg 13: given back under raw_lock unless synced
+                    lengths = {path: _fsync_path(path) for path in taken.files}
+                    made = sum(_fsync_path(path) is not None for path in taken.created)
+                    taken.synced = True
                 channels_synced = self._sync_paths({key: path for key, path, _ in needs}.items())
             log = self._log_state()
             os.fsync(self.log_fd)
@@ -1702,6 +1739,8 @@ class Syncer:
                 self._wal(*log)
         # Clarification 143: on the loop's thread no commit came between taking the files and reading the log's state.
         self._publish(*(log or (None, None)), inline=self.state in ('fallen_back', 'stopped'))
+        if self.state == 'fallen_back':
+            self.settle_complete = True     # R2 leg 13: everything the fall back left is synced, then the log
         self.created_syncs += made
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0, 0.0, 0.0])
@@ -1719,7 +1758,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones and the fall back's settle synced every raw obligation left (pending, in flight or given back by a failed round: R2 leg 11; its failure their OSError), then a launch's new files or anything still owed (clarification 134(2)(ii)).,
+    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones and every raw obligation the fall back left (pending, in flight or given back by a failed round: R2 leg 11) is synced, then the log: by the settle (one in progress is awaited, shielded; its failure is its waiters' current error) or, after a failed one, by the barrier's own inline sync, its own error while storage still fails (R2 leg 13); then a launch's new files or anything still owed (clarification 134(2)(ii)).,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1735,7 +1774,8 @@ class Syncer:
         never raises and keeps its own error for the connection), is made by the release the same way, so the caller
         is answered in that callback rather than after the Send's task resumes. Met at the call (or outside a run, or
         failed by a fall back) neither is made: the answer is None (or the OSError) and the caller writes, as
-        before."""
+        before. After a fall back a call awaits a settle in progress (its failure is the call's error) and, while the
+        settle's work is not complete, covers it by an inline sync of its own (R2 leg 13)."""
         target = self.store.commit_seq if seq is None else seq
         kept = self.intents.pop(intent, None) if intent is not None else None
         if kept is None:
@@ -1753,12 +1793,18 @@ class Syncer:
         if self.state == 'fallen_back':
             if not self.cover_ok:
                 raise OSError('group sync fell back before these commits were synced')
-            if self.settled is not None:
-                # R2 leg 11 (Audit 3 check 2 F2, WorkOrder [ap:KE8UDC] §2): every raw obligation left at the fall back
-                # (pending, taken by a round in flight, or given back by a failed one) is synced by the settle first;
-                # an empty dirty set proves nothing. Its failure is this barrier's OSError (the input withheld).
-                await asyncio.shield(self.settled)
-            if needs or self.created or self.dirty:  # a launch's files (134(2)(ii)); anything still owed
+            settling = self.settled
+            if settling is not None and not settling.done():
+                # R2 legs 11 and 13 (WorkOrder [ap:KE8UDC] §2, [ap:NXP6NK] §2): a settle in progress syncs every raw
+                # obligation the fall back left (pending, taken by a round in flight, given back by a failed one) before
+                # the log. Its outcome is this barrier's (shielded: a cancelled waiter never cancels it), its failure the
+                # current storage error (the input withheld); a settle already over is no barrier's answer.
+                error = await asyncio.shield(settling)
+                if error is not None:
+                    raise error
+            if needs or self.created or self.dirty or not self.settle_complete:
+                # A launch's files (134(2)(ii)), anything still owed, or a failed settle's work: this barrier's own
+                # inline sync covers them, then the log (its own error while storage still fails, never an old one).
                 self._inline('barrier after a fall back', needs)
             return None
         if self.state != 'running':
@@ -1898,7 +1944,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._fall_back,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced (a failed round's given back: R2 leg 11) and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock); the barriers after the fall back await that settle, its failure their OSError. No session is lost; nothing was acknowledged early.,
+    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced (a failed round's, given back under raw_lock: R2 legs 11 and 13) and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock); the barriers after the fall back await a settle in progress, its failure their error, and after a failed one cover its work themselves (R2 leg 13). No session is lost; nothing was acknowledged early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -2413,7 +2459,9 @@ class Syncer:
         the log: every commit through ``target``.
         While its syncs run the core's checkpoint
         tail waits, and a slow round makes it wait a while longer (clarification 110(3)). Answers when it read its
-        target and when every sync was done, and times its phases and syscalls (clarification 123(1))."""
+        target and when every sync was done, and times its phases and syscalls (clarification 123(1)). The files it
+        took are :meth:`_owned`: a failed round (a sync's error result, or an escaping exception) gives them back
+        before ``raw_lock`` is released, so a settle or inline sync waiting on it finds them (R2 leg 13)."""
         with self.raw_lock:
             target = self.store.commit_seq
             read_at = time.monotonic()
@@ -2421,50 +2469,45 @@ class Syncer:
             # first, its host-appended bytes already in that set, so once this round's log sync is done it is the
             # boundary a Reader may answer through (the later sample below may name frames whose files it did not take).
             boundary = self._shm()
-            with self.lock:
-                files, self.dirty = self.dirty, set()
-                created, self.created = self.created, set()
-            opened = []                     # (path, descriptor, its length before the sync)
-            made = []                       # a launch's new files and directories: their descriptors
-            began = None
-            try:
-                for path in files:
-                    try:
-                        fd = os.open(path, os.O_RDONLY)
-                    except FileNotFoundError:
-                        continue
-                    opened.append((path, fd, os.fstat(fd).st_size))
-                for path in created:
-                    try:
-                        made.append(os.open(path, os.O_RDONLY))
-                    except FileNotFoundError:
-                        continue            # gone (a failed launch's, or forgotten): nothing left to make durable
-                frames, _, page, change, salt = self._shm()
-                self.log_syncing, began = True, time.monotonic()
-                errors = self._wave([fd for _, fd, _ in opened] + made, unmet)  # host and channel files (123(1))
-                files_at = time.monotonic()
-                if unmet:
-                    self.channel_ms.add((files_at - began) * 1000)  # the wave that synced them
-                if not errors:
-                    errors = self._sync_fds([self.log_fd])
-            except BaseException:
-                self._give_back(files, created)  # R2 leg 11 ([ap:KE8UDC] §2): an interrupted round's files stay owed
-                raise
-            finally:
-                self.log_syncing = False
-                if began is not None:
-                    ended = time.monotonic()
-                    self.log_round_ms.add((ended - began) * 1000)
-                    if (ended - began) * 1000 > TAIL_SLOW_MS:
-                        self.tail_quiet_until = max(self.tail_quiet_until, ended + TAIL_QUIET_SECONDS)
-                for _, fd, _ in opened:
-                    os.close(fd)
-                for fd in made:
-                    os.close(fd)
-        if errors:
-            # R2 leg 11 (WorkOrder [ap:KE8UDC] §2): a failed round's files stay owed; the fall back's settle syncs them.
-            self._give_back(files, created)
-            raise errors[0]
+            with self._owned() as taken:    # R2 leg 13 (WorkOrder [ap:NXP6NK] §1): owned until synced or given back
+                files, created = taken.files, taken.created
+                opened = []                 # (path, descriptor, its length before the sync)
+                made = []                   # a launch's new files and directories: their descriptors
+                began = None
+                try:
+                    for path in files:
+                        try:
+                            fd = os.open(path, os.O_RDONLY)
+                        except FileNotFoundError:
+                            continue
+                        opened.append((path, fd, os.fstat(fd).st_size))
+                    for path in created:
+                        try:
+                            made.append(os.open(path, os.O_RDONLY))
+                        except FileNotFoundError:
+                            continue        # gone (a failed launch's, or forgotten): nothing left to make durable
+                    frames, _, page, change, salt = self._shm()
+                    self.log_syncing, began = True, time.monotonic()
+                    errors = self._wave([fd for _, fd, _ in opened] + made, unmet)  # host and channel files (123(1))
+                    files_at = time.monotonic()
+                    if unmet:
+                        self.channel_ms.add((files_at - began) * 1000)  # the wave that synced them
+                    if not errors:
+                        errors = self._sync_fds([self.log_fd])
+                finally:
+                    self.log_syncing = False
+                    if began is not None:
+                        ended = time.monotonic()
+                        self.log_round_ms.add((ended - began) * 1000)
+                        if (ended - began) * 1000 > TAIL_SLOW_MS:
+                            self.tail_quiet_until = max(self.tail_quiet_until, ended + TAIL_QUIET_SECONDS)
+                    for _, fd, _ in opened:
+                        os.close(fd)
+                    for fd in made:
+                        os.close(fd)
+                if errors:
+                    raise errors[0]         # its files given back by _owned first, raw_lock still held
+                taken.synced = True
         parts = self.round_parts
         parts[0] += 1
         parts[1] += (began - read_at) * 1000

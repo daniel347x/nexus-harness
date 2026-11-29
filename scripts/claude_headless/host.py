@@ -2,6 +2,8 @@
 import asyncio
 import base64
 from collections import deque
+from contextlib import contextmanager
+import copy
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -756,6 +758,39 @@ class NativeSession:
             self.pending = set(stored.get('pending_message_uuids') or [])
             syncer.rederive(self.host, self.record, self)  # line R2 (R2.13): volatile keys a held write left behind
 
+    @contextmanager
+    def admission(self, group):
+        """R2 leg 13 (WorkOrder [ap:NXP6NK] §3), a Send's admission under group sync: its live state shares its one
+        transaction's commit/abort boundary (clarification 144). Entered just before that transaction, it keeps what the
+        admission may change in memory (the record, the pending set, the settle clock and revisions) and yields the
+        list its writer's input goes on. If the transaction rolls back, all of it is put back exactly as it was (and the
+        row cache reloaded, as :meth:`restore_committed` does), and nothing reaches the writer; once it has committed,
+        the input is queued, even when the commit's own sync hook then fails (a committed input is admitted, and the
+        writer's storage guard withholds it). Inline (``group`` False) it does nothing: today's commits and queuing."""
+        if not group:
+            yield None
+            return
+        kept = (copy.deepcopy(self.record), set(self.pending), self.work_revision, self.settled_since,
+                self.context_revision)
+        seq, queued = self.store.commit_seq, []
+        try:
+            yield queued
+        except BaseException:
+            if self.store.commit_seq == seq:    # rolled back: no commit counted since it began
+                record, self.pending, self.work_revision, self.settled_since, self.context_revision = kept
+                self.record.clear()
+                self.record.update(record)
+                try:
+                    self.rows.reload()
+                except Exception:
+                    pass                        # unreadable now: the row cache's sync() reloads it at its next use
+            else:
+                for item in queued:
+                    self.writes.put_nowait(item)
+            raise
+        for item in queued:
+            self.writes.put_nowait(item)       # committed with its intent: the writer's from here on
+
     # @beacon[
     #   id=opc@NativeSession.failed_storage,
     #   slice_labels=opc-basic,opc-claude-restart,
@@ -896,10 +931,11 @@ class NativeSession:
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
-    def enqueue(self, data, kind, detail=None):
+    def enqueue(self, data, kind, detail=None, queue=True):
         """Journal one stdin input (its bytes in stdin.bin, its stdin_intent in the caller's transaction) and queue it for
         the writer; under group sync the Syncer also keeps the channel bytes it was decided from and starts their sync
-        with the deciding commit (line R2, clarification 121). Answers the intent's cursor."""
+        with the deciding commit (line R2, clarification 121). Answers the intent's cursor. ``queue=False`` leaves the
+        queuing to the caller (a Send's admission under group sync, once its transaction committed: R2 leg 13)."""
         draining_close = (kind == 'control' and self.record.get('state') == 'input_closing'
             and self.tasks and asyncio.current_task() is self.tasks[0])
         if self.host.stopping and not draining_close:
@@ -912,7 +948,8 @@ class NativeSession:
         barrier = getattr(self.host, 'syncer', None)
         if barrier is not None:
             barrier.prepare(self, cursor)  # line R2 (clarification 121): decision-time channel needs; its sync starts now
-        self.writes.put_nowait((data, cursor, kind, detail or {}))
+        if queue:
+            self.writes.put_nowait((data, cursor, kind, detail or {}))
         return cursor
 
     async def writer(self):
@@ -2077,7 +2114,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one deferred scope with no await, and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)); a duplicate's stored receipt not yet written is answered after the barrier too (clarification 141).,
+    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one transaction with no await (clarification 144), its live state sharing that commit/abort boundary (a rollback puts the record and pending set back exactly; its input is queued for the writer only once committed: R2 leg 13), and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)); a duplicate's stored receipt not yet written is answered after the barrier too (clarification 141).,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False, reply=None):
@@ -2147,9 +2184,12 @@ class NativeSession:
             # [ap:KE8UDC] §1) the whole admission is one transaction: the same rows and events in the same order, so
             # no snapshot (a Reader's, in another process) ever sees its receipt without its texts' intent and the
             # stdin.bin bytes that intent names, and a failure leaves no partial admission. Inline (no Syncer) the
-            # second scope is another deferred one, neutral there: its commits are today's.
+            # second scope is another deferred one, neutral there: its commits are today's. R2 leg 13 (WorkOrder
+            # [ap:NXP6NK] §3): under group sync its live state shares that commit/abort boundary (``admission``): a
+            # rollback puts it back exactly, and its input reaches the writer only once the transaction has committed.
             group = getattr(self.host, 'syncer', None) is not None
-            with self.store.deferred(), (self.store.batch() if group else self.store.deferred()):
+            with self.store.deferred(), self.admission(group) as queued, (
+                    self.store.batch() if group else self.store.deferred()):
                 superseded = None
                 if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
                     # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
@@ -2226,8 +2266,12 @@ class NativeSession:
                            'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
                 if only_if_idle:
                     payload['priority'] = 'later'
-                receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
-                                                        'user', {'message_uuid': mid})
+                data, detail = (json.dumps(payload, ensure_ascii=False) + '\n').encode(), {'message_uuid': mid}
+                if queued is None:
+                    receipt['intent_cursor'] = self.enqueue(data, 'user', detail)
+                else:  # R2 leg 13: the admission queues it for the writer once this transaction has committed
+                    receipt['intent_cursor'] = self.enqueue(data, 'user', detail, queue=False)
+                    queued.append((data, receipt['intent_cursor'], 'user', detail))
                 self.store.put('receipts', self.sid, receipt, mid)
             barrier = getattr(self.host, 'syncer', None)
             if barrier is not None:
