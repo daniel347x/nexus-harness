@@ -7,13 +7,14 @@
 // headless Chrome. Every API and storage state is fixture-local: this page answers /api/item-stars (one saved copy),
 // /api/marks/item-favorites (the one marks client's index and its writes) and an inert /api/read-aloud/*. Membership,
 // order, menus, the hold gesture, playback and the playlist are the product's own; each row only observes them and the
-// requests they make. At the pin there is no Starred listening entrance, so each of the thirteen rows reports that
+// requests they make. At the pin there is no Starred listening entrance, so each of the fourteen rows reports that
 // absence as its own failing assertion (never a skip and never an empty walk over an empty request log).
 (async () => {
   'use strict';
-  // ---------------------------------------------------------------- the thirteen named rows (UnitSpec §9 P8)
+  // ---------------------------------------------------------------- the fourteen named rows (UnitSpec §9 P8)
   const ROW = {
     desktop: "U60 P8 the desktop 🔊 sits in the heading's top row between Show ↗ and ⋯, the heading keeps its height, and a tap opens the reading",
+    headingColumns: 'U60 P8 the desktop 🔊 takes a heading column only while it shows, and gives way below a 360 px heading',
     menus: 'U60 P8 the top ⋯ and, on an opened entry, the bottom ⋯ offer 🔊 Read aloud first',
     phone: 'U60 P8 the phone hold menu offers 🔊 Read aloud, the phone shows no 🔊 button, and the one-line row is unchanged at 375 and 390 px',
     excluded: 'U60 P8 a tool call and an oversize entry have no entrance (no 🔊, no menu item), and the advance skips them',
@@ -392,6 +393,61 @@
       });
     });
 
+    // ================================================================ A2 · only a shown desktop 🔊 takes a column; a narrow heading keeps its row
+    await scenario(ROW.headingColumns, async () => {
+      const keyA = itemKey(SES, 'msg-heading'), call = itemKey(SES, 'msg-heading-call') + '/prt_call';
+      const wideEntries = [
+        {key: keyA, entry: message({session: SES, id: 'heading', labels: manager(256), time: FIXED_SECONDS - 3600, pinned: FIXED_SECONDS - 60}),
+          body: saved('Speakable words in the wide heading.')},
+        {key: call, entry: message({session: SES, id: 'heading-call', kind: 'call', labels: manager(256), time: FIXED_SECONDS - 1800, pinned: FIXED_SECONDS - 30}),
+          body: {kind: 'call', name: 'shell', input: 'Exact call input.', output: 'Exact call output.'}},
+      ];
+      const wide = await withMount({width: 780, entries: wideEntries}, async h => wideEntries.map(({key}) => {
+        const li = h.rowOf(key), heading = h.heading(li), columns = h.w.getComputedStyle(heading).gridTemplateColumns;
+        return {key, columns, tracks: columns.trim().split(/\s+/).length, listenRendered: h.visible(h.listenBtn(li))};
+      }));
+      const pastYear = new Date(FIXED_MS).getFullYear() - 1;
+      const pastTime = new Date(pastYear, 4, 5, 5, 7).getTime() / 1000;
+      const pastKey = itemKey(SES, 'msg-heading-past');
+      const narrowEntries = [
+        {key: keyA, entry: message({session: SES, id: 'heading', labels: manager(256), time: FIXED_SECONDS - 3600, pinned: FIXED_SECONDS - 60}),
+          body: saved('Speakable words in the narrow heading.')},
+        {key: pastKey, entry: message({session: SES, id: 'heading-past', labels: manager(237), time: pastTime, pinned: FIXED_SECONDS - 30}),
+          body: saved('Speakable words from the past year.')},
+      ];
+      const narrow = await withMount({width: 360, entries: narrowEntries}, async h => {
+        // This frame is the pane's viewport, not the sessions page with its outer body padding.
+        h.d.body.style.padding = '0';
+        const observed = [];
+        for (const {key, entry} of narrowEntries) {
+          const li = h.rowOf(key), heading = h.heading(li), show = h.showBtn(li);
+          const nodes = ['.opc-stars-what', '.opc-stars-date', '.opc-stars-basis'].map(s => li.querySelector(s));
+          const r = nodes.map(n => n.getBoundingClientRect()), b = show.getBoundingClientRect(), box = heading.getBoundingClientRect();
+          // The existing desktop rule, unchanged from item-stars.html: one contained line, with the index inside what.
+          const topRow = r[0].width >= 24 && r.every(p => Math.abs((p.top + p.bottom) / 2 - (r[0].top + r[0].bottom) / 2) <= 2) &&
+            r.every((p, n) => !n || p.left >= r[n - 1].right - 1) && r.at(-1).right <= b.left + 1 && b.right <= box.right + 1 && b.left >= box.left &&
+            nodes.slice(1).every(n => n.scrollWidth <= n.clientWidth + 1) && Math.abs((b.top + b.bottom) / 2 - (r[0].top + r[0].bottom) / 2) <= 3;
+          const index = li.querySelector('.opc-stars-index'), i = index.getBoundingClientRect();
+          const numberReadable = index.textContent === String(entry.label.managerSession) && i.width > 0 && index.scrollWidth <= index.clientWidth + 1 &&
+            i.left >= r[0].left - 1 && i.right <= r[0].right + 1;
+          const columns = h.w.getComputedStyle(heading).gridTemplateColumns;
+          h.moreTop(li).click();
+          const menu = h.topMenu(li), first = menu.children[0];
+          observed.push({key, width: box.width, widthPrecondition: box.width >= 300 && box.width < 360,
+            columns, tracks: columns.trim().split(/\s+/).length, listenRendered: h.visible(h.listenBtn(li)),
+            topRow, widths: r.map(p => p.width), number: index.textContent, numberReadable, date: nodes[1].textContent,
+            pastYearShown: key !== pastKey || nodes[1].textContent.includes(String(pastYear)),
+            menuOpen: menu.matches(':popover-open'), firstMenuClass: first ? first.className : null, firstMenuText: first ? first.textContent : null,
+            menuFirst: !!first && first.classList.contains('opc-stars-menu-listen') && first.textContent === '🔊 Read aloud'});
+        }
+        return observed;
+      });
+      const wideOk = wide.length === 2 && wide[0].tracks === 4 && wide[0].listenRendered && wide[1].tracks === 3 && !wide[1].listenRendered;
+      const narrowOk = narrow.length === narrowEntries.length && narrow.every(row => row.widthPrecondition && !row.listenRendered && row.tracks === 3 &&
+        row.topRow && row.numberReadable && row.pastYearShown && row.menuOpen && row.menuFirst);
+      check(ROW.headingColumns, wideOk && narrowOk, {wideOk, wide, narrowOk, narrow});
+    });
+
     // ================================================================ R20 · the top ⋯ and the opened entry's bottom ⋯
     await scenario(ROW.menus, async () => {
       const keyA = itemKey(SES, 'msg-a');
@@ -732,7 +788,7 @@
       await withMount({width: 780, entries: seeded()}, async h => {
         if (!await start(h)) { filtered = {missing: true, diag: h.diag()}; return; }
         const box = h.hostEl.querySelector('.opc-stars-filter');
-        box.value = 'third'; box.dispatchEvent(new h.w.Event('input'));
+        box.value = 'Saved message 3'; box.dispatchEvent(new h.w.Event('input'));
         await until(() => h.rows().length === 1, 'the filter hides it', 600);
         const st = h.state() || {}, k = keys(h);
         const ok = st.count === 1 && st.position === null && st.next === true && st.previous === false && (st.upcoming || {}).message === 'msg-3' && k.next === 'Next ▸';
@@ -895,7 +951,7 @@
             const before = h.fingerprint();
             h.tapListen(h.rowOf(itemKey(SES, 'msg-1'))); await h.opened('filter 1'); await h.playing('filter 1 plays');
             const box = h.hostEl.querySelector('.opc-stars-filter');
-            box.value = 'third'; box.dispatchEvent(new h.w.Event('input'));
+            box.value = 'Saved message 3'; box.dispatchEvent(new h.w.Event('input'));
             await until(() => h.rows().length === 1, 'filter hides it', 600);
             h.d.querySelector('.ra-next-unread').click(); await until(() => (readingOf(h) || {}).message === 'msg-3', 'filter next', 1200);
             await h.playing('filter next plays');
