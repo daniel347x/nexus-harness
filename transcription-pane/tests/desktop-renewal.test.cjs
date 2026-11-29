@@ -1025,3 +1025,124 @@ test('U22-A54 · survivors shifted across the old edges are relocated, never rem
     assert.ok(!f.patches.slice(before.patchAt).flatMap(patch => patch.remove).length);
   });
 });
+
+// WO-1 covers the excluded task stamp and the producer's UUID-less row classes.
+// The latter already have the positional path; their green arms are controls,
+// not fail-before witnesses for the native task defect.
+const wo1OwnNameCases = [
+  {name:'native task',kind:'task',uuid:'task:u22-wo1-doorbell',status:'task_notification'},
+  {name:'unfinished assistant stream',kind:'assistant',uuid:null,status:'partial',partial:true},
+  {name:'user without a native UUID',kind:'user',uuid:null,status:'stored'},
+  {name:'settled assistant without a native UUID',kind:'assistant',uuid:null,status:'stored'},
+  {name:'result receipt without a native UUID',kind:'result',uuid:null,status:'result-receipt; task acceptance unjudged',
+    receipt:{subtype:'success',is_error:false,task_acceptance:'unjudged'}},
+];
+
+function wo1Restart(f) {
+  // A pane restart reissues handles, not the host's durable epoch or generation.
+  f.wire.restart(f.sample.source);
+  const descriptor = f.data.descriptor;
+  descriptor.sessionRef += '_wo1_restart';
+  descriptor.scopeRef += '_wo1_restart';
+  descriptor.scopes = descriptor.scopes.map(scope => ({...scope,scopeRef:scope.scopeRef + '_wo1_restart'}));
+  descriptor.storeRef = 'wo1_restarted_store_ref'.padEnd(32,'s');
+  for (const event of f.data.events) {
+    event.recordRef = 'wo1_restarted_record_' + event.seq;
+    for (const call of event.calls) call.callRef = 'wo1_restarted_call_' + event.seq + '_' + call.block;
+  }
+}
+
+function wo1MetadataTail(f) {
+  // claude_live.py:2700-2737: 201 diagnostics produce a newest-row page,
+  // then two metadata-only pages, with rowsAhead false and distinct cursors.
+  // The harness issues each cursor at the real source end; only wire facts change.
+  const pages = [100,100,1].map((count,page) => Array.from({length:count},(_,index) => ({
+    cursor:'wo1_diagnostic_' + (page * 100 + index),status:'Fixture retained diagnostic',generation:1})));
+  const continuations = new Set(), reads = [];
+  let page = 0;
+  f.transforms.push((record,reply) => {
+    if (record.path !== pathFor(f) || !Array.isArray(reply?.events)) return;
+    const first = reply.events.at(-1)?.seq === f.data.events.length - 1;
+    if (!first && !continuations.has(record.query.cursor)) return;
+    if (!first) { page++; reads.push(record.query.cursor); }
+    assert.ok(page < pages.length,'Fixture metadata has exactly the prepared three pages');
+    const more = page < pages.length - 1, next = more ? reply.deltaCursor : null;
+    if (more) {
+      assert.ok(next && !continuations.has(next),'Fixture metadata uses distinct issued source-end cursors');
+      continuations.add(next);
+    }
+    return {...reply,events:first ? reply.events : [],eventUpdates:[],summaryUpdates:[],
+      diagnostics:pages[page],incidents:[],rowSource:'host',rowsAhead:false,hasMore:more,
+      nextCursor:next,indexingContinuation:null};
+  });
+  return {reads,continuations};
+}
+
+async function wo1ResidentWitness(t,cell,metadataOnly) {
+  const seq = 450, oldRef = 'wo1_original_resident_record';
+  const text = 'The same resident ' + cell.name + ' after a pane-server restart.';
+  const f = await fixture(t,{source:'host-stored',rows:531,full:false,prepare:sample => {
+    sample.events[seq] = {seq,kind:cell.kind,scope:'main',generation:1,uuid:cell.uuid,rowId:cell.uuid,
+      recordRef:oldRef,status:cell.status,partial:cell.partial === true,calls:[],thinking:[],
+      text,textBytes:Buffer.byteLength(text),time:1792400000 + seq,source:'host',
+      ...(cell.receipt && {receipt:copy(cell.receipt)})};
+  }}), before = capture(f), original = f.model.lookupRow(oldRef);
+  assert.equal(f.data.events.length,531,'Fixture precondition: the host source has 531 rows');
+  assert.equal(before.rows.length,100,'Fixture precondition: only the newest 100 host rows are loaded');
+  assert.deepEqual([before.coverage.lo,before.coverage.hi],[431,530]);
+  assert.ok(original && original.seq === seq,'Fixture precondition: the named row is resident');
+  const node = f.api.state.rows.get(original.key)?.node;
+  assert.ok(node && f.el('history-events').contains(node),'Fixture precondition: its presenter node is mounted');
+  const oldReferences = f.data.events.map(event => ({recordRef:event.recordRef,
+    calls:event.calls.map(call => call.callRef)}));
+  const oldDescriptor = copy(f.data.descriptor);
+  wo1Restart(f);
+  assert.equal(f.data.epoch,before.epoch,'Fixture precondition: the durable host epoch survives the pane restart');
+  assert.equal(f.data.descriptor.generation,oldDescriptor.generation);
+  for (const field of ['sessionRef','scopeRef','targetRef','storeRef'])
+    assert.notEqual(f.data.descriptor[field],oldDescriptor[field],'Fixture reissues ' + field);
+  for (const event of f.data.events) {
+    assert.notEqual(event.recordRef,oldReferences[event.seq].recordRef,'Fixture reissues every record reference');
+    event.calls.forEach((call,index) => assert.notEqual(call.callRef,oldReferences[event.seq].calls[index],
+      'Fixture reissues every call reference'));
+  }
+  const metadata = metadataOnly ? wo1MetadataTail(f) : null;
+  await gap(f);
+  // Observe either an actual commit or the attempt's reported failure. There is
+  // no elapsed-time postcondition, forced retry or promise-return oracle.
+  await f.observe(() => {
+    const run = f.model.snapshot();
+    return run.renewal?.lastError || (run.renewal === null &&
+      run.binding.sessionRef === f.data.descriptor.sessionRef);
+  },'the WO-1 renewal attempt committed or reported its failure');
+  const run = f.model.snapshot(), current = Array.from(run.order,key => f.model.lookupRow(key))
+    .find(row => row.seq === seq);
+  const reads = f.requests.slice(before.requestAt).filter(record => record.path === pathFor(f) && record.status === 200);
+  const below = reads.filter(record => (record.query.fromSeq !== undefined &&
+    Number(record.query.fromSeq) < before.coverage.lo) ||
+    record.reply?.events?.some(event => event.seq < before.coverage.lo));
+  const removals = f.patches.slice(before.patchAt).flatMap(patch => patch.remove);
+  t.diagnostic(JSON.stringify({case:cell.name,metadataOnly,oldLow:before.coverage.lo,
+    renewalCommitted:run.renewal === null,
+    renewalError:run.renewal?.lastError?.message ?? null,
+    sameRecord:current === original,sameNode:f.api.state.rows.get(current?.key)?.node === node,
+    removals,reads:reads.map(record => ({query:record.query,rows:record.reply.events.length,
+      hasMore:record.reply.hasMore,rowsAhead:record.reply.rowsAhead})),
+    belowOldLow:below.length,metadataReads:metadata?.reads.length ?? 0}));
+  if (metadataOnly) {
+    assert.equal(run.renewal,null,
+      '(iv) Every resident is located, so renewal commits without traversing metadata-only pages');
+    assert.equal(metadata.reads.length,0,'(iv) Located residents require no metadata-only page read');
+  }
+  assert.equal(below.length,0,'(iii) A located survivor triggers no renewal read below the old low position');
+  assert.deepEqual(copy(removals),[],'(i) Surviving residents receive no remove entry');
+  assert.strictEqual(current,original,'(ii) The surviving row keeps the same record object');
+  assert.strictEqual(f.api.state.rows.get(current.key)?.node,node,'(ii) The surviving row keeps the same mounted node');
+  assert.ok(f.el('history-events').contains(node),'(ii) That same node remains mounted');
+  assert.equal(run.renewal,null,'The survivor renewal commits');
+}
+
+for (const cell of wo1OwnNameCases) for (const metadataOnly of [false,true])
+  test('U22-WO-1 · ' + cell.name + ' survives reissued references · ' +
+    (metadataOnly ? 'two metadata-only tail pages' : 'complete row tail'),
+  t => wo1ResidentWitness(t,cell,metadataOnly));
