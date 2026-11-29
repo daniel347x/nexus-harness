@@ -5059,8 +5059,7 @@ class Host:
             finally:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
-        if self.frontdoor is not None:
-            self.frontdoor.listen(self.server)  # every connection accepted in one pass ([ap:BQKQDF] 133)
+        getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
         self.resume_forgets()
         self.publish_start_receipt('bound')
