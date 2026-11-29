@@ -21,7 +21,10 @@
 # The machine (rigs one at a time): before each run it waits while another rig runs (pgrep claude_rig, this
 # script's own processes excluded), noting how long; while Conversation view's U25-U26 lane runs
 # (receipts/conversation-view/U25-U26-) it waits up to 10 minutes, then runs anyway and notes the overlap with its
-# times. It never signals another process.
+# times. It never signals another process. It does not take the rig lane's lock itself: run it whole under the lock,
+#   flock /tmp/claude-rig-lane.lock bash scripts/claude_rig/before_main.sh /abs/out <sha>
+# (a lock taken again inside would wait on its own launcher), and a launcher blocked in flock for that lock is never
+# counted as a running rig.
 set -u
 
 OUT=${1:?usage: before_main.sh /abs/out [REF]}
@@ -51,11 +54,13 @@ load() { cut -d' ' -f1-3 /proc/loadavg; }
     echo "|---|---|---|---|---|---|---|---|---|"
 } > "$SUMMARY"
 
-other_rigs() {  # another rig's processes: anything naming claude_rig that is not this script or its children
+RIG_PATS='claude_rig/test_rig\.py|claude_rig/run\.py|host_main\.py|claude_rig/agent\.py'  # the rig lane's argv patterns
+other_rigs() {  # another rig's processes: never this script, its children, or a launcher waiting in flock for the lane
     local mine=$$ pid
-    pgrep -f claude_rig | while read -r pid; do
+    pgrep -f "$RIG_PATS" | while read -r pid; do
         [ "$pid" = "$mine" ] && continue
         ps -o ppid= -p "$pid" 2>/dev/null | grep -qw "$mine" && continue
+        [ "$(ps -o comm= -p "$pid" 2>/dev/null)" = flock ] && continue
         ps -o args= -p "$pid" 2>/dev/null | grep -q before_main.sh && continue
         echo "$pid"
     done
