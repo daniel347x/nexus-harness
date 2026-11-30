@@ -636,6 +636,97 @@ def test_two_launches_racing_for_one_socket_admit_exactly_one(tmp_path):
     asyncio.run(scenario())
 
 
+def test_the_host_seat_cap_leaves_conductor_forks_out(tmp_path):
+    """R11, host side: seats_below counts busy seats from cards less the Conductor forks (their card's labels carry
+    fork_source conductor), so a busy Conductor fork never fills the cap; any other busy worker still does."""
+    import asyncio
+    import sys as system
+    from claude_headless.catalog import launch as catalog_launch
+    from claude_headless.client import Client, HostError
+    from claude_headless.host import Host
+    from test_claude_headless_host import FIXTURE, auth, teardown, until
+
+    assert catalog_launch.conductor_fork('{"labels": {"fork_source": "conductor"}}')
+    assert not catalog_launch.conductor_fork('{"labels": {"fork_source": "manager"}}')
+    assert not catalog_launch.conductor_fork('not json') and not catalog_launch.conductor_fork('{"labels": null}')
+
+    def slow_builder(run_dir, **kwargs):   # the native process answers initialize two seconds late: busy meanwhile
+        from claude_headless.host import private_file
+        for name in ("settings.json", "mcp.json", "prompt.md"):
+            private_file(run_dir / name, b"fixture")
+        return {"argv": ["sh", "-c", f'sleep 2; exec "{system.executable}" "{FIXTURE}"'], "env": dict(os.environ),
+                "safe": {"fixture": True}}
+
+    async def scenario():
+        host = Host(tmp_path / "state", tmp_path / "host.sock", launch_builder=slow_builder, auth_check=auth)
+        serving = asyncio.create_task(host.serve())
+        await until(lambda: host.socket_path.exists())
+        client = Client(host.socket_path)
+        try:
+            for _ in range(300):
+                health = await client.acall("health")
+                if health.get("launch_preconditions"):
+                    break
+                await asyncio.sleep(.05)
+            assert health.get("launch_preconditions") == 1
+            fork, seat, third = (str(uuid.uuid4()) for _ in range(3))
+
+            def launch(sid, labels=None, preconditions=None):
+                return client.acall("launch", native_uuid=sid, cwd=str(tmp_path), model="haiku", effort="low",
+                                    system_prompt="fixture", role="worker", labels=labels,
+                                    **({"preconditions": preconditions} if preconditions else {}))
+            await launch(fork, {"kind": "fork", "fork_source": "conductor"})
+            assert tuple(host.store.db.execute("SELECT busy FROM cards WHERE sid = ?", (fork,)).fetchone()) == (1,)
+            admitted = await launch(seat, preconditions={"seats_below": 1})   # the busy Conductor fork is not counted
+            assert admitted["native_uuid"] == seat
+            with pytest.raises(HostError, match=f"LaunchRefused: seat_cap: 1 busy Claude seat\\(s\\), cap 1: cc-{seat}$"):
+                await launch(third, preconditions={"seats_below": 1})
+            assert host.store.get("sessions", third) is None
+            await until(lambda: all(host.sessions[s].record.get("state") == "ready" for s in (fork, seat)))
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_the_client_cap_leaves_conductor_forks_out_counted_and_refused_alike(offline, fast_questions, monkeypatch):
+    """R2/R11, client side: busy Conductor forks are never counted toward the cap, a Conductor fork's own start is
+    never refused by it and carries no seats_below precondition, and the quota (exit 6) still applies to it."""
+    import oc_claude
+    monkeypatch.setattr(backend, "_quota_usage", lambda *a: {"ok": False})
+    monkeypatch.setattr(backend, "journal_guard_refusal", lambda *a, **k: None)
+    records = [r for r in seat_records(2) if not (r.get("role") in backend.SEAT_ROLES and backend.seat_busy(r))]
+    busy = lambda i, labels: {**records[i], "role": "worker", "owner": "host", "state": "ready",  # noqa: E731
+                              "exit_code": None, "native_session_state": "running", "labels": labels}
+    forks = [busy(i, {"kind": "fork", "fork_source": "conductor"}) for i in range(5)]
+    host = QuestionHost(records[10:] + forks)
+    guard = backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None)
+    assert guard["busy_seats"] == 0                       # five busy Conductor forks fill nothing
+    seats = [busy(i, {"kind": "seat"}) for i in range(5, 10)]
+    host = QuestionHost(records[10:] + forks + seats)
+    with pytest.raises(backend.SeatError) as refused:      # an ordinary worker still meets the cap
+        backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None)
+    assert refused.value.exit_code == backend.EXIT_CAP and all(f["execution_id"] not in str(refused.value) for f in forks)
+    mine = {"kind": "fork", "fork_source": "conductor"}
+    guard = backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None,
+                                labels=mine)              # a Conductor fork's own start: never refused by the cap
+    assert guard["busy_seats"] == 5
+    host.health["launch_preconditions"] = 1
+    assert oc_claude.launch_preconditions(host, role="worker", settings=SETTINGS, socket=None, enforce_quota=True,
+                                          labels=mine) is None
+    assert oc_claude.launch_preconditions(host, role="worker", settings=SETTINGS, socket=None, enforce_quota=True,
+                                          labels={"kind": "fork", "fork_source": "manager"}) == {"seats_below": 5}
+    exhausted = {**seats[0], "last_rate_limit_at": NOW - 60, "last_rate_limit_account": dict(WORK),
+                 "last_rate_limit_cursor": f"{seats[0]['native_uuid']}:999",
+                 "last_rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day",
+                                          "unifiedWindows": {"seven_day": {"utilization": 0.99,
+                                                                           "resetsAt": NOW + 3600}}}}
+    host = QuestionHost(records[10:] + forks + [exhausted])
+    with pytest.raises(backend.SeatError) as quota:        # the quota guard is unchanged for a Conductor fork
+        backend.quota_guard(host, role="worker", settings=SETTINGS, account=WORK, now=NOW, out=lambda _: None,
+                            labels=mine)
+    assert quota.value.exit_code == backend.EXIT_QUOTA
+
+
 class LaunchHost(QuestionHost):
     """Announces launch preconditions; its launch refuses as the core's check_launch would."""
     def __init__(self, records, refusal):

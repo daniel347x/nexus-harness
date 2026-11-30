@@ -379,6 +379,26 @@ def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
         B.quota_guard(None, role="worker", settings=S({"claude_max_seats": 0}), records=[], out=lambda _: None)
 
 
+def test_conductor_forks_are_left_out_of_the_seat_cap_counted_and_refused_alike():
+    """R2/R11: a busy Conductor fork (labels fork_source conductor) never counts toward the cap, and a Conductor fork's
+    own start is never refused by it; a Manager's fork and an ordinary worker still count and are still refused."""
+    fork = {"kind": "fork", "fork_source": "conductor"}
+    forks = [rec(i, owner="host", state="ready", pending_message_uuids=["m"], labels=fork) for i in range(5)]
+    seats = [rec(i, owner="host", state="ready", pending_message_uuids=["m"],
+                 labels={"kind": "fork", "fork_source": "manager"} if i == 20 else {}) for i in range(20, 25)]
+    assert not any(B.counted_seat(r) for r in forks) and all(B.counted_seat(r) for r in seats)
+    assert B.conductor_fork(fork) and not B.conductor_fork({"fork_source": "manager"}) and not B.conductor_fork(None)
+    assert B.quota_guard(None, role="worker", settings=S(), records=forks, out=lambda _: None)["busy_seats"] == 0
+    with pytest.raises(SeatError) as e:                                   # five other busy seats: the cap holds
+        B.quota_guard(None, role="worker", settings=S(), records=forks + seats, out=lambda _: None)
+    assert e.value.exit_code == B.EXIT_CAP and "cap 5" in str(e.value) and "cc-0 " not in str(e.value)
+    assert B.quota_guard(None, role="worker", settings=S(), records=forks + seats, labels=fork,
+                         out=lambda _: None)["busy_seats"] == 5          # a Conductor fork's own start: admitted
+    with pytest.raises(SeatError) as e:                                   # never by a cap of 0 either
+        B.quota_guard(None, role="worker", settings=S({"claude_max_seats": 0}), records=[], out=lambda _: None)
+    B.quota_guard(None, role="worker", settings=S({"claude_max_seats": 0}), records=[], labels=fork, out=lambda _: None)
+
+
 def test_settings_validation():
     assert S() == {"claude_quota_seven_day": .97, "claude_max_seats": 5,
                    "claude_backend": "claude", "claude_backend_source": None}

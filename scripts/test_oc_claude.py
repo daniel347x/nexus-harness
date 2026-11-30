@@ -268,6 +268,21 @@ def test_wait_running_then_done_and_max_returns_2(tmp_path):
     assert lines[-1] == "RESULT TEXT"
 
 
+@pytest.mark.parametrize("source,text,expected", [("conductor", "the account", 0), ("conductor", "", 4),
+                                                  ("manager", "", 4), (None, "", 0)])
+def test_a_conductor_fork_with_no_final_message_needs_attention_as_a_managers_does(tmp_path, source, text, expected):
+    """§9.10 item 7: a Conductor fork (fork_source conductor) that ends without its account is attention (exit 4), as
+    a Manager's fork is; any other session's empty result is still done."""
+    record = live(pending_message_uuids=[], native_session_state="idle")
+    record["labels"] = {"kind": "fork", **({"fork_source": source} if source else {})}
+    host = FakeHost(tmp_path, record)
+    done_receipt(host, record["execution_id"], text=text)
+    lines, final = [], []
+    assert oc_claude.wait(record["execution_id"], host=host, out=lines.append, max_s=0, result_text=final) == expected
+    assert final == [text]
+    assert any("ended without a final Result" in line for line in lines) is (expected == 4)
+
+
 def test_wait_attention_names_the_escalation_and_resolve_command(tmp_path):
     iid = "ab" * 32
     host = FakeHost(tmp_path, live(pending_escalations=[iid]))

@@ -51,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account, asks_questions, busy_sessions,
+                        conductor_fork,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_rows, quota_snapshot, question_pages, report, resolve_claude_id, same_socket, seat_busy,
                         start_lock)
@@ -556,6 +557,12 @@ def host_manager_forks(host: HostConnection | None) -> bool:
     return bool(host is not None and (host.health or {}).get("manager_fork"))
 
 
+def host_conductor_forks(host: HostConnection | None) -> bool:
+    """Whether the host's `launch` admits a Conductor's own self-fork (health `conductor_fork`: oc_seat fork --self, a
+    worker on the Conductor's binding); an older host activates it at the guarded restart."""
+    return bool(host is not None and (host.health or {}).get("conductor_fork"))
+
+
 FORK_HIT = 0.95
 """A fork's first call HITs the cache when it read at least this share of the base's last occupancy."""
 
@@ -894,18 +901,19 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
 #   id=oc-claude@account_admission,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work.,
+#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work. The seat cap's precondition goes wherever quota_guard applies the cap: never for a Conductor fork (labels fork_source conductor).,
 # ]
 def launch_preconditions(host, *, role: str, settings: dict | None, socket: str | None,
-                         enforce_quota: bool) -> dict | None:
+                         enforce_quota: bool, labels: dict | None = None) -> dict | None:
     """The launch's own preconditions (contract rev 1 §5) on a host whose health announces them, today's checks moved
-    under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it, and ``socket_idle``
-    where the caller's socket guard ran (``socket``). None on a host that does not announce them."""
-    from oc_backend import SEAT_ROLES
+    under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it (never for a Conductor
+    fork, oc_backend.conductor_fork of ``labels``), and ``socket_idle`` where the caller's socket guard ran
+    (``socket``). None on a host that does not announce them."""
+    from oc_backend import SEAT_ROLES, conductor_fork
     if not (getattr(host, "health", None) or {}).get("launch_preconditions"):
         return None
     preconditions = {}
-    if enforce_quota and role in SEAT_ROLES:
+    if enforce_quota and role in SEAT_ROLES and not conductor_fork(labels):
         preconditions["seats_below"] = (load_settings() if settings is None else settings)["claude_max_seats"]
     if socket:
         preconditions["socket_idle"] = socket
@@ -916,11 +924,11 @@ def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, set
                    account: dict | None) -> SeatError:
     """A host's LaunchRefused in today's words and exit codes: the seat cap's (exit 7, journaled, the busy seats
     listed) or the socket guard's (exit 1); any other error unchanged. Only a launch that raced another reaches it."""
-    from oc_backend import SEAT_ROLES, busy_sessions, seat_cap_refusal
+    from oc_backend import busy_sessions, counted_seat, seat_cap_refusal
     text = str(error)
     if "LaunchRefused: seat_cap" in text:
         try:
-            busy = [r for r in busy_sessions(host) if r.get("role") in SEAT_ROLES]
+            busy = [r for r in busy_sessions(host) if counted_seat(r)]
         except SeatError:
             busy = []
         return seat_cap_refusal(busy, (load_settings() if settings is None else settings)["claude_max_seats"],
@@ -1007,7 +1015,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one exact quota and credential admission and the existing cap; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one exact quota and credential admission and the existing cap (a Conductor fork, labels fork_source conductor, left out of the cap; its self-fork needs the host's conductor_fork health, else exit 8); on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1024,9 +1032,11 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     the host has registered it, before the first message is sent, so a later failure still leaves it on screen.
     `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
     base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
-    quota guard and the seat cap apply exactly as to any start.
+    quota guard and the seat cap apply exactly as to any start, except that a Conductor fork (labels `fork_source:
+    conductor`) is left out of the seat cap, counted and refused alike (oc_backend.conductor_fork).
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
-    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed. `precheck`
+    Manager forks itself from inside its own turn (oc_seat quick --fork-self), or a Conductor does (oc_seat fork
+    --self, on a host whose health has `conductor_fork`, else exit 8); never logged or printed. `precheck`
     (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
     where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
     leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
@@ -1061,6 +1071,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         if fork_self_binding is not None and not host_manager_forks(host):
             raise SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): they "
                             "activate at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
+        if fork_self_binding is not None and conductor_fork(labels) and not host_conductor_forks(host):
+            raise SeatError("❌ this Claude host predates Conductor forks (its health has no `conductor_fork`): they "
+                            "activate at the next guarded host restart. Nothing started.", EXIT_NO_HOST)
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
@@ -1074,9 +1087,10 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                 prechecked = True
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
-                            account=admission.get("account"), credential_binding=admission.get("credential_binding"))
+                            account=admission.get("account"), credential_binding=admission.get("credential_binding"),
+                            **({"labels": labels} if conductor_fork(labels) else {}))
             preconditions = launch_preconditions(host, role=role, settings=settings, enforce_quota=enforce_quota,
-                                                 socket=socket if socket_guard else None)
+                                                 socket=socket if socket_guard else None, labels=labels)
             try:
                 return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                  system_prompt=system_prompt, role=role, agent=agent, program=program,
@@ -1245,7 +1259,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
+#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager's or a Conductor's fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1305,7 +1319,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             final = str((wake_result(record) or result or {}).get("result") or "").strip()
             if result_text is not None:
                 result_text.append(final)
-            if (record.get("labels") or {}).get("fork_source") == "manager" and not final:
+            if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
                 out(f"⚠️ needs attention: {eid} ended without a final Result.")
                 return EXIT_ATTENTION
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
@@ -1553,7 +1567,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
                     if enforce_quota:
                         quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                                     follow_up=True, account=admission.get("account"),
-                                    credential_binding=admission.get("credential_binding"))
+                                    credential_binding=admission.get("credential_binding"),
+                                    **({"labels": record["labels"]} if conductor_fork(record.get("labels")) else {}))
                     return host.call("resume", execution_id=eid, wait=True,
                                      **({'admission_id': admission['admission_id']} if admission else {}))
             try:

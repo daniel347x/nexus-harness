@@ -390,8 +390,8 @@ def fork_blockers(record, *, self_call=False):
     process has ended (collected, closed) is forkable; background tasks after its turn closed are not a
     blocker. An idle live base is forkable too (Part A, T10).
 
-    ``self_call``: the base is a Manager forking itself from inside its own turn (Host.fork_base has proved
-    it). That open turn, and the input it answers, are the conversation being copied, so they are not
+    ``self_call``: the base is a Manager or a Conductor forking itself from inside its own turn (Host.fork_base
+    has proved it). That open turn, and the input it answers, are the conversation being copied, so they are not
     blockers; starting, a pending recovery and unknown ownership still are."""
     reasons = []
     if record.get('owner') == 'unknown' or record.get('state') == 'ownership_unknown':
@@ -3511,7 +3511,7 @@ class Host:
     #   id=opc@Host.fork_base,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A Manager base only through its own self-fork: a worker fork, the binding of the Manager's live generation, its open turn admitted.,
+    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A self-fork (a self_binding) only of a Manager, or of a Conductor (oc_seat fork --self): a worker fork, the binding of the base's live generation, its open turn admitted, its transcript on disk; a worker, helper, base or fork with a binding is refused (a fork never forks), and a Manager base never without one.,
     # ]
     def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None):
         """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal.
@@ -3520,7 +3520,9 @@ class Host:
         generation (CC_CONTEXT_BINDING, which only its own process tree holds), so the call provably comes from
         inside that Manager; the fork's role is ``worker``, never a second Manager. Its open turn is the
         conversation being copied, so it is admitted, and its transcript on disk stands for a completed turn.
-        A self-fork of anything but a Manager is refused: a fork never forks. A tombstone
+        A Conductor forks itself on the same proof (``oc_seat fork --self``: its Conductor fork, role ``worker``,
+        never a second Conductor); without a binding a Conductor base keeps today's rule (a fork keeps its base's
+        role). A self-fork of anything else is refused: a fork never forks. A tombstone
         names its archive instead of probing the removed snapshot."""
         base_sid = native_id(fork_from)
         if base_sid == sid:
@@ -3532,29 +3534,32 @@ class Host:
         live = base_sid in self.sessions and self.sessions[base_sid].process.returncode is None
         base = self.sessions[base_sid].record if base_sid in self.sessions else stored
         manager = base.get('role') == 'Manager'
-        if manager or self_binding is not None:
+        self_call = manager or self_binding is not None
+        if self_call:
             from .context import binding_matches
-            if not manager:
-                raise ValueError(f"a self-fork (oc_seat quick --fork-self) is a Manager's only: cc-{base_sid} is a "
-                                 f"{base.get('role')} session, and a fork never forks")
+            if not manager and base.get('role') != 'conductor':
+                raise ValueError(f"a self-fork (oc_seat quick --fork-self) is a Manager's only, or a Conductor's "
+                                 f"(oc_seat fork --self): cc-{base_sid} is a {base.get('role')} session, and a fork "
+                                 'never forks')
+            who, door = ('Manager', 'oc_seat quick --fork-self') if manager else ('Conductor', 'oc_seat fork --self')
             if role != 'worker':
-                raise ValueError(f'a Manager is forked only into a worker (its quick fork worker), never a {role}')
+                raise ValueError(f'a {who} is forked only into a worker '
+                                 f"({'its quick fork worker' if manager else 'its Conductor fork'}), never a {role}")
             if not (live and binding_matches(base, self_binding)):
-                raise ValueError('a Manager conversation is forked only from inside its own running turn '
-                                 "(oc_seat quick --fork-self, proved by the context binding of the Manager's live "
-                                 'generation)')
+                raise ValueError(f'a {who} conversation is forked only from inside its own running turn '
+                                 f"({door}, proved by the context binding of the {who}'s live generation)")
         elif role != base.get('role'):
             raise ValueError(f"a fork keeps its base's role ({base.get('role')}), not {role}")
         if cwd != base.get('cwd'):
             raise ValueError(f"a fork runs in its base's cwd ({base.get('cwd')}): Claude Code finds the base's "
                              'transcript by cwd')
-        if manager:
+        if self_call:
             transcript = base.get('native_transcript_path_expected')
             if not transcript or not Path(transcript).is_file():
-                raise ValueError("the Manager's transcript is not on disk yet: there is no conversation to fork")
+                raise ValueError(f"the {who}'s transcript is not on disk yet: there is no conversation to fork")
         elif not base.get('last_result_cursor'):
             raise ValueError('the base has no completed turn yet: there is no conversation to fork')
-        blockers = fork_blockers(base, self_call=manager)
+        blockers = fork_blockers(base, self_call=self_call)
         if blockers:
             raise RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
                                ' (a fork copies its conversation as it stands; wait for its turn to end)')
@@ -3603,11 +3608,12 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Manager self-fork affinity and explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
+    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Self-fork affinity (a Manager's, or a Conductor's: fork_base admits both on the base's live binding) keeps the base's current generation's login; explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
     # ]
     def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
                       login=None, resume=False):
-        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection."""
+        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection. A self-fork's
+        source is the base's live record (fork_base), so the fork follows the login its base runs on now."""
         from .accounts import capture_selection, capture_fork_account
         sid = native_id(execution_id)
         source, decision = None, None
@@ -3737,15 +3743,16 @@ class Host:
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
         may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
-        (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
-        definitions and request environment (build_launch). Tombstones are refused before
+        (``oc_seat quick --fork-self``), or a Conductor doing the same (``oc_seat fork --self``; fork_base checks
+        both); the fork carries the base's stored agent definitions and request environment when its snapshot
+        recorded them (build_launch). Tombstones are refused before
         path probes and again after asynchronous auth, never resurrected by an in-flight resume.
         Each new process generation starts task-input coverage before its first stdout frame; old
         generations are never swept here. A pre-process failure preserves
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner.
         admission_id binds the client's quota check to this UUID/account/revision; otherwise
-        admit_account captures before the first await. Only a proven Manager self-fork and its
+        admit_account captures before the first await. Only a proven self-fork (a Manager's or a Conductor's) and its
         resumes get fork login affinity; login overrides are local to that fork, never inherited by new work.
         A fork's process, and only a fork's, gets the source-alive boundary (claude_headless/fork_notice.py): taken once
         just before a fresh fork's process exists, stored on the record, reused unchanged by every resume, and used only
@@ -4908,6 +4915,9 @@ class Host:
                     # launch accepts fork_self_binding: a Manager forks itself into a worker from inside its own
                     # turn (oc_seat quick --fork-self refuses on a host without it).
                     'manager_fork': 1,
+                    # fork_self_binding also admits a Conductor's own fork (a worker, on the same proof); oc_seat
+                    # fork --self refuses on a host without it (exit 8).
+                    'conductor_fork': 1,
                     # send/steer accept `stamp` (the sender's kind and identity, kept as receipt["stamp"]); scripts
                     # send one only to a host advertising this, since an older one refuses an unknown parameter.
                     'send_stamp': 1,

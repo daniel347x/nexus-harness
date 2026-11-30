@@ -3,16 +3,29 @@ its launch lock, from cards, before any admission or spawn; a refusal writes not
 
 They cover only facts the Claude host owns: ``socket_idle`` (no busy non-Manager Claude session on that socket, the
 Claude half of the scripts' socket guard) and ``seats_below`` (fewer busy Claude seats than N, counted exactly as
-``oc_backend.quota_guard`` counts: roles worker, helper and base, busy by ``rules.is_busy``, Dan's ruling D5). The
+``oc_backend.quota_guard`` counts: roles worker, helper and base, busy by ``rules.is_busy``, Dan's ruling D5, less the
+Conductor forks, whose card labels carry ``fork_source: conductor``: a Conductor's own work, never counted). The
 OpenCode half of the socket guard, the Conductor one-active rule, a title clash and the quota stay in the scripts that
 see both backends; the socket run number never waits and never refuses. Without ``preconditions`` a launch is
 judged as today. A precondition this core cannot judge (no Catalog, or its cards not yet complete) is refused, never
 ignored; the scripts pass preconditions only while ``health`` announces ``launch_preconditions``.
 """
+import json
+
 from . import rules
 
 SEAT_ROLES = ("worker", "helper", "base")   # = oc_backend.SEAT_ROLES: the roles the seat cap counts
 PRECONDITIONS = ("socket_idle", "seats_below")
+
+
+def conductor_fork(card) -> bool:
+    """Whether a card body (``rules.card_of``) is a Conductor fork: label ``fork_source: conductor``, the one test
+    oc_backend.counted_seat makes on a summary row (contract [ap:CCKOJZ] §9.7, ruling R11). Unreadable: False."""
+    try:
+        labels = (json.loads(card) if isinstance(card, str) else card or {}).get("labels") or {}
+        return isinstance(labels, dict) and labels.get("fork_source") == "conductor"
+    except (ValueError, AttributeError):
+        return False
 
 _probing = False
 
@@ -66,7 +79,7 @@ def _terms(preconditions):
 #   id=opc@catalog.launch.check_launch,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Host.launch's preconditions under the launch lock, before any admission or spawn, from cards: socket_idle refuses socket_busy naming the busy non-Manager sessions on that socket; seats_below refuses seat_cap naming the busy seats (worker, helper, base: quota_guard's count). Nothing written either way; no preconditions judges nothing; an unjudgeable one is a ValueError, never ignored.,
+#   comment=Host.launch's preconditions under the launch lock, before any admission or spawn, from cards: socket_idle refuses socket_busy naming the busy non-Manager sessions on that socket; seats_below refuses seat_cap naming the busy seats (worker, helper, base, less Conductor forks by their card's fork_source label: quota_guard's count). Nothing written either way; no preconditions judges nothing; an unjudgeable one is a ValueError, never ignored.,
 # ]
 def check_launch(host, params) -> None:
     """Judge one launch's ``preconditions`` (``params['preconditions']``; None: nothing to judge). Synchronous and
@@ -87,9 +100,9 @@ def check_launch(host, params) -> None:
         if busy:
             raise LaunchRefused(f"socket_busy: {', '.join('cc-' + sid for sid in busy)} still running on {socket}")
     if below is not None:
-        seats = [sid for sid, in db.execute(
-            f"SELECT sid FROM cards WHERE busy = 1 AND role IN ({', '.join('?' for _ in SEAT_ROLES)}) AND sid != ? "
-            "ORDER BY sid", (*SEAT_ROLES, own))]
+        seats = [sid for sid, card in db.execute(
+            f"SELECT sid, card FROM cards WHERE busy = 1 AND role IN ({', '.join('?' for _ in SEAT_ROLES)}) "
+            "AND sid != ? ORDER BY sid", (*SEAT_ROLES, own)) if not conductor_fork(card)]
         if len(seats) >= below:
             raise LaunchRefused(f"seat_cap: {len(seats)} busy Claude seat(s), cap {below}: "
                                 + ", ".join("cc-" + sid for sid in seats))

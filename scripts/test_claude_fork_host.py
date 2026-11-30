@@ -337,6 +337,124 @@ def test_a_manager_base_is_refused_unless_it_is_its_own_proven_worker_fork(tmp_p
     asyncio.run(scenario())
 
 
+async def conductor_mid_turn(client, host, tmp_path, built):
+    """A Claude Conductor on the fixture CLI with one completed turn, then held mid-turn as during its own `oc_seat fork
+    --self` call (its turn open, the return's notice pending, its transcript on disk) → (its record, its binding)."""
+    sid = str(uuid.uuid4())
+    row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                             system_prompt='CONDUCTOR PERSONA', role='conductor', agent='conductor',
+                             program='[ap:PROGRM]', labels={'kind': 'conductor', 'registry_n': 2,
+                                                            'program_core': 'PROGRM'})
+    await until(lambda: ready(host, sid))
+    await turn(client, host, row, 'a worker returned')
+    binding = next(spec['env']['CC_CONTEXT_BINDING'] for spec in built
+                   if spec['env'].get('CC_CONTEXT_EXECUTION_ID') == 'cc-' + sid)
+    transcript = tmp_path / 'conductor-transcript.jsonl'
+    transcript.write_text('{}\n', encoding='utf-8')
+    host.sessions[sid].update(primary_turn_open=True, pending_message_uuids=['notice'], native_session_state='running',
+                              native_transcript_path_expected=str(transcript))
+    return host.state(sid), binding
+
+
+CONDUCTOR_FORK_LABELS = {'kind': 'fork', 'fork_source': 'conductor', 'fork_point': 'call', 'returns': '[ap:RET001]'}
+
+
+def test_health_advertises_conductor_forks(tmp_path):
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            health = await client.acall('health')
+            assert health['conductor_fork'] == 1 and health['manager_fork'] == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_a_conductor_forks_itself_mid_turn_into_a_worker_from_its_stored_snapshot(tmp_path, real_builder):
+    """oc_seat fork --self: the Conductor's live binding admits its open turn; the fork is a worker (never a second
+    Conductor) in the Conductor's cwd with its stored prompt, settings and MCP bytes, its role policy and its recorded
+    request env (none, as a Conductor's), no agents file; the Conductor is untouched."""
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            conductor, binding = await conductor_mid_turn(client, host, tmp_path, real_builder)
+            before = files(conductor['run_dir'])
+            sid = str(uuid.uuid4())
+            row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                     role='worker', fork_from=conductor['execution_id'], fork_self_binding=binding,
+                                     program='[ap:PROGRM]', labels=CONDUCTOR_FORK_LABELS, context_target=0.7)
+            await until(lambda: ready(host, sid))
+            assert row['role'] == 'worker' and row['forked_from'] == conductor['execution_id']
+            assert row['labels'] == CONDUCTOR_FORK_LABELS and row['context_target'] == 0.7
+            assert row['fork_base_call']['usage'] == USAGE and files(row['run_dir']) == before
+            argv = row['launch']['argv']
+            assert argv[-5:] == ['--resume', conductor['native_uuid'], '--fork-session', '--session-id', sid]
+            assert '--agents' not in argv and not (Path(row['run_dir']) / 'agents.json').exists()
+            assert row['launch'].get('request_env', {}) == conductor['launch'].get('request_env', {})
+            assert row['launch']['role_policy'] == conductor['launch']['role_policy']
+            after = host.state(conductor['native_uuid'])
+            assert after['role'] == 'conductor' and after['generation'] == conductor['generation']
+            assert after['primary_turn_open'] is True and files(conductor['run_dir']) == before
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_a_conductor_base_is_refused_unless_it_is_its_own_proven_worker_fork(tmp_path, real_builder):
+    """The same proof a Manager's self-fork needs; a worker's, helper's, base's or fork's self-binding is refused (a
+    fork never forks), and a Conductor without a binding keeps today's rule."""
+    async def scenario():
+        host, serving, client = await started(tmp_path)
+        try:
+            conductor, binding = await conductor_mid_turn(client, host, tmp_path, real_builder)
+            sid = str(uuid.uuid4())
+
+            async def refused(match, **kw):
+                params = dict(native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low', role='worker',
+                              fork_from=conductor['execution_id'], fork_self_binding=binding)
+                params.update(kw)
+                with pytest.raises(HostError, match=match):
+                    await client.acall('launch', **params)
+                assert host.store.get('sessions', sid) is None
+
+            await refused('a Conductor conversation is forked only from inside its own running turn',
+                          fork_self_binding='not-the-binding')
+            await refused("a fork keeps its base's role \\(conductor\\), not worker", fork_self_binding=None)
+            await refused('a Conductor is forked only into a worker', role='conductor')
+            await refused('a Conductor is forked only into a worker', role='helper')
+            session = host.sessions[conductor['native_uuid']]
+            session.update(pending_recovery='r1')
+            await refused('cannot be forked now: the base has a pending recovery')
+            session.update(pending_recovery=None, native_transcript_path_expected=str(tmp_path / 'missing.jsonl'))
+            await refused("the Conductor's transcript is not on disk yet")
+            session.update(native_transcript_path_expected=conductor['native_transcript_path_expected'])
+
+            # A worker, a helper, a base and the Conductor's own fork, each with its own live binding: refused.
+            fork_sid = str(uuid.uuid4())
+            child = await client.acall('launch', native_uuid=fork_sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                       role='worker', fork_from=conductor['execution_id'], fork_self_binding=binding,
+                                       labels=CONDUCTOR_FORK_LABELS)
+            await until(lambda: ready(host, fork_sid))
+            await turn(client, host, child, 'the fork handles the return')
+            seats = [child]
+            for role in ('worker', 'helper', 'base'):
+                seat_sid = str(uuid.uuid4())
+                seat = await client.acall('launch', native_uuid=seat_sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                          system_prompt='SEAT PERSONA', role=role)
+                await until(lambda: ready(host, seat_sid))
+                await turn(client, host, seat, 'seat reading')
+                seats.append(seat)
+            for seat in seats:
+                own = next(spec['env']['CC_CONTEXT_BINDING'] for spec in reversed(real_builder)
+                           if spec['env'].get('CC_CONTEXT_EXECUTION_ID') == seat['execution_id'])
+                await refused(f"is a Manager's only, or a Conductor's \\(oc_seat fork --self\\): "
+                              f"{seat['execution_id']} is a {seat['role']} session, and a fork never forks",
+                              fork_from=seat['execution_id'], fork_self_binding=own)
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 def test_fork_blockers_admit_a_managers_own_open_turn_only_for_its_self_call():
     busy = {'owner': 'host', 'state': 'ready', 'native_session_state': 'running', 'primary_turn_open': True,
             'pending_message_uuids': ['dan']}

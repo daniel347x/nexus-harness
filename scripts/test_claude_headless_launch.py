@@ -1404,6 +1404,31 @@ def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path,
     assert "--agents" in resumed["argv"] and resumed["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
 
 
+def test_a_worker_fork_of_a_conductor_keeps_its_replace_mode_policy_and_carries_no_agents_or_request_env(tmp_path):
+    """A Conductor base forked into a worker (its fork --self, contract [ap:CCKOJZ] §9.4): the stored prompt, settings
+    and MCP bytes, the Conductor's own role policy (replace mode and its tools, never a worker's append mode), its
+    recorded request env (none) and no agents file, since the snapshot has none; the fork's resume keeps all of it."""
+    base, fork, first = base_snapshot(tmp_path, role="conductor")
+    assert first["safe"]["role_policy"]["system_prompt_mode"] == "replace" and "request_env" not in first["safe"]
+    result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
+    argv = result["argv"]
+    for name in ("prompt.md", "settings.json", "mcp.json"):
+        assert (fork / name).read_bytes() == (base / name).read_bytes()
+    assert result["safe"]["role_policy"] == first["safe"]["role_policy"]
+    assert result["safe"]["role_policy"] != launch.role_policy("worker")       # never a worker's append mode
+    assert pair(argv, "--system-prompt-file") == str(fork / "prompt.md") and "--append-system-prompt-file" not in argv
+    assert pair(argv, "--tools") == ",".join(first["safe"]["role_policy"]["tools"])
+    assert "--agents" not in argv and not (fork / "agents.json").exists() and "agents_sha256" not in result["safe"]
+    assert "--forward-subagent-text" not in argv and "CLAUDE_CODE_FORK_SUBAGENT" not in result["env"]
+    assert result["safe"].get("request_env", {}) == {}
+    assert argv[-5:] == ["--resume", SESSION_ID, "--fork-session", "--session-id", FORK_ID]
+    (fork / "launch.json").write_text(json.dumps(result["safe"]), encoding="utf-8")
+    later = tmp_path / "fork-g000002"
+    later.mkdir()
+    resumed = build(later, native_uuid=FORK_ID, resume=True, snapshot_source=str(fork), role="worker")
+    assert resumed["safe"]["role_policy"] == first["safe"]["role_policy"] and "--agents" not in resumed["argv"]
+
+
 def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_path, manager_doctrine):
     changed, tampered = tmp_path / "changed", tmp_path / "tampered"
     changed.mkdir(); tampered.mkdir()
