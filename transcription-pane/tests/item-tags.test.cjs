@@ -141,3 +141,46 @@ test('a save the store refuses rolls the paint back, says so, and reads the stor
   assert.equal(notes.length, 1); assert.match(notes[0].text, /^Tag not saved: /);
   assert.match(fake.requests.at(-1).url, /uncached=1/, 'the re-read asks past the stamp');
 });
+
+test('a mixed several-key add and remove names each picked key once and Undo restores every list exactly', async () => {
+  const fake = server(base()), {tags} = load(fake);
+  await settle();
+  const before = plain(fake.doc);
+  let release; fake.hold = new Promise(resolve => { release = resolve; });
+  const saved = tags.setMany({[item(1)]: {add: ['idea0002']}, [item(2)]: {remove: ['swarm001']}, [item(3)]: {add: ['idea0002']}});
+  assert.deepEqual(plain(tags.get(item(1))), {tags: ['swarm001', 'idea0002']}, 'the picked key that gains the tag paints at once');
+  assert.deepEqual(plain(tags.get(item(2))), {tags: ['idea0002']}, 'the picked key that loses it paints at once');
+  assert.deepEqual(plain(tags.get(item(3))), {tags: ['idea0002']}, 'a picked key with no entry gains one');
+  assert.deepEqual(plain(tags.get(SWARM)), {name: 'Sample Swarm', color: 'blue', created: 1000}, 'no tag definition is touched');
+  fake.hold = null; release();
+  const receipt = await saved;
+  assert.equal(receipt.ok, true);
+  assert.equal(fake.posts().length, 1);
+  assert.deepEqual(fake.posts()[0].body, {schemaVersion: 1, set: {[item(1)]: {add: ['idea0002']}, [item(2)]: {remove: ['swarm001']}, [item(3)]: {add: ['idea0002']}}},
+    'one command names only the picked keys that need it, each with its own partial add or remove');
+  assert.deepEqual(plain(receipt.previousValues), {[item(1)]: {tags: ['swarm001']}, [item(2)]: {tags: ['swarm001', 'idea0002']}, [item(3)]: null},
+    'the receipt keeps each key\'s own list before the command');
+  const undone = await tags.undo(receipt);
+  assert.equal(undone.ok, true);
+  assert.deepEqual(fake.posts()[1].body.set, {[item(1)]: {tags: ['swarm001']}, [item(2)]: {tags: ['swarm001', 'idea0002']}, [item(3)]: null},
+    'Undo writes each key\'s whole previous list, not an inverse partial command');
+  assert.deepEqual(plain(fake.doc), before);
+  assert.deepEqual(plain(tags.entries()), before);
+});
+
+test('a several-key command the store refuses puts every picked list back as it was', async () => {
+  const fake = server(base()), {tags, notes} = load(fake);
+  await settle();
+  const before = plain(fake.doc);
+  let release; fake.hold = new Promise(resolve => { release = resolve; });
+  const saved = tags.setMany({[item(1)]: {add: ['idea0002']}, [item(2)]: {remove: ['swarm001']}, [item(3)]: {add: ['idea0002']}});
+  assert.deepEqual(plain(tags.get(item(2))), {tags: ['idea0002']}, 'every named key paints before the reply');
+  fake.fail = 502; fake.hold = null; release();
+  const receipt = await saved;
+  assert.equal(receipt.ok, false);
+  await settle();
+  assert.deepEqual(plain(tags.entries()), before, 'each named key goes back to its own list');
+  assert.deepEqual(plain(fake.doc), before, 'nothing reached the store');
+  assert.equal(notes.length, 1); assert.match(notes[0].text, /^Tag not saved: /);
+  assert.match(fake.requests.at(-1).url, /uncached=1/, 'the re-read asks past the stamp');
+});
