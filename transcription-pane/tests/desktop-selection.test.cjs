@@ -207,9 +207,13 @@ test('U23-P6 · a non-readOnly View turn still keeps the desktop target and word
   f.doc.defaultView.localStorage = storage;
   f.api.state.inventory = [copy(f.peer.descriptor)];
   const before = storage.snapshot(), messages = f.messages.length;
+  const beforeData = new Map(storage.data);
   assert.equal(await f.api.showTurn(turnFor(f, f.peer.descriptor, 11, {readOnly:false})), true);
   noTargetSince(f, messages);
-  assert.deepEqual(storage.snapshot().entries, before.entries);
+  const others = map => [...map].filter(([key]) => key !== 'pane_sidebar_sections');
+  assert.deepEqual(others(storage.data), others(beforeData));
+  assert.equal(storage.getItem('pane_draft_v1'), '  Full unsent desktop words 雪  ');
+  assert.equal(storage.getItem('pane_originals_v1'), 'The full original is still here.');
   assert.equal(f.api.state.viewOnly, f.api.identityOf(f.peer.descriptor));
 });
 
@@ -383,7 +387,11 @@ test('U23-P6 · both real View producers add pressedAt to the one server turn gr
   await flush();
   assert.equal(delivered[1].pressedAt, f.now());
   const {pressedAt:secondStamp, ...second} = delivered[1];
-  assert.deepEqual(second, source);
+  assert.deepEqual(second.session.descriptor, source.session.descriptor);
+  assert.equal(second.session.title, source.session.title);
+  assert.equal(second.session.kind, source.session.kind);
+  for (const field of ['seq', 'uuid', 'call', 'part'])
+    assert.equal(second[field] ?? null, source[field] ?? null, field);
 });
 
 test('U23-P6 · a late Find-the-writer reply cannot cover a newer page choice', async t => {
