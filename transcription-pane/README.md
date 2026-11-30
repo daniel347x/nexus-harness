@@ -3825,6 +3825,18 @@ and read by ElevenLabs in a pop-over player.
   **Loud speaker** clears any explicit receiver sink and requests `playback`; connected headphones or Bluetooth can take priority. A missing API or a refused request is
   stated beside the switch, never disguised as confirmed physical routing and never a refusal to play. Both choices
   remain available. Reload `/m` for these browser assets; no server restart is needed.
+- **Block continuity after an interruption:** normal next blocks request playback on the same unlocked element without
+  waiting for a delayed metadata event; nonzero seeks still wait for their exact position. A queued old-source pause
+  cannot overwrite the state of a new block already playing. Returning to the foreground or restoring the page retries
+  an interrupted part at its current position, not from the beginning; it never restarts a deliberately paused, stopped
+  or closed reading. Native Media Session Play, Pause and Stop use those same intents. An interrupted optional lead-in
+  is skipped so it cannot hold the body; playlist completion and read marks still require a genuine played end.
+  There is no replay timer. If iOS refuses the recovery play, the status says so and ▶ retries.
+  A rewrite pass's existing time budget counts visible-page time, not a locked or backgrounded page's suspended time;
+  the same producer continues its next pass rather than regenerating earlier speech. Visible stalls still time out,
+  and Cancel/Regenerate still abort deliberately. This cannot recover a page iOS has evicted or a provider stream it
+  has actually destroyed; saved partial readings and their error remain available. Reload the phone or desktop page
+  to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
   the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying

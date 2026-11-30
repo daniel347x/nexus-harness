@@ -55,7 +55,7 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
   let generation = { createdAt: 100, sourceHash: 'a'.repeat(64) }, replacement = false;
   const blobHolds = new Set(), blobWaiters = [];
   const metadataHolds = new Map(), metadataWaiters = [];
-  let playHolds = 0; const playWaiters = [];
+  let playHolds = 0; const playWaiters = [], playErrors = [], plays = [];
 
   const fetch = (url, init = {}) => {
     const body = JSON.parse(init.body), chunk = body.chunk;
@@ -85,8 +85,9 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     set src(value) {
       this._src = value; this.readyState = 0; this.currentTime = 0; this.ended = false; this.paused = true;
       const chunk = urlChunk.get(value);
-      this.duration = chunk !== undefined && urlAudio.get(value).seconds != null ? urlAudio.get(value).seconds : NaN;
-      const fire = () => { this.readyState = 1; for (const fn of [...(this.listeners.loadedmetadata || [])]) fn(); };
+      this.duration = NaN;
+      const fire = () => { this.readyState = 1; this.duration = chunk !== undefined && urlAudio.get(value).seconds != null ? urlAudio.get(value).seconds : NaN;
+        for (const fn of [...(this.listeners.loadedmetadata || [])]) fn(); };
       const holds = metadataHolds.get(chunk) || 0;
       if (holds > 0) { metadataHolds.set(chunk, holds - 1); metadataWaiters.push({ chunk, fire }); }
       else setImmediate(() => { if (this._src === value) fire(); });
@@ -94,7 +95,9 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(other => other !== fn); }
     play() {
-      const go = () => { this.paused = false; if (typeof this.onplay === 'function') this.onplay(); };
+      plays.push({ chunk: urlChunk.get(this.src), at: this.currentTime });
+      if (playErrors.length) return Promise.reject(playErrors.shift());
+      const go = () => { this.paused = false; this.ended = false; if (typeof this.onplay === 'function') this.onplay(); };
       if (playHolds > 0) { playHolds--; return new Promise(resolve => playWaiters.push({ resolve: () => { go(); resolve(); } })); }
       go();
       return Promise.resolve();
@@ -106,7 +109,8 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
 
   const audio = new Audio(), statuses = [], failures = [], highlights = [];
   let ended = 0;
-  const view = { audio, rate: 1.35, highlight: index => highlights.push(index), paint() {},
+  const doc = { hidden: false };
+  const view = { audio, doc, rate: 1.35, highlight: index => highlights.push(index), paint() {},
     status: text => statuses.push(text), ready: text => statuses.push(text), fail: error => failures.push(error), ended: () => { ended += 1; } };
   const item = { id: 'item-1', text: 'A saved reading.', complete, ...generation,
     chunks: Array.from({ length: parts }, (_, index) => ({ text: 'Part ' + index + '.', chars: 450,
@@ -175,11 +179,134 @@ function lifetimeRig({ parts = 12, seconds = null, real = null, complete = true 
   };
 
   const replace = (sourceHash = generation.sourceHash) => { generation = { createdAt: generation.createdAt + 1, sourceHash }; replacement = true; };
-  return { player, audio, item, context, statuses, failures, highlights, fetched, requests, created, revoked, replace,
+  return { player, audio, doc, item, context, statuses, failures, highlights, fetched, requests, created, revoked, replace, plays,
+    rejectNextPlay: error => playErrors.push(error),
     fetchCount, liveUrls, liveCount, liveChunks, revokedChunks, urlsFor, urlChunk, endedCount: () => ended,
     holdFetch, releaseFetch, failFetch, holdBlob, releaseBlob, holdNextMetadata, releaseMetadata, holdNextPlay, releasePlay,
     finish, playTo, settle };
 }
+
+test('continuity: a queued pause from the previous source cannot suppress the next part end', async () => {
+  const r = lifetimeRig({ parts: 6 });
+  try {
+    r.player.start(); await settle();
+    r.finish(); await settle();
+    assert.equal(r.player.index, 1);
+    assert.equal(r.audio.paused, false);
+    r.audio.onpause(); // source replacement queued a pause; the same element is already playing the new source
+    assert.equal(r.player.playing, true, 'a stale event must be checked against current media state');
+    for (let index = 2; index < 6; index++) {
+      r.finish(); await settle();
+      assert.equal(r.player.index, index, 'the next genuine end advances exactly once');
+      assert.equal(r.audio.paused, false);
+    }
+    r.finish(); await settle();
+    assert.equal(r.endedCount(), 1);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: normal zero-offset part advance starts the unlocked element without waiting for metadata', async () => {
+  const r = lifetimeRig({ parts: 6 });
+  try {
+    r.player.start(); await settle();
+    r.holdNextMetadata(1);
+    r.finish(); await settle();
+    assert.equal(r.player.index, 1);
+    assert.equal(r.audio.paused, false, 'a background-delayed metadata event must not gate the next play request');
+    r.releaseMetadata(1); await settle();
+    await r.playTo(5);
+    r.finish(); await settle();
+    assert.equal(r.endedCount(), 1);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: foreground recovery keeps the interrupted part source and exact position, then crosses several more blocks', async () => {
+  const r = lifetimeRig({ parts: 7 });
+  try {
+    r.player.start(); await r.playTo(2);
+    const source = r.audio.src, fetched = r.fetched.length;
+    r.audio.currentTime = 4.25; r.doc.hidden = true;
+    r.audio.paused = true; r.audio.onpause();
+    assert.equal(r.player.playing, false);
+    r.doc.hidden = false; r.player.recover(); r.player.recover(); await settle();
+    assert.equal(r.audio.src, source); assert.equal(r.audio.currentTime, 4.25);
+    assert.equal(r.fetched.length, fetched);
+    assert.equal(r.plays.filter(p => p.chunk === 2).length, 2, 'one initial play and one recovery, not a replay loop');
+    await r.playTo(6); r.finish(); await settle();
+    assert.equal(r.endedCount(), 1);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: a deliberate pause and a paused seek stay paused on foreground recovery', async () => {
+  const r = lifetimeRig({ parts: 7 });
+  try {
+    r.player.start(); await r.playTo(3);
+    r.player.pause();
+    const plays = r.plays.length;
+    r.player.recover(); await settle();
+    assert.equal(r.plays.length, plays);
+    r.player.seek(12); await settle(); r.player.recover(); await settle();
+    assert.equal(r.audio.paused, true); assert.equal(r.player.playing, false);
+    assert.equal(r.plays.length, plays);
+    r.finish(); await settle();
+    assert.equal(r.endedCount(), 0, 'a paused end never earns completion');
+    r.player.destroy(); r.player.recover(); await settle();
+    assert.equal(r.plays.length, plays);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: an interrupted next-part play is retried only by a recovery event and never replays an earlier block', async () => {
+  const r = lifetimeRig({ parts: 6 });
+  try {
+    r.player.start(); await settle();
+    r.rejectNextPlay(Object.assign(new Error('interrupted by iOS'), { name: 'NotAllowedError' }));
+    r.finish(); await settle();
+    assert.equal(r.player.index, 1); assert.equal(r.audio.paused, true);
+    assert.match(r.statuses.at(-1), /Playback interrupted/);
+    const count = r.plays.length;
+    await settle(); assert.equal(r.plays.length, count, 'there is no timer-driven retry');
+    r.player.recover(); await settle();
+    assert.equal(r.plays.at(-1).chunk, 1);
+    assert.equal(r.plays.filter(p => p.chunk === 0).length, 1);
+    await r.playTo(5); r.finish(); await settle();
+    assert.equal(r.endedCount(), 1);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: a second interrupted play remains bounded and a later explicit pause cancels recovery', async () => {
+  const r = lifetimeRig({ parts: 6 });
+  try {
+    r.player.start(); await settle();
+    r.rejectNextPlay(Object.assign(new Error('interrupted'), { name: 'AbortError' }));
+    r.finish(); await settle();
+    r.rejectNextPlay(Object.assign(new Error('a tap is required'), { name: 'NotAllowedError' }));
+    r.player.recover(); await settle();
+    const count = r.plays.length;
+    await settle(); assert.equal(r.plays.length, count);
+    r.player.pause(); r.player.recover(); await settle();
+    assert.equal(r.plays.length, count); assert.equal(r.endedCount(), 0);
+    r.player.resume(); await settle();
+    assert.equal(r.audio.paused, false);
+  } finally { r.player.destroy(); }
+});
+
+test('continuity: a capture-generation-pinned part fetch interrupted in the background retries its target, not old speech', async () => {
+  const r = lifetimeRig({ parts: 6 });
+  try {
+    r.holdFetch(1); r.player.start(); await settle();
+    r.finish(); await settle();
+    r.doc.hidden = true;
+    r.failFetch(1, new TypeError('network lost on app switch')); await settle();
+    assert.equal(r.player.index, 1); assert.equal(r.audio.paused, true);
+    r.doc.hidden = false; r.player.recover(); await settle();
+    assert.equal(r.fetchCount(1), 2);
+    assert.ok(r.requests.every(request => request.generation.createdAt === 100));
+    assert.equal(r.player.index, 1); assert.equal(r.audio.paused, false);
+    assert.equal(r.plays.filter(p => p.chunk === 0).length, 1);
+    await r.playTo(5); r.finish(); await settle();
+    assert.equal(r.endedCount(), 1);
+  } finally { r.player.destroy(); }
+});
 
 test('U58 S5: more than eight played parts bound live URLs and keep each part synthesized once', async () => {
   // Pre-fix: P.loaded never shrinks, so all 20 created URLs stay live and nothing is revoked.
