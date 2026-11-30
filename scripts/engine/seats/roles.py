@@ -32,6 +32,7 @@ HELD_KEYS = ("title", "dock", "template", "ladder", "row", "target", "grace")
 HELD_OPTIONAL = ("agent",)   # the seat a prepared handover starts when the ladder cannot be read
 ADOPT_RULES = ("manager-sessions",)                  # read by oc_managers.read_pages and read_conversations (§11.3)
 ELECT_RULES = ("mgr-watch",)                         # oc_managers.current_watch's rule, else the inbox (§11.3)
+ELECT_FALLBACK = {"mgr-watch": "inbox"}              # while no page holds an elected role, its holder is this role's
 ADDRESS_RULES = {"inbox-if-covering-else-primary": ("inbox", "primary")}   # rule → the roles it reads
 
 _ROLE_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -140,6 +141,11 @@ def parse(data: Mapping, where: Path | None = None) -> Roles:
         if missing:
             raise DeclarationError(f"{where_}: rule {rule!r} reads the {', '.join(missing)} role(s), not declared")
         addresses[name] = Address(name, rule)
+    for name, role in roles.items():
+        fallback = ELECT_FALLBACK.get(role.elect or "")
+        if fallback is not None and fallback not in roles:
+            raise DeclarationError(f"{origin} [role.{name}]: elect {role.elect!r} falls back to the {fallback} role, "
+                                   "not declared")
     return Roles(roles, addresses, where)
 
 

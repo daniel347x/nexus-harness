@@ -1,0 +1,167 @@
+"""Recovery (spec [ap:D0GOY0] §14.2): the keeper replaces a standing seat proved dead, on proof only, and tells the
+Manager afterwards. It is the one act the keeper starts on its own, and it starts only a successor for a seat Dan
+already keeps.
+
+- **Proof only.** A held role's holder is recovered when its backend says it is gone (the host's ``gone`` or
+  ``archived`` with nothing to resume, OpenCode's 404 or archive), or when its model's family is at its wall. Never on
+  quietness: a holder that is merely silent is the duties' business (a wake, a reminder, then overdue on the listings).
+- **An unreadable source decides nothing.** Liveness unknown (a backend that cannot be read): nothing happens; the next
+  look tries again.
+- **At most one recovery per role per 30 minutes.** The recovery is a ``hand_over`` (the ladder's seat, a page from the
+  role's template, the start, the predecessor's stand-down line) ending ``recovered``, a compare-and-swap on the tenure
+  read, so a holder the Manager installed meanwhile is never retired. Then one line reaches the primary in the next
+  batch. A second failure inside the 30 minutes (the successor gone again, or a start that failed) goes to the primary
+  at once, and the keeper leaves the role to the Manager until the window has passed.
+- **A stood-down role** (``oc.sh standing stop``) has no holder: it is left alone.
+
+Attempts are kept in ``seats_recoveries`` (role · at · tenure · outcome · detail), so a restarted keeper keeps the limit.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import time
+
+from . import tenures
+
+WINDOW = 30 * 60
+SCHEMA_NAME = "seats.recoveries"
+SCHEMA = (
+    ("CREATE TABLE seats_recoveries(id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, at REAL NOT NULL, "
+     "tenure INTEGER, outcome TEXT NOT NULL, detail TEXT)",
+     "CREATE INDEX seats_recoveries_role ON seats_recoveries(role, at)"),
+)
+
+
+def ensure(store) -> None:
+    store.schema(SCHEMA_NAME, SCHEMA)
+
+
+def attempts(store, role: str) -> list[dict]:
+    """The role's recovery record, newest first."""
+    ensure(store)
+    return [dict(r) for r in store.read("SELECT * FROM seats_recoveries WHERE role=? ORDER BY at DESC, id DESC",
+                                        (role,))]
+
+
+def _alive(session: str) -> tuple[bool | None, str, str | None]:
+    from oc_standing import read_session
+    seen = read_session(session, resumable=True)   # an ended Claude session a message resumes is alive
+    return seen.alive, seen.reason, seen.model
+
+
+class Walls:
+    """The posture's wall reading by model family (oc_seat_posture), read at most once a ``keep`` seconds; an
+    unreadable posture is no wall (it decides nothing)."""
+
+    def __init__(self, keep: float = 300.0, clock=time.monotonic):
+        self.keep, self.clock, self.read_at, self.bands, self.families = keep, clock, None, {}, {}
+
+    def __call__(self, model: str | None, agent: str | None = None) -> str | None:
+        import oc_seat_posture as posture
+        if posture.disabled():
+            return None
+        if self.read_at is None or self.clock() - self.read_at > self.keep:
+            self.read_at = self.clock()
+            try:
+                self.bands, self.families = posture.read_bands()[0] or {}, posture.call_families()
+            except Exception:  # noqa: BLE001 — an unreadable posture is no evidence of a wall
+                self.bands, self.families = {}, {}
+        try:
+            model = model or posture.model_of_agent(agent)
+        except (OSError, UnicodeError):
+            model = None
+        family = posture.family_of(model, self.families)
+        return family if family and self.bands.get(family) == "wall" else None
+
+
+# @beacon[
+#   id=engine-seats@recover,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing; a stood-down role is left alone.,
+# ]
+def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None) -> list[str]:
+    """One recovery look over the held roles → what it did. ``alive(session) → (bool | None, why, model)`` and
+    ``wall(model, agent) → family | None`` replace the backend and posture reads; ``starter`` the world of handover."""
+    now = time.time() if now is None else now
+    alive, wall = alive or _alive, wall if wall is not None else Walls()
+    ensure(seats.store)
+    did: list[str] = []
+    for name, decl in seats.roles.roles.items():
+        if decl.how != "held":
+            continue
+        holder = tenures.holder(seats.store, seats.roles, name)
+        if holder is None:
+            continue   # stood down (the Manager's stop) or never held: left alone
+        live, why, model = alive(holder.session)
+        if live is None:
+            continue   # an unreadable source decides nothing
+        family = wall(model, holder.agent) if live else None
+        if live and not family:
+            continue
+        reason = why if not live else f"its family ({family}) is at its wall"
+        last = next(iter(attempts(seats.store, name)), None)
+        if last is not None and now - last["at"] < WINDOW:
+            if last["outcome"] != "told" or last["tenure"] != holder.number:
+                text = (f"The {name} could not be kept: {holder.title} ({holder.session}): {reason}, and the keeper "
+                        f"already tried to recover it at {_hhmm(last['at'])} UTC ({last['outcome']}). It recovers a "
+                        f"role at most once per 30 minutes: run `oc.sh standing hand-over {name}` (or `oc.sh standing "
+                        f"stop {name}`).")
+                _record(seats, name, now, holder.number, "told", {"reason": reason, "told": _now(seats, name, text,
+                                                                                               holder, "twice")})
+                did.append(f"{name}: {holder.title} {reason}; second failure inside 30 minutes, told the primary")
+            continue
+        try:
+            done = seats.hand_over(name, expect=holder.number, ending="recovered", starter=starter, now=now)
+        except Exception as error:  # noqa: BLE001 — a failed start changes nothing; the Manager hears of it at once
+            why_not = " ".join(str(error).split())[:300]
+            text = (f"The {name} could not be recovered: {holder.title} ({holder.session}): {reason}; the "
+                    f"successor's start failed ({why_not}). Nothing changed: run `oc.sh standing hand-over {name}` "
+                    "when the cause is fixed.")
+            _record(seats, name, now, holder.number, "failed", {"reason": reason, "error": why_not,
+                                                                 "told": _now(seats, name, text, holder, "failed")})
+            did.append(f"{name}: {holder.title} {reason}; the successor's start failed, told the primary")
+            continue
+        seat = f" on {done.agent}" + (f" ({done.pick})" if done.pick else "") if done.agent else ""
+        text = f"The {name} was recovered: {holder.title} {reason}; {done.title} holds it now{seat}."
+        _record(seats, name, now, holder.number, "recovered", {"reason": reason, "successor": done.title,
+                                                                "told": _later(seats, text, now)})
+        did.append(f"{name}: {holder.title} {reason}; recovered: {done.title}{seat}")
+    return did
+
+
+def _record(seats, role, at, tenure, outcome, detail) -> None:
+    with seats.store.write("seats") as tx:
+        tx.execute("INSERT INTO seats_recoveries(role, at, tenure, outcome, detail) VALUES (?,?,?,?,?)",
+                   (role, at, tenure, outcome, json.dumps(detail, ensure_ascii=False, sort_keys=True, default=str)))
+
+
+def _now(seats, role, text, holder, why) -> str:
+    """The primary, at once (§14.2's failure rows)."""
+    from .address import Unheld
+    from .handover import STANDING_SENDER
+    try:
+        got = seats.deliver("role:primary", text, label=STANDING_SENDER, key=f"recovery:{role}:{holder.number}:{why}")
+        return got.state
+    except (Unheld, ValueError) as error:
+        return f"not told: {error}"
+
+
+def _later(seats, text, now) -> str:
+    """One line to the primary in the next batch: held in the inbox's queue while it covers, else at once."""
+    from . import queue
+    if "inbox" in seats.roles.roles and seats.health("inbox", now=now).state in ("covering", "starting"):
+        n = queue.admit(seats.store, "inbox", {"state": "held", "held_at": now, "sender": "Standing seats",
+                                               "sender_kind": "engine", "summary": text, "text": text}, now=now)
+        return f"held for the batch as 📥{n}"
+    from .address import Unheld
+    from .handover import STANDING_SENDER
+    try:
+        return seats.deliver("role:primary", text, label=STANDING_SENDER, key=f"recovered:{int(now)}").state
+    except (Unheld, ValueError) as error:
+        return f"not told: {error}"
+
+
+def _hhmm(ts) -> str:
+    return datetime.fromtimestamp(float(ts or 0), timezone.utc).strftime("%H:%M")

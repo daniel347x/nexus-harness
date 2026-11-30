@@ -2,33 +2,38 @@
 allocator, the primary, the watch), and only a handover changes it.
 
 The interface is five verbs, the same from Python and from ``oc.sh standing``: ``holder``, ``deliver``, ``hand_over``,
-``done``, ``health``. S-0 built ``holder``, ``hand_over``'s commit step and ``holds`` (whether a session holds a role
-now, §14.3). S-A adds ``deliver`` with ``resolve`` (addresses, §12), ``hand_over``'s prepare and tell steps (§14.1),
-``stand_down``, and ``health`` from what the store holds (§16); S-B adds ``done``, the keeper's duty steps and the
-rest of ``health``.
+``done``, ``health``, plus ``step``, Seats' part of the keeper's pass. S-0 built ``holder``, ``hand_over``'s commit
+step and ``holds`` (whether a session holds a role now, §14.3). S-A added ``deliver`` with ``resolve`` (addresses,
+§12), ``hand_over``'s prepare and tell steps (§14.1), ``stand_down``, and ``health`` from what the store holds (§16).
+S-B adds ``done``, the elected role's derived holder (the watch is the inbox's holder while no page holds it), and
+``step``: recovery (§14.2), every declared duty through the duty-kind registry (§13), the watch's coverage notice (§16).
 
 Seats imports the Store and the Door only (§9): never Meta, never the Switchboard.
 """
 from __future__ import annotations
 
+import time
+
 from ..door import Door
 from ..store import Store
-from . import address, handover, health as _health, tenures
+from . import address, clock, duties, handover, health as _health, queue, recover, tenures
 from .address import Delivery, Resolved, Unheld
+from .clock import Refused
 from .handover import Handover
 from .health import Health
-from .roles import Roles, load
+from .roles import ELECT_FALLBACK, Roles, load
 from .tenures import Hold, HandoverConflict, Tenure
 
 __all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved", "Unheld",
-           "Roles", "load"]
+           "Refused", "Roles", "load"]
+KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries and findings leave the store after this
 
 
 # @beacon[
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, the Door and the declarations (config/standing_roles.toml): holder(role) · deliver(address, text, label=, key=) (resolved to the role's holder at delivery time; pages and sessions of ended tenures redirect) · resolve(address) · hand_over(role) (prepare: ladder seat, page from the role's template, start; commit; tell the predecessor) · stand_down(role) · health(role) · holds(role, session) (§14.3's refusal); S-B adds done.,
+#   comment=Seats' one Python interface over the store, the Door and the declarations (config/standing_roles.toml): holder(role) (an elected role's derived holder: the watch is the inbox's while no #mgr-watch page holds it) · deliver(address, text, label=, key=) (resolved to the holder at delivery time; pages and sessions of ended tenures redirect) · resolve · hand_over(role) (prepare, commit, tell) · stand_down · done(role, duty, session=) · health(role) · holds(role, session) (§14.3's refusal) · step(now) (the keeper's: recovery, every duty, the coverage notice) · housekeeping(now).,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -44,8 +49,13 @@ class Seats:
         return cls(Store.open(), roles)
 
     def holder(self, role: str) -> Tenure | None:
-        """The role's current tenure, or None."""
-        return tenures.holder(self.store, self.roles, role)
+        """The role's current tenure, or None. An elected role no page holds is held through its fallback (the
+        watch: the inbox's holder), so its duties reach whoever holds that now."""
+        found = tenures.holder(self.store, self.roles, role)
+        through = self._through(role)
+        if found is None and through is not None:
+            return tenures.holder(self.store, self.roles, through)
+        return found
 
     def resolve(self, address_: str, *, inbox_health: str | None = None) -> Resolved:
         """What an address names now: a role and its holder (with the redirection line), or a program's handle."""
@@ -68,10 +78,76 @@ class Seats:
         """End the role's tenure with no successor (the Manager's stop) → the ended tenure."""
         return handover.stand_down(self, role, now=now, tell=tell)
 
+    def done(self, role: str, duty: str, *, session: str, next: float | None = None,  # noqa: A002 — §6's name
+             now: float | None = None) -> dict:
+        """The holder's report that a wake duty's work is complete (and, optionally, when it is next due, in seconds);
+        a session that does not hold the role is refused (``Refused``). → the duty's row."""
+        return clock.done(self, role, duty, session=session, next_s=next, now=now)
+
     def health(self, role: str, *, now: float | None = None, check_host: bool = False, alive=None) -> Health:
         """The role's one reading (``check_host`` adds the holder's liveness from its backend)."""
         return _health.health(self, role, now=now, check_host=check_host, alive=alive)
 
     def holds(self, role: str, session: str) -> Hold:
-        """Whether ``session`` holds ``role`` now; else the refusal line its verbs print."""
-        return tenures.holds(self.store, self.roles, role, session)
+        """Whether ``session`` holds ``role`` now (an elected role through its fallback); else the refusal line."""
+        hold = tenures.holds(self.store, self.roles, role, session)
+        through = self._through(role)
+        if hold.current is None and through is not None:
+            return Hold(role, session, hold.tenure, tenures.holder(self.store, self.roles, through))
+        return hold
+
+    # @beacon[
+    #   id=engine-seats@step,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when the keeper asks (proof only, §14.2), then every declared duty of every role through the duty-kind registry (wake and nudge on the holder now, the inbox's batch one state per pass), then the watch's coverage notice (§16). Each part is caught on its own, so one role's failure never stops another's; → {did, errors}.,
+    # ]
+    def step(self, now: float | None = None, *, boot_at: float | None = None, recover_: bool = False,
+             world: dict | None = None) -> dict:
+        """One pass of Seats' work → {"did": [...], "errors": [...]}. ``world`` passes each part its test doubles
+        (``{"recover": {...}, "batch": {...}, "wake": {...}, "nudge": {...}}``)."""
+        now = time.time() if now is None else now
+        world = dict(world or {})
+        world["wake"] = {"boot_at": boot_at, **world.get("wake", {})}
+        report: dict = {"did": [], "errors": []}
+
+        def run(name, work):
+            try:
+                said = work()
+            except Exception as error:  # noqa: BLE001 — one part's failure never stops the others
+                report["errors"].append(f"{name}: {type(error).__name__}: {' '.join(str(error).split())[:300]}")
+                return
+            for line in (said if isinstance(said, list) else [said]):
+                if line:
+                    report["did"].append(line)
+
+        if recover_:
+            run("recovery", lambda: recover.step(self, now=now, **world.get("recover", {})))
+        for name, decl in self.roles.roles.items():
+            for duty in decl.duties:
+                run(f"{name}:{duty.name}", lambda name=name, duty=duty: duties.step(duty.kind)(
+                    self, name, duty, now=now, **world.get(duty.kind, {})))
+        run("coverage", lambda: _health.coverage_step(self, now=now))
+        return report
+
+    def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
+        """Prune what is closed and older than ``keep_days`` (the keeper's, hourly): each queue's settled items,
+        finished batches and old findings (``queue.prune``), old deliveries and recovery records."""
+        now = time.time() if now is None else now
+        old = now - keep_days * 86400
+        pruned = 0
+        for name, decl in self.roles.roles.items():
+            if any(d.kind in ("nudge", "batch") for d in decl.duties):
+                with queue.edit(self.store, name) as doc:
+                    pruned += queue.prune(doc, old)
+        address.ensure(self.store)
+        recover.ensure(self.store)
+        with self.store.write("seats") as tx:
+            pruned += tx.execute("DELETE FROM seats_deliveries WHERE created_at < ? AND state <> 'sending'",
+                                 (old,)).rowcount
+            pruned += tx.execute("DELETE FROM seats_recoveries WHERE at < ?", (old,)).rowcount
+        return f"housekeeping: {pruned} closed row(s) older than {keep_days:g} days pruned" if pruned else ""
+
+    def _through(self, role: str) -> str | None:
+        decl = self.roles.role(role)
+        return ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None

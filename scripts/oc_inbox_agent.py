@@ -255,15 +255,6 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
             "current": state.get("current") == conversation, "stopped": bool(record.get("stopped_at"))}
 
 
-def host_alive(session: str) -> tuple[bool | None, str]:
-    """(alive, why) from the Claude host's record or the OpenCode session; (None, why) when it cannot be read. Only the
-    host's watch_coordination reads it now (status reads Seats' health); S-B deletes both."""
-    from oc_standing import read_session
-
-    seen = read_session(session, resumable=True)
-    return seen.alive, seen.reason
-
-
 def _timer_alive(timer: dict | None) -> bool | None:
     """Whether a registered tick or collect process still runs (its pid with the same start, claude_headless.host
     witness); None when it cannot be told."""
@@ -1989,18 +1980,11 @@ def publish(day: str | None = None, *, state_dir=None) -> str | None:
 
 def prune(state: dict, now: float) -> None:
     """Settled items, finished batches, closed watches and watches rang longer ago than KEEP_DAYS leave state.json;
-    log.jsonl keeps them."""
+    log.jsonl keeps them. The queue's half is the role queue's own rule (engine.seats.queue.prune, which the keeper's
+    housekeeping runs too)."""
+    from engine.seats import queue
     old = now - KEEP_DAYS * 86400
-    items = state.get("items") or {}
-    for key in [k for k, i in items.items()
-                if i.get("state") not in OPEN + FOR_CALL and (i.get("settled_at") or i["at"]) < old]:
-        items.pop(key)
-    batches = state.get("batches") or {}
-    for key in [k for k, b in batches.items() if b.get("state") != "sent" and (b.get("created_at") or 0) < old]:
-        batches.pop(key)
-    findings = state.get("findings") or {}
-    for key in [k for k, f in findings.items() if max(f.get("at") or 0, f.get("reminded_at") or 0) < old]:
-        findings.pop(key)
+    queue.prune(state, old)
     watches = state.get("watches") or {}
     for key in [k for k, w in watches.items() if (w.get("state") == "closed" and (w.get("closed_at") or 0) < old)
                 or (w.get("state") == "rang" and (w.get("rang_at") or 0) < old)]:

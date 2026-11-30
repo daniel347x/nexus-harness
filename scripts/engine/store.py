@@ -48,6 +48,9 @@ ENGINE_SCHEMA: tuple = (
     ("CREATE TABLE engine_once(key TEXT PRIMARY KEY, intent TEXT NOT NULL, intent_at REAL NOT NULL, "
      "outcome TEXT, outcome_at REAL, evidence TEXT)",
      "CREATE INDEX engine_once_pending ON engine_once(intent_at) WHERE outcome IS NULL"),
+    # 2 · the keeper's heartbeat (§5, §13.2): one row, rewritten as each pass starts and ends
+    ("CREATE TABLE engine_heartbeat(id INTEGER PRIMARY KEY CHECK (id = 1), pass INTEGER NOT NULL, "
+     "started_at REAL NOT NULL, ended_at REAL, pid INTEGER, steps TEXT, errors TEXT)",),
 )
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")

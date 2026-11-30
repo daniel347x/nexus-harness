@@ -1,0 +1,204 @@
+"""The keeper (spec [ap:D0GOY0] §5): the engine's one loop, one process, one pass every five seconds.
+
+What a caller learns: ``Keeper(store).run_pass(now)`` runs one pass and returns what it did (``pass`` is a Python
+keyword, hence ``run_pass``); ``run()`` loops passes every five seconds. Commands: ``oc.sh engine pass · run · status ·
+install`` (``scripts/oc_engine.py``); the system unit ``scripts/systemd/oc-engine.service`` keeps ``run`` alive.
+
+What it hides: the cadence and the order of a pass, each step complete in itself and idempotent, so a crashed pass is
+simply run again:
+
+1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
+   reconciled through the Door by its exact message id; released only when its session is proved gone and holds no
+   trace of it (``Door.settle``).
+2. *(unit 2: Meta looks, the Switchboard matches and acts.)*
+3. **Seats** (``Seats.step``): recovery of a standing seat proved dead (once a minute, after the first readiness at
+   boot: OpenCode, the Claude host and a Workflowy tab answer), every declared duty on the role's holder now (wake,
+   nudge, the inbox's batch), the watch's coverage notice.
+4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store.
+5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
+   reads it: a pass older than five minutes makes every role read ``unknown``.
+
+It tolerates OpenCode, the host or Workflowy being down: a step that cannot read says so in its errors and the next
+pass runs it again; nothing is decided from an unreadable source.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from .seats import Seats
+from .store import Store
+
+PASS_SECONDS = 5.0        # P3: one pass every five seconds
+SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
+RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this often
+READY_EVERY = 30.0        # before the first readiness, it is asked at most this often
+HOUSEKEEPING_EVERY = 3600.0
+READ = object()           # Keeper(boot_at=READ): this machine's boot time (None: no reboot re-wake, for tests)
+
+
+def boot_time() -> float | None:
+    from oc_standing import boot_time as read
+    found = read()
+    return float(found) if found is not None else None
+
+
+def _gone(session: str) -> bool:
+    """Proof that nothing can arrive in ``session`` any more: its backend no longer has it (not merely ended)."""
+    from oc_standing import read_session
+    seen = read_session(session, resumable=False)
+    return seen.alive is False and not seen.can_resume
+
+
+def _ready() -> str | None:
+    from oc_standing import readiness
+    return readiness()
+
+
+# @beacon[
+#   id=engine@Keeper,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
+# ]
+class Keeper:
+    """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
+    ``gone(session) → bool`` and ``seats`` (Seats.step's world: recover, batch, wake, nudge)."""
+
+    def __init__(self, store: Store, seats: Seats | None = None, *, boot_at=READ, world: dict | None = None,
+                 clock=time.time):
+        self.store = store
+        self.seats = seats if seats is not None else Seats(store)
+        self.world = dict(world or {})
+        self.clock = clock
+        self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
+        beat = self.heartbeat()
+        self.number = int(beat["pass"]) if beat else 0
+        self.ready, self.waiting = False, None
+        self.next_ready = self.next_recovery = self.next_housekeeping = 0.0
+
+    # ------------------------------------------------------------------ the interface
+
+    def run_pass(self, now: float | None = None) -> dict:
+        """One pass (§5's order) → {pass, started_at, ended_at, steps: {name: [what it did]}, errors: {name: [...]}}."""
+        now = self.clock() if now is None else now
+        start = time.monotonic()
+        self.number += 1
+        report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
+        self._beat(now, None, report)
+        self._step(report, "intents", lambda: self._settle(now))
+        # (unit 2: Meta looks at the change feeds; the Switchboard matches, checks and acts)
+        recover = self._is_ready(now) and now >= self.next_recovery
+        if recover:
+            self.next_recovery = now + RECOVERY_EVERY
+        self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at, recover_=recover,
+                                                            world=self.world.get("seats")))
+        if not self.ready and self.waiting:
+            report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
+        if now >= self.next_housekeeping:
+            self.next_housekeeping = now + HOUSEKEEPING_EVERY
+            self._step(report, "housekeeping", lambda: self._housekeeping(now))
+        report["ended_at"] = now + (time.monotonic() - start)
+        self._beat(now, report["ended_at"], report)
+        return report
+
+    def run(self, *, passes: int | None = None, sleep=time.sleep, out=None) -> None:
+        """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``)."""
+        done = 0
+        while passes is None or done < passes:
+            began = time.monotonic()
+            report = self.run_pass()
+            done += 1
+            if out is not None and (any(report["steps"].values()) or report["errors"]):
+                out(line(report))
+            sleep(max(0.0, PASS_SECONDS - (time.monotonic() - began)))
+
+    def heartbeat(self) -> dict | None:
+        rows = self.store.read("SELECT * FROM engine_heartbeat WHERE id=1")
+        if not rows:
+            return None
+        beat = dict(rows[0])
+        for k in ("steps", "errors"):
+            beat[k] = json.loads(beat[k]) if beat.get(k) else {}
+        return beat
+
+    # ------------------------------------------------------------------ the steps
+
+    def _settle(self, now: float) -> list[str]:
+        gone = self.world.get("gone") or _gone
+        said = []
+        for pending in self.store.intents_pending():
+            if now - pending.intent_at < SETTLE_AFTER:
+                continue
+            receipt = self.seats.door.settle(pending.key, gone=gone)
+            said.append(f"{pending.key}: released (its session is gone, no trace of the message)" if receipt is None
+                        else f"{pending.key}: {receipt.state}")
+        return said
+
+    def _is_ready(self, now: float) -> bool:
+        """Before the first recovery: OpenCode, the Claude host and a Workflowy tab answer (asked every 30 s)."""
+        if self.ready:
+            return True
+        if now < self.next_ready:
+            return False
+        self.next_ready = now + READY_EVERY
+        try:
+            why = (self.world.get("ready") or _ready)()
+        except Exception as error:  # noqa: BLE001 — not answering is not ready
+            why = f"{type(error).__name__}: {error}"
+        self.ready, self.waiting = why is None, why
+        return self.ready
+
+    def _housekeeping(self, now: float) -> list[str]:
+        said = [self.seats.housekeeping(now)]
+        old = now - 7 * 86400
+        with self.store.write("engine") as tx:
+            done = tx.execute("DELETE FROM engine_once WHERE outcome IS NOT NULL AND outcome_at < ?", (old,)).rowcount
+        if done:
+            said.append(f"{done} settled once-only record(s) older than 7 days pruned")
+        return said
+
+    # ------------------------------------------------------------------ hidden
+
+    def _step(self, report: dict, name: str, work) -> None:
+        try:
+            said = work()
+        except Exception as error:  # noqa: BLE001 — a step that fails is reported and runs again next pass
+            report["errors"].setdefault(name, []).append(f"{type(error).__name__}: {' '.join(str(error).split())[:300]}")
+            return
+        if isinstance(said, dict):   # Seats' own report: what it did and its parts' errors
+            report["errors"].setdefault(name, []).extend(said.get("errors") or [])
+            if not report["errors"][name]:
+                report["errors"].pop(name)
+            said = said.get("did") or []
+        lines = [s for s in (said if isinstance(said, list) else [said]) if s]
+        if lines:
+            report["steps"][name] = lines
+
+    def _beat(self, started: float, ended: float | None, report: dict) -> None:
+        with self.store.write("engine") as tx:
+            tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "
+                       "VALUES (1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pass=excluded.pass, "
+                       "started_at=excluded.started_at, ended_at=excluded.ended_at, pid=excluded.pid, "
+                       "steps=excluded.steps, errors=excluded.errors",
+                       (self.number, started, ended, os.getpid(),
+                        json.dumps(report["steps"], ensure_ascii=False, sort_keys=True),
+                        json.dumps(report["errors"], ensure_ascii=False, sort_keys=True)))
+
+
+def line(report: dict) -> str:
+    """One pass in one line (the service's journal, ``oc.sh engine pass``)."""
+    bits = [f"pass {report['pass']}"]
+    for name, said in (report.get("steps") or {}).items():
+        bits.append(f"{name}: " + "; ".join(said))
+    for name, errors in (report.get("errors") or {}).items():
+        bits.append(f"⚠️ {name}: " + "; ".join(errors))
+    return " · ".join(bits)
+
+
+def _quiet(read):
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 — no boot time: no reboot re-wake
+        return None

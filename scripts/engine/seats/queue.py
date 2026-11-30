@@ -45,6 +45,7 @@ SCHEMA = (
 )
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 OUT = ("composed", "sent", "replied")   # a batch out with the primary: its items ride no other batch until it settles
+KEEP = ("sending", "claimed", "delivering")   # outside OPEN, never settled yet: an admission or a fork doorbell's claim
 WINDOW = "batch"                   # the duty whose due time is the batch window (the role's `batch` duty)
 _TABLES = (("items", "seats_items", "n"), ("batches", "seats_batches", "id"), ("findings", "seats_findings", "key"))
 _COUNTERS = {"next_item": "item", "next_batch": "batch"}
@@ -159,6 +160,27 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
     out = sent_items(doc)
     return [i for i in open_items(doc) if i["state"] == "new" and now - float(i.get("at") or now) > older_than
             and i["n"] not in out]
+
+
+def prune(doc: dict, old: float) -> int:
+    """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps
+    them): an item still owed something (``OPEN``) or held for a fork's doorbell (``KEEP``) stays, and so does a batch
+    still out. The keeper's housekeeping and ``inbox_agent tick`` both prune through here. → how many left."""
+    gone = 0
+    items = doc.get("items") or {}
+    for key in [k for k, i in items.items() if i.get("state") not in OPEN + KEEP
+                and float(i.get("settled_at") or i.get("at") or 0) < old]:
+        items.pop(key)
+        gone += 1
+    batches = doc.get("batches") or {}
+    for key in [k for k, b in batches.items() if b.get("state") not in OUT and float(b.get("created_at") or 0) < old]:
+        batches.pop(key)
+        gone += 1
+    findings = doc.get("findings") or {}
+    for key in [k for k, f in findings.items() if max(f.get("at") or 0, f.get("reminded_at") or 0) < old]:
+        findings.pop(key)
+        gone += 1
+    return gone
 
 
 def due(doc: dict) -> float | None:

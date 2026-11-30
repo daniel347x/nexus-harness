@@ -151,6 +151,24 @@ class Door:
                                                   "unknown, never replayed")
             return _receipt(act, act.outcome, f"{(act.evidence or {}).get('detail', '')} (not re-read: {seen})")
 
+    def settle(self, key: str, *, gone) -> Receipt | None:
+        """Reconcile one intent recorded with no outcome (a crash, or an unknown outcome, between intent and act): the
+        session's own record settles it when it shows the message id; with no trace of it, the key is released only
+        when ``gone(session)`` proves nothing can arrive any more (the session no longer exists). Otherwise the intent
+        is kept. → the key's receipt, or None once released (S-0's point 8c; the keeper's first step)."""
+        receipt = self.receipt(key)
+        if receipt is None or receipt.state != "pending":
+            return receipt
+        with self.store.once(key) as act:
+            if act.outcome is not None or act.intent is None:
+                return receipt
+            session = act.intent["session"]
+            seen = _quietly(self._adapter(session).look, session, act.intent["message_id"])
+            if seen is None and gone(session):
+                act.release()
+                return None
+        return receipt
+
     # ------------------------------------------------------------------ hidden
 
     def _adapter(self, session: str) -> Adapter:

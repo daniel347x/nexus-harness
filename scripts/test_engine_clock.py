@@ -1,0 +1,145 @@
+"""The role clock (spec [ap:D0GOY0] §13.1, §13.3; S-B): duties are the role's, the keeper wakes whoever holds the role
+when one is due, and no agent arms a timer. Symptom 4's regression, a handover between a wake and its done, the
+reminder, the reboot, done's refusal of a retired holder, the nudge, the watch held through the inbox, and the
+duty-kind registry calling S-A's batch step."""
+from __future__ import annotations
+
+import pytest
+
+from engine.seats import Refused, clock, duties, queue
+from test_engine_seats import A, B, C, FakeBackend, wired
+
+T0 = 1_800_000_000.0
+M = 60.0
+P = "cc-pppppppp-0000-0000-0000-000000000009"   # the primary
+
+
+def checkins(backend, session=None):
+    return [m for m in backend.sent if "Check-in due" in m["message"] and (session is None or m["session"] == session)]
+
+
+def test_symptom_4_a_check_in_due_at_50_after_a_handover_at_40_reaches_the_successor_once_never_the_predecessor():
+    s, backend = wired()
+    s.hand_over("inbox", to=A, page="[ap:INBOXA]", now=T0)
+    assert s.holder("watch").session == A                           # no #mgr-watch page: the inbox holds the watch
+    clock.record_done(s.store, "watch", "check-in", next_at=T0 + 50 * M, now=T0)
+    s.hand_over("inbox", to=B, page="[ap:INBOXB]", now=T0 + 40 * M)   # the handover at :40
+    for at in (T0 + 45 * M, T0 + 50 * M, T0 + 50 * M + 5, T0 + 55 * M):
+        s.step(at)
+    assert [m["session"] for m in checkins(backend)] == [B]         # once, on the successor; never on A
+    assert [m["session"] for m in backend.sent if m["session"] == A] == [A]   # A got only its stand-down line
+    row = clock.duty(s.store, "watch", "check-in")
+    assert (row["state"], row["woken_session"], row["due_at"]) == ("woken", B, T0 + 50 * M)
+    s.done("watch", "check-in", session=B, now=T0 + 56 * M)
+    assert clock.duty(s.store, "watch", "check-in")["due_at"] == T0 + 56 * M + 50 * M
+
+
+def test_a_duty_woken_then_handed_over_before_done_is_woken_again_on_the_successor_and_the_retired_done_refused():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, page="[ap:ALLOCA]", now=T0)
+    clock.record_done(s.store, "allocator", "wake", next_at=T0 + 50 * M, now=T0)
+    s.step(T0 + 50 * M)
+    s.hand_over("allocator", to=B, page="[ap:ALLOCB]", now=T0 + 52 * M)
+    s.step(T0 + 52 * M + 5)
+    s.step(T0 + 52 * M + 10)
+    wakes = [m["session"] for m in backend.sent if "Allocator wake due" in m["message"]]
+    assert wakes == [A, B]                                          # the new holder is woken for the same due time
+    with pytest.raises(Refused, match="You are retired: Allocator-002 holds the allocator"):
+        s.done("allocator", "wake", session=A, now=T0 + 53 * M)
+    assert clock.duty(s.store, "allocator", "wake")["state"] == "woken"   # the refusal changed nothing
+    row = s.done("allocator", "wake", session=B, next=15 * M, now=T0 + 54 * M)
+    assert (row["state"], row["due_at"], row["woken_session"]) == ("done", T0 + 69 * M, None)
+    with pytest.raises(ValueError, match="at most two hours"):
+        s.done("allocator", "wake", session=B, next=3 * 3600, now=T0 + 55 * M)
+    with pytest.raises(ValueError, match="the keeper runs it"):
+        s.done("inbox", "batch", session=C)
+
+
+def test_the_same_holder_is_reminded_once_ten_minutes_after_its_wake_then_once_a_period():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, now=T0)
+    clock.record_done(s.store, "allocator", "wake", next_at=T0 + M, now=T0)
+    for minutes in (1, 5, 10, 11, 12, 30, 61, 62, 111, 112):
+        s.step(T0 + minutes * M)
+    sent = [m["message"] for m in backend.sent if "Allocator wake due" in m["message"]]
+    assert len(sent) == 4 and "Reminder" not in sent[0] and all("Reminder: it was due" in t for t in sent[1:])
+
+
+def test_a_wake_that_predates_the_reboot_is_sent_again_once_and_a_busy_holder_is_tried_again_after_30_seconds():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, now=T0)
+    clock.record_done(s.store, "allocator", "wake", next_at=T0 + M, now=T0)
+    s.step(T0 + M)                                                   # woken before the reboot
+    boot = T0 + 3 * M
+    backend.busy.add(A)
+    s.step(T0 + 4 * M, boot_at=boot)                                # mid-turn: refused, never into the turn
+    s.step(T0 + 4 * M + 10, boot_at=boot)                           # not before 30 seconds
+    backend.busy.clear()
+    s.step(T0 + 4 * M + 31, boot_at=boot)
+    s.step(T0 + 5 * M, boot_at=boot)
+    assert [m["when"] for m in backend.sent] == ["idle", "idle"]
+    assert len([m for m in backend.sent if m["session"] == A]) == 2   # the original wake and one after the boot
+
+
+def test_a_duty_never_set_is_first_due_one_period_after_its_holder_started_never_in_the_past():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, now=T0)
+    s.step(T0 + 49 * M)
+    assert backend.sent == [] and clock.duty(s.store, "allocator", "wake")["due_at"] == T0 + 50 * M
+    s.step(T0 + 50 * M)
+    assert len(backend.sent) == 1
+    late, backend2 = wired()
+    late.hand_over("allocator", to=B, now=T0)
+    late.step(T0 + 300 * M)                                          # the keeper first looks long after: due now
+    assert clock.duty(late.store, "allocator", "wake")["due_at"] == T0 + 300 * M and len(backend2.sent) == 1
+
+
+def test_an_item_never_disposed_of_is_nudged_on_the_holder_now_once_per_period():
+    s, backend = wired()
+    s.hand_over("inbox", to=A, now=T0)
+    n = queue.admit(s.store, "inbox", {"state": "new", "sender": "[ap:PROG01]", "text": "Finished."}, now=T0)
+    s.hand_over("inbox", to=B, now=T0 + 5 * M)                     # the retiring holder never saw it
+    for minutes in (19, 21, 22, 41, 42):
+        s.step(T0 + minutes * M)
+    nudges = [m for m in backend.sent if "wait" in m["message"] and "disposition" in m["message"]]
+    assert [m["session"] for m in nudges] == [B] and f"📥{n}" in nudges[0]["message"]
+    item = queue.read(s.store, "inbox")["items"][str(n)]            # past twice that, the batch carries it
+    assert item["state"] == "held" and item["unseen"] is True
+
+
+def test_the_watch_is_held_through_the_inbox_until_a_page_holds_it_and_its_check_in_follows_the_holder():
+    s, backend = wired()
+    s.hand_over("inbox", to=A, now=T0)
+    assert s.holds("watch", A).ok and not s.holds("watch", B).ok
+    assert s.health("watch", now=T0 + M).state == "covering" and s.health("watch", now=T0 + M).facts["through"] == "inbox"
+    s.hand_over("watch", to=C, title="Manager-Session-341-a", page="[ap:WATCHP]", ending="adopted", tell=False, now=T0)
+    assert s.holder("watch").session == C and not s.holds("watch", A).ok
+    clock.record_done(s.store, "watch", "check-in", next_at=T0 + M, now=T0)
+    s.step(T0 + M)
+    s.stand_down("watch", tell=False, now=T0 + 2 * M)               # the page closed: the inbox takes the watch back
+    assert s.holder("watch").session == A
+    s.step(T0 + 3 * M)
+    assert [m["session"] for m in checkins(backend)] == [C, A]
+
+
+def test_the_registry_names_one_step_per_closed_kind_and_calls_the_batch_state_machine_one_step_per_pass():
+    assert [duties.step(k).__name__ for k in duties.KINDS] == ["wake", "nudge", "advance"]
+    with pytest.raises(ValueError, match="unknown duty kind"):
+        duties.step("poke")
+    s, backend = wired()
+    s.hand_over("inbox", to=A, now=T0)
+    s.hand_over("primary", to=P, title="Manager-Session-341", ending="adopted", tell=False, now=T0)
+    queue.admit(s.store, "inbox", {"state": "held", "held_at": T0, "sender": "[ap:PROG01]", "summary": "Finished.",
+                                   "reply": "program:[ap:PROG01]"}, now=T0)
+    with queue.edit(s.store, "inbox") as doc:                       # the window the inbox's hold opened
+        doc["window"] = {"opened_at": T0, "every": 15 * M, "why": "held", "due_at": T0 + 15 * M}
+    relays: list = []
+    world = {"batch": {"primary": lambda seats: None,               # B0125: Workflowy unreadable at send
+                       "reader": lambda conversation, mid: ("answered", "B0001.1 → [ap:PROG01]: well done"),
+                       "relay": lambda **line: relays.append(line) or (0, "sent"),
+                       "log": lambda event, **fields: None, "publisher": lambda: None}}
+    said = [s.step(T0 + 16 * M + k, world=world)["did"] for k in range(5)]
+    batch_lines = [line for lines in said for line in lines if line.startswith("B0001")]
+    assert batch_lines[0].startswith("B0001 composed") and batch_lines[1].startswith("B0001 sent to Manager-Session-341")
+    assert batch_lines[2].startswith("B0001 answered") and batch_lines[3].startswith("B0001 settled: 1 sent")
+    assert [m["session"] for m in backend.sent] == [P] and relays[0]["text"] == "well done"
