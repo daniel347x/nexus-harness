@@ -39,7 +39,7 @@ def message_parts(con, message_id) -> list[dict]:
 #   id=opencode-parts@with_parts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one place OpenCode 2.4.2's split parts (session_part) go back into an assistant row's content as OpenCode's own withParts puts them: ordinal order, ahead of any inline content. Used by the ledger's turns/tool_calls ingest and telemetry's step loader; the calls ingest mirrors it in SQL (usage_db_sources.PART_COLUMNS).,
+#   comment=The one place OpenCode 2.4.2's split parts (session_part) go back into an assistant row's content as OpenCode's own withParts puts them: ordinal order, ahead of any inline content. Used by the ledger's turns/tool_calls ingest, telemetry, history search and the boom's NOW and story readers; the calls ingest mirrors it in SQL (usage_db_sources.PART_COLUMNS).,
 # ]
 def with_parts(row_type, data, parts):
     """A message's data with its parts in `content`, as OpenCode's `withParts` puts them (assistant rows only; the
