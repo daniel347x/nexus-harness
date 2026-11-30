@@ -590,7 +590,7 @@ globalThis.opcContextBootstrap = (async () => {
           box().value===''&&box().dataset.holding==='true'&&!box().readOnly&&document.activeElement===box()&&stub().dataset.state==='writing'&&shown(stop())&&stop().textContent==='Stop Claude'&&!shown($('.opc-note-actions')));
         type('SPOKEN WORDS');ctrlEnter();R.shortcut('go');R.shortcut('refine');
         await sleep(5);
-        releaseRead(json(200,{...ctx,key:HK}));await reach(writes,wc+1);
+        releaseRead(json(200,{...ctx,key:HK}));context=()=>json(200,{...ctx,key:HK});await reach(writes,wc+1);
         check(name+': the writer gets the instruction alone; words stay in its stored holding target and no Refine or Send ran',writes.length===wc+1&&models.length===mc&&writes[wc].body.user.includes('<existing-note>\n'+original+'\n</existing-note>')&&
           !writes[wc].body.user.includes('SPOKEN WORDS')&&storedH().holding.text==='SPOKEN WORDS'&&storedH().holding.writeOnly===true&&storedH().instruction.text===original);
         box().setSelectionRange(6,6);blocks(M+'\n### One\nFirst.\n'+DM+'\nDRAFT');await sleep(10);
