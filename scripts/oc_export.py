@@ -6,7 +6,8 @@
                                              Creates the repository the first time.
     oc.sh export now "[ap:X]" --reason "…"   bring the repository up to date for everything exported at, above or
                                              beneath X, now (the checkpoint; also how a Dock tagged #git--nexus joins)
-    oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (created; printed as a WSL path)
+    oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
+                                             else created; printed as a WSL path)
     oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer
     oc.sh export timer --install | --on | --off | --status
                                              the system timer (every minute); --install leaves it OFF; --on is Dan's word
@@ -25,6 +26,7 @@ import argparse
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fnmatch
 import html
 import json
 import os
@@ -49,6 +51,7 @@ EARLIER_NAME = re.compile(r"·\s*earlier record, cut at -(\d{3})")
 EARLIER_NOTE = re.compile(r"Moved out of (\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}-[0-9a-f-]{27})")
 EARLIER_WORKING = "📁 Working notes · earlier"
 ARCHIVED_MARK = re.compile(r"^- \[.*\]\(<(.+?)>\) · archived to (.+)$", re.M)
+ARTIFACT_IDENT = re.compile(r"[A-Z0-9]{6}|[0-9a-f]{8}")   # a report's own AP-ID, or a page's uuid8
 
 
 class NotSetUp(RuntimeError):
@@ -102,6 +105,24 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
     side = path.with_suffix(".json.tmp")
     side.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(side, path)
+
+
+# ============================================================================= an artifact folder, by its name
+
+# @beacon[
+#   id=oc-export@artifact_dir,
+#   slice_labels=opc-export,opc-html-report,
+#   kind=ast,
+#   comment=The one place that finds an artifact folder by its name on disk, with no Workflowy and the standard library only (the phone-links server imports it): a report's identifier, six of A-Z0-9 or eight hex (anything else refused), under a full or quick program, a tagged Dock, or reports/; None when there is none. Several (a stale copy): the first in sorted order, a promoted folder before its old quick/ twin.,
+# ]
+def artifact_dir(repository: Path, ident: str) -> Path | None:
+    """The existing folder named `ident` under one of oc_export_layout.artifact_globs' patterns, else None. A malformed
+    identifier is refused (ValueError), so no pattern ever carries a path."""
+    if not isinstance(ident, str) or not ARTIFACT_IDENT.fullmatch(ident):
+        raise ValueError(f"not a report identifier (six of A-Z0-9, or eight hex): {ident!r}")
+    repository = Path(repository)
+    found = sorted({path for pattern in L.artifact_globs(ident) for path in repository.glob(pattern) if path.is_dir()})
+    return found[0] if found else None
 
 
 # ============================================================================= the daemon, behind one seam
@@ -292,7 +313,7 @@ class Outcome:
 #   id=oc-export@Exporter,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's engine: finds a program's folder by its AP-ID (never by today's title), makes the one move out of quick/ at a promotion as a commit of its own, writes a book or chapters by the file rule, CARD.md and the README index, commits artifacts with their program, removes a file only for a journaled delete of an unfrozen page, one program per commit with Reason and Journal-Through lines; tick() is the timer, sweep() the nightly pass.,
+#   comment=nexus-data's engine: finds a program's folder by its AP-ID (never by today's title), makes the one move out of quick/ at a promotion as a commit of its own, writes a book or chapters by the file rule, CARD.md and the README index, commits artifacts with their program (and one report's folder at once, commit_artifact), removes a file only for a journaled delete of an unfrozen page, one program per commit with Reason and Journal-Through lines; tick() is the timer, sweep() the nightly pass.,
 # ]
 class Exporter:
     def __init__(self, repo: Repo, source, settings: Settings, *, journal: Journal | None = None, clock=time.time,
@@ -881,15 +902,28 @@ class Exporter:
             out.seconds = round(time.perf_counter() - started, 2)
             self._dirs = None
 
-    async def folder_for(self, handle: str) -> Path:
-        """oc.sh export dir: ‹unit folder›/artifacts/‹AP›/ for a page in a program or tagged Dock (the unit's own AP
-        for the root), else reports/‹yyyy›/‹mm›/. The folder is created; nothing is committed until the program's
-        next export."""
+    # @beacon[
+    #   id=oc-export@folder_for,
+    #   slice_labels=opc-export,opc-html-report,
+    #   kind=ast,
+    #   comment=oc.sh export dir, and the door's folder for a report: named by token when given (a report's own AP-ID), else by the handle's own AP-ID or uuid8. An existing folder of that name is found first (artifact_dir), wherever a promotion moved it and for a page outside its program or archived, with no daemon call when the token is given; otherwise ‹unit folder›/artifacts/‹ident›/ for a page in a program or tagged Dock, else reports/‹yyyy›/‹mm›/‹ident›/. The folder is created; nothing is committed here.,
+    # ]
+    async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
+        """oc.sh export dir: the folder for a page's artifacts, named by `token` (a report's own AP-ID) when given,
+        else by the page's own AP-ID or uuid8. A folder of that name that already exists is the answer, wherever its
+        program's folder has moved; otherwise ‹unit folder›/artifacts/‹ident›/ for a page in a program or tagged Dock
+        (the unit's own AP for the root), else reports/‹yyyy›/‹mm›/‹ident›/. The folder is created; nothing is
+        committed until the program's next export (or commit_artifact)."""
+        if token is not None and (found := artifact_dir(self.repo.path, token)) is not None:
+            return found
         rows = [r for r in await self.source.ancestors(handle) if r.get("id")]
         if not rows:
             raise ExportFailed(f"{handle}: not found")
         target = rows[-1]
-        token = L.ap_of(target.get("name")) or target["id"].replace("-", "")[:8]
+        if token is None:
+            token = L.ap_of(target.get("name")) or target["id"].replace("-", "")[:8]
+            if ARTIFACT_IDENT.fullmatch(token) and (found := artifact_dir(self.repo.path, token)) is not None:
+                return found
         for row in reversed(rows):
             name = row.get("name") or ""
             kind = "program" if L.is_program_root(name) else ("dock" if L.is_dock(name) and L.has_tag(name, L.DOCK_TAG) else None)
@@ -906,9 +940,54 @@ class Exporter:
             path.mkdir(parents=True, exist_ok=True)
             return path
         day = L.eastern(self.clock())
-        path = self.repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
+        path = self.repo.path / "reports" / f"{day:%Y}" / f"{day:%m}" / token
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    # @beacon[
+    #   id=oc-export@commit_artifact,
+    #   slice_labels=opc-export,opc-html-report,
+    #   kind=ast,
+    #   comment=Commit one artifact folder now, in a commit of its own: ‹ID› · HTML report · ‹name›, its paths, Reason, and the current Journal-Through so the tick's cursor is carried forward unchanged. The caller holds the repository's lock. Every file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). For a live program it only brings the commit forward; for a page in no program, or a program gone from Workflowy, it is how the file reaches Git.,
+    # ]
+    def commit_artifact(self, folder: Path, *, title: str, reason: str) -> str | None:
+        """One artifact folder (a report's, named by its identifier), committed now; the commit, or None when nothing
+        changed. The caller holds the repository's lock (acquire)."""
+        folder = Path(folder)
+        try:
+            rel = folder.resolve().relative_to(self.repo.path.resolve())
+        except ValueError:
+            raise ValueError(f"{folder} is not inside {self.repo.path}") from None
+        ident, parts = rel.name, rel.parts
+        if not ARTIFACT_IDENT.fullmatch(ident) or not any(
+                len(pattern.split("/")) == len(parts) and all(fnmatch.fnmatchcase(part, glob) for part, glob
+                                                              in zip(parts, pattern.split("/")))
+                for pattern in L.artifact_globs(ident)):
+            raise ValueError(f"{rel.as_posix()} is not an artifact folder named by its identifier")
+        paths = []
+        for dirpath, _, filenames in os.walk(folder):
+            for name in filenames:
+                full = Path(dirpath, name)
+                if not name.endswith(".nexus-tmp") and full.stat().st_size <= L.ARTIFACT_LIMIT:
+                    paths.append((rel / full.relative_to(folder)).as_posix())
+        if self.repo.staged():
+            self.repo.reset_index()  # this commit holds this folder's paths only
+        try:
+            self.repo.add(sorted(paths))
+            if not self.repo.staged():
+                return None
+            through = self.cursor()
+            body = [f"{ident} · HTML report · {' '.join(str(title).split())}", ""]
+            for line in self.repo.staged_names():
+                status, _, path = line.partition("\t")
+                body.append(f"{status[:1].lower()}  {path.replace(chr(9), ' → ')}")
+            body += ["", f"Reason: {' '.join(str(reason).split())}"]
+            if through:
+                body.append(f"Journal-Through: {through}")
+            return self.repo.commit("\n".join(body) + "\n")
+        except Exception:
+            self.repo.reset_index()
+            raise
 
 
 def gone_error(error: Exception) -> bool:

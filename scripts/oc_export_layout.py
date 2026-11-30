@@ -9,10 +9,12 @@ Pure functions only (no Workflowy, no Git, no disk), so the contract in plan.htm
       README.md + ‹created›--‹AP or uuid8›--‹first title›.md     chapters: one file per record; a Dock is a folder
       artifacts/‹AP›/‹file›                                     diagrams and reports, named for the page they belong to
     docks/‹AP›--‹name›/                                         a Dock tagged #git--nexus, by the same file rule
-    reports/‹yyyy›/‹mm›/                                        a report on a page in no program and no tagged Dock
+    reports/‹yyyy›/‹mm›/‹AP›/                                   a report on a page in no program and no tagged Dock
 
 Names are fixed at birth: the export finds a folder or a file again by the AP-ID (or the first 8 hex of the UUID)
-inside its name, never by recomputing the name from today's title.
+inside its name, never by recomputing the name from today's title. An HTML report's folder is named by the report's
+own Anchor Point and found again by that name wherever its program's folder has moved (artifact_globs), which is how
+its address, …:8505/r/‹AP›/, holds no path.
 """
 from __future__ import annotations
 
@@ -179,6 +181,13 @@ def subfolder_name(node_id: str, name: str) -> str:
     """A Dock inside a program or Dock: ‹name›--‹AP or uuid8›."""
     words = slug(re.sub(r"^[^\w]+", "", plain_title(name)), DOCK_CUT) or "dock"
     return f"{words}--{ident(node_id, name)}"
+
+
+def artifact_globs(token: str) -> tuple[str, ...]:
+    """The patterns, relative to the repository, under which the artifact folder named `token` may sit: a full
+    program's, a quick program's, a tagged Dock's, or reports/ for a page in no unit."""
+    return (f"programs/*/*/*/artifacts/{token}", f"programs/*/*/quick/*/artifacts/{token}",
+            f"docks/*/artifacts/{token}", f"reports/*/*/{token}")
 
 
 # @beacon[
@@ -348,7 +357,8 @@ def with_header(head: str, body: str) -> bytes:
 
 
 def card_text(core: str, title: str, kind: str, created: float, root_id: str, card_note: str | None) -> bytes:
-    """CARD.md: five identity lines, then the card's four parts as they stand. No notes, no stars."""
+    """CARD.md: five identity lines, then the card's parts as they stand (Purpose to Owed, Reports included). No
+    notes, no stars."""
     head = (f"---\nprogram: {core}\ntitle: {title}\nkind: {kind}\ncreated: {eastern(created):%Y-%m-%d}\n"
             f"node: {root_id}\n---\n\n")
     body = "\n".join(line for line in html.unescape(card_note or "").strip().splitlines()
@@ -408,11 +418,15 @@ read and to go back in time with, not a restore: the JSON archives in the Manage
       ‹created›--‹AP›--‹first title›.md   one file per record; a Dock inside is a folder
       artifacts/‹AP›/  diagrams and reports, under the page they belong to
     docks/‹AP›--‹name›/   Anchor Docks tagged #git--nexus
-    reports/‹yyyy›/‹mm›/  reports on pages in no program
+    reports/‹yyyy›/‹mm›/‹AP›/  reports on pages in no program
     STARRED.md          the ★ starred and 📌 pinned programs
 
 Names never change once written; a quick program's folder moves out of `quick/` once, if it is promoted, in a
 commit of its own. A page that leaves Workflowy for an archive keeps its file.
+
+An HTML report's folder is named by the report's own Anchor Point (`artifacts/‹AP›/index.html`, or
+`reports/‹yyyy›/‹mm›/‹AP›/index.html`): `oc.sh export dir "[ap:‹AP›]"` finds it by that name, and the phone-links
+server answers it at `…:8505/r/‹AP›/`, so neither a promotion nor an archive breaks a link.
 
 ## Reading it
 
