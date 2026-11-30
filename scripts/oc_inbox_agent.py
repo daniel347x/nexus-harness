@@ -1719,6 +1719,13 @@ def watch_line(result: dict) -> str:
             "no doorbell of your own." + (f" Note: {result['why']}." if result.get("why") else ""))
 
 
+def watching_line(target: str) -> str | None:
+    """watch_line's already-watched form for a session or program the engine watches while its keeper runs (a fork's
+    doorbell prints it), or None when nothing watches it: the caller never builds the registration's dict."""
+    w = watching(target)
+    return watch_line({"registered": True, "already": True, "watch": w, "keeper": True}) if w else None
+
+
 def render_watches(report: dict) -> str:
     keeper = report.get("keeper") or {}
     lines = [f"Keeper: {'live' if keeper.get('live') else 'down'} · {keeper.get('why') or ''}"

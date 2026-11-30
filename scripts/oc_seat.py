@@ -4753,7 +4753,7 @@ PENDING_OWNER = ("Pending moves no launch to you: an ordinary handover stays its
 
 
 def note_pending_relay(report: str, rest: str) -> str | None:
-    """File a STEERED pending relay for the covering inbox's batch (the engine's keeper sends it: nothing to wake).
+    """File a STEERED pending relay for the covering inbox's batch (the engine sends it: nothing to wake).
 
     Not a pending route: None. Otherwise one line for the Manager: held for the batch, or (no inbox covers, or the
     filing failed) the pending line is the Manager's in this wake. Either way PENDING_OWNER reaches the
@@ -4784,14 +4784,11 @@ def note_pending_relay(report: str, rest: str) -> str | None:
 
 
 def inbox_watching(cid: str) -> str | None:
-    """The covering inbox agent's line for a program it watches (oc_launch registered it at its Conductor's start), or
-    None: then a doorbell behaves exactly as before."""
+    """The engine's line for a program it watches (oc_launch registered it at its Conductor's start), or None: then a
+    doorbell behaves exactly as before."""
     try:
         import oc_inbox_agent
-        w = oc_inbox_agent.watching(cid)
-        if not w:
-            return None
-        return oc_inbox_agent.watch_line({"registered": True, "already": True, "watch": w, "keeper": True})
+        return oc_inbox_agent.watching_line(cid)
     except Exception:  # noqa: BLE001 - unreadable: the doorbell stands as before
         return None
 
@@ -4835,13 +4832,13 @@ def closing_message(target: str) -> None:
 #   id=oc-seat@inbox_claim_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fork's doorbell wait for its quick program's end while the engine watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the watch until the keeper rings the stop and it is written claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; settle_claims settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop (the keeper sends it; nothing to wake); at --max with the engine's keeper no longer watching it, print the Conductor's re-arm instead. A refused claim returns None: the caller takes its no-inbox path (the Conductor's re-arm) when nothing watches the program any more.,
+#   comment=A fork's doorbell wait for its quick program's end while the engine watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the watch until the engine rings the stop and it is written claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; settle_claims settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop (the engine sends it; nothing to wake); at --max with the engine no longer watching it, print the Conductor's re-arm instead. A refused claim returns None: the caller takes its no-inbox path (the Conductor's re-arm) when nothing watches the program any more.,
 # ]
 def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, call: dict, handed=None,
                      primary: Callable[[], tuple[bool | None, str]] | None = None,
                      clock: Callable = time.monotonic, sleep: Callable | None = None) -> int | None:
-    """Wait for the program's stop through the engine's watch (its keeper is the one detector), so the stop reaches
-    the Manager once: by this call, settled on its receipt, or (gone, released, no receipt) by the batch. `call` is
+    """Wait for the program's stop through the engine's watch (the one detector), so the stop reaches the Manager
+    once: by this call, settled on its receipt, or (gone, released, no receipt) by the batch. `call` is
     this call's own identity (oc_call_receipt.own_call); `primary`() → (still the current primary?, why not). → the
     outcome, or None when the claim is refused."""
     import oc_inbox_agent
@@ -4900,7 +4897,7 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
                 return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; its stop is the inbox's")
             left = max_s - (clock() - t0)
             if left <= 0:
-                try:        # its stop reaches the Manager on duty only while the engine's keeper still watches it
+                try:        # its stop reaches the Manager on duty only while the engine still watches it
                     kept = oc_inbox_agent.watching(key) is not None
                 except Exception:  # noqa: BLE001 — unreadable: the re-arm line, so the stop is never unheard
                     kept = False
@@ -4917,7 +4914,7 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
     finally:
         if not delivered:
             try:
-                oc_inbox_agent.release(key)   # a stop it had claimed returns to the batch, which the keeper sends
+                oc_inbox_agent.release(key)   # a stop it had claimed returns to the batch, which the engine sends
             except Exception:  # noqa: BLE001 — a gone claim lapses anyway: settle_claims returns its stop to the batch
                 pass
     n = delivered["n"]
@@ -4995,7 +4992,7 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     program (ring_choice), auto's program needing a covering inbox; program waits for its stop, claimed from the
     inbox's watch while it covers and the receipt answers (claim_identity, inbox_claim_wait, the Bell staying on the
     fork), else (explicit program, no inbox) its Conductor's first stop under the Conductor's Bell; a refused claim
-    takes that no-inbox path when nothing watches its program any more (the keeper silent, its watch closed: auto rings
+    takes that no-inbox path when nothing watches its program any more (the engine silent, its watch closed: auto rings
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
     FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
@@ -5100,7 +5097,7 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                                            call=call, handed=bell.handed_over if bell else None,
                                            primary=lambda: manager_is_primary(caller.conversation), clock=clock,
                                            sleep=sleep or time.sleep)
-                if outcome is None:   # refused: the engine may no longer watch it (keeper silent, watch closed)
+                if outcome is None:   # refused: the engine may no longer watch it (silent, or its watch closed)
                     inbox = inbox_watching(cid)   # still watched (only the claim's write failed): the batch's
             if outcome is not None:
                 return outcome
