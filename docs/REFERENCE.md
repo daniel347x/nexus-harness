@@ -1231,13 +1231,25 @@ MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole
 - `oc.sh unfreeze "[ap:X]" … --reason "…"` reopens pages whose work continues (only pages you own and still work). A node that is only inside a frozen page is refused, naming the root to unfreeze.
 - `oc.sh pin | unpin "[ap:X]" … --reason "…"` marks or clears pages that live long.
 - `oc.sh frozen "[ap:PROG]" [--json]` lists the program's frozen roots (registered or only marked, contested or not) with the complete work days each has waited of W, its pins and release, and the work-day evidence.
-- `oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and free of a live socket, and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes.
+- `oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and clear of every live or unclear session's socket (none at, inside or above it), and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes.
 - `oc.sh card "[ap:PROG]" --result "…" --halted --pin "[ap:HALT]" --pin "[ap:…]"` is the one act at a halt (§8.2): it pins the halt record, its page for the human and every page the program writes when it resumes.
 - `oc.sh registry state "[ap:PROG]" [--target "[ap:S]"] [--apply]` writes the root's `program_interface.state` pointer to its one ConductorState (§9.2; dry run by default). It refuses unless the target is the direct root child titled `⚙️ ConductorState ·`, and when two children carry that title; it changes nothing else in the root note. `oc.sh launch` writes it too. Every ConductorState reader takes the pointer, else the one root child titled `⚙️ ConductorState ·`; a pointer that does not resolve, two titled children or a state that does not parse is an error, never a read of another page. `oc.sh records_check` prints the pointer and whether it resolves.
-- `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page ending in a Result not titled as continuing, and S4 a typed record beneath the root, each untouched for W work days. Dry run by default: every match with the gate that holds it (control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, basis `sweep_S1` … `sweep_S4`.
+- `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished, by five rules: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page ending in a real Result, not titled as unfinished, and S4 a completed decision, settled verdict or handoff anywhere beneath the root, each untouched for W work days; S5 any other page directly inside a Working-notes placement, untouched for five complete work days. *What the sweep reads*, below, has each rule's shapes and limits. Dry run by default: every match with the gate that holds it (already frozen, control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, the outermost one where matches nest, basis `sweep_S1` … `sweep_S5`.
 - Records the scripts write are frozen once complete (basis `write_once`): a steer `oc.sh steer --record` writes, and a 💬 Q&A once its answer is in (never while it waits).
 
 **Work days and the window.** A work day is a calendar day (`day_zone`, default America/New_York) with at least one accepted work write in the program's tree. Writes at or beneath its control records (ConductorState and history, Ledger, card, sessions registry, StageConfiguration, Development artifacts, SkyView, standing Briefs, Conductor Reports), `prog-steer` records (Q&As, steers), the program root node itself, freeze-family calls, allowed writes to frozen pages and the archive machinery's own moves and deletes never count, so a Conductor keeping only its own records, or an agent woken only to answer, adds none. A frozen root has waited out the window after W complete work days after its freeze day (`window_work_days`, default 2); today never counts. The settings live in `config/session-history.json`: `window_work_days`, `day_zone`, `release_grace_days` (2), `idle_release_after_days` (0, off).
+
+**What the sweep reads.** The sweep is the one place that reads headings and gate records, and it can only freeze. Its matching is best effort and errs toward not freezing: a page it misses simply stays in Workflowy.
+
+- **S1** · an accepted FINAL freezes the scope it covers, one work day after that scope's last write. The FINAL is read from the node's own `gate_record` (artifact Consolidation, kind FINAL), from a `consolidation:` record, or from the bare fields of a YAML fence (kind FINAL with its `covers`). A record whose status is not `accepted` (an older DRAFT payload under an accepted title) counts only with its explicit acceptance: its `accepted.decision` links a typed Decision, not titled as unfinished, whose `decision` opens with ACCEPT and which names this FINAL and the payload's own revision as `rev N`. A title, a dispatch's `consolidation_assignment`, a quoted or labelled record, an older revision or a REVISE is no acceptance.
+- **S2** · records in the `prog-steer` and `prog-closed` families, finished Navigator accounts and Conductor Reports, one work day old.
+- **S3** · a page whose last real `## Result` or `## PARTIAL` heading is a Result, untouched for W work days. Headings are read outside fenced examples. A fence opens at a line start (any indentation) with three or more backticks or tildes, and closes only at a line holding a run of the same character, at least as long, and nothing else; an unclosed fence runs to the end of the note; CRLF reads as LF. Backticks or tildes inside a sentence, and a code span, open nothing. One legacy shape is kept for compatibility: prose, then a run with a language word right after it and nothing else on the line (``inline ```markdown``) opens an example, which closes at a line ending in its closing run. A heading in a blockquote or a code span is not a heading. A title that says continues or continuing, or DISPATCHED, RUNNING, PARTIAL or HELD (in capitals anywhere, or in any case as a whole ` · ` segment), keeps the page out of S3.
+- **S4** · a completed decision, a settled verdict or a completed handoff anywhere beneath the root, untouched for W work days: a `gate_record` typed Decision, Verdict or Handoff; a bare `verdict:` in a YAML fence that is GO, AMEND, NO-GO, REVISE or UPHOLD; a `decision:` block; or a `⚖️ DECISION · …` title over prose. Never S4: a typed Result or Consolidation (S3 and S1 decide those, at the root and below it); a page titled as unfinished, or whose last real heading is a PARTIAL; a record whose own `status:` says DRAFT or PARTIAL; a typed Verdict whose own `verdict:` is present and not settled; a quoted, Markdown-fenced or labelled template. A record that omits `status:` and `verdict:` reads as a completed legacy record; no other status word and no other field is interpreted.
+- **S5** · any other page directly inside a Working-notes placement (a root child titled `📁 Working notes`, or that plus ` · ‹scope›`), whatever its title, once five complete work days of its program lie after the newest write anywhere in its subtree. The five is a constant of the rule, not a setting. It never takes the placement itself, a deeper page, or a page another rule already takes.
+
+What a listing leaves out, as built. A record inside an accepted FINAL's scope, or inside a closed audit Dock directly beneath the root, is not listed on its own: it freezes with that scope or Dock, and waits with it when a gate holds it. A Dock directly beneath the root closes whole (as S4) when exactly one page directly inside it records a settled verdict; with none or two it stays open, and a verdict directly inside such a Dock is decided by that rule alone. Deeper down, each settled verdict is S4 on its own and an audit Dock never closes whole. A completed decision whose title carries one of S3's status words is missed, and so is an acceptance worded without ACCEPT and `rev N`.
+
+Every match passes the same gates, and the first that holds is printed: already frozen (itself, or inside a frozen page); a control record; a pinned page inside it (a pin holds what contains it, never what lies beneath the pinned page); a live or unclear session's socket at or inside it (`live socket`) or above it (`live socket (above it: …)`), so a socket protects its whole subtree and everything that encloses it, while an unrelated sibling is not held; sessions that cannot be read, or a socket that resolves to no node or to several (`live socket (unclear: …)`, holding every match); freeze facts that cannot be read; no work day of the program since the match's last write; and the rule's own wait (`window k/n work days`).
 
 ## Archive cut at a wave boundary
 
@@ -1247,8 +1259,10 @@ program root; a program root that is itself frozen, or lies inside a frozen page
 page. A candidate is **ripe** when (1) the register holds it frozen and uncontested and its mark is on the page; (2) W
 complete work days of its program (`window_work_days`, default 2, zone `day_zone`, today never counted) lie after its
 freeze day, or the program has a recorded release (`oc.sh release`, Dan's word) whose grace (`release_grace_days`, default
-2) has passed with no work write since; (3) `freeze.verify` answers equal; (4) its subtree holds no pinned page and no page
-that is a live session's recorded socket. Everything else stays, listed with its reason.
+2) has passed with no work write since; (3) `freeze.verify` answers equal; (4) its subtree holds no pinned page, and it does not
+overlap a live or unclear session's recorded socket in either direction: the socket is neither the candidate nor inside it,
+and the candidate is not beneath the socket (an unrelated sibling of a socket is not held). Everything else stays, listed
+with its reason.
 
 The cut reads only the mark, the register, the journal's work days, pins, releases, live sessions and the inventory's own
 facts (ids, parents, bytes): never a ConductorState, keep list, scope list, in-flight row, close evidence, title or gate
@@ -1265,8 +1279,8 @@ ripens by it ([ap:08D1A2]).
 Each ripe root moves whole, one `node.move` at a time, into the earlier-record Dock beside the program's root
 (`‹program› · earlier record, cut at -NNN`), or, for a root inside `📁 Working notes`, into that Dock's
 `📁 Working notes · earlier` lane. Before each move the cut asks again for the facts above (still beneath the program root
-under the same parent, still frozen and uncontested, verify equal, no pin, no live socket) and re-runs no rule; a root that
-fails stays. Nothing moves means no cut receipt and no export to perform. `--move-root-to HANDLE` moves the root itself
+under the same parent, still frozen and uncontested, verify equal, no pin, no live or unclear socket at, inside or above
+it, its ancestors asked of the daemon afresh) and re-runs no rule; a root that fails stays. Nothing moves means no cut receipt and no export to perform. `--move-root-to HANDLE` moves the root itself
 afterwards — after the cut, or with nothing cut — e.g. under the current Manager Session Dock so that Dock can be exported
 whole. `--list` prints every Working-notes title to move. An interrupted cut resumes into the same named sibling Dock; a
 repeat cut at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
@@ -1296,21 +1310,24 @@ The script never edits the program root/state, exports or deletes Workflowy reco
 ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export, each receipt naming
 the frozen roots it moved. Then either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch,
 or the Manager adds the root's earlier-record link and follows the printed calls: export, one cache refresh,
-`freeze.verify` of every frozen root, then `node.delete` naming the verified export, and `system.archives.list`. Only a
+`freeze.verify` of every frozen root, the printed `oc.sh export now` line (the nexus-data checkpoint, `docs/nexus-data.md`:
+exit 1 stops there with nothing deleted; exit 2, not set up, go on), then `node.delete` naming the verified export, and
+`system.archives.list`. Only a
 `verified: true` export permits the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program:
 every day, at a wave boundary, and when it is finished*.
 
 ## Archive daily
 
 `bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run. Bare `oc.sh archive_schedule` runs this same preview.
-The daily archive stays halted until Dan turns it back on (MasterSpec [ap:NMAS6N] §11): its timer is disabled on purpose. With `--apply`, it seals done quick programs after two
+Its timer stays disabled until the daily archive is commissioned (MasterSpec [ap:NMAS6N] §11; the schedule paragraph below has the checks), and `oc.sh archive_schedule --status` shows whether it is on. With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
 clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
 seal; the daily never clears a ★. Unsealed full programs still need Dan's seal.
 
 For each full program it runs the freeze sweep first (§7.3; `oc.sh freeze_sweep`), a dry run unless `--sweep-apply` —
-`--apply` alone never applies it — whose per-program summary is what is quiet and not frozen. Then the cut's plan. Each
+`--apply` alone never applies it, and the scheduled run passes both — whose per-program summary says what it froze or would
+freeze, by rule, and what its gates held. Then the cut's plan. Each
 line names what moved or would move, the frozen roots still waiting and why, and the sweep's summary. A plan with nothing
 ripe leaves no cut or pending export.
 
@@ -1319,19 +1336,25 @@ the node count the ledger expects), and the sealed program roots are staged, bef
 it, each sealed root's refreshed subtree is compared with its file and then deleted — a head holding a frozen root only
 after `freeze.verify` answers equal, naming its verified export. A pending Dock whose receipts name frozen roots is
 verified the same way before its delete. A Dock the old planner cut (no frozen root) keeps the old order: export after the
-refresh, plain delete. A changed or unknown answer, or a daemon that does not know the verbs, deletes nothing. The
+refresh, plain delete. A changed or unknown answer, or a daemon that does not know the verbs, deletes nothing. Every
+delete of archived material begins with the nexus-data checkpoint (`oc_freeze.archive_delete`; `docs/nexus-data.md`):
+where that export is set up, what is leaving is first committed to its local Git repository, and a checkpoint that fails
+deletes nothing and keeps the verified file; where it is not set up, the delete proceeds as before. The
 program's lock excludes Seal and Unseal from its export through deletion. GUI edits after the shared refresh are not
 covered. Changed or short exports leave the program in Workflowy for the next run. One `system.archives.list` reports the
 files' states; a file is `dormant` until the cache sees the root gone, then `active`. Archived program handles still read,
 but a seal archived with its program cannot be undone.
 
-`oc-archive-daily.timer` is the only scheduled owner. It runs `oc.sh archive_daily --apply` at **19:00 UTC**
-(2 PM Eastern standard time, 3 PM daylight time), once a day with no catch-up runs. It is a **system** unit in
+`oc-archive-daily.timer` is the only scheduled owner. At **19:00 UTC** (2 PM Eastern standard time, 3 PM daylight time),
+once a day with no catch-up runs, its service runs `oc.sh archive_schedule --apply`, which claims the day's slot and runs
+`oc.sh archive_daily --apply --sweep-apply`: the scheduled run applies each program's freeze sweep as well as the cut and
+the archive step. Bare `oc.sh archive_schedule` stays a preview, and `oc.sh archive_daily --apply` typed by hand still
+never applies the sweep. It is a **system** unit in
 `/etc/systemd/system` running as the installing user (User, Group, HOME), like the backup and History-capture
-timers, so a lost home cannot take it. Turning it on is Dan's act alone, and `--install` is that act: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It runs from the primary checkout
+timers, so a lost home cannot take it. `--install` is the switch: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It is run only on Dan's word, or inside the commissioning he has authorized (MasterSpec [ap:NMAS6N] §11), from the primary checkout
 with `bash scripts/oc.sh archive_schedule --install` (as the user, not root: it calls `sudo -n` itself; rewrites a
 unit only when its text changed; keeps the slot clock; disables, never deletes, an old user-unit copy). Stop
-future runs with `sudo systemctl disable --now oc-archive-daily.timer`. Before it is enabled again §11 must hold: the daemon and the doctrine installed, the plan over every program checked, the backfill reported with Dan's release answers, one attended plan and apply, the window settings confirmed; and, before any unattended `--sweep-apply`, the open question of pages beneath a live or unclear session's socket settled. The service needs the Windows Workflowy
+future runs with `sudo systemctl disable --now oc-archive-daily.timer`. Before it is installed §11 must hold, each point checked at that time: the daemon's freeze verbs and journal live, and the refusal doctrine installed; the nexus-data checkpoint on `main` as the first step of the archive's delete, and the export's settings on the machine inspected (`docs/nexus-data.md`: a local repository with no remote, so never an off-machine backup; a failed checkpoint deletes nothing; its own timer is separate and is not switched here); `window_work_days` 2, `release_grace_days` 2 and `idle_release_after_days` 0 in effect; and one attended run: the sweep applied, the cut's plan read, then the cut and the archive step applied, with what ran and what stayed held recorded. The historic backfill, its certification and its pinned scope are not prerequisites: unclear historic material stays live, an unanswered release is no release, and no seal is inferred. The earlier question of pages beneath a live or unclear session's socket is settled in the code: such a socket holds its whole subtree, in the sweep and in the cut. The service needs the Windows Workflowy
 daemon and may need a connected tab; a run longer than 20 hours is stopped. It writes the usual
 `~/.local/state/opencode-companion/archive/daily/daily-‹UTC›Z.json` receipt and logs to
 `journalctl -u oc-archive-daily.service`.
@@ -1369,7 +1392,7 @@ check-in run.
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
 ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
-verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While the halt stands, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
+verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. Until the timer is commissioned, or while it is switched off on purpose, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
