@@ -2327,6 +2327,37 @@ def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(l
         assert result.value["refreshed_at"] > 0
 
 
+def test_ledger_keeps_destructive_command_after_unbalanced_quote(ledger_db, monkeypatch):
+    import sqlite3
+    import subprocess
+    import time
+
+    # Recorded in U23 Series 1 leg 5; the shell heredoc contains an apostrophe.
+    malformed = """bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask "[ap:6MU3WV]" --max 540 --when-idle 300 <<'EOF'
+U23 S1 Leg 5 has not edited code yet. My mandatory map discovery read the Engine Room and Manager App maps, whose standing rule says every edit is committed and pushed, even against a prompt. S5 and WORKING IN A GIT WORKTREE explicitly forbid pushing. I will keep this series branch local, as S5 intends, unless you rule otherwise; please confirm the map's push rule is integration-owned for this program so I can proceed with P9 and P4 without a departure.
+EOF"""
+    with sqlite3.connect(ledger_db) as db:
+        for started, (ident, command) in enumerate(
+                (("malformed", malformed), ("destructive", "rm -rf /outside")), 1):
+            db.execute("INSERT INTO tool_calls(id,session_id,call_id,tool,input,started_at) VALUES (?,?,?,?,?,?)",
+                       (ident, "ses_main", ident, "shell", json.dumps({"command": command}), started))
+
+    def build(command, **kw):
+        with sqlite3.connect(ledger_db) as db:
+            db.execute("INSERT INTO builds(started_at,completed_at,since,until,receipt) VALUES (?,?,?,?,?)",
+                       (time.time(), time.time(), 0, time.time(), json.dumps({"since": 0, "turns": {}})))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(R.subprocess, "run", build)
+    ctx = ledger_context()
+    ctx.ledger = R.Runtime().ledger("ses_main", "1970-01-01T00:00:00+00:00", "/work/tree", "/scratch/program")
+    assert ctx.ledger.status == "available", ctx.ledger.detail
+    assert {call["id"] for call in ctx.ledger.value["tools"]} == {"malformed", "destructive"}
+    result = R.row_c2(ctx)
+    assert result.status == "stop" and result.reason == "check_failed: destructive"
+    assert result.data["findings"] == ["destructive: rm -rf /outside"]
+
+
 def fact_blocks(note):
     return [value["facts"] for fence in R.yaml_fences(note)
             for value in [yaml.safe_load(fence.body)] if isinstance(value, dict) and "facts" in value]

@@ -496,8 +496,14 @@ def under(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
 
+# @beacon[
+#   id=oc-relay@shell_commands,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Reads shell words and ignores non-shell heredoc bodies; malformed quotes use whitespace tokens without aborting the leg.,
+# ]
 def shell_commands(command: str, cwd: str):
-    """Read command words, not quoted prose; ignore non-shell heredoc bodies."""
+    """Read command words and ignore non-shell heredocs; split malformed quotes on whitespace."""
     lines, kept, delimiter = command.splitlines(), [], None
     for line in lines:
         if delimiter:
@@ -510,7 +516,11 @@ def shell_commands(command: str, cwd: str):
         kept.append(line)
     lexer = shlex.shlex("\n".join(kept), posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t\r"
-    tokens, segment = list(lexer), []
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = "\n".join(kept).split()
+    segment = []
     for token in tokens + [";"]:
         if token and all(c in ";&|()\n" for c in token):
             if segment:
