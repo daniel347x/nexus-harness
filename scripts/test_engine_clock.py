@@ -143,3 +143,38 @@ def test_the_registry_names_one_step_per_closed_kind_and_calls_the_batch_state_m
     assert batch_lines[0].startswith("B0001 composed") and batch_lines[1].startswith("B0001 sent to Manager-Session-341")
     assert batch_lines[2].startswith("B0001 answered") and batch_lines[3].startswith("B0001 settled: 1 sent")
     assert [m["session"] for m in backend.sent] == [P] and relays[0]["text"] == "well done"
+
+
+def test_third_role_is_one_declaration_its_duty_woken_on_the_holder_now_and_listed(tmp_path, monkeypatch, capsys):
+    """§11.2 through S-B: one [role.archivist] entry and no module file edited; the keeper's pass wakes Archivist-001 at
+    +30 minutes once, the next wake reaches Archivist-002 and never 001, its health reads covering then overdue when a
+    wake is missed, and `oc.sh standing health --json` and oc.sh managers' standing reading list it."""
+    import json
+    import oc_managers
+    import oc_standing
+    from engine.door import Door
+    from engine.seats import Seats
+    from engine.store import Store
+    from test_engine_seats import ARCHIVIST, ROLES_PATH
+    path = tmp_path / "standing_roles.toml"
+    path.write_text(ROLES_PATH.read_text(encoding="utf-8") + ARCHIVIST, encoding="utf-8")
+    monkeypatch.setenv("OC_STANDING_ROLES", str(path))
+    store = Store.open()
+    backend = FakeBackend()
+    s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
+    s.hand_over("archivist", to=A, page="[ap:ARCH01]", now=T0)
+    s.step(T0 + 29 * M)
+    s.step(T0 + 30 * M)
+    s.step(T0 + 30 * M + 5)
+    s.done("archivist", "wake", session=A, now=T0 + 31 * M)
+    assert s.health("archivist", now=T0 + 32 * M).state == "covering"
+    s.hand_over("archivist", to=B, page="[ap:ARCH02]", now=T0 + 40 * M)
+    s.step(T0 + 61 * M)
+    wakes = [m["session"] for m in backend.sent if "Archivist wake due" in m["message"]]
+    assert wakes == [A, B]
+    assert s.health("archivist", now=T0 + 62 * M).state == "starting"      # within its grace
+    assert s.health("archivist", now=T0 + 72 * M).state == "overdue"       # the wake not done ten minutes on
+    assert oc_standing.main(["health", "archivist", "--json", "--no-host"]) == 0
+    listed = json.loads(capsys.readouterr().out)["archivist"]
+    assert listed["title"] == "Archivist-002" and listed["status"] in ("covering", "starting", "overdue")
+    assert oc_managers.read_standing()["roles"]["archivist"]["title"] == "Archivist-002"

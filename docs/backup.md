@@ -20,6 +20,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh bac
 | C | Claude transcripts (`~/.claude/projects`) and the host's run folders | files changed since the base | whole |
 | D | History's database (`archive.sqlite3`) | only when it changed | whole |
 
+The engine's store (`~/.local/state/opencode-companion/engine/engine.sqlite3`: the standing roles' tenures, queue, duties
+and the keeper's heartbeat, spec [ap:D0GOY0] §3, §22.4) is small state in **A**: copied every 15 minutes and in the
+daily base by SQLite's online backup, like every database here, with nothing added to the scripts.
+
 Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
 daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
 only that file). D is current because History's own capture (`oc-history-capture.timer`, at :10/:25/:40/:55)

@@ -1130,61 +1130,36 @@ doorbell of its own on a program it launches: the launch registered it with the 
 
 ## Watch coverage and the primary's check-in
 
-`oc.sh managers` keeps **page election** separate from **coverage**. The newest open
-`#mgr-watch` page is selected, even if it has no working conversation. Its `Watch:` / JSON
-`watch` projection reports `starting`, `covering`, `overdue`, `stopped` or `unknown`, plus
-`covering`, `owner`, `revision`, `last_check_at`, `next_wake_at`, `obligation` and exact notice
-receipts. Only **covering** transfers the primary's recurring check-in and self-started quota
-loop. An unreadable/stale bridge, a live process alone or an open page proves no coverage.
+`oc.sh managers` keeps **page election** separate from **coverage**. The newest open `#mgr-watch` page is
+selected; with none open, the inbox's holder is the watch (`Watch: the inbox agent Inbox-NNN, as no sub-session carries
+#mgr-watch`). The watch is a **role** of the standing seats (`config/standing_roles.toml`, spec [ap:D0GOY0] §11.3,
+§13, §16): its `check-in` is a duty the engine's keeper wakes on whoever holds the role when it is due, and **no one
+arms a watch timer**. Its `Watch:` / JSON `watch` projection is Seats' one reading of that role: `covering`,
+`overdue`, `stopped` or `unknown`, plus `covering`, `owner`, `revision`, `acknowledged_by`, `last_check_at`,
+`next_wake_at`. Only **covering** transfers the primary's recurring check-in and self-started quota loop: the watch
+covers while its check-in is not late (done within 10 minutes of being due) and the keeper runs.
 
-- **With no `#mgr-watch` page open, the inbox agent is the watch** (`Watch: the inbox agent Inbox-NNN, as no
-  sub-session carries #mgr-watch`; JSON `watch.id` `inbox`, `kind` `inbox`), while it reads covering, starting or
-  overdue. After each completed check it runs `oc.sh timer 50m --watch --inbox --label check-in` in its own background
-  shell (`--watch-progress` and `--watch-stop` take `--inbox` too). It covers only with the current inbox session
-  proved alive, a completed check within 10 minutes and its timer's witness; overdue never covers. Through a handoff
-  the predecessor's armed check covers until the successor arms its own. It counts toward notices only while it
-  covers: its start sends the primary nothing, taking over one notice, losing coverage one. A page always wins: it
-  supersedes the inbox's registration, and a re-elected inbox needs a fresh check. A host without
-  `health.watch_coordination.inbox` is never called: the timer prints `Watch: registration not confirmed …`.
-- `oc.sh session sub --watch` publishes **starting**, never ready; the kind flags, page tags
-  and opening templates are unchanged. After its first completed liveness/quota sweep, the
-  watch starts **its own background shell**:
-  `oc.sh timer 50m --watch --session NNN-x --page "[ap:PAGE]" --label "watch"`.
-  The actual timer registers its process witness, conversation/generation, page, completed
-  check time and actual next wake deadline before sleeping. `--completed-at UNIX_SECONDS`
-  can supply the check time explicitly; otherwise invocation asserts the check just finished.
-- Each wake publishes checking progress; after the sweep, re-arm with the same explicit
-  mode and the cadence quota requires (for example `10m`). A long investigation can publish
-  `oc.sh timer --watch-progress --session NNN-x --page "[ap:PAGE]"` to extend progress by
-  10 minutes without claiming a completed sweep. Do not leave it indefinitely without progress.
-- A primary starts its own check-in only while programs need it and **no selected watch has
-  confirmed current coverage**: `oc.sh timer 45m --check-in --label "program check-in"`
-  in its own background shell. On completion this prints a truthful coverage instruction,
-  not hidden policy based on a label. Plain `oc.sh timer 45m --label "…"` and all other
-  ordinary timers retain their one-shot sleep/print behavior exactly. A completion still
-  wakes its owner; silence on stdout would not save a model turn.
-- The host's existing supervision observes at most once a minute, with 10 minutes beyond
-  a registered wake/progress deadline. It sends the **true current primary**, never the
-  inbox, a factual notice on takeover or fallback (close, proved loss, missing timer or
-  overdue wake). No current primary: retain the obligation for the next one. Quiet healthy
-  watching adds **no primary model turn**. This is not a general scheduler or automatic
-  Manager continuation; host/provider outages and a busy primary can delay checking.
-- On a notice or an old timer ring, re-read `oc.sh managers --json`. While covering, stop
-  **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your
-  own task; OpenCode: your own background shell). Let an active sweep finish. On fallback,
-  check programs and every subscription's quota (`oc.sh usage`) **at once**, using the retained last check, then
-  restore your own cadence under [ap:XLM018], not a fresh blind 45-minute delay. Never
-  revive `quota50.py`. Keep Dan's separately requested reminders and any deliberately
-  requested faster stall loop; that loop stays under its own owner.
-- After acting, the current primary runs `oc.sh timer --coverage-ack REV` with the current
-  revision from `managers --json`. The visible obligation persists until this action
-  acknowledgment: an exact transport receipt proves admission/delivery, not timer retirement
-  or a completed fallback check. Stale acknowledgments do nothing and tell you to re-read.
-- A watch that stands down or reaches its context limit stops **its own** task, then publishes
-  `oc.sh timer --watch-stop --session NNN-x --page "[ap:PAGE]"`. `session close NNN-x`
-  publishes closure after closing the page; it stops no process. Superseded registrations
-  cannot silently cover again when a newer page closes; a selected older watch needs a new
-  completed check and actual timer registration. Dan still closes the pages.
+- `oc.sh session sub --watch`, run by the sub-session's own conversation, opens the watch's tenure on it
+  (`Manager-Session-NNN-x`, its page); `session close NNN-x` ends it, and the inbox holds the watch again. `oc.sh
+  managers` reconciles the same election from its reading (a page tagged by hand), as it adopts the primary.
+- **The check-in:** the keeper delivers `Check-in due: run the check, then oc.sh standing done watch check-in.` to the
+  watch's holder at the due time; the holder runs its sweep and ends it with **`oc.sh standing done watch check-in`**
+  (`--next 10m` for an earlier one; at most 2 h), which sets the next due time. A holder that has not reported is
+  reminded once 10 minutes after its wake, then once a period. If the role changes hands between the wake and `done`,
+  the new holder is woken; the retired one's `done` is refused (`You are retired: …`, exit 6).
+- A primary keeps its own check-in only while programs need it and **no watch covers**:
+  `oc.sh timer 45m --check-in --label "program check-in"` in its own background shell prints the current coverage
+  instruction when it rings. Plain `oc.sh timer 45m --label "…"` keeps its one-shot sleep/print behavior exactly. The
+  old watch, inbox, progress, stand-down and coverage-ack timer modes are gone.
+- **Coverage notices:** when the watch's coverage changes (covering ↔ not), the keeper sends the **current primary**,
+  never the inbox, one `WATCH COVERAGE NOTICE` at once under a new revision; a handover that keeps it covering sends
+  nothing, and an unacknowledged notice also reaches a new primary. On a notice, re-read `oc.sh managers --json`.
+  While covering, stop **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your own
+  task; OpenCode: your own background shell); let an active sweep finish. On fallback, check programs and every
+  subscription's quota (`oc.sh usage`) **at once**, then restore your own cadence under [ap:XLM018]. Never revive
+  `quota50.py`. Keep Dan's separately requested reminders and any deliberately requested faster stall loop.
+- After acting, the current primary runs **`oc.sh standing ack REV`** with the revision the notice names; a stale
+  revision does nothing and says to re-read.
 
 ## The inbox agent
 
@@ -1262,7 +1237,14 @@ inbox's items, batches, 📥N and B-number counters, batch window) is the role's
   max for the allocator), a page in the role's Dock from its launch template with the next number filled in, the
   start, then one stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder).
 - `oc.sh standing stop ROLE`: stands the role down (no successor; programs' messages reach the primary).
-- `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped).
+- `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped · unknown):
+  the same reading `oc.sh managers` and the App's Standing agents list show. Every role reads `unknown` while the
+  engine's keeper has not run for five minutes (`oc.sh managers` says so first).
+- `oc.sh standing done ROLE DUTY [--next 15m]`: from the holder's own session, its report that a duty's work is
+  complete (`done watch check-in`, `done allocator wake`); the next due is the duty's period from now, or `--next`
+  (at most 2 h). Duties are the role's: the keeper wakes whoever holds the role when one is due, so a handover
+  strands nothing, and no agent arms a timer for a role duty.
+- `oc.sh standing ack REV`: the primary acknowledges the watch's coverage notice of revision REV (above).
 - `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as
   their pages are titled; `--apply` writes once (a second run changes nothing).
 - A role's page or session of any tenure is a record that redirects: `oc.sh steer "[ap:‹an old allocator page›]"`
@@ -1270,11 +1252,19 @@ inbox's items, batches, 📥N and B-number counters, batch window) is the role's
   retired holder's verbs print `You are retired: Inbox-040 holds the inbox; end your turn.` and change nothing.
 - `oc.sh inbox_agent start|stop|beat` and `oc.sh allocator_agent start|stop|beat` are one release's shims onto these.
 
-`oc.sh standing ensure` leaves healthy and deliberately stood-down agents alone, wakes overdue sessions it can
-still reach, and hands a missing session's role (or one whose family is at its wall) over to a ladder-picked
-successor through the same handover. Use `--dry-run` to see the plan without writing or sending, or `--json` for
-machine-readable outcomes. `scripts/start_after_reboot.sh` runs the same check after waiting briefly for OpenCode,
-the Claude host and a connected Workflowy tab. If the tab was not ready, open it and run `oc.sh standing ensure` once.
+**The engine's keeper** (`oc.sh engine`, `scripts/engine/keeper.py`, the system unit `oc-engine.service`) runs one
+pass every five seconds: it settles a send whose outcome a crash left unknown, wakes each due duty on the role's holder
+now, sends and collects the inbox's batch, re-nudges an item left undisposed, tells the primary when the watch's
+coverage changes, and **recovers** a standing seat proved dead: a holder its backend calls gone (OpenCode 404, the host's
+gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
+once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
+a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
+decides nothing. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors; `oc.sh
+engine pass` runs one pass by hand; `oc.sh engine install` writes the system unit (sudo -n), reloads systemd and enables
+it at boot without starting it (`--print` shows the unit and the commands); `sudo systemctl start oc-engine` starts it.
+At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab answer. The sentinel tripwire's
+halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand; `scripts/start_after_reboot.sh` still
+runs it after waiting briefly for those three, harmlessly beside the keeper.
 
 ## The frozen state: freeze, unfreeze, frozen, pin, unpin, release
 
