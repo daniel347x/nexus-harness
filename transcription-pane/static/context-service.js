@@ -35,13 +35,13 @@
  * - OpenCode session (the desktop's OpenCode-mode target; OpenCodeManagers.session_context): the
  *   same loop and admission without a Manager witness. Its witness is the session id. No prefix
  *   boundary; UTF-16 ends from HistoryBlocks.
- * - Note item and Reply turn (GET /api/item-stars/note-context): the same one rule on the server,
- *   read later in this series. Their witness is the item's identity only, with no read. Prefix
- *   boundary: the note's before share (80% back from the item; whole: all); its after share (20%,
- *   at most 10 KiB) is head-cropped. UTF-16 ends come from HistoryBlocks.
- * - Session note (the same route with a session key): the same one rule and the whole budget
- *   before, newest turn first. Its witness is the session's identity only. UTF-16 ends come from
- *   HistoryBlocks.
+ * - Note item and Reply turn (GET /api/item-stars/note-context, readAroundTurn): the same one rule
+ *   on the server, with still-streaming rows excluded. Their witness is the item's identity only,
+ *   with no read. Prefix boundary: the note's before share (80% back from the item; whole: all);
+ *   its after share (20%, at most 10 KiB) is head-cropped. UTF-16 ends come from HistoryBlocks.
+ * - Session note (the same route with a session key, readSessionNoteHistory): the same one rule
+ *   and the whole budget before, newest turn first. Its witness is the session's identity only.
+ *   UTF-16 ends come from HistoryBlocks.
  */
 'use strict';
 (function (root) {
@@ -196,6 +196,7 @@
     const given = transports || {};
     const claude = typeof given.claude === 'function' ? given.claude : defaultTransport;
     const opencode = typeof given.opencode === 'function' ? given.opencode : defaultTransport;
+    const note = typeof given.note === 'function' ? given.note : defaultTransport;
 
     async function readConversation(identity, choice, { signal } = {}) {
       const source = captured(identity);
@@ -235,9 +236,70 @@
       throw new Error('unknown context source');
     }
 
-    async function readAroundTurn() { throw new Error('U31 P7 not built'); }
+    // The note route's own two answers: a 404 with no named error is an older pane server, and a
+    // 200 that is not schema 1 is refused by its own word. A slice that says `unavailable` is not
+    // an error; it is answered as the slice it is, never kept.
+    async function noteRead(url, signal) {
+      let data;
+      try {
+        data = await note(url, { signal });
+      } catch (error) {
+        if (error && error.status === 404 && !(error.data && error.data.error)) throw new Error('this pane server is older');
+        throw error;
+      }
+      if (!data || data.schemaVersion !== 1) throw new Error((data && data.error) || 'HTTP 200');
+      return data;
+    }
 
-    async function readSessionNoteHistory() { throw new Error('U31 P7 not built'); }
+    // One shape for both note reads: the route's own fields, then the item's or the session's
+    // identity, its before/after boundaries and its identity-only witness. The note route always
+    // receives the budget bytes; it divides them into its own before and after shares.
+    function noteSlice(data, identity, mode, selected, witness) {
+      const hints = Array.isArray(data.historyBoundaries) ? data.historyBoundaries : [];
+      return {
+        ...data,
+        contextSlice: 1,
+        identity,
+        subjectItemKey: identity.kind === 'item' ? identity.itemKey : null,
+        mode,
+        budget: mode === 'budgeted' ? selected.budgetBytes : null,
+        boundaries: {
+          before: { turns: data.historyTurns, bytes: data.historyBytes },
+          after: { turns: data.afterTurns, bytes: data.afterBytes },
+        },
+        sourceWitness: witness,
+        proseBlocks: hints.map(block => block?.id),
+        utf16Ends: hints.map(block => block?.end),
+        exclusions: data.unavailable ? [{ uuid: null, reason: data.unavailable }] : [],
+        readAt: data.readAt,
+        at: new Date(data.readAt),
+      };
+    }
+
+    async function readAroundTurn(itemKey, choice, { ref = null, whole = false, surroundings = false, signal } = {}) {
+      const selected = capturedChoice(choice);
+      const mode = surroundings ? 'whole' : (selected.mode === 'budgeted' ? 'budgeted' : 'whole');
+      const parts = ['key=' + encodeURIComponent(itemKey)];
+      if (ref) parts.push('ref=' + encodeURIComponent(ref));
+      if (whole) parts.push('subject=whole');
+      if (surroundings) parts.push('surroundings=whole');
+      parts.push('historyMode=' + encodeURIComponent(mode));
+      parts.push('budgetBytes=' + encodeURIComponent(String(selected.budgetBytes)));
+      const data = await noteRead('/api/item-stars/note-context?' + parts.join('&'), signal);
+      const witness = { kind: 'item', itemKey, conversation: data.conversation ?? null, completeness: data.completeness ?? null };
+      return noteSlice(data, { kind: 'item', itemKey, ref, whole, surroundings }, mode, selected, witness);
+    }
+
+    async function readSessionNoteHistory(sessionKey, choice, { signal } = {}) {
+      const selected = capturedChoice(choice);
+      const mode = selected.mode === 'budgeted' ? 'budgeted' : 'whole';
+      const url = '/api/item-stars/note-context?key=' + encodeURIComponent(sessionKey) +
+        '&historyMode=' + encodeURIComponent(mode) +
+        '&budgetBytes=' + encodeURIComponent(String(selected.budgetBytes));
+      const data = await noteRead(url, signal);
+      const witness = { kind: 'session', sessionKey, conversation: data.conversation ?? null };
+      return noteSlice(data, { kind: 'session', sessionKey }, mode, selected, witness);
+    }
 
     // @beacon[
     //   id=opc-conversation@validateSnapshot,
