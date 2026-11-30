@@ -9,8 +9,25 @@ export PYTHONDONTWRITEBYTECODE=1
 
 if [ "${1:-}" = "--setup" ]; then
     shift
-    "${OC_PY:-python3}" -m venv --system-site-packages "$TEST_VENV"
-    "$TEST_VENV/bin/python" -m pip install -r "$SCRIPT_DIR/requirements-test.txt"
+    # Build in a temporary folder beside the target, then rename into place: a call that starts
+    # while the build runs keeps using the launcher's other candidates and never sees a
+    # half-built venv (building in place leaves a long window where the venv exists with only
+    # part of requirements-test.txt installed).
+    venv_dir="$(dirname -- "$TEST_VENV")"
+    mkdir -p "$venv_dir"
+    build="$(mktemp -d "$venv_dir/test-venv.build.XXXXXX")"
+    trap 'rm -rf -- "$build"' EXIT
+    "${OC_PY:-python3}" -m venv --system-site-packages "$build"
+    "$build/bin/python" -m pip install -r "$SCRIPT_DIR/requirements-test.txt"
+    trap - EXIT
+    old=""
+    if [ -e "$TEST_VENV" ]; then
+        old="$(mktemp -d "$venv_dir/test-venv.old.XXXXXX")"
+        rmdir "$old"
+        mv "$TEST_VENV" "$old"
+    fi
+    mv "$build" "$TEST_VENV"
+    [ -z "$old" ] || rm -rf -- "$old"
     [ "$#" -gt 0 ] || exit 0
 fi
 
@@ -81,4 +98,17 @@ run="$(mktemp -d /tmp/opencode/oc-tests.XXXXXX)"
 trap 'rm -rf -- "$run"' EXIT
 mkdir "$run/tmp"
 export TMPDIR="$run/tmp"
-"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "$@"
+# The runner already passes -q; a caller's extra -q would give pytest -qq, which drops the
+# final "N failed, N passed in X s" line. Drop any caller -q/--quiet (one warning) instead.
+quiet=""
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -q|--quiet) quiet=1 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+if [ -n "$quiet" ]; then
+    echo "run_tests.sh: dropping caller -q/--quiet; the runner already passes -q to pytest" >&2
+fi
+"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "${args[@]}"

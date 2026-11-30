@@ -227,11 +227,15 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 - **Tests (all in WSL):** run targeted files in the background with `bash scripts/run_tests.sh scripts/test_example.py`.
   One-time setup: `bash scripts/run_tests.sh --setup` creates or updates
   `~/.local/share/opencode-companion/test-venv` with `scripts/requirements-test.txt`, including the MCP SDKs,
-  HiGHS / NumPy and the historical replay's OR-Tools dependency. Setup modifies only this test venv.
+  HiGHS / NumPy and the historical replay's OR-Tools dependency. Setup modifies only this test venv, building in
+  a temporary folder and renaming it into place, so a call that starts during the setup never picks up a
+  half-built venv.
   An explicit `OC_PY` wins; otherwise the launcher prefers the test venv, then the existing NEXUS WSL venv, then
   `python3`, using the first with every dependency. If none is complete, it runs the first with pytest and names
   missing packages on one stderr line, rather than silently skipping solver or SDK coverage. A complete run adds
-  no launcher output. Pytest always receives `-rs`, so every skip and its reason appears in the summary.
+  no launcher output. Pytest always receives `-rs`, so every skip and its reason appears in the summary, and
+  always one `-q`; a caller's extra `-q` or `--quiet` is dropped with one stderr warning, since `-qq` would drop
+  pytest's final count line.
   The launcher disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
   on exit. For another WSL venv, install the same requirements and set `OC_PY` to its Python.
   Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py

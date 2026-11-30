@@ -80,6 +80,15 @@ def test_live_keeps_every_row_the_pane_keeps_and_programs_use_the_panes_lineage_
 NOW = time.time()
 
 
+@pytest.fixture(autouse=True)
+def _now_per_test():
+    """Stamp the fixture records relative to the test, not the module import: a broad run that reaches
+    this file more than ~17 minutes in would otherwise age the stored Manager (``last_input_at`` of
+    ``NOW + 1000``) past the launched session's real stamp, and the newest-Manager assert would flip."""
+    global NOW
+    NOW = time.time()
+
+
 def stored(n, **extra):
     """A record of another session, shaped like the live host's."""
     sid = str(uuid.UUID(int=n))
