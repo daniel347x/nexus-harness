@@ -2896,73 +2896,78 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new intent, resolve the exact position if needed and delegate to showTurn. Failure reports under the Starred list; a forget tombstone never opens live and Send and drafts stay untouched.,
+    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
-      let intent=beginReadingNavigation();
-      const current=()=>model.isCurrentNavigation(intent),resident=model.lookupItem(key);
-      if(resident && state.session) {
-        showPane('conversation');
-        return showTurn({session:{descriptor:{identity:identityOf(state.session)}},seq:resident.seq,key,readOnly:true},intent);
-      }
-      let where;
-      try{where=await opcItemStars.resolve(key);}catch(e){if(current())starNotice('Cannot find that starred item: '+e.message);return false;}
-      if(!current())return false;
-      showPane('conversation');
-      const live=where.live,title=entry?.label?.title || null,attempted=new Set();let missing=false,failure=null;
+      let where,missing=false,failure=null;
+      const title=entry?.label?.title || null;
+      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
       const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
         isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:'claude',address:[session.sessionRef,scope?.scopeRef]};
-      const turn=async(session,scope=null)=>{
-        if(!current())return false;
-        scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
-        const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
-        let found;
-        try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return false;}
-        if(!current())return false;
-        if(!Number.isSafeInteger(found.seq)){
-          if(found.available && found.complete)missing=true;
-          else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
-          return false;
-        }
-        // A host and its native transcript have the same conversation key but different addresses and row numbers.
-        if(JSON.stringify(readerOf(state.session || {},state.scope))!==address){
-          const opening=browse(session,scope,null,{readOnly:true});
-          intent=beginReadingNavigation();
-          await opening;
-        }
-        if(!current())return false;
-        return showTurn({session:{title,descriptor:{identity:identityOf(session),scopeLabel:scope?.label}},seq:found.seq,key,readOnly:true},intent);
-      };
-      if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
-        if(await turn(state.session,state.scope))return true;
-      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
-      // A copy. The recorded program wins; the star's saved core is only the fallback. The inventory and History rows stay as they were.
-      const withProgram=row=>({...row,program:sessionProgram(row) || savedProgram});
-      if(current() && !state.archive && live?.backend==='opencode')if(await turn({...openCodeSession(live.id),program:savedProgram}))return true;
-      if(current() && !state.archive && live?.backend==='claude') {
-        for(let pass=0;pass<3 && current();pass++) {
-          if(pass)await list(pass===2);
-          if(!current())return false;
-          if(live.agentId) {
-            const row=await sameSession({parentUuid:live.uuid,agentId:live.agentId,role:'subagent',source:'native'}).catch(()=>null);
-            if(row && await turn(withProgram(row)))return true;
-          } else {
-            const rows=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
-              .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0));
-            for(const row of rows)if(await turn(withProgram(row)))return true;
+      const out=await selection.showItem({
+        resident:()=>state.session && model.lookupItem(key)?{session:state.session,scope:state.scope,seq:model.lookupItem(key).seq}:null,
+        locate:async intent=>{
+          const current=()=>selection.current(intent),attempted=new Set();
+          try{where=await opcItemStars.resolve(key);}catch(e){failure=e.message;return null;}
+          if(!current())return null;
+          const turn=async(session,scope=null)=>{
+            if(!current())return null;
+            scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
+            const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return null;attempted.add(address);
+            let found;
+            try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return null;}
+            if(!current())return null;
+            if(!Number.isSafeInteger(found.seq)){
+              if(found.available && found.complete)missing=true;
+              else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
+              return null;
+            }
+            return {session,scope,seq:found.seq};
+          };
+          let found;
+          if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
+            if(found=await turn(state.session,state.scope))return found;
+          const live=where.live;
+          if(current() && !state.archive && live?.backend==='opencode')
+            if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
+          if(current() && !state.archive && live?.backend==='claude') {
+            const target={projection:live.executionId?'host':'native',
+              sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
+            try {
+              const r=await selection.resolveExact(target,{intent});
+              if(!current())return null;
+              if(r.outcome==='ok') {
+                if(found=await turn(sessionFromBinding(target,r.binding,r.descriptor)))return found;
+              } else if(r.outcome!=='missing' && r.error)failure=r.error;
+            } catch(e){failure=e.message;}
           }
+          if(current() && where.history) {
+            try {
+              const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
+              if(!current())return null;
+              const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
+              if(row && (found=await turn({...historySession(row),program:sessionProgram(row) || savedProgram})))return found;
+            } catch(e){if(e.code!==404)failure=e.message;}
+          }
+          return null;
+        },
+        open:(found,intent)=>{
+          showPane('conversation');
+          // A host and its native transcript share a key but not addresses or row numbers.
+          if(JSON.stringify(readerOf(state.session || {},state.scope))!==JSON.stringify(readerOf(found.session,found.scope)))
+            return browse(found.session,found.scope,null,{readOnly:true,intent});
+        },
+        land:(found,intent)=>{
+          showPane('conversation');
+          return showTurn({session:{title,descriptor:{identity:identityOf(found.session),scopeLabel:found.scope?.label}},
+            seq:found.seq,key,readOnly:true},beginReadingNavigation(),intent);
         }
-      }
-      if(current() && where.history) {
-        try {
-          const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
-          const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-          if(row && await turn({...historySession(row),program:sessionProgram(row) || savedProgram}))return true;
-        } catch(e){if(e.code!==404)failure=e.message;}
-      }
-      if(current())starNotice(failure?'Cannot find that starred item: '+failure:missing?
+      });
+      if(out.outcome==='attached')return true;
+      if(out.outcome==='superseded')return false;
+      if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
+        state.archive && where?.live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
@@ -5575,11 +5580,18 @@
       if(!snapshot().renewal || state.reconnecting)return;
       return model.resync('poll');
     }
+    // @beacon[
+    //   id=opc-pane@browseUuid,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Launch-open adapter: allocate the view intent before one inventory read on a miss, then open only if that press is still current and the host row is not already shown. No late launch reply can override a newer choice.,
+    // ]
     async function browseUuid(uuid) {
+      const intent=selection.begin('view');
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
-      if(!row){await list();row=find();}
-      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
+      if(!row){await list();if(!selection.current(intent))return;row=find();}
+      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row,null,null,{intent});
     }
     // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
