@@ -454,7 +454,7 @@ def start(page: str | None = None, *, successor_of: str | None = None, title: st
 #   id=oc-inbox-agent@admit,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=oc_steer's half of every message to the inbox: admit allocates item N before the send (the message carries 📥N), and arrived marks it delivered and logs it (sender, program, how to reply, the text) once the send is confirmed; an item never confirmed stays out of the inbox's queue and its overdue check.,
+#   comment=oc_steer's half of every message to the inbox: admit allocates item N before the send (the message carries 📥N), recording a structured message's kinds and its delivery-table class (hold applies that class), and arrived marks it delivered and logs it (sender, program, how to reply, the text) once the send is confirmed; an item never confirmed stays out of the inbox's queue and its overdue check.,
 # ]
 def admit(*, session: str, sender: str, sender_kind: str, program: str | None, reply: str | None, sid: str | None,
           verb: str, under: str | None, text: str, now: float | None = None, state_dir=None, kinds=None,

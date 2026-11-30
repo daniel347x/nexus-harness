@@ -1617,7 +1617,7 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the registered allocator includes its page as the reply route. Arrival is recorded only on delivery.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded only on delivery.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:

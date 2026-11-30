@@ -1197,7 +1197,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-launch@inbox_watch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Every Conductor start (oc.sh launch, oc.sh quick's, a forklift's, a self-resume) registers its program's watch with the engine, owner the Manager on duty, whether or not the inbox covers (oc_inbox_agent.watch: the Conductor and its program, nothing read): a change of state reaches the Manager on duty (the inbox's batch while it covers, else the primary at once); returns the line printed in place of the wake line. With the engine's keeper not running (or a failure), None: the wake line stands byte for byte. A failure warns and never fails the launch.,
+#   comment=Every Conductor start (oc.sh launch, oc.sh quick's, a forklift's, a self-resume) registers its program's watch with the engine, owner the Manager on duty, whether or not the inbox covers (oc_inbox_agent.watch: the Conductor and its program, nothing read): a change of state reaches the Manager on duty at once or in the inbox's batch, as the delivery table says (engine.seats.policy); returns the line printed in place of the wake line. With the engine's keeper not running (or a failure), None: the wake line stands byte for byte. A failure warns and never fails the launch.,
 # ]
 def inbox_watch(sid: str, program: str, args) -> str | None:
     try:

@@ -497,8 +497,11 @@ def inbox_conversation(agent: dict) -> dict:
 
 
 def inbox_how(agent: dict) -> str:
+    """How the inbox takes a program's message (`Programs ask:`): its batch window is the delivery table's (§17)."""
+    from engine.seats import policy
     return (f"the inbox agent {agent.get('title') or 'Inbox'} ({agent['status']}): it settles bookkeeping itself and "
-            "batches the rest to the primary about every 15 minutes (hourly while Claude runs hot)")
+            f"batches the rest to the primary every {policy.window() / 60:g} minutes (what the delivery table sends at "
+            "once goes straight to the primary)")
 
 
 def inbox_target(state: dict) -> dict:

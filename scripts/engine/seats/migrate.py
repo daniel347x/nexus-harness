@@ -118,7 +118,7 @@ def _queue(inbox: dict) -> dict:
 #   id=engine-seats@migrate_plan,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing migrate's plan (§19.1): both registries as tenures numbered by their pages' titles (the next allocator Allocator-059, the next inbox Inbox-037), the inbox's queue (items, batches, counters, window, findings; the allocator's notices answered to role:allocator), the allocator's next wake and the host's armed check-in as duty rows. Pure; problems refuse the apply.,
+#   comment=oc.sh standing migrate's plan (§19.1): both registries as tenures numbered by their pages' titles (the next allocator Allocator-059, the next inbox Inbox-037), the inbox's queue (items, batches, counters, window cut to the delivery table's, findings; the allocator's notices answered to role:allocator), the allocator's next wake and the host's armed check-in as duty rows. Pure; problems refuse the apply.,
 # ]
 def plan(inbox: dict, allocator: dict, titles: dict[str, str], *, coverage: dict | None = None) -> Plan:
     """The migration of the two state files (and the host's coverage reading, when given)."""

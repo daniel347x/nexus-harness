@@ -615,8 +615,8 @@ def test_the_status_names_the_inbox_agent_on_its_own_line_and_where_programs_ask
     s = inbox_state()
     text = oc_managers.render(s)
     assert ("Programs ask: the inbox agent Inbox-001 (covering): it settles bookkeeping itself and batches the rest "
-            "to the primary about every 15 minutes (hourly while Claude runs hot) · ses_inbox1 (OpenCode) · covering "
-            "(bare `oc.sh steer --manager`; the allocator's notices too)") in text
+            "to the primary every 15 minutes (what the delivery table sends at once goes straight to the primary) · "
+            "ses_inbox1 (OpenCode) · covering (bare `oc.sh steer --manager`; the allocator's notices too)") in text
     assert "\nInbox: covering · Inbox-001 ses_inbox1 · page [ap:INBX01] · last wake 2026-11-19 07:00 UTC\n" in text
     assert text.index("Watch:") < text.index("Inbox:")
     j = oc_managers.public(s)

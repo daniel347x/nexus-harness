@@ -1175,20 +1175,31 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   `~/.local/state/opencode-companion/inbox-agent/log.jsonl` and the store's journal (`oc.sh standing migrate --apply`
   carried the old `state.json` in and renamed it `state.json.migrated`).
 - **Routing:** while it covers or is starting, a non-Manager's bare `oc.sh steer --manager` or `--manager NNN` naming
-  the current primary reaches it, tagged `📥N`, as do the Seat allocator's usual notices. Explicit conversation IDs,
+  the current primary reaches it, tagged `📥N`, as do the Seat allocator's usual notices. A script's notice (its
+  sender's fixed label, the allocator's headline kind) or a message opening `MESSAGE FOR DAN`, `For Dan` or `RTM
+  question · halt` takes its class from the delivery table first (*Standing agent seats*, below): what the table sends
+  at once (the tripwire, the allocator's `money` and `runaway` notices, those openings) goes straight to the primary
+  whoever is on duty, what it logs only is journalled and never sent, and the rest reach the Manager on duty as before
+  (an inbox item records its class). Explicit conversation IDs,
   Manager-to-Manager steers and the inbox and allocator's own routes are unchanged. `oc.sh managers` names it on
   `Programs ask:`. It reads overdue when an item waits 20
   minutes for its disposition, when a due batch is not out 10 minutes after its time, or when its session is gone;
   then every message goes straight to the current primary. While it covers, a primary's own messages
   to programs say `reply with oc.sh steer --manager`, so replies are batched too.
 - **Dispositions** (the inbox's own verbs): `done N` settles bookkeeping, `reply N` answers it on the sender's own
-  route as `Inbox-NNN writes:`, `hold N --text … [--recommends …] [--urgent]` puts it in the next batch, and
-  `rule N --text …` is its own ruling on a halt the halt bar clearly answers, `Inbox-NNN rules, under [ap:9YT8P2]:`
-  (Dan's standing permission; logged `ruled`). Any other `--rules` from it is refused.
+  route as `Inbox-NNN writes:`, `hold N --text … [--recommends …] [--urgent]` puts it in the next batch or sends it at
+  once, as the delivery table says, and `rule N --text …` is its own ruling on a halt the halt bar clearly answers,
+  `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission; logged `ruled`). Any other `--rules` from it is
+  refused. **`hold`'s class:** a class recorded where the item entered (a ring, a notice) decides, whatever `--urgent`
+  says; otherwise a held message of a program Dan waits on or a critical one goes at once, and so does `--urgent` (free
+  text whose own words are an at-once row); the rest wait for the batch. `hold` says when the table's class is not what
+  `--urgent` asked. It takes no cadence (no `--every`): the window is the table's.
 - **The batch:** the role's batch duty (`engine.seats.batch.advance`, one step per pass of the engine's keeper; `tick
   --now` runs it by hand; no background process) sends one `📦 Batch B0007` to the primary's holder once its turn is
-  closed (urgent: at once), at the window's stored due time: 15 minutes after the window opened (an hour while `oc.sh
-  posture` reads Claude hot). Each line shows where its answer goes, a program's root or a standing role by name
+  closed, at the window's stored due time: the delivery table's window after the window opened (15 minutes, always;
+  nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
+  goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
+  an earlier batch's reply. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
   finish notice points to `(noted)` to settle it without waking the Conductor. The duty reads the reply from the
@@ -1207,17 +1218,23 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   when the program's facts changed**: a new Result, a changed Result heading or a new Owed entry (`[ap:X] finished,
   Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
-  after ‹cause›`); in doubt (an unknown cause, unreadable facts, a session needing attention) it rings. A relay, an
-  `oc.sh ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. A ring goes to
-  the Manager on duty: while the inbox covers, held for its batch (a HALT also tells the inbox to apply its halt bar:
-  `rule N` when it clearly answers, else it rides the batch); otherwise to the primary at once. A stop the check-in
-  already holds is one item, and a newer ring supersedes the watch's earlier stop still only held. A watched seat's
+  after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
+  (logged). In doubt (an unknown cause, unreadable facts, a session needing attention) it rings. A relay, an `oc.sh
+  ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. Each turn end is one
+  journal event (`socket.landed`, `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.stalled`,
+  `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question or
+  death of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at once (an urgent
+  item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's wait on it; any
+  other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells the inbox to
+  apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is logged only. A
+  stop the check-in already holds is one item, and a newer ring supersedes the watch's earlier stop still only held. A
+  watched seat's
   notice names its session ID and known socket, and carries an explicit `For the human → [ap:H]` from the Result
   when present; a last-words teaser fits whole sentences in at most 160 characters. `status` counts the watched
   programs (`watching`).
-- **History:** `log [--since 24h] [--json]` reads `log.jsonl` (every item, hold, batch and relay, kept for good) and
-  the engine's journal together (each watched program's new input and its cause, each ring, each turn end logged
-  only); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
+- **History:** `log [--since 24h] [--json]` reads `log.jsonl` (every item, hold, batch and relay, each message the
+  delivery table logs only, each waited-on mark set, cleared or ended, kept for good) and the engine's journal together
+  (each watched program's new input and its cause, each ring with its class, each turn end logged only); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
   answered, the primary's reply and every relay. After each batch the day's history goes to `📜 Inbox log ·
   YYYY-MM-DD` under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
   `queue` lists the open items.
@@ -1232,7 +1249,13 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
 The inbox, the allocator, the primary and the watch are **roles** of the standing seats core (`scripts/engine/seats`,
 spec [ap:D0GOY0]; declared in `config/standing_roles.toml`): each is held by one session at a time, its tenures
 numbered by the role alone (Inbox-040, Allocator-060), and only a handover changes the holder. The role's queue (the
-inbox's items, batches, 📥N and B-number counters, batch window) is the role's, in the engine's store.
+inbox's items, batches, 📥N and B-number counters, batch window) is the role's, in the engine's store. **What reaches
+Dan, and when,** is one table beside it, `config/delivery.toml` (spec §17, Dan's ruling [ap:5SZ1TM]), read only by
+`engine.seats.policy`: every message to the Manager on duty, from where it is already structured (a watch's event, a
+notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's
+disposition) and with its program's class (waited on, critical), goes **at once** (straight to the primary), in the
+**batch** (within the table's window, 15 minutes, always) or to the **log only** (journalled, never sent). A message no
+row names goes in the batch; a table that does not load sends everything in the batch, its window 15 minutes.
 
 - `oc.sh standing holder ROLE [--json]`: who holds the role now (number, session, page, since).
 - `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
@@ -1249,10 +1272,18 @@ inbox's items, batches, 📥N and B-number counters, batch window) is the role's
   (at most 2 h). Duties are the role's: the keeper wakes whoever holds the role when one is due, so a handover
   strands nothing, and no agent arms a timer for a role duty.
 - `oc.sh standing ack REV`: the primary acknowledges the watch's coverage notice of revision REV (above).
+- `oc.sh standing delivery [--json]`: the delivery table in words, class by class, as the inbox's job page carries it;
+  a table that does not load says why.
+- `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: the Manager's mark that Dan is waiting on a program
+  (`seats_waits`): while it stands, the program's finish, HALT, question or death reaches the primary at once. The
+  delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a HALT leaves
+  it standing; `--clear` clears it now. With no program it lists the marks in one line, as `oc.sh managers` shows them
+  (`Dan waits on:`, only while one stands). A program whose status-page entry [ap:153CP4] says `class: critical` is
+  sent at once the same way, unmarked.
 - `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as
-  their pages are titled, with the inbox's queue and its watches (open ones stay open; ones that rang rest with the
-  kind they rang, so the same state never rings again); `--apply` writes once (a second run changes nothing) and
-  renames both state files `state.json.migrated`.
+  their pages are titled, with the inbox's queue (an open window cut to the delivery table's) and its watches (open
+  ones stay open; ones that rang rest with the kind they rang, so the same state never rings again); `--apply` writes
+  once (a second run changes nothing) and renames both state files `state.json.migrated`.
 - A role's page or session of any tenure is a record that redirects: `oc.sh steer "[ap:‹an old allocator page›]"`
   reaches the allocator's holder now, with one line saying so; `oc.sh steer --manager allocator` reaches it too. A
   retired holder's verbs print `You are retired: Inbox-040 holds the inbox; end your turn.` and change nothing.
