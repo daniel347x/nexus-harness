@@ -483,6 +483,16 @@ class OpenCodeManagers:
                      bytes=len(text.encode("utf-8")), contextHash=hashlib.sha256(text.encode("utf-8")).hexdigest())
 
     # @beacon[
+    #   id=opc-pane@OpenCodeManagers.session_context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Refine prose of any OpenCode session through the one history loop, without a Manager witness: the desktop's OpenCode-mode target, whose session needs no Manager record. It carries the session id and no target, and its whole-text hash is never part of the reply.,
+    # ]
+    def session_context(self, sid, historyMode="whole", budgetBytes=51200):
+        text, boundaries, users = self.history(sid, historyMode, budgetBytes)
+        return reply(sessionId=sid, text=text, historyBoundaries=boundaries, historyMode=historyMode, users=users, bytes=len(text.encode("utf-8")))
+
+    # @beacon[
     #   id=opc-pane@OpenCodeManagers.history,
     #   slice_labels=opc-pane,
     #   kind=ast,
