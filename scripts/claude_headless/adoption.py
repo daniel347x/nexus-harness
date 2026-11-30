@@ -162,11 +162,15 @@ def workflowy_bearer(record):
 #   id=opc@adoption.resolve_unwritten,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Item 108: a live generation's user inputs the dead host's writer never journaled as written are resolved at adoption and never sent: the first in intent order (the one it may have been writing) uncertain unless its echo already arrived, every later one and one never queued withheld. One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
+#   comment=Item 108: a generation's user inputs the dead host's writer never journaled as written are resolved at adoption and never sent: the first in intent order (the one it may have been writing) uncertain unless its echo already arrived, every later one and one never queued withheld. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
 # ]
-def resolve_unwritten(store, sid, generation):
+def resolve_unwritten(store, sid, generation, *, exiting=()):
     """The inputs the previous host had queued and not written: a queued write is not restored, and no acknowledged
     Send is left ``accepted`` (item 108, clarification 108 in [ap:BQKQDF]).
+
+    ``exiting`` (a dead generation's pending set) names the inputs its exit path makes ``uncertain``, as it always has;
+    they are left to it. So on a dead generation only an input in no pending set is resolved here: an inline Send
+    killed between its receipt's commit and the session's pending update, never queued and so ``withheld``.
 
     The writer takes one input at a time in intent order, and journals each written one (``stdin_written`` with the
     receipt's ``written``) before it takes the next. So of this generation's user inputs still unwritten (not
@@ -185,9 +189,9 @@ def resolve_unwritten(store, sid, generation):
     for (body,) in store.db.execute("SELECT body FROM receipts WHERE sid=? AND json_extract(body, '$.generation')=? "
                                     "AND json_extract(body, '$.written') IS NOT 1", (sid, generation)):
         receipt = json.loads(body)
-        if (receipt.get('completed') or released_receipt(receipt)
+        if (receipt.get('completed') or released_receipt(receipt) or receipt.get('message_uuid') in exiting
                 or receipt.get('status') in ('uncertain', 'withheld', 'cancelled')):
-            continue  # settled, or resolved by the writer itself (stdin_uncertain), which then took the next input
+            continue  # settled, resolved by the writer itself (stdin_uncertain, then it took the next input), or exiting
         if receipt.get('intent_cursor') is None:
             marks.append((receipt, 'withheld'))  # never queued: its admission never journaled the intent
             continue
@@ -211,8 +215,8 @@ def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every in-memory field
     starts as the constructor sets it. Nothing here touches the native process. A reused PID names someone
     else's process, so a dead generation is attached with none. A live generation's inputs its dead writer never
-    journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`); a dead one's pending
-    inputs become uncertain through its exit, as before."""
+    journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`). A dead one's pending
+    inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way."""
     from .host import NativeSession
     from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
@@ -245,6 +249,8 @@ def build(host, record, alive):
             if alive:
                 host.index_raw_gaps(record, reason='host stopped before indexing this input intent')
                 resolve_unwritten(store, sid, generation)  # item 108: never left accepted, never sent
+            else:  # its exit makes the pending ones uncertain; an input in no pending set is this rule's
+                resolve_unwritten(store, sid, generation, exiting=set(session.pending))
             for action in store.records('recoveries', sid):
                 if action['status'] == 'claimed':
                     host.settle_recovery(record, action)

@@ -236,7 +236,10 @@ result it never saw raises no false flag. A queued write is not restored, and it
 with `written: false` only the first can have reached the CLI. It becomes `uncertain` unless its echo
 already arrived; every later one, provably never written, becomes `withheld`. None is ever sent: each
 stays pending (`release_input`, or the silence observation, brings it to attention), and its echo or a
-result still advances it. An owner restored with `infrastructure_error` keeps refusing input, its reader paused
+result still advances it. On a dead generation the exit makes its pending inputs `uncertain`, and one in no
+pending set (an inline admission killed before its pending update, never queued) is `withheld`. `oc.sh seat
+wait` and `info` report such a pending input as attention naming the release, and `deliver`, `steer` and the
+Manager App say it was not, or may not have been, delivered. An owner restored with `infrastructure_error` keeps refusing input, its reader paused
 until the release.
 
 Catch-up then runs, in this order. `Send` waits for it through step 2; after that today's gates decide.

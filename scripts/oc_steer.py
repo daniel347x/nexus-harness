@@ -673,16 +673,19 @@ def _turn_reason(record: dict) -> str | None:
 #   id=oc_steer@claude_gate,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (unknown ownership, failed launch; a Manager unless manager=True, the --manager path that applied the steering rules). An open escalation is noted, never a refusal (the host records it on the receipt).,
+#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (unknown ownership, failed launch; a Manager unless manager=True, the --manager path that applied the steering rules). An open escalation is noted, never a refusal (the host records it on the receipt). A pending input no process will answer (stuck: withheld, or uncertain while it is not working; item 108) is named with its release, and the message still goes as a steer.,
 # ]
 def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True,
-                records_escalations: bool = True, manager: bool = False) -> tuple[str, str]:
+                records_escalations: bool = True, manager: bool = False,
+                stuck: list[dict] | None = None) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now (see _claude_gate). Open escalations never refuse: the
     sender is their addressee, so the host records them on the message's receipt; the reason says so.
     `records_escalations=False` (oc_claude.host_records_escalations: a host started before that change) keeps the old
     host's refusal until Dan's next guarded host restart. `manager=True`: the caller applied the steering rules
-    between Managers (run_manager), so a Manager conversation is gated like any other; every other caller refuses one."""
-    verdict, reason = _claude_gate(record, recovery, steers=steers, manager=manager)
+    between Managers (run_manager), so a Manager conversation is gated like any other; every other caller refuses one.
+    `stuck` (oc_claude.undelivered, read by a caller holding the host) names the pending inputs no process will answer
+    as they stand; none given, the gate reads the record alone, as before."""
+    verdict, reason = _claude_gate(record, recovery, steers=steers, manager=manager, stuck=stuck)
     escalations = record.get("pending_escalations") or []
     if escalations and verdict in ("open", "steer", "resume") and not records_escalations:
         return "refuse", (f"{len(escalations)} escalation(s) await a disposition, and this Claude host (started before "
@@ -696,7 +699,7 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
 
 
 def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True,
-                 manager: bool = False) -> tuple[str, str]:
+                 manager: bool = False, stuck: list[dict] | None = None) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now: the host's own Send gate (NativeSession.send) read
     off one host record, plus what waiting would or would not fix. → (verdict, plain reason):
       open    the host accepts a message now: idle, or its own turn closed while it waits on background tasks (a
@@ -704,7 +707,9 @@ def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = T
               which the message supersedes (the host cancels that `continue`)
       resume  its process has ended: the host resumes the same conversation (same id), then the message is sent
       steer   its own turn is open (an input is being answered): the host's steer queues the message for its next
-              tool step (`steers=False`, a host that predates the steer, turns this into `wait`)
+              tool step (`steers=False`, a host that predates the steer, turns this into `wait`). Also when its pending
+              input will not be answered as it stands (`stuck`, item 108: withheld, or uncertain while it is not
+              working): the reason names that input and its release, and the steer reaches the session now.
       wait    it is starting, closing, reading back settings or sending a recovery's `continue` (or, its turn
               closed or the host predating the steer, inside a native API retry): the host withholds the message
               until that clears; --queue waits for it
@@ -741,7 +746,11 @@ def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = T
     status = (recovery or {}).get("status")
     if rid and status in ("claimed", "accepted"):
         return "wait", f"an automatic recovery ({rid}) is sending its `continue` right now"
-    turn = "mid-turn: answering an accepted message" if record.get("pending_message_uuids") else _turn_reason(record)
+    if stuck:   # item 108: its pending input will not be answered as it stands; the steer is the way in (never resent)
+        turn = ("; ".join(oc_claude.undelivered_line(record, receipt) for receipt in stuck) +
+                " · this message goes in as a steer, which reaches it now, without that input's words")
+    else:
+        turn = "mid-turn: answering an accepted message" if record.get("pending_message_uuids") else _turn_reason(record)
     # A native API retry withholds an ordinary send, never a steer into the open turn: Claude Code holds the steer
     # through the retry and hands it to the model at its next tool step.
     if record.get("native_retry_active") and not (turn and steers):
@@ -776,7 +785,7 @@ def _host_gap(e: oc_backend.SeatError) -> bool:
 #   id=oc_steer@claude_queue,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=--queue's watch, held in this process with no hidden host queue: one fast host attempt per lap inside max; returns the open gate, still-mid-turn at the deadline, or UNKNOWN when the host is unavailable then. Nothing was sent.,
+#   comment=--queue's watch, held in this process with no hidden host queue: one fast host attempt per lap inside max; returns the open gate, still-mid-turn at the deadline, or UNKNOWN when the host is unavailable then. Nothing was sent. Its waiting line names a pending input no process will answer (item 108).,
 # ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
                  clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
@@ -794,7 +803,7 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
             record = host.call("state", execution_id=eid, wait=False)
             verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=False),  # `steer` = mid-turn
                                           records_escalations=oc_claude.host_records_escalations(host),
-                                          manager=manager)
+                                          manager=manager, stuck=oc_claude.undelivered(host, eid, record, wait=False))
         except oc_backend.SeatError as e:
             if not _host_gap(e):
                 raise
@@ -897,7 +906,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases; recorded rules show the queue entry. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases; recorded rules show the queue entry. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -929,7 +938,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     steers = oc_claude.host_steers(host)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
                                   records_escalations=oc_claude.host_records_escalations(host),
-                                  manager=bool(manager))
+                                  manager=bool(manager), stuck=oc_claude.undelivered(host, eid, record, wait=True))
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
