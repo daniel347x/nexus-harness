@@ -66,6 +66,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
   // A track as iOS gives it: live, muted when another app (Wispr's keyboard) takes the microphone, ended when stopped.
   const media = { getUserMedia: async () => {
     log.gum++;
+    log.policyAtCapture ||= [];
+    log.policyAtCapture.push(ctx.opcReadAloud?.policy || null);
     if (deny) throw Object.assign(new Error('denied'), { name: deny });
     if (r.refuseNext) { r.refuseNext = false; throw Object.assign(new Error('Could not start audio source'), { name: 'NotReadableError' }); }
     const handlers = {};
@@ -74,6 +76,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
       fire(type) { if (type === 'mute') this.muted = true; if (type === 'unmute') this.muted = false; if (type === 'ended') this.readyState = 'ended';
         for (const fn of handlers[type] || []) fn({ type }); } };
     log.tracks.push(track);
+    if (r.holdCapture) await new Promise(resolve => { r.releaseCapture = resolve; });
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
   const queue = [...replies];
@@ -101,7 +104,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
         : Promise.resolve({ ok: reply.status < 400, status: reply.status, json: async () => reply.body });
       return reply.delay ? new Promise((res, rej) => timerApi.setTimeout(() => answer().then(res, rej), reply.delay)) : answer();
     } });
-  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
+  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, ctx, menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
     // The big button: start · ⏸ pause · ▶ resume (and ↻).
     tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
     hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
@@ -122,6 +125,77 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
     zeros: async seconds => { for (let i = 0; i < seconds * 4; i++) { r.node().say(new Int16Array(4000)); await advance(250); } } };
   return r;
 }
+
+test('Read Aloud releases the held microphone and context; the next dictation restores recording and acquires a working stream', async () => {
+  const r = rig(), policies = [];
+  r.ctx.opcReadAloud = { policy: 'playback', close() { policies.push('close player'); },
+    applyAudioRoute(recording) { this.policy = recording ? 'recording' : 'playback'; policies.push(this.policy); } };
+  await r.tap(); r.talk(16000); await r.stop(); await r.advance(500);
+  assert.equal(r.log.tracks[0].stopped, false, 'ordinary dictations still reuse the held stream');
+  assert.equal(r.log.contexts[0].state, 'running');
+  await r.ctx.opcDictation.preparePlayback();
+  assert.ok(r.log.tracks.every(t => t.stopped));
+  assert.ok(r.log.contexts.every(c => c.state === 'closed'));
+  assert.ok(r.log.sources.every(s => !s.connected));
+  await r.tap();
+  assert.equal(r.log.gum, 2);
+  assert.equal(r.recorder.state(), 'recording');
+  assert.equal(r.log.tracks[1].stopped, false);
+  assert.deepEqual(policies, ['close player', 'recording', 'close player', 'recording']);
+  assert.deepEqual(r.log.policyAtCapture, ['recording', 'recording'], 'the session switches BEFORE each getUserMedia');
+  r.talk(16000); await r.stop(); await r.advance(500);
+  assert.equal(r.log.delivers.length, 2);
+  await r.ctx.opcDictation.preparePlayback();
+  assert.ok(r.log.tracks.every(t => t.stopped), 'the second recording also yields all tracks');
+});
+
+test('Read Aloud during recording shares an in-flight flush and preserves the last chunk without an automatic Send', async () => {
+  const r = rig();
+  await r.tap(); r.talk(16000);
+  const cutting = r.recorder.cut();
+  const first = r.ctx.opcDictation.preparePlayback(), second = r.ctx.opcDictation.preparePlayback();
+  assert.equal(first, second, 'all speech paths await one handoff');
+  await cutting; await first; await r.advance(500);
+  assert.equal(r.log.fetches.length, 1);
+  assert.deepEqual(r.log.delivers.map(x => [x.id, x.text]), [['d1', 'words 1']]);
+  assert.equal(r.log.sends.length, 0);
+  assert.ok(r.log.tracks.every(t => t.stopped));
+  assert.equal(r.log.contexts[0].state, 'closed');
+  assert.equal(r.recorder.state(), 'idle');
+  assert.match(r.log.notes.find(n => /Read Aloud/.test(n.text)).text, /Recording finished/);
+});
+
+test('Read Aloud during a paused recording finishes it without losing its queued words', async () => {
+  const r = rig({ deliverMs: 1000 });
+  await r.tap(); r.talk(16000); await r.tap();
+  assert.equal(r.recorder.state(), 'paused');
+  await r.ctx.opcDictation.preparePlayback();
+  assert.equal(r.log.contexts[0].state, 'closed');
+  await r.advance(1500);
+  assert.deepEqual(r.log.finished, ['d1']);
+  assert.equal(r.log.sends.length, 0);
+  assert.equal(r.log.delivers.length, 1);
+});
+
+test('a microphone permission or reconnect answer arriving after Read Aloud cannot leave a live capture behind', async () => {
+  for (const reconnect of [false, true]) {
+    const r = rig();
+    if (reconnect) { await r.tap(); r.talk(16000); }
+    r.holdCapture = true;
+    if (reconnect) { r.log.tracks[0].fire('mute'); await settle(); } else await r.tap();
+    assert.ok(r.releaseCapture);
+    await r.ctx.opcDictation.preparePlayback();
+    assert.ok(r.log.contexts.every(c => c.state === 'closed'));
+    r.releaseCapture(); await settle();
+    assert.ok(r.log.tracks.every(t => t.stopped), 'late streams are stopped, including a replacement stream');
+    assert.ok(['idle', 'finishing'].includes(r.recorder.state()));
+    await r.advance(500);
+    r.holdCapture = false;
+    await r.tap();
+    assert.equal(r.recorder.state(), 'recording', 'the next deliberate microphone use still works');
+    assert.equal(r.log.tracks.at(-1).stopped, false);
+  }
+});
 
 function header(bytes) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

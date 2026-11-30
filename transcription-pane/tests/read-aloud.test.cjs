@@ -212,7 +212,7 @@ test('an item key carries the backend, conversation, message and part, defaultin
 
 // The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
 // rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
-function fakePage({ duration = 3 } = {}) {
+function fakePage({ duration = 3, phone = false } = {}) {
   class Node {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
@@ -227,6 +227,8 @@ function fakePage({ duration = 3 } = {}) {
     setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
     getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
     append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
+    prepend(...nodes) { for (const n of nodes) n.parent = this; this.children.unshift(...nodes); }
+    after(node) { node.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, node); }
     replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); this.parent = null; }
     addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
@@ -255,7 +257,11 @@ function fakePage({ duration = 3 } = {}) {
   }
   const win = { Audio, getSelection: () => '', prompt: () => null };
   const body = new Node('body');
-  const doc = { defaultView: win, body, createElement: tag => new Node(tag), addEventListener() {}, removeEventListener() {} };
+  const listeners = {};
+  const doc = { defaultView: win, body, hidden: false, createElement: tag => new Node(tag),
+    getElementById: id => phone && id === 'm-mic' ? {} : null,
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); }, removeEventListener() {},
+    fire(type) { for (const fn of listeners[type] || []) fn(); } };
   const item = { id: 'item-1', text: 'Hello there.', sourceHash: 'x', chunks: [{ text: 'Hello there.', chars: 12, seconds: 3, cached: true }] };
   const fetch = async (url) => {
     if (String(url).startsWith('/api/read-aloud/item')) return { ok: true, json: async () => ({ found: true, item, config: { configured: true, playbackRate: 1.35 } }) };
@@ -264,16 +270,157 @@ function fakePage({ duration = 3 } = {}) {
   return { doc, body, audios, fetch, win, Node };
 }
 
-function bootPage(saved = {}) {
-  const page = fakePage(), store = storage(saved);
+function bootPage(saved = {}, options = {}) {
+  const page = fakePage(options), store = storage(saved);
   const context = { btoa, localStorage: store, fetch: page.fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder,
-    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout };
+    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout, navigator: options.navigator,
+    opcDictation: options.dictation };
+  if (options.document) {
+    context.document = page.doc;
+    // Startup only looks for marked settings hosts; the minimal selector stub handles classes, not attributes.
+    page.doc.querySelectorAll = () => [];
+  }
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
-  return { api: context.opcReadAloud, store, page };
+  return { api: context.opcReadAloud, store, page, context };
 }
 
 async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+test('speaker route defaults before unlock and every body play, with one live choice in player and phone settings', async () => {
+  const calls = [], session = { get type() { return this.value; }, set type(v) { this.value = v; calls.push(v); } };
+  const f = bootPage({}, { phone: true, navigator: { audioSession: session }, document: true });
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'route', text: 'Hello.' });
+    assert.equal(session.type, 'playback', 'policy is requested synchronously before the unlock');
+    const first = f.page.body.querySelector('.ra-route-toggle');
+    assert.equal(first.textContent, 'Loud speaker');
+    assert.equal(first.attrs['aria-pressed'], 'false');
+    await settle();
+    assert.ok(view.player.playing);
+    const host = new f.page.Node('div'); f.page.body.append(host);
+    f.api.settingsPanel(host, { doc: f.page.doc });
+    assert.equal(f.page.body.querySelectorAll('.ra-route-toggle').length, 2);
+    first.onclick();
+    assert.equal(session.type, 'play-and-record');
+    assert.equal(f.store.getItem('pane_read_aloud_route_v1'), 'earpiece');
+    assert.ok(f.page.body.querySelectorAll('.ra-route-toggle').every(n => n.textContent === 'Earpiece requested'));
+    assert.match(f.page.body.querySelector('.ra-route-note').textContent, /cannot force or verify the earpiece/);
+    const audio = f.page.audios[0];
+    assert.equal(audio.paused, false, 'switching route never restarts or pauses the reading');
+    assert.equal(f.page.audios.length, 1);
+    first.onclick();
+    session.value = 'play-and-record';  // an interruption changed platform state
+    f.page.doc.fire('visibilitychange');
+    assert.equal(session.type, 'playback', 'foreground return restores the chosen policy');
+    f.page.doc.fire('visibilitychange');  // the requested type can stay unchanged while iOS changes the underlying route
+    assert.deepEqual(calls.slice(-2), ['auto', 'playback'], 'recovery forces WebKit to reapply an unchanged override');
+    view.player.toggle(); session.value = 'play-and-record'; view.player.toggle(); await settle();
+    assert.equal(session.type, 'playback', 'resume reapplies it too');
+    session.value = 'play-and-record'; view.player.restart(); await settle();
+    assert.equal(session.type, 'playback', 'restart also uses the same owner');
+    assert.ok(calls.filter(v => v === 'playback').length >= 5);
+  } finally { f.api.close(); }
+});
+
+test('earpiece preference survives reload without acquiring a microphone; unsupported or refused routing remains honest', async () => {
+  for (const navigator of [undefined, { audioSession: { get type() { return 'auto'; }, set type(_) { throw Error('refused'); } } },
+    { audioSession: { get type() { return 'auto'; }, set type(_) {} } }]) {
+    const f = bootPage({ pane_read_aloud_route_v1: 'earpiece' }, { phone: true, navigator });
+    try {
+      f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'route', text: 'Hello.' });
+      await settle();
+      assert.equal(f.api.audioRoute(), 'earpiece');
+      assert.equal(f.page.body.querySelector('.ra-route-toggle').textContent, 'Earpiece requested');
+      assert.match(f.page.body.querySelector('.ra-route-note').textContent, /cannot select|refused|did not accept/);
+      assert.equal(f.page.audios[0].paused, false, 'a routing limitation never refuses otherwise usable speech');
+      assert.equal(f.page.audios.length, 1);
+    } finally { f.api.close(); }
+  }
+  const f = bootPage();
+  f.context.localStorage = { getItem() { throw Error('storage unavailable'); }, setItem() { throw Error('storage unavailable'); } };
+  assert.equal(f.api.audioRoute(), 'speaker');
+  f.api.chooseAudioRoute('earpiece');
+  assert.equal(f.api.audioRoute(), 'earpiece', 'an unavailable store still permits a choice for this page');
+});
+
+test('audible playback waits for the microphone handoff; close during that wait cannot start stale speech', async () => {
+  for (const close of [false, true]) {
+    let release, handoffs = 0;
+    const held = new Promise(resolve => { release = resolve; });
+    const writes = [], session = { value: 'auto', get type() { return this.value; }, set type(value) { this.value = value; writes.push(value); } };
+    const f = bootPage({}, { navigator: { audioSession: session }, dictation: { preparePlayback() { handoffs++; return held; } } });
+    const audioPlays = [];
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'gate', text: 'Hello.' });
+    assert.deepEqual(writes, [], 'do not change session type while the microphone is still flushing');
+    const audio = f.page.audios[0], play = audio.play.bind(audio);
+    audio.play = () => { audioPlays.push({ src: audio.src, type: session.type }); return play(); };
+    await settle();
+    assert.equal(audioPlays.length, 0, 'only the synchronous silent unlock ran before the mic released');
+    assert.ok(handoffs >= 2, 'open and the actual part both consult the recorder');
+    if (close) f.api.close();
+    session.type = 'play-and-record';
+    release(); await settle();
+    assert.equal(audioPlays.length, close ? 0 : 1);
+    if (!close) {
+      assert.equal(audioPlays[0].type, 'playback');
+      assert.ok(view.player.playing);
+      f.api.close();
+    }
+  }
+});
+
+test('a genuine enumerated receiver uses setSinkId on the same element, and Speaker clears that sink', async () => {
+  let enumerations = 0;
+  const f = bootPage({}, { phone: true, navigator: { audioSession: { type: 'auto' }, mediaDevices: {
+    enumerateDevices: async () => { enumerations++; return [{ kind: 'audioinput', label: 'Receiver microphone', deviceId: 'not-an-output' },
+      { kind: 'audiooutput', label: 'Earpiece Speaker', deviceId: 'receiver-output' }]; },
+  } } });
+  const sinks = [];
+  f.page.win.Audio.prototype.setSinkId = async function(id) { sinks.push(id); this.sinkId = id; };
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'sinks', text: 'Hello.' });
+    await settle();
+    assert.equal(enumerations, 0, 'the default does not need device permission or enumeration');
+    const audio = view.audio, src = audio.src;
+    f.api.chooseAudioRoute('earpiece'); await settle();
+    assert.deepEqual(sinks, ['receiver-output']);
+    assert.equal(audio.sinkId, 'receiver-output');
+    assert.match(f.page.body.querySelector('.ra-route-note').textContent, /Earpiece output accepted/);
+    assert.equal(f.context.navigator.audioSession.type, 'play-and-record');
+    f.api.chooseAudioRoute('speaker'); await settle();
+    assert.deepEqual(sinks, ['receiver-output', '']);
+    assert.equal(audio.src, src);
+    assert.equal(f.page.audios.length, 1);
+    assert.equal(f.context.navigator.audioSession.type, 'playback');
+  } finally { f.api.close(); }
+});
+
+test('missing and refused receiver outputs are disclosed, and a delayed sink selection cannot beat a later Speaker tap', async () => {
+  for (const mode of ['missing', 'refused', 'delayed']) {
+    let release;
+    const f = bootPage({}, { phone: true, navigator: { audioSession: { type: 'auto' }, mediaDevices: {
+      enumerateDevices: async () => mode === 'missing' ? [] : [{ kind: 'audiooutput', label: 'Receiver', deviceId: 'receiver' }],
+    } } });
+    f.page.win.Audio.prototype.setSinkId = async function(id) {
+      if (mode === 'refused') throw Error('not permitted');
+      if (id && mode === 'delayed') await new Promise(resolve => { release = resolve; });
+      this.sinkId = id;
+    };
+    try {
+      const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'sinks', text: 'Hello.' });
+      await settle();
+      f.api.chooseAudioRoute('earpiece'); await settle();
+      if (mode === 'delayed') {
+        f.api.chooseAudioRoute('speaker'); release(); await settle();
+        assert.equal(view.audio.sinkId, '');
+        assert.equal(f.page.body.querySelector('.ra-route-toggle').textContent, 'Loud speaker');
+        assert.doesNotMatch(f.page.body.querySelector('.ra-route-note').textContent, /Earpiece output accepted/);
+      } else assert.match(f.page.body.querySelector('.ra-route-note').textContent, /No earpiece output|could not select/);
+      assert.ok(view.player.playing, 'a limited receiver selector does not stop usable audio');
+    } finally { f.api.close(); }
+  }
+});
 
 test('the speed select is enabled from the moment the pop-over opens, set to 1.35× by default', async () => {
   const f = bootPage();

@@ -3811,6 +3811,20 @@ and read by ElevenLabs in a pop-over player.
   running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
+- **Phone audio output:** **Loud speaker** beside the transport, and the same switch in **Refine setup → Read Aloud**
+  and the player's **⚙**, defaults to the loud speaker. The choice is kept only in this browser
+  (`pane_read_aloud_route_v1`), not shared with other devices or origins. Every body part, lead-in and countdown cue
+  requests the chosen Audio Session policy; returning to the foreground restores it too. Before speech, the recorder
+  releases every held microphone track and closes its AudioContext. If a recording is still active or paused, it
+  finishes without sending; the final chunk still reaches its captured draft and Refine normally. The next 🎙 tap
+  acquires a fresh stream in recording mode; ordinary dictations without intervening playback still reuse their stream.
+  **Earpiece requested** uses a genuine labelled receiver output when `enumerateDevices()` exposes one and the audio
+  element supports `setSinkId` (newer Safari), with `play-and-record`; it never acquires a microphone for this.
+  Otherwise it makes only a best-effort session request: iOS may keep the loud speaker. The caption distinguishes
+  an accepted receiver sink from a missing or refused one; none of these APIs detects where sound actually comes out.
+  **Loud speaker** clears any explicit receiver sink and requests `playback`; connected headphones or Bluetooth can take priority. A missing API or a refused request is
+  stated beside the switch, never disguised as confirmed physical routing and never a refusal to play. Both choices
+  remain available. Reload `/m` for these browser assets; no server restart is needed.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
   the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying
