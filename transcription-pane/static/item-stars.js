@@ -855,7 +855,7 @@
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
     const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && (!isStarred(key) || stars.get(key)?.pending) && !!noteOf(key)).filter(fits);
-    // The lit tag chips (item-tags.js) narrow what scope, kinds and the text filter admit; pool, when asked for, is
+    // Positive and NOT tag chips (item-tags.js) narrow what scope, kinds and the text filter admit; pool, when asked for, is
     // that wider set's keys, which the tag bar counts its chips from.
     const admit = tagging()?.admits || null;
     const tagged = pairs => {
@@ -1008,7 +1008,7 @@
   //   id=opc-pane@opcItemStars.paintList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope order and the lit tag chips reconcile actual membership in place and each reconcile hands the tag bar the keys it counts from. Press selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
+  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope order and positive or NOT tag chips reconcile membership through scoped and each reconcile hands the tag bar its wider count pool. Transient picker controls patch rows directly and do not reconcile this list. Press text selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
   // ]
   function paintList(force = false, keys = [], structure = false) {
     if (!list) return;
@@ -1020,7 +1020,7 @@
     const here = open.here?.() || {};
     const scope = open.shown = (open.scope === 'conversation' && !here.session) || (open.scope === 'program' && !here.program) ? 'all' : open.scope;
     const where = scope + '\n' + (scope === 'all' ? '' : scope === 'program' ? here.program : here.session);
-    const chosen = tagging()?.signature() || '';  // the lit tag chips: a change of them is a change of membership
+    const chosen = tagging()?.signature() || '';  // positive and NOT chips: a change of them is a change of membership
     const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter, chosen]), otherMode = mode !== open.mode;
     const reconcile = open.structure || otherScope || otherMode;
     if (otherScope) { open.anchor = null; open.tail.remove(); items.scrollTop = 0; }
@@ -1058,7 +1058,7 @@
       textOf(open.count, open.filter.trim() || chosen ? count + ' shown' : noting ? noted.length + ' noted' :
         starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : ''));
       textOf(open.empty, open.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' :
-        open.filter.trim() ? 'Nothing here matches the filter.' : chosen ? 'Nothing here carries the chosen tags.' : (noting ? 'No notes' : 'Nothing starred') +
+        open.filter.trim() ? 'Nothing here matches the filter.' : chosen ? 'No items match the tag filter.' : (noting ? 'No notes' : 'Nothing starred') +
         {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
         (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.'));
       if (pool) open.tagBar.counted(pool);
@@ -1460,6 +1460,7 @@
       row.menu = menu;
       row.paintMenu(note, off, entry.kind === 'call', editor, replies, waiting);
     }
+    tagging()?.row?.(key, li);  // optional transient picker presentation; the existing keyed shell stays in place
   }
   // handle-links.js's hold, finger slop and swallowed click (seen-latest.js wireHold's too), and how long a lift waits for
   // the click it may still end in before the menu opens anyway.
@@ -1531,7 +1532,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Where the page loads item-tags.js it mounts that module's tag bar under the head and hands it this mount's repaint, shown keys and labels. Press selection and pane visibility hold both row and Markdown updates. The mount also carries the ★ list's items playlist and the entrances of a listenable entry (speakable, listenFrom), which read this mount and a saved copy only through loadBody.,
+  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Where the page loads item-tags.js it mounts the shared bar and hands it repaint shown keys labels and the existing scroller for transient picking and desktop hover; no second list is made. Press text selection and pane visibility hold row and Markdown updates. The mount also carries the unchanged items playlist and listenable entrances which read saved copies only through loadBody.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
@@ -1603,6 +1604,7 @@
     if (list.noteFolds) list.noteFolds.onLayout = () => paintVisibleNotes(owner);
     // The tag bar (item-tags.js), under the head: it filters this mount through scoped, and tags its rows by key.
     list.tagBar = tagging()?.bar(doc, {
+      items,
       repaint: (keys, structure) => { if (list === owner) paintList(false, keys, structure); },
       refilter: () => { if (list === owner) { owner.anchor = null; paintList(true); } },
       shown: () => list === owner ? [...owner.rows.keys()] : [],
@@ -1733,7 +1735,7 @@
   //   id=opc-pane@opcItemStars.aimList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and any lit tag chips and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
+  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and every positive or NOT tag chip through clearFilter and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
   // ]
   function aimList({scope = null, kind = null} = {}) {
     if (!list) return false;

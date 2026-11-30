@@ -3285,28 +3285,47 @@ program ★ and trimming: a starred item never keeps its program or conversation
 - **🏷 Tags.** Colour-coded tags group the list without deleting anything (`static/item-tags.js`, `opcItemTags`, loaded
   by the sessions frame and `/m`; the ★ list consults it where it is loaded and is exactly as it was without it). They
   are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
-  the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except which
-  chips are lit. A page asks the kind only once its ★ list mounts, and a page that never shows the list asks nothing;
+  the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except the
+  positive and NOT filter chips. Picked entry keys are transient, never stored. A page asks the kind only once its ★ list mounts, and a page that never shows the list asks nothing;
   a device that has shown the tagged list before (its chip choice is on record, lit or not) asks at load instead, so
   the list's first paint already carries the chips and the filter in one pass. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
   with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
-  items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet, **All** puts every
-  chip out; the count line then says "N shown". The choice is remembered per device (`pane_stars_tags_v1`); a way in
-  (`aimList`) puts the chips out as it clears the text filter. The desktop's bar wraps; the phone's is one line that
-  slides sideways. **A tagged entry** shows its chips, by name, under its heading and above its note; an untagged
+  items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet. **NOT always wins:**
+  right-click a tag chip on desktop, or press and hold it on the phone, then choose **− NOT**. Its dashed red edge and
+  **− NOT** prefix say excluded, with its colour dot and count still visible. An item carrying any excluded tag is
+  hidden whatever positive tags it carries, even while its tag panel is open. Several NOT chips exclude any of them;
+  with no positive chips, everything except the excluded items shows. Untagged is another positive alternative and
+  the same exclusions apply. A normal click on a NOT chip makes it positive; choosing **Stop excluding** in its menu
+  makes it neutral. **All** puts both positive and NOT chips out; the count line then stops saying "N shown".
+  The choice is remembered per device in the existing `pane_stars_tags_v1` array (`!<id>` for NOT, older positive
+  arrays unchanged); a way in (`aimList`) clears both as it clears the text filter. Counts ignore both tag filters
+  and still describe the wider scope. The desktop's bar wraps; the phone's chip line slides sideways.
+  **☑ Select** reveals one checkbox per entry, on both devices. Pick entries individually, then **Tag picked**,
+  choose a tag and use **＋ Tag all N picked** or **− Untag the N picked** in the same management panel. Add changes only
+  picked entries missing the tag; remove changes only those carrying it, with the same exact **Undo** as shown-item
+  tagging and no confirmation. Other tags, stars, notes and saved copies stay. Picks survive filtering and repaints
+  within this list mount; the bar explicitly counts picks hidden by filters, and actions include them. With none picked,
+  no action falls back to all shown. **Clear** unpicks everything; **Done**, closing the list or a reload forgets the
+  selection. A pick patches its own checkbox in place, never repaints the list or writes a mark.
+  **A tagged entry** shows its chips, by name, under its heading and above its note; an untagged
   entry gains no element, and the phone's one-line row is unchanged. **To tag an entry:** its ⋯ → **🏷 Tags** (the top
   and the bottom ⋯; on the phone the press-and-hold menu), or a press on its chips. The panel lists every tag: a press
   puts one on or takes it off at once (no Save, no question), and a name typed under them makes a new tag, with a colour
   no other tag uses, already on that entry. Under a lit chip the entry stays listed while its panel is open and leaves
-  only when the panel closes, so several tags can go on. **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
+  only when the panel closes, so several tags can go on (NOT still hides it at once). **Desktop hover:** dwell briefly
+  over an entry to open that same panel without a menu, its current tags checked. It disappears when you scroll or
+  leave it without using it; moving from the entry into the card keeps it open. A press or keyboard interaction inside
+  makes it persistent while you scroll, with **Close** and Escape. Toggling and New tag apply at once; there is no Save
+  or expiry timer. Explicit menu/chip entrances remain persistent. The phone keeps its entry-head hold menu unchanged.
+  **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
   in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
   **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
-  **Undo** that puts each entry's tags back exactly) and **Delete tag** (asked once, naming how many entries it comes
+  **Undo** that puts each entry's tags back exactly; in Select mode these same commands use picked keys) and **Delete tag** (asked once, naming how many entries it comes
   off; the entries, their stars and notes stay). Read Aloud walks the list as the chips leave it. Tags stay with an
   item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
-  copy. A failed save says so on the page's status line and the list reads back the store. **Activation:** the kind
-  needs the pane-server restart, then a reload of the desktop App and `/m`; a page reloaded before the restart shows no
-  tags until its next reload (an older server's 404 hides them for that page).
+  copy. A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
+  multi-select and the hover card need only a reload of the desktop App and `/m`, no new server restart. The original
+  `item-tags` kind must already be served; an older server's 404 hides tags for that page until reloaded after its restart.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
   with ★ Starred beside it; the phone goes to Chat, and the ★ tab comes back to the list), without ever changing the Send
@@ -5993,9 +6012,11 @@ The ★ list's tags: `tests/test_item_tags.py` proves the `item-tags` kind on a 
 the two key forms, partial merges from two devices, limits, the one-publication delete, a damaged document, the one
 marks route), and `--suite starred-tags` drives the actual list, tags module and marks client on a desktop and a phone
 host over an in-memory kind: the list without the module and on an older server, the bar and its counts, a row's
-chips, the filter, an entry's panel, the manage panel, tag-all-shown in chunks with Undo, U19's row identity, a way in
-and no write to the item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of
-the tagged list on both hosts (mount, one tag change, a lit chip, the text filter), observations only.
+  chips, positive/NOT filters and their device memory, desktop right-click and phone chip holds, individual entry
+  picking and the same partial bulk add/remove with exact Undo, the desktop hover card before and after interaction,
+  an entry's panel, the manage panel, tag-all-shown in chunks with Undo, U19's row identity, a way in and no write to the
+  item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of the tagged list on
+  both hosts (mount, one tag change, positive/NOT chips, one picked row and the text filter), observations only.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and
