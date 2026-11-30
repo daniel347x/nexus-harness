@@ -170,7 +170,9 @@ test('U4.4 desktop · a conversation switch drops the note at once, and another 
   const f=desktopFixture(srv);await f.api.browse(srv.row());
   const edge=f.el('history-edge');assert.equal(edgeLines(f).length,1);
   srv.damaged=false;
-  const other=srv.row({sessionRef:'sessB',scopes:[{scopeRef:'scopeB',label:'main'}]});
+  // Different handles alone are still the same conversation under U23's canonical identity.
+  const otherUuid='22222222-2222-4222-8222-222222222222';
+  const other=srv.row({uuid:otherUuid,executionId:'cc-'+otherUuid,sessionRef:'sessB',scopes:[{scopeRef:'scopeB',label:'main'}]});
   await f.api.browse(other);
   assert.equal(f.api.state.rowsUnreadable,false);
   assert.equal(edgeLines(f).length,0,'no damaged line after the switch');

@@ -1130,10 +1130,11 @@ test('P4.52 a revalidation after a repaint publishes its complete total from its
 // P4.53 counts the actual desktop target and engine together, not a cheaper host stand-in.
 async function p453Fixture(text, {newer = false} = {}) {
   const context = vm.createContext({TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout});
-  for (const name of ['conversation-reader.js', 'conversation.js', 'conversation-row.js',
+  for (const name of ['conversation-selection.js', 'conversation-reader.js', 'conversation.js', 'conversation-row.js',
     'seen-latest.js', 'conversation-rounds.js']) {
     vm.runInContext(staticSource(name), context, {filename: name});
   }
+  vm.runInContext('const {describe}=globalThis.opcConversationSelection;', context);
   const data = makeScaleFixture({source: 'host-stored', rows: 50, seed: 'P4.53-shipped-host-repeat'});
   const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
     sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
@@ -1195,7 +1196,7 @@ async function p453Fixture(text, {newer = false} = {}) {
   const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
   assert.ok(settled, 'The shipped outline gate is present.');
   vm.runInContext([
-    ...['archived', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
+    ...['archived', 'bindingIdentity', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
       'roundReads', 'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
     settled, text.slice(setupStart, setupEnd),
     'globalThis.p453 = {owner: roundsOwner, pass: historyRounds};',

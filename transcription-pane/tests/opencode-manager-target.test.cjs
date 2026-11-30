@@ -288,13 +288,17 @@ test('a bare full sid reopens and validates without any inventory; an empty Mana
   assert.equal(f.api.state.session.manager.target.sessionId,SID);
   assert.match(f.el('context-gauge').title,/120,000 tokens/);assert.doesNotMatch(f.el('context-gauge').title,/999,999|some-claude/,'no Claude figure is carried into an OpenCode Manager');
   assert.ok(f.api.state.targetAction,'an empty/new Manager still auto-targets');
-  // The editor's launch notice names the same full sid: it reopens and revalidates the same Manager.
-  const before=f.requests.filter(r=>r.url==='/api/opencode/manager?id='+SID).length;
-  f.api.state.session=null;f.api.state.targetAction=null;
-  f.emit({schemaVersion:1,type:'browse-opencode',sessionId:SID});await f.flush();
-  assert.equal(f.api.state.session.id,SID);
-  assert.equal(f.requests.filter(r=>r.url==='/api/opencode/manager?id='+SID).length,before+1);
-  assert.ok(f.api.state.targetAction,'browse-opencode auto-targets the validated Manager');
+  // A real page reload has a new shell AND selection owner, not a half-cleared old owner.
+  // The editor's launch notice names the same full sid on that fresh page.
+  const reopened=fixture({programs:[],managers:{
+    [SID]:{page:()=>openCodePage(SID,{title:'Fresh empty Manager'}),reply:()=>managerState(SID,{title:'Fresh empty Manager'})}}});
+  const before=reopened.requests.filter(r=>r.url==='/api/opencode/manager?id='+SID).length;
+  reopened.emit({schemaVersion:1,type:'browse-opencode',sessionId:SID});await reopened.flush();
+  assert.equal(reopened.api.state.session.id,SID);
+  assert.equal(reopened.requests.filter(r=>r.url==='/api/opencode/manager?id='+SID).length,before+1);
+  assert.ok(reopened.api.state.targetAction,'browse-opencode auto-targets the validated Manager');
+  assert.ok(!reopened.requests.some(r=>/\/api\/(?:opencode\/programs|claude\/sessions)/.test(r.url)),
+    'a fresh-page bare sid needs no inventory');
 });
 
 // ---------------------------------------------------------------- 3 · unknown context never gates Send

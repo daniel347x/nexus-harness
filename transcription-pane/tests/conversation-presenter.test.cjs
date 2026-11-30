@@ -939,13 +939,20 @@ test('U25 P5.10L rebuilt fixture helpers append available presenter dependencies
       {cwd: path.join(__dirname, '../..'), encoding: 'utf8'});
     for (const name of ['conversation.js', 'sessions.css', 'sessions.js']) {
       const old = await run(baseline, name, false), absent = await run(text, name, false);
-      assert.equal(absent.bytes, old.bytes, file + ': absent dependencies add no byte');
+      // U23's required shell bootstrap is separate from the optional presenter dependencies.
+      // These three fixtures load selection explicitly outside their read helper.
+      const selectionPrelude = name === 'sessions.js' &&
+        !['rounds-pane.html', 'programs-bulk-select-fixture.js', 'desktop-item-stars.html'].includes(file) ?
+        'Exact fixture bytes: conversation-selection.js\n' : '';
+      const expected = selectionPrelude + old.bytes;
+      assert.equal(absent.bytes, expected, file + ': absent presenter dependencies add no byte');
       const present = await run(text, name, true);
       const dependency = name === 'conversation.js' ? 'conversation-presenter.js' :
         name === 'sessions.css' ? 'conversation-presenter.css' : null;
-      assert.equal(present.bytes, old.bytes + (dependency ? '\nExact fixture bytes: ' + dependency : ''),
+      assert.equal(present.bytes, expected + (dependency ? '\nExact fixture bytes: ' + dependency : ''),
         file + ': its own helper appends only the declared dependency');
       assert.equal(present.requests.filter(request => request === dependency).length, dependency ? 1 : 0);
+      assert.equal(present.requests.filter(request => request === 'conversation-selection.js').length, selectionPrelude ? 1 : 0);
     }
   }
 });
