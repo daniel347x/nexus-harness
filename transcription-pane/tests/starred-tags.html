@@ -640,7 +640,7 @@
 
     // ================================================================ NOT: the exclusion that always wins
     await scenario(ROW.not, async () => {
-      const sorted = h => JSON.stringify(h.keys().sort());
+      const sorted = h => h.keys().sort();
       const offerNot = async (h, id) => {
         const c = h.chip(id), r = c.getBoundingClientRect();
         c.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6}));

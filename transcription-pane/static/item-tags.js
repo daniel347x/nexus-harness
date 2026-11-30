@@ -642,7 +642,7 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
 .opc-stars-item[data-tag-picked="true"]{outline:1px solid #9ac3ff;outline-offset:-1px}
 .opc-tags-entry-pick{position:absolute;left:4px;top:8px;width:32px;min-height:32px;padding:0;border:0;background:transparent;color:#bed8ff;font:22px system-ui;cursor:pointer}
 .opc-tags-entry-pick[hidden]{display:none}
-.opc-tags-chips{flex:1 1 auto;display:flex;align-items:center;gap:5px;min-width:0}
+.opc-tags-chips{flex:1 1 0;display:flex;align-items:center;gap:5px;min-width:0}
 .opc-stars-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;cursor:pointer;border-radius:6px}
 :is(#item-stars,#stars-pane) .opc-tags-chips{flex-wrap:wrap}
 :is(#item-stars,#stars-pane) button.opc-tag{padding:1px 9px 1px 7px;font-size:12px}
