@@ -19,6 +19,14 @@
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js')]);
     const quotaHalt=await read('quota-halt.js'); // both pages load it before their own script
     const managerOrder=await read('manager-order.js');
+    // U23: a query flag runs one piece's checks over this fixture's real phone page instead of the whole suite.
+    const piece=new URLSearchParams(location.search).get('u23');
+    // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
+    // the unchanged real base shell loads (no stub, no skip). The literal asset name is what P3.1 checks for.
+    const readIfPresent=async name=>{const r=await fetch(new URL(name,base));if(r.status===404)return '';if(!r.ok)throw Error(name+' loader response: '+r.status);return (await r.text())+'\n';};
+    const selectionJs=await readIfPresent('conversation-selection.js');
+    // U23-P10's branch loads the real ★ client this page's own document names (m.html loads /item-stars.js).
+    const [itemStars,marksJs]=piece==='p10'?await Promise.all([read('item-stars.js'),read('marks.js')]):['',''];
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -34,6 +42,7 @@
     // One inert transport for both frames: the phone page (/m) and its Programs sidebar (/m-programs.html).
     const transport=`
       const fx=window.top.viewerFixture,inPrograms=document.body.classList.contains('phone-programs');
+      const U23P10=${piece === 'p10'};
       addEventListener('error',e=>fx.errors.push((inPrograms?'programs: ':'m: ')+e.message));
       addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       const store=new Map();
@@ -64,11 +73,48 @@
         'session-c':[ev(1,'user','Start unit one.'),ev(2,'assistant','Dispatching the worker.',{calls:[call('t1','Bash','call-conductor')]}),ev(3,'assistant','CONDUCTOR_ANSWER **done**')],
         'session-f':[ev(1,'user','SUBAGENT_PROMPT'),ev(2,'assistant','SUBAGENT_ANSWER')]};
       const first={'session-c':[ev(0,'user','CONDUCTOR_FIRST_PROMPT'),ev(1,'user','Start unit one.')]};
+      const U23MGR_UUID='b0b0b0b0-b0b0-4b0b-8b0b-b0b0b0b0b0b0',U23NAT_UUID='c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0';
        const exec={'session-a':A,'session-b':B,'session-d':D,'session-c':C,'session-c2':C,'session-e':W};
+      if(U23P10){
+        exec['session-u23mgr']={source:'host',role:'Manager',uuid:U23MGR_UUID,executionId:'cc-'+U23MGR_UUID,generation:1,sessionRef:'session-u23mgr',scopes:[{label:'main',scopeRef:'main-u23mgr'}]};
+        exec['session-u23nat']={source:'native',uuid:U23NAT_UUID,sessionRef:'session-u23nat',scopes:[{label:'main',scopeRef:'main-u23nat'}]};
+        pages['session-u23mgr']=[ev(0,'user','U23_UNLISTED_MANAGER_PROMPT'),ev(1,'assistant','U23_UNLISTED_MANAGER_ANSWER',{star:{key:'item:claude:cc-'+U23MGR_UUID+'@msg_u23mgr',ref:'u23.mgr'}})];
+        pages['session-u23nat']=[ev(0,'user','U23_UNLISTED_NATIVE_PROMPT'),ev(1,'assistant','U23_UNLISTED_NATIVE_ANSWER',{star:{key:'item:claude:cc-'+U23NAT_UUID+'@msg_u23nat',ref:'u23.nat'}})];
+        first['session-u23mgr']=pages['session-u23mgr'];first['session-u23nat']=pages['session-u23nat'];
+      }
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       window.fetch=async(url,options={})=>{
         url=String(url);(inPrograms?fx.programRequests:fx.requests).push([url,options.method||'GET']);
         const u=new URL(url,'http://phone.fixture/'),q=Object.fromEntries(u.searchParams);
+        if(u.pathname==='/api/conversation/binding'&&String(q.sessionKey||'').startsWith('opencode:')){
+          // U23-P9: the exact binding for the live OpenCode conversations this page opens. The server's OpenCode route
+          // records no role, so it answers unknown (question 10): never a Manager.
+          const sid=String(q.sessionKey).slice(9);
+          return json({schemaVersion:1,backend:'conversation',outcome:'ok',error:null,status:'ok',
+            descriptor:{viewId:q.projection+':'+q.sessionKey+':'+(q.scope||'')+':'+(q.leaf||''),sessionKey:q.sessionKey,
+              roleFacts:{role:'unknown',provenance:'opencode',isManager:false,isMain:(q.scope||'main')==='main'},program:null,title:null,label:null},
+            binding:{projection:q.projection,sessionKey:q.sessionKey,sessionRef:sid,scopeRef:q.scope||'main',fileEpoch:null,leaf:q.leaf||null}});
+        }
+        if(U23P10&&u.pathname==='/api/item-stars/resolve'){
+          // U23-P10: the real ★ client's discovery and per-reader resolves, answered from the same live rows the page knows.
+          const session=(q.key||'').slice(5,(q.key||'').indexOf('@'));
+          if(q.reader)return json({schemaVersion:1,key:q.key,session,reader:JSON.parse(q.reader),seq:1,available:true,complete:true,fileEpoch:'u23-epoch'});
+          const mgr=session==='claude:cc-'+U23MGR_UUID,nat=session==='claude:cc-'+U23NAT_UUID;
+          return json({schemaVersion:1,key:q.key,session,seq:1,live:mgr?{backend:'claude',executionId:'cc-'+U23MGR_UUID,uuid:U23MGR_UUID}:nat?{backend:'claude',executionId:null,uuid:U23NAT_UUID}:null,trimmed:false,history:null});
+        }
+        if(U23P10&&u.pathname.startsWith('/api/marks/'))return json({schemaVersion:1,
+          kind:u.pathname.slice('/api/marks/'.length),revision:'1',entries:{},reads:{},since:0,
+          available:true,retainedNotes:{},retainedNoted:{}});
+        if(U23P10&&u.pathname==='/api/conversation/binding'){
+          // U23-P10: one exact read-only identity to binding, as server.py's Handler._binding_descriptor answers it.
+          const session=q.sessionKey||'',mgr=session==='claude:cc-'+U23MGR_UUID,nat=session==='claude:cc-'+U23NAT_UUID;
+          if(!mgr&&!nat)return json({schemaVersion:1,backend:'conversation',outcome:'missing',descriptor:null,binding:null,error:'no live conversation for that identity',status:'missing'},404);
+          const role=mgr?'Manager':'unknown',sessionRef=mgr?'session-u23mgr':'session-u23nat',scopeRef=mgr?'main-u23mgr':'main-u23nat';
+          return json({schemaVersion:1,backend:'conversation',outcome:'ok',error:null,status:'ok',
+            descriptor:{viewId:q.projection+':'+session+':'+(q.scope||'')+':'+(q.leaf||''),sessionKey:session,
+              roleFacts:{role,provenance:mgr?'host':'native',isManager:mgr,isMain:(q.scope||'main')==='main'},program:null,title:null,label:null},
+            binding:{projection:q.projection,sessionKey:session,sessionRef,scopeRef,executionId:mgr?'cc-'+U23MGR_UUID:null,generation:mgr?1:null,fileEpoch:null,leaf:q.leaf||null}});
+        }
         if(options.method==='POST'){fx.posts.push([u.pathname,JSON.parse(options.body)]);}
         if(u.pathname==='/api/claude/sessions'){
            if(q.role==='Manager')return json(env({sessions:fx.family?[B,D,A]:[A],hasMore:false,status:'complete'}));
@@ -84,7 +130,7 @@
         if(u.pathname==='/api/claude/events'){
           const key=q.sessionRef;
           if(fx.stale.has(key)){fx.stale.delete(key);return json(env({status:'stale',error:'host handle expired; reselect'}),409);}
-          const t=exec[key],events=q.fromSeq==='0'?first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
+          const t=exec[key],events=q.fromSeq==='0'?first[key]||first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
           const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:fx.mismatch&&t===C?'cc-someone-else':t.executionId,generation:1,
             liveState:t===C?{native_session_state:'running',primary_turn_open:true,...(fx.conductorHalt!==undefined?{quota_halt:fx.conductorHalt}:{})}:{native_session_state:'idle',primary_turn_open:false}}:{};
           return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
@@ -111,7 +157,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,conversationReader,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
+     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),...(piece==='p10'?[marksJs,itemStars]:[]),conversationReader,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
@@ -124,11 +170,75 @@
     await until(()=>el('managers').children.length===1&&!api.state.listBusy,'Manager list');
     await api.selectManager('cc-'+'a'.repeat(8)+'-aaaa-4aaa-8aaa-'+'a'.repeat(12));
     await until(()=>text().includes('MANAGER_ANSWER'),'Manager conversation');
+    // U23: each query flag runs only its piece's checks over this fixture's real phone page, and reports a non-empty result.
+    if(piece){
+      try{
+        if(piece==='p10'){
+          box.value='P10 draft, untouched';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+          const selBefore=api.state.selected,targetBefore=api.state.target?.executionId,revBefore=api.state.selectionRevision,postsBefore=fx.posts.length;
+          const control=api.rules.managerChat()===true; // the selected Manager is one from its recorded role
+          const shownM=await api.showItem('item:claude:cc-b0b0b0b0-b0b0-4b0b-8b0b-b0b0b0b0b0b0@msg_u23mgr',{label:{title:'Unlisted Manager',role:'Manager',program:'SAVE10'}});
+          await sleep(100);
+          const mgrFlash=[...el('messages').querySelectorAll('.m-flash')];
+          record('U23-P10 · ★ Show opens an unlisted live Claude Manager by the exact binding read, carrying its recorded role into D1 ['+
+            JSON.stringify({control,shownM,viewing:api.state.viewing?.sessionRef,role:api.state.viewing?.role,program:api.state.viewing?.program,
+              manager:api.rules.managerChat(),selected:api.state.selected,draft:box.value,flash:mgrFlash.length,posts:fx.posts.length,errors:fx.errors})+']',
+            control&&shownM===true&&api.state.viewing?.sessionRef==='session-u23mgr'&&api.state.viewing?.role==='Manager'&&api.rules.managerChat()===true&&
+            api.state.viewing?.program==='SAVE10'&&mgrFlash.length===1&&
+            (mgrFlash[0].querySelector('.m-prose')?.textContent||'').includes('U23_UNLISTED_MANAGER_ANSWER')&&
+            api.state.selected===selBefore&&api.state.target?.executionId===targetBefore&&api.state.selectionRevision===revBefore&&
+            box.value==='P10 draft, untouched'&&fx.posts.length===postsBefore);
+          if(api.state.viewing)await api.leaveViewer();
+          await until(()=>!api.state.viewing,'leave the Manager view');
+          const shownN=await api.showItem('item:claude:cc-c0c0c0c0-c0c0-4c0c-8c0c-c0c0c0c0c0c0@msg_u23nat',{label:{title:'Native unknown',role:'Session'}});
+          await sleep(100);
+          const natFlash=[...el('messages').querySelectorAll('.m-flash')];
+          record('U23-P10 · the native binding answers role unknown, truthfully: the conversation opens read-only and stays non-Manager ['+
+            JSON.stringify({shownN,viewing:api.state.viewing?.sessionRef,source:api.state.viewing?.source,role:api.state.viewing?.role,manager:api.rules.managerChat(),flash:natFlash.length})+']',
+            shownN===true&&api.state.viewing?.sessionRef==='session-u23nat'&&api.state.viewing?.source==='native'&&
+            api.state.viewing?.role!=='Manager'&&api.rules.managerChat()===false&&natFlash.length===1);
+          if(api.state.viewing)await api.leaveViewer();
+        } else if(piece==='p11'){
+          const AEXEC='cc-'+uuid8('a'),DEXEC='cc-'+uuid8('d');
+          await api.selectManager(AEXEC);
+          await until(()=>text().includes('MANAGER_ANSWER'),'Manager A conversation');
+          box.value='P11 draft, untouched';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+          w.localStorage.setItem('pane_m_v1:original','The complete P11 original stays.');
+          fx.family=true;await api.loadManagers();
+          await until(()=>el('managers').querySelector('[data-execution-id="'+DEXEC+'"]'),'sub-session chip listed');
+          const selBefore=api.state.selected,revBefore=api.state.selectionRevision,writesBefore=fx.writes.length,draftBefore=box.value;
+          const programs=el('programs-frame');
+          programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
+          el('view-programs').click();
+          await until(()=>(pd=programs.contentDocument)&&fx.programs&&!fx.programs.state.inventoryBusy&&
+            fx.programs.state.inventory.some(row=>row.executionId===DEXEC),'Programs inventory');
+          for(const key of [...fx.programs.state.sections.collapsed])pd.querySelector('[data-group="'+key+'"] > h3')?.click();
+          await until(()=>pd.querySelector('.program-head'),'the viewer program');
+          pd.querySelector('.program-head').click();
+          let row=null;await until(()=>row=[...pd.querySelectorAll('#sessions-list .session-item, #sessions-pinned .session-item')].find(n=>n.textContent.includes('Manager-Session-196-a')),'the second listed Manager row');
+          row.querySelector('.session-menu > .sidebar-menu-toggle').click();
+          const read=pd.querySelector('body > .sidebar-menu-panel > .session-read');
+          check('U23-P11 prerequisite · a second listed Manager carries Read › in its menu',read?.dataset.menuLabel==='Read ›');
+          read.click();
+          await until(()=>api.state.viewing?.executionId===DEXEC||api.state.selected===DEXEC,'the Read › answer');
+          await sleep(100);
+          record('U23-P11 · Read › of a listed Manager stays read-only: it opens that Manager view-only and never retargets the composer or the draft ['+
+            JSON.stringify({selected:api.state.selected,viewing:api.state.viewing?.executionId,revision:api.state.selectionRevision,target:api.state.target?.executionId,
+              draft:box.value,writes:fx.writes.length-writesBefore,posts:fx.posts.length,status:el('state').textContent})+']',
+            api.state.selected===selBefore&&api.state.viewing?.executionId===DEXEC&&api.state.selectionRevision===revBefore&&
+            api.state.target?.executionId===AEXEC&&box.value===draftBefore&&
+            w.localStorage.getItem('pane_m_v1:original')==='The complete P11 original stays.');
+        } else throw new Error('unknown u23 piece '+piece);
+      }catch(e){checks.push({name:'U23-'+piece.toUpperCase()+' · fixture: '+String(e&&e.message||e),passed:false});}
+      document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+      document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+      return;
+    }
     box.value='My unsent draft for the Manager 雪';box.dispatchEvent(new w.Event('input',{bubbles:true}));
     const selected=api.state.selected,revision=api.state.selectionRevision,draftRevision=api.state.draftRevision;
     // Programs: the actual sidebar page in the phone's own frame, so its chips post to the actual listener.
     const programs=el('programs-frame');
-     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,managerOrder,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
+     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.viewerFixture.programs=history;'),handleLinks]);
     el('view-programs').click();
      const item=t=>[...pd.querySelectorAll('#sessions-list .session-item, #sessions-pinned .session-item')].find(n=>n.querySelector('.role-word')?.textContent===t);
      await until(()=>(pd=programs.contentDocument)&&fx.programs&&!fx.programs.state.inventoryBusy&&fx.programs.state.inventory.length===3,'Programs inventory');

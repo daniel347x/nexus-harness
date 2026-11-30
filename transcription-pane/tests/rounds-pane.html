@@ -26,8 +26,8 @@
     const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
-    const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation]=await Promise.all([...names,'conversation.js'].map(read));
-    const hjs=conversation+'\n'+sessionSource;
+    const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation,selectionSource]=await Promise.all([...names,'conversation.js','conversation-selection.js'].map(read));
+    const hjs=conversation+'\n'+selectionSource+'\n'+sessionSource;
     const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
     const A={sessionRef:'s1',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,title:'Rounds fixture',lifecycle:'live',
       capabilities:{history:true,nativeInput:false,controls:false,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};

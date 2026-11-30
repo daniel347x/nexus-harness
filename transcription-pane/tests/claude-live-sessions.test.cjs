@@ -4,6 +4,10 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
+// U23 conditional bootstrap: the actual conversation-selection.js bytes when that asset exists, and the
+// unchanged base shell when it does not (T12). No stub, skip or expected-failure marker.
+const selectionAssetPath=path.join(__dirname,'../static/conversation-selection.js');
+const selectionSource=fs.existsSync(selectionAssetPath)?fs.readFileSync(selectionAssetPath,'utf8'):'';
 const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
@@ -78,7 +82,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
-  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+presenterSource+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+(selectionSource?selectionSource+'\n':'')+presenterSource+'\n'+source,context);
   context.document=doc;
   const api=context.opcClaudeHistory.create(doc,{limits});
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
@@ -120,11 +124,19 @@ test('Programs opens host summaries only; native history is one deliberate read 
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions') && !url.includes('native=0')).length,1);
 });
 test('Programs Reconnect refreshes native handles only for the stored conversation actually selected',async()=>{
-  const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-uuid',title:'Stored conversation'};
-  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[{...native,sessionRef:'native-fresh'}],status:'complete',hasMore:false}):url.startsWith('/api/claude/events')?page([],{sessionRef:'native-fresh'}):undefined);
+  const U='5b2c9a1e-3f4d-4e6a-9b8c-7d1e2f3a4b5c';
+  const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:U,title:'Stored conversation'};
+  const freshRow={...native,sessionRef:'native-fresh'};
+  // Route-agnostic: the sidebar list answers at the base and the exact binding answers after P8. The
+  // selected stored conversation re-acquires fresh handles on either route, never its expired ones.
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[freshRow],status:'complete',hasMore:false}):url.startsWith('/api/claude/events')?page([],{sessionRef:'native-fresh'}):undefined,
+    {bindingRead:async()=>makeBindingReply({descriptor:freshRow,epoch:null},{projection:'native',sessionKey:'claude:cc-'+U,scope:'main'})});
   f.api.state.session=native;await f.api.reconnect();
   assert.equal(f.api.state.session.sessionRef,'native-fresh');
-  assert.ok(f.requests.some(([url])=>url==='/api/claude/sessions?details=0&view=week'),'selected stored conversation re-acquires its native row instead of reusing expired cached handles');
+  assert.equal(f.api.state.session.uuid,U,'the fresh handles belong to the same stored conversation');
+  const pages=f.requests.filter(([url])=>url.startsWith('/api/claude/events'))
+    .map(([url])=>new URL('http://fixture'+url).searchParams.get('sessionRef'));
+  assert.deepEqual(pages,['native-fresh'],'the selected conversation is read by its fresh handle');
 });
 test('Programs cached visible Claude facts reach program aggregates before the tree is rebuilt',()=>{
   const f=fixture(),row=cond(1,'FACTS1',1);f.api.state.inventory=[row];f.api.state.inventoryAt=Date.now();
@@ -409,7 +421,7 @@ test('empty delta pages retain bounded incident evidence; repeats deduplicate an
     await f.api.page('delta','delta');
   }
   assert.equal(f.api.state.incidents.length,100);assert.equal(f.api.state.incidentOverflow,true);assert.match(f.el('history-live').textContent,/older observed entries evicted/);
-  incidents=[];await f.api.browse({...host,sessionRef:'other'});assert.equal(f.api.state.incidents.length,0);
+  incidents=[];await f.api.browse({...host,sessionRef:'other'},null,null,{reload:true});assert.equal(f.api.state.incidents.length,0);
 });
 test('replayed records are deduplicated; an identity gap keeps the view and resyncs it by position instead of splicing',async()=>{
   let changed=false;const f=fixture(()=>page([tool(1)],changed?{fileEpoch:'replacement',change:'gap',diagnostics:[{status:'gap'}]}:{}));await f.api.browse(host);const row=f.api.state.rows.get('r1');await f.api.page('delta','delta');assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,1);
@@ -466,7 +478,7 @@ test('scan observation respects hidden/no-overlap/backoff and, with follow pause
   await f.api.browse(host);f.api.setFollow(false,{byScroll:true});f.setNow(f.api.state.nextPoll);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,1);f.doc.hidden=false;
   hold=true;const pending=f.api.poll();await f.flush();await f.api.poll();assert.equal(f.requests.length,2);release();await pending;hold=false;
   f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(f.requests.length,2); // ordinary history remains explicit
-  stage=0;await f.api.browse(host);assert.equal(f.api.state.indexingContinuation,'scan');
+  stage=0;await f.api.browse(host,null,null,{reload:true});assert.equal(f.api.state.indexingContinuation,'scan');
   fail=true;await f.api.poll();assert.equal(f.requests.length,4);
   await f.api.poll();assert.equal(f.requests.length,4);assert.equal(f.api.state.indexingContinuation,'scan');assert.equal(f.api.state.failures,1);
   await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.state.indexingContinuation,null);

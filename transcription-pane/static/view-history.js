@@ -1246,10 +1246,11 @@ const opcViewHistory = (() => {
     // Show in conversation: the page around shows the turn; a turn it cannot show here (tapped on the other device, or
     // its conversation no longer listed) says so instead of doing nothing.
     function showRootTurn() {
+      const pressedAt = Date.now();
       const t = root()?.turn; if (!t || typeof showTurn !== 'function') return;
       closeAll();
       let shown;
-      try { shown = showTurn(clone(t)); } catch (e) { shown = Promise.reject(e); }
+      try { shown = showTurn({...clone(t), pressedAt}); } catch (e) { shown = Promise.reject(e); }
       Promise.resolve(shown).then(ok => {
         if (ok === false) note?.('That conversation turn cannot be shown here (it may have been tapped on the other device, or its conversation is no longer listed).', true);
       }, () => note?.('That conversation turn could not be shown.', true));

@@ -14,7 +14,7 @@
   const until=async(fn,what)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(25);}throw Error(what+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text();
+    const base=new URL('../static/',location.href),read=async n=>(n==='sessions.js'||n==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(await fetch(new URL(n,base))).text();
     const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',

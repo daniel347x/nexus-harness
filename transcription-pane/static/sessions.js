@@ -77,12 +77,14 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Viewer and Programs adapter: injects desktop transport, exact identity resolution and geometry into the shared model and paints its patches. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
+  //   comment=Viewer and Programs adapter: injects desktop transport, selection-owned exact binding renewal and geometry into the shared model and paints its patches. One conversation-selection owner routes opens, starred Shows, reconnects and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
     // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
     const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+    // The one selection owner's pure half (conversation-selection.js): every page and sandbox loads it before this shell.
+    const {roleFactsOf,describe}=globalThis.opcConversationSelection;
     const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
     const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
       clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
@@ -133,12 +135,17 @@
     let pendingReadingWrite=null;
     let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
-    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),resolveBinding:(...a)=>renewIdentity(...a)},limits,clock:{now:()=>Date.now()},
+    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),
+      resolveBinding:(identity,scope)=>selection.renewCurrentBinding(identity,scope,{intent:selection.snapshot().intent})},limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
         selected:key=>views.has(key) && selected(views.get(key).node),
         protected:key=>views.has(key) && protectedRow(views.get(key)),
         defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
         warn,callStatus}});
+    const selection=globalThis.opcConversationSelection.createConversationSelection({
+      resolveBinding:(identity,scope)=>pageReader.resolveBinding(identity,scope),
+      present:presentSelection,targetOwner:{choose:chooseTarget,settle:settleTarget},
+      itemReader:globalThis.opcItemStars || null});
     // The one Rounds owner of this viewer (conversation-rounds.js, C6): membership from the model's rows, the outline,
     // read state and totals; this shell supplies only its transport, geometry and repaint.
     const roundsOwner=globalThis.opcConversationRounds?.createConversationRounds({model,descriptor:roundsDescriptor,
@@ -1749,7 +1756,7 @@
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
     function managerNames(row) { return isOpenCode(row)?[row.title]:[row?.sessionLabel,row?.title]; }
     function isManagerRow(row) {
-      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
+      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):roleFactsOf(row).isManager && role(row)!=='subagent');
     }
     function managerRows() {
       return [...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])];
@@ -2654,7 +2661,20 @@
         time:Number.isFinite(row.time)?row.time:null};
     }
     function rowUuid(row) { const uuid=model.lookupRow(row?.key)?.event.uuid;return typeof uuid==='string' && uuid?uuid:null; }
-    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude', history:archived(s)}; }
+    // The one binding identity a conversation on screen declares: its viewer projection, C1 session key and scope label,
+    // for the owner's viewId and the server's binding grammar (P4/P6/P8 build their targets from it).
+    // @beacon[
+    //   id=opc-pane@bindingIdentity,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=One binding identity for a conversation (viewBinding, descriptorOf, browse): the projection by archived, OpenCode, host or native; the C1 conversationKey; and the scope label of the given scope, else the session's main scope, else its first, else main. Never an adapter identity, a title or a label.,
+    // ]
+    function bindingIdentity(session, scope = null, leaf = null) {
+      const scopes=session?.scopes, chosen=scope || scopes?.find(s=>s.label==='main') || scopes?.[0];
+      return {projection:archived(session)?'history':isOpenCode(session)?'opencode':session?.source==='host'?'host':'native',
+        sessionKey:conversationKey(session),scope:chosen?.label || 'main',leaf};
+    }
+    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude',history:archived(s),...(s?(s.descriptor || describe(s,bindingIdentity(s))):{})}; }
     // @beacon[
     //   id=opc-pane@callTurn,
     //   slice_labels=opc-pane,
@@ -2684,16 +2704,10 @@
     //   id=opc-pane@managerConversation,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=D1's one condition on the desktop: is this conversation a Manager's? A live OpenCode conversation by its server-validated Manager facts; a 📦 History OpenCode copy by the archived row's recorded kind/role/ocRole (never the cleared Send manager claim, a title or a label); a Claude one by its registry role (realRole manager, a History copy's archived host role included) and never a subagent. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
+    //   comment=D1's one condition on the desktop: is this conversation a Manager's? roleFactsOf's single recorded-role rule decides, on a delivered descriptor's roleFacts or on the session's own recorded role, so a live OpenCode conversation, a 📦 History copy and a Claude row all answer from recorded facts, never a title, label, claim, display hint, Send capability or CSS class, and a recorded child is never the main Manager. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
     // ]
-    function recordedOpenCodeManager(s) {
-      return !!s && (s.kind==='manager' || s.role==='Manager' || s.ocRole==='manager' || s.displayRole==='manager');
-    }
-    function managerConversation(s) {
-      if(!s)return false;
-      if(archived(s) && (s.archivedBackend==='opencode' || String(s.key || '').startsWith('opencode:')))return recordedOpenCodeManager(s);
-      return isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
-    }
+    function recordedOpenCodeManager(s) { return managerConversation(s); }
+    function managerConversation(s) { return !!s && roleFactsOf(s.descriptor ? {roleFacts:s.descriptor.roleFacts} : s).isManager; }
     function starContext() {
       const s=state.session;if(!s)return null;
       const manager=managerConversation(s);
@@ -2767,12 +2781,16 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history; a cold exact target can ask for earlier room under the same intent. Only a current landing scrolls and flashes. A keyed miss reports under the Starred list and a keyed landing clears that line; read-only opens keep Send and drafts untouched.,
+    //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps before beginning either intent, leaving a newer pending jump current, and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
     // ]
-    async function showTurn(turn, intent=beginReadingNavigation()) {
+    async function showTurn(turn, intent=null, viewIntent=null) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
-      const key=typeof turn.key==='string'?turn.key:null,readOnly=!!turn.readOnly;
-      const current=()=>model.isCurrentNavigation(intent);
+      if(Number.isFinite(turn.pressedAt) && turn.pressedAt<selection.snapshot().lastPressAt)return false;
+      intent ??= beginReadingNavigation();
+      viewIntent ||= selection.begin('show');
+      if(!selection.current(viewIntent))return false;
+      const key=typeof turn.key==='string'?turn.key:null,readOnly=true;
+      const current=()=>selection.current(viewIntent) && model.isCurrentNavigation(intent);
       const sameView=()=>identityOf(state.session)===d.identity && (!d.scopeLabel || state.scope?.label===d.scopeLabel);
       if(!current())return false;
       const positional=!key && !turn.uuid, wantedEpoch=turn.epoch ?? (positional?d.fileEpoch:null);
@@ -2791,23 +2809,35 @@
       const resident=sameView() && !!exactRow(snapshot());
       if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
       if(!sameView()) {
-        let opening;
-        if(d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}opening=openOpenCode(d.id,{readOnly});}
+        let opening,exact=false;
+        const history=d.identity.startsWith('history:') || d.backend==='history';
+        if(!history && d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}opening=openOpenCode(d.id,{readOnly,intent:viewIntent});}
         else {
-          const listed=()=>state.inventory.find(r=>identityOf(r)===d.identity && Array.isArray(r.scopes));
-          let row=identityOf(state.session)===d.identity ? state.session : listed();
-          if(!row){await list();if(!current())return false;row=listed();}
-          if(!row && d.parentUuid && d.agentId)row=await sameSession({parentUuid:d.parentUuid,agentId:d.agentId,role:'subagent',source:d.source}).catch(()=>null);
-          if(!current())return false;
-          if(!row){notice((turn.session.title || 'That conversation')+' is not listed any more.',true);return false;}
-          const scope=d.scopeLabel?row.scopes?.find(s=>s.label===d.scopeLabel):null;
-          if(d.scopeLabel && !scope){notice('That conversation scope is not listed any more.',true);return false;}
-          opening=browse(row,scope,null,{readOnly});
+          const supports=r=>identityOf(r)===d.identity && Array.isArray(r?.scopes) && (!d.scopeLabel || r.scopes.some(s=>s.label===d.scopeLabel));
+          const row=supports(state.session)?state.session:state.inventory.find(supports);
+          if(row) {
+            const scope=d.scopeLabel?row.scopes.find(s=>s.label===d.scopeLabel):null;
+            opening=browse(row,scope,null,{readOnly,intent:viewIntent});
+          } else {
+            const projection=history?'history':d.source==='host'?'host':'native';
+            const sessionKey=history?(typeof d.key==='string'?d.key:d.identity.slice(8)):
+              'claude:cc-'+(d.agentId?d.parentUuid:d.uuid)+(d.agentId?'/agent-'+d.agentId:'');
+            const identity={projection,sessionKey,scope:d.scopeLabel || 'main',leaf:null};
+            exact=true;
+            opening=selection.chooseView({...identity,viewId:globalThis.opcConversationSelection.viewIdOf(identity),facts:d},{readOnly,intent:viewIntent});
+          }
         }
-        // browse installs the binding synchronously. Its close invalidates the old
-        // binding's intent; continue on the one we just opened, not a later choice.
-        intent=beginReadingNavigation();
-        await opening;
+        // Resident opens install synchronously; an exact open acquires its binding
+        // first, so its navigation intent must follow the completed open.
+        if(!exact)intent=beginReadingNavigation();
+        const out=await opening;
+        if(!selection.current(viewIntent))return false;
+        if(exact) {
+          if(out.outcome==='missing'){notice('That conversation is not available any more.',true);return false;}
+          if(out.outcome==='unavailable'){notice('That conversation could not be opened: '+out.error,true);return false;}
+          if(out.outcome==='superseded')return false;
+          intent=beginReadingNavigation();
+        }
         if(!current() || !sameView())return false;
       }
       const {epoch,bindingRevision}=snapshot(), viewport=$('history-viewport');
@@ -2908,73 +2938,78 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new intent, resolve the exact position if needed and delegate to showTurn. Failure reports under the Starred list; a forget tombstone never opens live and Send and drafts stay untouched.,
+    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
-      let intent=beginReadingNavigation();
-      const current=()=>model.isCurrentNavigation(intent),resident=model.lookupItem(key);
-      if(resident && state.session) {
-        showPane('conversation');
-        return showTurn({session:{descriptor:{identity:identityOf(state.session)}},seq:resident.seq,key,readOnly:true},intent);
-      }
-      let where;
-      try{where=await opcItemStars.resolve(key);}catch(e){if(current())starNotice('Cannot find that starred item: '+e.message);return false;}
-      if(!current())return false;
-      showPane('conversation');
-      const live=where.live,title=entry?.label?.title || null,attempted=new Set();let missing=false,failure=null;
+      let where,missing=false,failure=null;
+      const title=entry?.label?.title || null;
+      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
       const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
         isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:'claude',address:[session.sessionRef,scope?.scopeRef]};
-      const turn=async(session,scope=null)=>{
-        if(!current())return false;
-        scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
-        const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
-        let found;
-        try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return false;}
-        if(!current())return false;
-        if(!Number.isSafeInteger(found.seq)){
-          if(found.available && found.complete)missing=true;
-          else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
-          return false;
-        }
-        // A host and its native transcript have the same conversation key but different addresses and row numbers.
-        if(JSON.stringify(readerOf(state.session || {},state.scope))!==address){
-          const opening=browse(session,scope,null,{readOnly:true});
-          intent=beginReadingNavigation();
-          await opening;
-        }
-        if(!current())return false;
-        return showTurn({session:{title,descriptor:{identity:identityOf(session),scopeLabel:scope?.label}},seq:found.seq,key,readOnly:true},intent);
-      };
-      if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
-        if(await turn(state.session,state.scope))return true;
-      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
-      // A copy. The recorded program wins; the star's saved core is only the fallback. The inventory and History rows stay as they were.
-      const withProgram=row=>({...row,program:sessionProgram(row) || savedProgram});
-      if(current() && !state.archive && live?.backend==='opencode')if(await turn({...openCodeSession(live.id),program:savedProgram}))return true;
-      if(current() && !state.archive && live?.backend==='claude') {
-        for(let pass=0;pass<3 && current();pass++) {
-          if(pass)await list(pass===2);
-          if(!current())return false;
-          if(live.agentId) {
-            const row=await sameSession({parentUuid:live.uuid,agentId:live.agentId,role:'subagent',source:'native'}).catch(()=>null);
-            if(row && await turn(withProgram(row)))return true;
-          } else {
-            const rows=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
-              .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0));
-            for(const row of rows)if(await turn(withProgram(row)))return true;
+      const out=await selection.showItem({
+        resident:()=>state.session && model.lookupItem(key)?{session:state.session,scope:state.scope,seq:model.lookupItem(key).seq}:null,
+        locate:async intent=>{
+          const current=()=>selection.current(intent),attempted=new Set();
+          try{where=await opcItemStars.resolve(key);}catch(e){failure=e.message;return null;}
+          if(!current())return null;
+          const turn=async(session,scope=null)=>{
+            if(!current())return null;
+            scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
+            const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return null;attempted.add(address);
+            let found;
+            try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return null;}
+            if(!current())return null;
+            if(!Number.isSafeInteger(found.seq)){
+              if(found.available && found.complete)missing=true;
+              else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
+              return null;
+            }
+            return {session,scope,seq:found.seq};
+          };
+          let found;
+          if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
+            if(found=await turn(state.session,state.scope))return found;
+          const live=where.live;
+          if(current() && !state.archive && live?.backend==='opencode')
+            if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
+          if(current() && !state.archive && live?.backend==='claude') {
+            const target={projection:live.executionId?'host':'native',
+              sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
+            try {
+              const r=await selection.resolveExact(target,{intent});
+              if(!current())return null;
+              if(r.outcome==='ok') {
+                if(found=await turn(sessionFromBinding(target,r.binding,r.descriptor)))return found;
+              } else if(r.outcome!=='missing' && r.error)failure=r.error;
+            } catch(e){failure=e.message;}
           }
+          if(current() && where.history) {
+            try {
+              const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
+              if(!current())return null;
+              const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
+              if(row && (found=await turn({...historySession(row),program:sessionProgram(row) || savedProgram})))return found;
+            } catch(e){if(e.code!==404)failure=e.message;}
+          }
+          return null;
+        },
+        open:(found,intent)=>{
+          showPane('conversation');
+          // A host and its native transcript share a key but not addresses or row numbers.
+          if(JSON.stringify(readerOf(state.session || {},state.scope))!==JSON.stringify(readerOf(found.session,found.scope)))
+            return browse(found.session,found.scope,null,{readOnly:true,intent});
+        },
+        land:(found,intent)=>{
+          showPane('conversation');
+          return showTurn({session:{title,descriptor:{identity:identityOf(found.session),scopeLabel:found.scope?.label}},
+            seq:found.seq,key,readOnly:true},beginReadingNavigation(),intent);
         }
-      }
-      if(current() && where.history) {
-        try {
-          const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
-          const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-          if(row && await turn({...historySession(row),program:sessionProgram(row) || savedProgram}))return true;
-        } catch(e){if(e.code!==404)failure=e.message;}
-      }
-      if(current())starNotice(failure?'Cannot find that starred item: '+failure:missing?
+      });
+      if(out.outcome==='attached')return true;
+      if(out.outcome==='superseded')return false;
+      if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
+        state.archive && where?.live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
@@ -5137,20 +5172,96 @@
       state.scrollIntent=0;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
+    function viewIdOfSession(session,scope,leaf) {
+      return globalThis.opcConversationSelection.viewIdOf(bindingIdentity(session,scope,leaf));
+    }
+    function autoTargets(session,scope) {
+      scope=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      return (!isOpenCode(session) && !archived(session) && parentEditor && !!scope && scope.label==='main' &&
+        session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
+        (isOpenCode(session) && !!session.managerClaim);
+    }
+    function chooseTarget({target,intent}) {
+      if(isOpenCode(target.session)) {
+        // Attachment idles the presenter, not a deliberate Manager choice's existing validation.
+        // Validate the mounted session, which need not be the fresh object made by openOpenCode.
+        if(selection.attached(target.viewId) && viewIdOfSession(state.session,state.scope,state.leaf)===target.viewId)
+          void validateOpenCodeManager(state.session,state.generation,{autoTarget:true,intent});
+      } else if(ref(target.session.targetRef))useTarget(target.session.targetRef,true);
+    }
+    function settleTarget({target}) {
+      if(!isOpenCode(target.session) && state.session===target.session && !target.session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+    }
     // @beacon[
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top, beneath the newest Manager's family on desktop (inTopSection); browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target, except view-only (readOnly, the ★ list's Show in conversation: state.viewOnly holds that identity through its own reloads, scopes and reconnects until a deliberate ▤ or Manager row click, another conversation or Use as Send / Refine target); History stays read-only and no browsing wakes a process.,
+    //   comment=The desktop open adapter: reject a superseded supplied intent before any shell change, preserve History conversion and the view-only mark, and give cached recorded facts the target's current canonical view identity. Auto-targeting Managers use the owner's target handoff; read-only opens never do. Same-view reselect keeps the loaded model and a deliberate OpenCode Manager choice still validates its Send handoff without presenting again; explicit Reload opens anew. No browsing wakes a process.,
     // ]
-    async function browse(session, scope=null, leaf=null, {readOnly=false}={}) {
-      const childGeneration=state.childGeneration;
-      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
-      if(!state.topManager)state.topManager=selectedManager();
+    function browse(session, scope=null, leaf=null, {readOnly=false,intent=null,reload=false}={}) {
+      if(intent && !selection.current(intent))return Promise.resolve({outcome:'superseded',intent});
       if(archived(session) && session.backend!=='history')session=historySession(session);
       const identity=identityOf(session);
       if(readOnly)state.viewOnly=identity;else if(state.viewOnly && state.viewOnly!==identity)state.viewOnly=null;
       const viewOnly=state.viewOnly===identity;
+      const s=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      const target={...bindingIdentity(session,s,leaf),viewId:viewIdOfSession(session,s,leaf),session,shellScope:s,facts:session};
+      // Cached descriptors retain recorded facts across scope changes, not the old scope's view identity.
+      target.facts={...session,descriptor:{...describe(session,target),viewId:target.viewId,sessionKey:target.sessionKey}};
+      return !viewOnly && autoTargets(session,s) ? selection.chooseManager(target,{intent,reload}) :
+        selection.chooseView(target,{readOnly:viewOnly,intent,reload});
+    }
+    // @beacon[
+    //   id=opc-pane@presentSelection,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=The selection owner's presentation adapter: resident opens enter the viewer synchronously; successful exact bindings build the addressed session and mark read-only views before presentation. Refreshed descriptor facts repaint the ribbon only for the same canonical view.,
+    // ]
+    function presentSelection(p) {
+      if(p.phase==='descriptor') {
+        if(state.session && viewIdOfSession(state.session,state.scope,state.leaf)===p.target.viewId) {
+          state.session.descriptor=p.descriptor;ribbon();
+        }
+      } else if(p.phase==='open') {
+        const session=p.target.session || sessionFromBinding(p.target,p.binding,p.descriptor);
+        if(!p.target.session && p.readOnly)state.viewOnly=identityOf(session);
+        return presentView(session,p.target.shellScope || session.scopes[0],p.target.leaf,{readOnly:p.readOnly,intent:p.intent});
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@sessionFromBinding,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=Builds the exact read-only viewer session from binding handles and recorded descriptor facts. Claude children retain their own structural identity; History goes through historySession, OpenCode keeps its recorded row facts, and a known saved program survives an uninformative binding.,
+    // ]
+    function sessionFromBinding(target,binding,descriptor) {
+      const title=descriptor.title || target.facts?.title || null;
+      const program=descriptor.program ?? target.facts?.program ?? null;
+      const role=descriptor.roleFacts.role==='unknown'?null:descriptor.roleFacts.role;
+      if(target.projection==='opencode')return {...openCodeSession(target.sessionKey.slice(9)),program};
+      const scopes=[{label:target.scope || 'main',scopeRef:binding.scopeRef}];
+      if(target.projection==='history')return historySession({archived:{key:target.sessionKey},key:target.sessionKey,
+        id:target.sessionKey.startsWith('opencode:')?target.sessionKey.slice(9):null,
+        sessionRef:binding.sessionRef,scopes,title,role,program,descriptor});
+      const key=target.sessionKey.slice('claude:cc-'.length),at=key.indexOf('/agent-');
+      const parentUuid=at<0?null:key.slice(0,at),agentId=at<0?null:key.slice(at+7),uuid=at<0?key:null;
+      return {...(target.facts || {}),sessionRef:binding.sessionRef,scopes,
+        source:target.projection==='host'?'host':target.facts?.source || 'native',
+        executionId:binding.executionId ?? target.facts?.executionId ?? null,generation:binding.generation ?? null,
+        uuid,parentUuid,agentId,role:agentId?'subagent':role,roleSource:descriptor.roleFacts.provenance,
+        title,program,descriptor,targetRef:null};
+    }
+    // @beacon[
+    //   id=opc-pane@presentView,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path under this open's intent. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
+    // ]
+    async function presentView(session,scope,leaf,{readOnly,intent}) {
+      const childGeneration=state.childGeneration;
+      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
+      if(!state.topManager)state.topManager=selectedManager();
+      const viewOnly=state.viewOnly===identityOf(session);
       if(isOpenCode(session) || archived(session)) {
         // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
         if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
@@ -5167,6 +5278,7 @@
       // Opening a different conversation lands on its newest turn, following, whatever the
       // last one was doing; a reload of the same conversation keeps Dan's choice.
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
+      for(const id of selection.snapshot().attached)selection.detach(id);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
@@ -5177,18 +5289,16 @@
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
-      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=!viewOnly && !isOpenCode(session) && !archived(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
-      // Inventory carries session-only authority, so validation starts alongside
-      // the history read, never after a cold replay drain. No text is sent.
-      if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
+      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
       state.leaf=leaf;
       // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
       // an empty or still-loading conversation is still usable as a target.
-      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly}) : null;
+      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
       await model.open({binding:viewBinding(),viewId:identityOf(session)});
+      if(!selection.current(intent))return {outcome:'superseded'};
+      selection.attach(viewIdOfSession(session,scope,leaf),model);
       if(managerCheck)await managerCheck;
-      if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+      if(!selection.current(intent))return {outcome:'superseded'};
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
@@ -5196,7 +5306,7 @@
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; until it answers, every capability stays false.,
+    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display and role facts only (title else the id; agent/model/folder/parent else null; the listed row's or the given row's role word and kind, and a known program). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; the claim never becomes an ocRole or a role fact, manager stays null and every capability stays false until that validation answers.,
     // ]
     function openCodeSession(rowOrId) {
       const given=rowOrId && typeof rowOrId==='object'?rowOrId:null,id=given?given.id:rowOrId;
@@ -5205,10 +5315,13 @@
       const fact=key=>[listed?.[key],given?.[key]].find(v=>typeof v==='string' && v) || null;
       const busy=[listed?.busy,given?.busy].find(v=>typeof v==='boolean');
       const claimed=openCodeManagerClaim(given || listed),claim=claimed?'row':typeof rowOrId==='string'?'id':given?.managerClaim || null;
-      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:claimed?'manager':null;
+      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:null;
       return {backend:'opencode',source:'opencode',id,sessionRef:id,scopes:[{label:'main',scopeRef:'main'}],
         capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
         title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
+        program:[listed && sessionProgram(listed),given && sessionProgram(given),given?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || '')) || null,
+        role:[listed?.role,given?.role].find(v=>typeof v==='string' && v) || null,
+        kind:[listed?.kind,given?.kind].find(v=>typeof v==='string' && v) || null,
         manager:null,target:null,managerClaim:claim,managerError:null,managerIdentityChanged:false,ocRole};
     }
     // @beacon[
@@ -5276,16 +5389,16 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of a selected OpenCode Manager by its full sid, beside the history read: a genuine root Manager gets its witness, model and per-Manager context, then the parent editor is auto-targeted (not when browse opened it view-only: autoTarget false); any other answer or a failure leaves the conversation exactly view-only and the editor's target untouched. Never launches, resumes, sends or controls anything.,
+    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. Other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
     // ]
-    async function validateOpenCodeManager(session,generation,{autoTarget=true}={}) {
+    async function validateOpenCodeManager(session,generation,{autoTarget=true,intent=null}={}) {
       try {
         const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
-        if(generation!==state.generation || state.session!==session)return false;
+        if(generation!==state.generation || state.session!==session || (intent && !selection.current(intent)))return false;
         if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
         return applyOpenCodeManager(session,data,{autoTarget});
       } catch(e) {
-        if(generation===state.generation && state.session===session) {
+        if(generation===state.generation && state.session===session && (!intent || selection.current(intent))) {
           session.managerError=String(e.message || e).slice(0,200);
           const authority=e.code===409 && (e.status==='not-manager' || e.status==='identity');
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
@@ -5322,14 +5435,14 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar conversation icon, a Manager row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
+    //   comment=The desktop OpenCode entry point: pass the caller's selection intent and read-only policy through both live and History browse paths. A genuine root Manager is GET-validated alongside history; read-only Shows never auto-target. History uses its archived reader, never validation. The phone's sidebar-only page never opens one here.,
     // ]
-    async function openOpenCode(rowOrId,{readOnly=false}={}) {
+    async function openOpenCode(rowOrId,{readOnly=false,intent=null}={}) {
       if(sidebarOnly)return;
-      if(archived(rowOrId))return browse(historySession(rowOrId),null,null,{readOnly}); // a 📦 History row: read-only, never /api/opencode/manager
+      if(archived(rowOrId))return browse(historySession(rowOrId),null,null,{readOnly,intent}); // a 📦 History row: read-only, never /api/opencode/manager
       let session;
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
-      await browse(session,null,null,{readOnly});
+      return browse(session,null,null,{readOnly,intent});
     }
     // How much longer catching up stays silent (≤ 0: its line shows); since is when the first slow read began.
     function catchingUpWait() {
@@ -5406,86 +5519,60 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
+    //   comment=Deliberate Reconnect allocates its selection intent before acquisition, renews the selected Claude conversation's exact binding and named scope, then reloads newest Following with fresh handles and same-key recorded facts. Only an auto-targeting Manager reads inventory once for its targetRef; neither renewal nor reconnect walks lists for identity. No selection opens the newest Manager; OpenCode and History reopen their same identity directly. Every continuation stops under a newer press; binding failures keep the current view and say why.,
     // ]
     async function reconnect() {
-      if(state.reconnecting)return;state.reconnecting=true;ribbon();
+      if(state.reconnecting)return;
+      const intent=selection.begin('reconnect');
+      state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
-      // CV-215: the conversation this Reconnect stands for. If Dan opens another one while it awaits, it stops.
-      let shown=identityOf(was);
-      const departed=()=>identityOf(state.session)!==shown;
       try {
         if(isOpenCode(was) || archived(was)) {
           const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row);
-          if(departed())return;
+          await browse(row,null,null,{intent,reload:true});
+          if(!selection.current(intent))return;
           notice('Reconnected: '+sessionName(row)+' · its newest turn');
           return;
         }
-        const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
-        const before=state.inventoryAt;await list(withHistory);
-        if(departed())return;
-        if(state.inventoryAt===before){await list(withHistory);if(departed())return;} // one retry: another tab may hold the scan
-        const row=was?await sameSession(was):newestManager();
-        if(departed())return;
-        if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
+        let row;
+        if(was) {
+          const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
+            {scope:scopeLabel || 'main'},{intent});
+          if(r.superseded)return;
+          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
+          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
+          // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
+          if(autoTargets(was,was.scopes?.find(s=>s.label===scopeLabel) || null)) {
+            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            if(!selection.current(intent))return;
+          }
+          const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+          const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
+          row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+            generation:r.binding.generation ?? was.generation,
+            scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
+            targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
+        } else {
+          const before=state.inventoryAt;await list();
+          if(!selection.current(intent))return;
+          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
+          row=newestManager();
+          if(!selection.current(intent))return;
+          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
+        }
         // The fold's lines from the old handles start again from neutral; the orange subagent line
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
         model.setFollow(true);state.newCount=0;
-        shown=identityOf(row);
-        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
-        if(departed())return;
+        await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
+        if(!selection.current(intent))return;
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
-      } catch(e) {if(!departed())notice('Reconnect failed: '+e.message,true);}
+      } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
-    }
-    // The same conversation in the freshly read list: its host execution (a newer generation is the
-    // same conversation), its transcript, or a subagent found again under its parent. An OpenCode
-    // conversation is the same ses_, rebuilt without any inventory or subagent read.
-    async function sameSession(was) {
-      if(isOpenCode(was))return openCodeSession(was);
-      if(role(was)!=='subagent')
-        return state.inventory.filter(r=>role(r)!=='subagent' && identityOf(r)===identityOf(was)).sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
-      const parent=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===was.parentUuid).sort((a,b)=>Number(b.source==='host')-Number(a.source==='host'))[0];
-      if(!parent)return null;
-      let cursor=null;
-      for(let i=0;i<64;i++) {
-        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));envelope(data);
-        const hit=listField(data.sessions,'subagents').find(r=>r && identityOf(r)===identityOf(was) && ref(r.sessionRef) && Array.isArray(r.scopes));
-        if(hit)return hit;
-        if(!data.hasMore || !ref(data.nextCursor))break;cursor=data.nextCursor;
-      }
-      return null;
-    }
-    // Exact binding first. For a Claude host/native view, a non-ok answer other than missing keeps the
-    // legacy list re-acquisition reachable (ruling [ap:TQF0XO]; R2 [ap:R9EB5M]); U23/U28 own its removal.
-    // @beacon[
-    //   id=opc-pane@renewIdentity,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Exact binding first; a Claude non-ok answer other than missing keeps the ruled legacy list re-acquisition; never browses, resets, targets or throws.,
-    // ]
-    async function renewIdentity(identity, scope) {
-      const answer = await pageReader.resolveBinding(identity, scope);
-      const was = state.session;
-      if (answer.outcome === 'ok' || answer.outcome === 'missing' || !was || isOpenCode(was) || archived(was) ||
-        conversationKey(was) !== identity.sessionKey) return answer;
-      try {
-        const withHistory = (role(was)==='subagent' ? state.childParent?.source : was.source) !== 'host';
-        const before = state.inventoryAt; await list(withHistory);
-        if (state.inventoryAt === before) return answer;
-        const row = await sameSession(was).catch(() => null);
-        const s = row?.scopes?.find(x => x.label === scope?.scope) || row?.scopes?.find(x => x.label === 'main') || row?.scopes?.[0];
-        if (!row || !s) return answer;
-        return {outcome:'ok', descriptor:null, error:null, binding:{projection:identity.projection, sessionKey:identity.sessionKey,
-          sessionRef:row.sessionRef, scopeRef:s.scopeRef, fileEpoch:null, leaf:null,
-          executionId:row.executionId ?? null, generation:Number.isSafeInteger(row.generation) ? row.generation : null}};
-      } catch { return answer; }
     }
     // With nothing selected: the newest Manager (a live one first).
     function newestManager() {
@@ -5503,26 +5590,33 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Thin delegate: a pending model renewal retries at the existing poll; the model owns the exact identity read, repair, whole-source proof and single commit.,
+    //   comment=Thin delegate: a pending model renewal retries at the existing poll through the selection owner's exact binding read and captured press intent, with no list fallback. The model keeps ownership of repair, whole-source proof and the single commit.,
     // ]
     async function resync() {
       if(!snapshot().renewal || state.reconnecting)return;
       return model.resync('poll');
     }
+    // @beacon[
+    //   id=opc-pane@browseUuid,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Launch-open adapter: allocate the view intent before one inventory read on a miss, then open only if that press is still current and the host row is not already shown. No late launch reply can override a newer choice.,
+    // ]
     async function browseUuid(uuid) {
+      const intent=selection.begin('view');
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
-      if(!row){await list();row=find();}
-      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
+      if(!row){await list();if(!selection.current(intent))return;row=find();}
+      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row,null,null,{intent});
     }
     // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
     // cursor or a position (never scope/leaf/target).
     function viewBinding() {
-      const hist=archived(state.session),oc=isOpenCode(state.session);
+      const hist=archived(state.session),oc=isOpenCode(state.session),identity=bindingIdentity(state.session,state.scope,state.leaf);
       return {backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,
-        projection:hist?'history':oc?'opencode':state.session.source==='host'?'host':'native',
-        sessionKey:conversationKey(state.session),scope:state.scope?.label || 'main',
+        projection:identity.projection,
+        sessionKey:identity.sessionKey,scope:identity.scope,
         key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
     }
     function address(cursor) {
@@ -7071,7 +7165,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Reload explicitly reopens through the selection owner rather than attaching the shown view. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7176,7 +7270,7 @@
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
-      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope);};
+      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
       $('history-target').onclick=()=>useTarget();
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);

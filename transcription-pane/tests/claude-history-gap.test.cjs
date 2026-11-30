@@ -8,6 +8,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
@@ -97,7 +98,7 @@ function fixture(srv,{limits={maxResidentRows:200}}={}) {
     return {...model,open(...args){stats.open++;return model.open(...args);},
       close(...args){stats.close++;return model.close(...args);}};
   }};
-  vm.runInNewContext(source,context);
+  vm.runInNewContext(__u23Selection+'\n'+source,context);
   context.document=doc;
   const api=context.opcClaudeHistory.create(doc,{limits});
   const tick=async(n=1)=>{for(let i=0;i<n;i++){clock+=700;await api.poll();await new Promise(r=>setImmediate(r));

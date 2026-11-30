@@ -16,6 +16,12 @@
       read('diff-view.js'),read('diff-view.css'),read('status-toast.css'),read('status-toast.js'),read('quota-halt.js'),
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
     const reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    // U23: a query flag runs one piece's checks over this fixture's real phone page instead of the whole suite.
+    const piece=new URLSearchParams(location.search).get('u23');
+    // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
+    // the unchanged real base shell loads (no stub, no skip). The literal asset name is what P3.1 checks for.
+    const readIfPresent=async name=>{const r=await fetch(new URL(name,base));if(r.status===404)return '';if(!r.ok)throw Error(name+' loader response: '+r.status);return (await r.text())+'\n';};
+    const selectionJs=await readIfPresent('conversation-selection.js');
     const [recordsJS,draftsJS,draftsCSS]=await Promise.all(['edit-records.js','drafts.js','drafts.css'].map(name=>read(name)));
     const [pickerJS,marksJS,pickerCSS]=await Promise.all(['model-picker.js','marks.js','model-picker.css'].map(name=>read(name)));
     const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14), SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14),
@@ -119,6 +125,16 @@
         // A stopped Claude host: its own routes answer as the pane does then (launch defaults and first messages are pane-served).
         if(fx.claudeDown&&/^\\/api\\/claude\\/(sessions|state|events|receipt|control-receipt|send|control|launch-manager|reconnect|context|target)$/.test(u.pathname)){
           fx.claudeHost.push(u.pathname);return json(claudeEnv({status:'unavailable',error:'host unavailable; retained history is independent'}),502);}
+        if(u.pathname==='/api/conversation/binding'){
+          // U23-P9 fixtures: an exact read-only identity to binding for the live OpenCode conversations this page opens.
+          // The server's own OpenCode route records no role, so it answers unknown (question 10): never a Manager.
+          const session=q.sessionKey||'',sid=session.startsWith('opencode:')?session.slice(9):null,row=sid?ocRowOf(sid):null;
+          if(!sid||!row)return json(env({schemaVersion:1,backend:'conversation',outcome:'missing',descriptor:null,binding:null,error:'no live conversation for that identity',status:'missing'}),404);
+          return json(env({schemaVersion:1,backend:'conversation',outcome:'ok',error:null,status:'ok',
+            descriptor:{viewId:q.projection+':'+session+':'+(q.scope||'')+':'+(q.leaf||''),sessionKey:session,
+              roleFacts:{role:'unknown',provenance:'opencode',isManager:false,isMain:(q.scope||'main')==='main'},program:null,title:row.title,label:row.title},
+            binding:{projection:q.projection,sessionKey:session,sessionRef:sid,scopeRef:q.scope||'main',fileEpoch:null,leaf:q.leaf||null}}));
+        }
         if(u.pathname==='/api/claude/sessions'){
           if(fx.failClaudeInventory)return json(claudeEnv({status:'unavailable',error:'fixture Claude host down'}),503);
           data=claudeEnv({sessions:q.role==='Manager'?[fx.C]:[],hasMore:false,status:'complete'});
@@ -249,7 +265,7 @@
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');
@@ -260,6 +276,35 @@
     const recs=()=>[...fx.store].filter(([k])=>k.startsWith('pane_m_v1:manager:opencode:send:')).map(([,v])=>JSON.parse(v));
     await mount();
     box=el('draft');
+    // U23: ?u23=p9 runs only P9's checks over this fixture's real phone page, and reports a non-empty result.
+    if(piece){
+      try{
+        if(piece==='p9'){
+          await api.selectManager(SID_A);
+          await until(()=>el('messages').textContent.includes('OPENCODE_ANSWER'),'A conversation');
+          edit('A draft must survive the Show.');
+          const selBefore=api.state.selected,revBefore=api.state.selectionRevision,targetBefore=api.state.target?.sessionId,storeBefore=fx.store.get('pane_m_v1:target');
+          // View and the rounds sheet pass a Manager turn with no readOnly flag; every Show is read-only.
+          const shown=await w.opcShowTurn({session:{kind:'manager',opencodeSessionId:SID_B,title:'OpenCode B',label:'Manager'},seq:2,uuid:'u2'});
+          await sleep(80);
+          const lit=[...el('messages').querySelectorAll('.m-flash')];
+          record('U23-P9 · a Manager turn shown from View opens that Manager read-only: the Send target, the selection and the draft stay ['+
+            JSON.stringify({shown,selected:api.state.selected,viewing:api.state.viewing?.sessionRef,label:api.state.viewing?.label,revision:api.state.selectionRevision,
+              target:api.state.target?.sessionId,store:fx.store.get('pane_m_v1:target'),draft:box.value,flash:lit.length,status:el('status').textContent,errors:fx.postErrors})+']',
+            shown===true&&api.state.selected===selBefore&&api.state.target?.sessionId===targetBefore&&fx.store.get('pane_m_v1:target')===storeBefore&&
+            api.state.viewing?.sessionRef===SID_B&&api.state.viewing?.label==='Manager'&&api.state.selectionRevision===revBefore&&
+            box.value==='A draft must survive the Show.'&&lit.length===1&&(lit[0].textContent||'').includes('OPENCODE_ANSWER'));
+          // Preserved control: a chip tap is the deliberate selection and still rebinds at the newest.
+          const rev2=api.state.selectionRevision;
+          el('managers').querySelector('[data-execution-id="'+SID_B+'"]').click();
+          await until(()=>api.state.selected===SID_B&&api.state.viewing===null,'B chip selected');
+          check('U23-P9 control · a chip tap still selects its Manager and rebinds it (a preserved behaviour)',api.state.selectionRevision>rev2&&api.state.target?.sessionId===SID_B&&el('draft').getClientRects().length>0);
+        } else throw new Error('unknown u23 piece '+piece);
+      }catch(e){checks.push({name:'U23-'+piece+' · fixture: '+String(e&&e.message||e),passed:false});}
+      document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+      document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+      return;
+    }
 
     check('the actual page loads the shared OpenCode Manager script before the phone adapter',html.indexOf('/opencode-manager.js')>0&&html.indexOf('/opencode-manager.js')<html.indexOf('/m.js'));
     check('cold inventory mixes one Claude Manager and genuine OpenCode Managers, never the worker',el('managers').children.length===3&&

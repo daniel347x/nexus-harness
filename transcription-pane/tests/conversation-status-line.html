@@ -5,7 +5,7 @@
 (async () => {
   const checks=[], measurements=[], check=(name,passed)=>checks.push({name,passed});
   const load=async (name,styles,width,height,scripts=[])=>{
-    const read=async file=>(await fetch('../static/'+file)).text();
+    const read=async file=>(file==='m.js'?await (await fetch('../static/conversation-selection.js')).text()+'\n':'')+(await fetch('../static/'+file)).text();
     const [html,...css]=await Promise.all([name+'.html',...styles].map(read));
     const frame=document.createElement('iframe');
     frame.width=width; frame.height=height;

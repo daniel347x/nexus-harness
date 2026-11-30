@@ -3,6 +3,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+// conversation-selection.js: not executed here (source-text assertions only)
 const source=fs.readFileSync(path.join(__dirname,'../static/status-toast.js'),'utf8');
 function fixture(phone=true) {
   const observers=[],ids=new Map(),timers=new Map(),frames=[]; let now=0,serial=0;

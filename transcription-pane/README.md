@@ -256,18 +256,22 @@ Following it stays at the end. A conversation chosen anew (a chip, ⤒ First, �
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
-and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
-finds the same conversation by its stable identity (host execution, a newer generation included; else the
-transcript; a subagent through its parent) or, with nothing selected, the newest Manager (a live one first),
-clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. If another conversation is opened while a Reconnect is still reading the list, that Reconnect stops: it never reopens the first one over the one chosen. The orange
+and clicking it reconnects. **⟳ Reconnect** (always available) re-acquires the selected conversation with no list walk:
+a Claude conversation by its exact binding (fresh handles, found by its stable identity — host execution, a newer
+generation included; else the transcript; a subagent through its parent), an OpenCode one by its `ses_` id and a History
+one by its archived key; only a host main-scope Manager's Send target asks the inventory once for its `targetRef` in the
+same pass. With nothing selected it reads the list once and takes the newest Manager (a live one first). It clears the
+fold's stale Inspect/history lines and reloads it at its newest turn, Following. It takes its press before the first
+read: if another conversation is chosen while a Reconnect is still opening, that Reconnect stops, and it never reopens
+the first one over the one chosen. The orange
 "Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
 pane server's memory: every pane-server restart re-issues them all; the sidebar keeps the selected row
 highlighted by identity.
 **Resync in place (FMPZO7).** When a read is refused because its handles no longer name anything (a
 pane-server restart, an evicted or rebuilt index, a newer generation: statuses `stale`, `stale-epoch`,
 `stale-generation`, `gap`, `reload-required`, `changed-index`), the view does not stop: the one model owner
-re-reads the conversation's exact identity through the binding route (no session list needed; the list is
-only a legacy fallback when that read fails), re-reads the rows on screen, and matches them by their stable
+re-reads the conversation's exact identity through the binding route (no session list at any point), re-reads the rows
+on screen, and matches them by their stable
 row identity. Each survivor takes the fresh handle in place, so a reply cut off mid-stream completes;
 nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Survivors keep their place;
@@ -927,7 +931,12 @@ Their tooltips name the next action. There is no session auto toggle; leaves get
 On desktop **clicking a session row toggles its immediate children**, never its conversation;
 with no children, that click does nothing. There are no per-session chevrons. **▤**, always visible
 at the right, opens the conversation and selects that session (a Manager follows the existing Send-target
-validation). **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
+validation). Every open (▤, a Manager row, a family-menu choice, a phone chip) is the one selection owner's
+(`conversation-selection.js`): it takes the press before its first read and publishes only while that press is still
+the newest, so a slow lookup for one conversation never reopens it — or puts its rows under another's title — after a
+later choice, and a failed binding read keeps the conversation on screen and says so on the existing status line.
+Reselecting the conversation already shown attaches it where it is on the desktop (no reset, no drop to latest); on the
+phone a chip tap keeps its deliberate rebind at the newest. **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
 **A Manager entry alone is the reverse**, on either backend and wherever it is drawn (the top section, Running now,
 Manager Sessions, a role filter): a click anywhere on its row does what **▤** does (conversation, Send-target validation,
 the top section), and a small **▸ / ▾** beside **▤**, drawn only when it has children, opens and closes them. **▤** itself
@@ -3357,7 +3366,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
   the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
   ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ or Manager row click in the list, another
-  conversation or Use as Send / Refine target. The key is located in the exact destination reader before its window
+  conversation or Use as Send / Refine target. Both devices carry the one turn grammar's optional `pressedAt`: a Show
+  whose press is older than the page's latest press is dropped before it opens, scrolls or flashes anything. The key is located in the exact destination reader before its window
   is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
@@ -4759,7 +4769,8 @@ never a multi-parcel estate, slice group, tags, symbols or lens selection. One r
 then a ⚓ Dock whose title begins with `Manager-Session-NNN` (optional `-x` sub-session suffix). Only a leading
 `[ap:…]` is a node's own AP-ID; AP or Manager tokens merely mentioned in a title never decide ownership.
 It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
-the Send target, drafts, View history, Recent roots and saved views alone. Several seats prefer the newest proved write
+the Send target, drafts, View history, Recent roots and saved views alone. It stamps its press before the writer
+read, so a conversation chosen while it waits is never covered by its slower answer. Several seats prefer the newest proved write
 to this AP, else the newest seat; several Conductors prefer the latest created by the AP's creation time, else the newest.
 An ambiguous match says so; no match or an unavailable reader says so on View's quiet line, including in Maximized, never
 a dialog. OpenCode can flash the exact successful writing tool call when its recorded target or created identity proves
@@ -5273,11 +5284,13 @@ block, table, board or rule (never inside its scroll area). On the phone its tar
 tall, the lower 12 px lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
 switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
 other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
-first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
-phone, `managerConversation` on the desktop: the selected Manager, a viewed session opened as a Manager, or its 📦
-History copy): a Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
-nothing unread and keeps the pill grey (its amber and pulse unchanged), and so does any conversation whose role cannot
-be told; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
+first time the pane served it) count as read. **Only Manager conversations have read state**, and only from the
+conversation's recorded role facts on both devices (`managerChat` on the phone, `managerConversation` on the desktop
+read `roleFacts.isManager`): the server's recorded role decides — never a label, a title, the way it was opened or a
+Send capability — so a selected Manager, a viewed session and its 📦 History copy answer by what is recorded for them. A
+Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
+nothing unread and keeps the pill grey (its amber and pulse unchanged), and a conversation whose recorded role is
+unknown is not a Manager either; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
 then nothing is unread and no dot shows until its restart.
 **Each Manager conversation's row in Programs shows its unread rounds** (desktop sidebar and phone Programs, the same
 `sessions.js`; live Manager rows only, `isManagerRow`, never a worker's, Conductor's, seat's, helper's or subagent's): a
@@ -5555,7 +5568,9 @@ chips says so (*The text box under every view* below). The viewed sessions thems
 Refine or Re-check, by design (they take their instructions through their sockets, and the host refuses a Send
 to anything but a Manager). Your Manager stays selected underneath, its chip dashed, with its draft, Send receipts and Refine untouched;
 tapping that chip or ✕ brings it back as it was, and another Manager chip selects that Manager.
-Read › on a Manager simply selects it. A Claude session is read through `/api/claude/events` (checked by
+Read › on a Manager that is not the selected one opens it as a viewed session too — never a selection; its chip is
+the way to choose it. On the selected Manager it only closes an open viewer and comes back to that Manager as it was
+left. A Claude session is read through `/api/claude/events` (checked by
 its host execution, else by the transcript handle it was opened with) and its tools through
 `/api/claude/tool-record`. An OpenCode session is read through `/api/opencode/events` by its `ses_` id,
 and its tools through **`GET /api/opencode/tool-record?id=…&callRef=…&fileEpoch=…`**, which re-checks

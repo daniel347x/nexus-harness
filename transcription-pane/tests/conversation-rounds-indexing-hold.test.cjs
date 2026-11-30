@@ -10,6 +10,7 @@ const asset = name => path.join(__dirname, '../static', name);
 const {createConversationRounds} = require(asset('conversation-rounds.js'));
 const {normalizePage} = require(asset('conversation-reader.js'));
 const sessions = fs.readFileSync(asset('sessions.js'), 'utf8');
+// conversation-selection.js: not executed here (source-text assertions only)
 const plain = value => JSON.parse(JSON.stringify(value));
 
 function loadSeen() {

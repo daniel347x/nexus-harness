@@ -15,7 +15,7 @@
   let seq=0;
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, css, diffCss, glareCss, toastCss, glimpseCss, marked, purify, markdown, defaults, core, refineSettings, refineView, previews, records, reading, seenLatest, highlighter, diffView, quotaHalt, statusToast, conversationReader, app]=await Promise.all(['m.html', 'm.css', 'diff-view.css', 'glare.css', 'status-toast.css', 'glimpse.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'quota-halt.js', 'status-toast.js', 'conversation-reader.js', 'm.js'].map(read));
+    const [html, css, diffCss, glareCss, toastCss, glimpseCss, marked, purify, markdown, defaults, core, refineSettings, refineView, previews, records, reading, seenLatest, highlighter, diffView, quotaHalt, statusToast, conversationReader, conversationSelection, app]=await Promise.all(['m.html', 'm.css', 'diff-view.css', 'glare.css', 'status-toast.css', 'glimpse.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'quota-halt.js', 'status-toast.js', 'conversation-reader.js', 'conversation-selection.js', 'm.js'].map(read));
     check('the fixture loaded the actual production m.js, m.css and the status-toast module',app.length>1000&&statusToast.length>1000&&toastCss.includes('.pane-status-holder')&&html.includes('/status-toast.js'));
     const fixture=window.phoneComposer={errors:[],requests:[],mode:'idle',now:Date.now()};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -68,7 +68,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+diffCss+'</style><style>'+glareCss+'</style><style>'+toastCss+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,statusToast,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,statusToast,conversationReader,conversationSelection,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     let w=frame.contentWindow,d=w.document;
     await sleep(600);

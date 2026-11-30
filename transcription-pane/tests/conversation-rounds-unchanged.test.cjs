@@ -3,6 +3,7 @@
 // P4.54 counts an unchanged rebuilt membership through the shipped desktop host: a page that changes nothing must reuse
 // the engine's memo beyond the owner's watch-key scan. At feaedc08 only the read bounds of arms (a) and (d) fail.
 const {test} = require('node:test');
+// conversation-selection.js: not executed here (source-text assertions only)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');

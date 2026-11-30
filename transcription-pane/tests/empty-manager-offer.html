@@ -9,7 +9,7 @@
   const request=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+
+    const base=new URL('../static/',location.href),read=async p=>(p==='sessions.js'||p==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+
       (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [html, conversationReader, app, defaults, core, refineSettings, refineView, ocJournal, viewer, model, sessionSource, css, order, preview]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));

@@ -21,8 +21,19 @@ from urllib.parse import unquote, urlsplit
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1', 'phone-storage': 'phone-manager.html?storage=1',
-                   'phone-storage-baseline': 'phone-manager.html?storage=1&baseline=1', 'phone-journal': 'phone-manager.html?journal=1'}
+                   'phone-storage-baseline': 'phone-manager.html?storage=1&baseline=1', 'phone-journal': 'phone-manager.html?journal=1',
+                   # U23: each query flag builds an existing fixture's real frame(s) and runs only that piece's checks; without
+                   # the flag those fixtures' URLs, drivers, check sets and results are unchanged.
+                   'u23-p5-history': 'history.html?u23=p5', 'u23-p6-history': 'history.html?u23=p6',
+                   'u23-p7-item-stars': 'item-stars.html?u23=p7',
+                   'u23-p9-phone-opencode-managers': 'phone-opencode-managers.html?u23=p9',
+                   'u23-p10-phone-viewer': 'phone-viewer.html?u23=p10', 'u23-p11-phone-viewer': 'phone-viewer.html?u23=p11',
+                   'u23-p12-storage': 'history.html?u23=p12'}
 FIXTURE_ALIASES['starred-hide-witness-no-anchor'] = 'starred-hide-witness.html?anchor=none'
+# U23's seven query-isolated acceptance suites (each an alias above); each runs only its piece's checks, through the
+# real-frame CDP driver, and reports a non-empty result.
+U23_SUITES = ('u23-p5-history', 'u23-p6-history', 'u23-p7-item-stars', 'u23-p9-phone-opencode-managers',
+              'u23-p10-phone-viewer', 'u23-p11-phone-viewer', 'u23-p12-storage')
 BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
                    for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 BASELINE_SUITES['u25-p55-piece-check-390'] = 'u25-p55-piece-check.html?width=390&settled=1'
@@ -57,6 +68,8 @@ MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
 SUITES += ('running-menu',)
 SUITES += ('phone-first-dictated-send',)
+# U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
+SUITES += U23_SUITES
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -65,7 +78,8 @@ SUITES += ('phone-first-dictated-send',)
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
-NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running', 'phone-storage', 'phone-storage-baseline', 'phone-journal')
+NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running', 'phone-storage', 'phone-storage-baseline', 'phone-journal',
+                        'u23-p9-phone-opencode-managers')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line', 'refine-edited') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += ('rounds-tags', 'rounds-list')
@@ -84,11 +98,15 @@ STARRED_TAGS_SCALE = {f'starred-tags-scale-{items}': f'starred-tags.html?scale={
 STARRED_TAGS_SCALE.update({f'starred-tags-scale-{items}-cv': f'starred-tags.html?scale={items}&cv=1' for items in (3000, 10000)})
 MEASUREMENT_SUITES.update(STARRED_TAGS_SCALE)
 CDP_SUITES += tuple(STARRED_TAGS_SCALE)
+# U23's suites all build real frames and trust real CDP events; u23-p9-phone-opencode-managers is already in via the native-dialog rule.
+CDP_SUITES += tuple(suite for suite in U23_SUITES if suite not in NATIVE_DIALOG_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
 CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suite in BASELINE_SUITES}
 CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
+# U23's gated branch runs one piece's checks on real frames; this is collection room, not a product timeout.
+CDP_OBSERVER_MS.update(dict.fromkeys(U23_SUITES, 60000))
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
@@ -196,7 +214,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

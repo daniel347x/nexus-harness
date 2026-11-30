@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const {pane} = require('./pane-fixture.cjs');
 const ORDER = fs.readFileSync(path.join(__dirname, '../static/manager-order.js'), 'utf8');
 const REFINE_DEFAULTS = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
@@ -456,7 +457,7 @@ function phone({storage=new Map(),oc=null}={}) {
   vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;',ctx); vm.runInContext(RECORDS,ctx); vm.runInContext(DRAFTS,ctx);
   const source=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8').replace(/\nphoneManager\.start\(\);\s*$/,'\n')
     .replace('rules:{backendOf','test:{adoptLaunched,adoptOpenCodeLaunch,restoreOpenCodeLaunch,openingNotSent,launch:phoneLaunchManager,restore:()=>{if(typeof restoreNativeLaunch === "function")restoreNativeLaunch();}},rules:{backendOf');
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+__u23Selection+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);
   const api=ctx.api;api.drafts().load();api.state.selected='cc-'+OLD;
   el('m-new-runtime').value='claude'; el('m-new-model').value='claude-opus-5-5';el('m-new-effort').value='high';
   return {ctx,api,el,storage,server,row};

@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+// conversation-selection.js: not executed here (source-text assertions only)
 const {normalizePage, classifyTransport, classifyGap, isTerminalHistory, resolveBinding, createConversationReader} = require('../static/conversation-reader.js');
 
 const row = (extra = {}) => ({seq: 0, uuid: 'row-1', rowId: 'row-1', semanticKind: 'user', prose: {availability: 'stored', hasProse: true}, aliases: ['native-1'], text: 'kept', ...extra});

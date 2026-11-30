@@ -2,6 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+// conversation-selection.js: not executed here (source-text assertions only)
 const vm = require('node:vm');
 
 const root = path.join(__dirname, '../static');

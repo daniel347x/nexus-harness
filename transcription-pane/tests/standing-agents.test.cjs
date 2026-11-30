@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+// conversation-selection.js: not executed here (source-text assertions only)
 
 const STATIC = path.join(__dirname, '..', 'static');
 const ctx = {console, Intl, Date, Math, JSON, URLSearchParams, Number, String, Array, Map, Set, Object};

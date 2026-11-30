@@ -1,7 +1,8 @@
 // The View page controller (static/glimpse.js) in a VM with a small fake DOM, a recording B2 transport and a
 // recording stand-in for the extension's GlimpseMd: the requests it sends, what it paints, what it copies, and what it
 // never does (cache refresh unasked, a second renderer, an old reply over a new choice). glimpse-view.html runs the
-// actual page with the actual shared renderer.
+// actual page with the actual shared renderer. This file executes the View controller only and loads no sessions.js
+// or m.js shell, so U23's conversation-selection.js conditional bootstrap belongs to those shell sandboxes, not here.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
@@ -294,9 +295,9 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.match(m,/<button id="m-view-glimpse" type="button" aria-pressed="false"[^>]*>View<\/button>/);
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
-  // The phone's ★ Starred tab joined Programs and View in the pane polls (dce2f10), and the away boundary
-  // runs with them (51a7085): these views never start a conversation poll.
-  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred'\) \{ await pollReceipts\(\); pollControls\(\); observeAway\(\); return; \}/);
+  // The phone's ★ Starred and Running tabs joined Programs and View in the pane polls (dce2f10, the later strip),
+  // and the away boundary runs with them (51a7085): these views never start a conversation poll.
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ await pollReceipts\(\); pollControls\(\); observeAway\(\); return; \}/);
   // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.
@@ -809,7 +810,14 @@ test('writer click: one read-only resolver request opens through opcShowTurn, am
   p.setWriter(()=>({status:200,body:{found:true,turn,message:'Several candidate conversations; opened the nearest match for [ap:LEAF01].'}}));
   p.api.toggleMenu(true);p.api.menuAct('writer');await flush();
   assert.equal(p.el('g-menu').hidden,true);assert.deepEqual(p.log.writers,[{handle:'[ap:LEAF01]'}]);
-  assert.deepEqual(JSON.parse(JSON.stringify(turns)),[turn]);assert.deepEqual(reveals,[]);
+  const delivered=JSON.parse(JSON.stringify(turns));
+  assert.equal(delivered.length,1);
+  // After P6 the page stamps the press on the one turn grammar; at the base it is absent. Either
+  // way the rest of the turn is exactly the writer reply.
+  const {pressedAt,...rest}=delivered[0];
+  if(Object.hasOwn(delivered[0],'pressedAt'))assert.ok(Number.isFinite(pressedAt),'a stamped press carries one finite pressedAt');
+  assert.deepEqual(rest,turn,'every other turn field is exactly the writer reply');
+  assert.deepEqual(reveals,[]);
   assert.match(p.el('g-note').textContent,/Several candidate/);assert.equal(p.el('g-note').dataset.error,'false');
   assert.equal(p.el('g-note').dataset.writer,'true');assert.equal(p.el('g-error').hidden,true);
   assert.equal(JSON.stringify(p.api.history().state),before);assert.equal(storage.sets.length,sets);

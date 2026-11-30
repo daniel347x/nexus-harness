@@ -1,6 +1,7 @@
 // 💥 Boom's component (static/boom.js), its DOM-free model in a VM: the exact bodies it sends, which reply wins when
 // replies come late or out of order, what a failure keeps, and the ages it tells. boom-view.html runs the same file in
 // real Chrome, in View's actual sheet and in a plain host.
+// conversation-selection.js: not executed here (source-text assertions only)
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
