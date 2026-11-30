@@ -395,7 +395,7 @@ class PinKinds(Twins):
         assert registry.kind('session-notes').store is server._session_notes
         assert registry.kind('view-roots').store is server._view_roots
         assert registry.kind('view-roots').metadata is not None
-        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'model-choices', 'stars', 'showcase',
+        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'model-choices', 'item-tags', 'stars', 'showcase',
                                     'bookmarks', 'session-notes', 'view-roots', 'item-favorites'}
 
 

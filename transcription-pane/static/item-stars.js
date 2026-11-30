@@ -12,9 +12,12 @@
 // noteLine shows it on the item's own row or tool bar in the conversation, and noteButton's 📝 beside a starred item's ★
 // opens the window while it has none yet, both under the page's reading guard (holdReading). Every note shown whole renders
 // as Markdown (renderNote); the window's Refine reads the item's own conversation (its context: the note-context route).
+// Where the page also loads item-tags.js (opcItemTags: the item-tags marks kind), the list carries its tags: a filter bar
+// under the head, each tagged row's chips and a 🏷 Tags action in every entry menu; without it the list is as it was.
 (function () {
   'use strict';
   const ROUTE = '/api/item-stars', NOTE_LINE = 'opc-item-note';
+  const tagging = () => globalThis.opcItemTags || null;
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set();
   const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
@@ -844,7 +847,7 @@
     }
     return stamp(b[1]) - stamp(a[1]) || a[0].localeCompare(b[0]);
   }
-  function scoped(here, scope) {
+  function scoped(here, scope, pool = null) {
     if (list.kinds === 'none') return {starred: [], noted: []};
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
     // A null in gone is a view-only cleared row. An active star overrides it; leaving the pane forgets it.
@@ -852,9 +855,16 @@
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
     const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && (!isStarred(key) || stars.get(key)?.pending) && !!noteOf(key)).filter(fits);
-    if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!e && !!noteOf(key, e.note)).filter(fits), ...kept].sort((a, b) => itemOrder(a, b, true))};
-    const starred = [...rows].filter(fits).sort(itemOrder);
-    return {starred, noted: list.kinds === 'both' ? kept.sort((a, b) => itemOrder(a, b, true)) : []};
+    // The lit tag chips (item-tags.js) narrow what scope, kinds and the text filter admit; pool, when asked for, is
+    // that wider set's keys, which the tag bar counts its chips from.
+    const admit = tagging()?.admits || null;
+    const tagged = pairs => {
+      if (pool) for (const [key] of pairs) pool.push(key);
+      return admit ? pairs.filter(([key]) => admit(key)) : pairs;
+    };
+    if (list.kinds === 'noted') return {starred: [], noted: tagged([...[...rows].filter(([key, e]) => !!e && !!noteOf(key, e.note)).filter(fits), ...kept]).sort((a, b) => itemOrder(a, b, true))};
+    const starred = tagged([...rows].filter(fits)).sort(itemOrder);
+    return {starred, noted: list.kinds === 'both' ? tagged(kept).sort((a, b) => itemOrder(a, b, true)) : []};
   }
   // An entry's saved copy, read once per mounted list (an opened entry, or ⤢ Large view from a closed one's ⋯); answers
   // when it is in list.bodies (data or error).
@@ -998,7 +1008,7 @@
   //   id=opc-pane@opcItemStars.paintList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope and order reconcile actual membership in place. Press selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
+  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope order and the lit tag chips reconcile actual membership in place and each reconcile hands the tag bar the keys it counts from. Press selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
   // ]
   function paintList(force = false, keys = [], structure = false) {
     if (!list) return;
@@ -1010,7 +1020,8 @@
     const here = open.here?.() || {};
     const scope = open.shown = (open.scope === 'conversation' && !here.session) || (open.scope === 'program' && !here.program) ? 'all' : open.scope;
     const where = scope + '\n' + (scope === 'all' ? '' : scope === 'program' ? here.program : here.session);
-    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter]), otherMode = mode !== open.mode;
+    const chosen = tagging()?.signature() || '';  // the lit tag chips: a change of them is a change of membership
+    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter, chosen]), otherMode = mode !== open.mode;
     const reconcile = open.structure || otherScope || otherMode;
     if (otherScope) { open.anchor = null; open.tail.remove(); items.scrollTop = 0; }
     const anchor = !otherScope && (reconcile || patches.size) ? listAnchor() : null;
@@ -1023,7 +1034,8 @@
     paintHere(here.title);
     for (const button of open.kindBox.children) attrOf(button, 'aria-pressed', String(open.kinds === 'both' || open.kinds === button.dataset.kind));
     if (reconcile) {
-      const {starred, noted} = scoped(here, scope), wanted = [], keysHere = new Set();
+      const pool = open.tagBar ? [] : null;
+      const {starred, noted} = scoped(here, scope, pool), wanted = [], keysHere = new Set();
       const visit = ([key, entry], retained) => {
         keysHere.add(key);
         let row = rows.get(key);
@@ -1043,12 +1055,13 @@
       }
       placeListRows(wanted, !otherScope && !otherMode && patches.size === 1 ? rows.get(patches.values().next().value)?.li : null);
       const count = starred.length + noted.length, noting = open.kinds === 'noted';
-      textOf(open.count, open.filter.trim() ? count + ' shown' : noting ? noted.length + ' noted' :
+      textOf(open.count, open.filter.trim() || chosen ? count + ' shown' : noting ? noted.length + ' noted' :
         starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : ''));
       textOf(open.empty, open.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' :
-        open.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
+        open.filter.trim() ? 'Nothing here matches the filter.' : chosen ? 'Nothing here carries the chosen tags.' : (noting ? 'No notes' : 'Nothing starred') +
         {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
         (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.'));
+      if (pool) open.tagBar.counted(pool);
     } else for (const key of patches) {
       const row = rows.get(key);
       if (row) paintListRow(row, row.entry, row.noted);
@@ -1084,6 +1097,7 @@
   // conversation entry's and a rounds-list row's (itemMenu). entry is the item's record: the index's entry, else
   // describe's (an item never starred).
   const MENU_TITLES = {listen: 'Read this item aloud, then on through the list as it shows',
+    tags: 'Put a tag on this item or take one off, or make a new tag',
     copy: 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent',
     reply: call => call ? 'Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call'
       : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn',
@@ -1129,13 +1143,14 @@
   //   id=opc-pane@opcItemStars.menuControls,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the shared item menu from caller-owned handlers: 🔊 Read aloud (only the ★ list supplies it, and only for a speakable entry, as its first action) Edit/Add note star ↩ Reply Copy text (the row's exact source through the caller's getter) Copy for Manager (the annotated copy) Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
+  //   comment=Builds the shared item menu from caller-owned handlers: 🔊 Read aloud (only the ★ list supplies it, and only for a speakable entry, as its first action) Edit/Add note 🏷 Tags (only the ★ list supplies it, where the page has the tags) star ↩ Reply Copy text (the row's exact source through the caller's getter) Copy for Manager (the annotated copy) Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
   // ]
-  function menuControls(el, {note = '', starred = true, again = false, call = false, listen = null, edit = null, star = null, reply = null, waiting = false, copy = null, copyText: copyTextAction = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
+  function menuControls(el, {note = '', starred = true, again = false, call = false, listen = null, edit = null, tags = null, star = null, reply = null, waiting = false, copy = null, copyText: copyTextAction = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
     const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
     const out = [];
     if (listen) out.push(act('🔊 Read aloud', 'opc-stars-menu-listen', listen, MENU_TITLES.listen));
     if (edit) out.push(act(note ? 'Edit note' : 'Add note', 'opc-stars-menu-note', edit, (note ? 'Edit your note' : 'Add a note') + ' in the Edit Note window'));
+    if (tags) out.push(act('🏷 Tags', 'opc-stars-menu-tags', tags, MENU_TITLES.tags));
     if (star) out.push(act(starred ? 'Remove star' : again ? '☆ Star again' : '☆ Star', 'opc-stars-menu-star', star,
       titles.star || (starred ? MENU_TITLES.unstar : again ? MENU_TITLES.again : MENU_TITLES.star)));
     if (reply) { const b = act('↩ Reply', 'opc-stars-menu-reply', reply, MENU_TITLES.reply(call)); b.dataset.waiting = String(!!waiting); out.push(b); }
@@ -1252,7 +1267,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the stable shell and action handlers of one keyed ★ row. Actions read the row's current entry and body by key. Its hidden desktop 🔊 reads this item and then the rest of the list, shown by paintListRow only for a speakable entry, and opening either ⋯ reads that entry's saved copy ahead of the tap. Its head, Show, note disclosure, reader and native menus stay mounted on unrelated changes; paintListRow patches the affected parts only.,
+  //   comment=Builds the stable shell and action handlers of one keyed ★ row. Actions read the row's current entry and body by key. Where the page has the tags its two ⋯ menus offer 🏷 Tags (the tags panel for this item's key). Its hidden desktop 🔊 reads this item and then the rest of the list, shown by paintListRow only for a speakable entry, and opening either ⋯ reads that entry's saved copy ahead of the tap. Its head, Show, note disclosure, reader and native menus stay mounted on unrelated changes; paintListRow patches the affected parts only.,
   // ]
   function listItem(key, owner) {
     const doc = owner.host.ownerDocument, el = maker(doc), li = el('li', undefined, 'opc-stars-item');
@@ -1305,6 +1320,8 @@
     };
     const copy = () => void copyItem(key, entryNow(), doc), reply = () => replyTo({key}, entryNow(), kept()),
       remove = event => void deleteItemNote(key, event), removeBoth = () => void removeStarAndNote(key, entryNow());
+    // 🏷 Tags: the tags panel (item-tags.js) for this item, standing by its heading.
+    const tagIt = () => void tagging()?.edit(key, heading, what(entryNow()));
     const topListen = act('🔊', 'opc-stars-entry-listen', () => owner.listenFrom(key), 'Read aloud: this item, then on through the list as it shows', heading);
     topListen.setAttribute('aria-label', 'Read aloud'); topListen.hidden = true;
     topListen.addEventListener('pointerdown', () => { if (owner.speakable(key)) loadBody(key); });
@@ -1318,8 +1335,8 @@
       if (!owner.noteFolds && !selecting(event.currentTarget)) toggle();
     };
     row.paintMenu = (note, off, call, editor, replies, waiting) => {
-      const listen = owner.speakable(key, row.entry) ? () => owner.listenFrom(key) : null;
-      const top = menuControls(el, {note, starred: !off, again: true, call, listen, edit: editor ? editIt : null, star: () => starIt(true),
+      const listen = owner.speakable(key, row.entry) ? () => owner.listenFrom(key) : null, tags = tagging()?.offered() ? tagIt : null;
+      const top = menuControls(el, {note, starred: !off, again: true, call, listen, edit: editor ? editIt : null, tags, star: () => starIt(true),
         reply: replies ? reply : null, waiting, copy, large: () => expandSaved(key, entryNow()), remove, removeBoth,
         titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
           large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
@@ -1330,12 +1347,13 @@
       const controls = [
         ...(listen ? [act('🔊 Read aloud', 'opc-stars-menu-listen', listen, MENU_TITLES.listen)] : []),
         ...(replies ? [act('↩ Reply', 'opc-stars-reply', reply, MENU_TITLES.reply(call))] : []),
+        ...(tags ? [act('🏷 Tags', 'opc-stars-menu-tags', tags, MENU_TITLES.tags)] : []),
         act('Copy for Manager', 'opc-stars-copy', copy, MENU_TITLES.copy),
         ...(note ? [act('Delete note', 'opc-stars-note-delete', remove, MENU_TITLES.remove)] : []),
         act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both)];
       if (replies) controls[listen ? 1 : 0].dataset.waiting = String(waiting);
       bottomMenu.paintControls(controls);
-      attrOf(more, 'title', 'More entry actions: ' + (listen ? 'Read aloud, ' : '') + (replies ? 'Reply, ' : '') + 'Copy for Manager' + (note ? ', Delete note' : '') + ', Remove star and delete note');
+      attrOf(more, 'title', 'More entry actions: ' + (listen ? 'Read aloud, ' : '') + (replies ? 'Reply, ' : '') + (tags ? 'Tags, ' : '') + 'Copy for Manager' + (note ? ', Delete note' : '') + ', Remove star and delete note');
       if (editButton) attrOf(editButton, 'title', (note ? 'Edit your note' : 'Add a note') +
         ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
       textOf(starButton, off ? '☆ Star' : '★ Unstar');
@@ -1382,6 +1400,10 @@
     }
     textOf(where, place(entry) + (off ? ' · unstarred' : ''));
     Object.assign(row, {entry, noted});
+    // The item's tag chips (item-tags.js), in a box of its own under the heading; an untagged row has none.
+    const tagBox = tagging()?.chips(key, row.tagBox || null, doc) || null;
+    if (tagBox) { row.tagBox = tagBox; if (tagBox.parentNode !== li) li.insertBefore(tagBox, li.children[1]); }
+    else row.tagBox?.remove();
     if (row.note !== note) {
       if (note) {
         if (!row.noteText) {
@@ -1395,7 +1417,7 @@
           row.noteBox = li.noteFold || shown;
           row.noteText = text;
         }
-        if (!row.noteBox.parentNode) li.insertBefore(row.noteBox, li.children[1]);
+        if (!row.noteBox.parentNode) li.insertBefore(row.noteBox, li.children[tagBox ? 2 : 1]);
         row.noteText._noteSource = undefined;
         row.noteText.dataset.rendering = 'text';
         row.noteText.removeAttribute('title');
@@ -1433,7 +1455,7 @@
       row.actions?.remove();
     }
     const listenable = owner.speakable(key, entry); if (row.topListen.hidden === listenable) row.topListen.hidden = !listenable;
-    const menu = JSON.stringify([!!note, off, entry.kind, editor, !!replies, waiting, listenable]);
+    const menu = JSON.stringify([!!note, off, entry.kind, editor, !!replies, waiting, listenable, !!tagging()?.offered()]);
     if (row.menu !== menu || oldActions !== row.actions) {
       row.menu = menu;
       row.paintMenu(note, off, entry.kind === 'call', editor, replies, waiting);
@@ -1509,7 +1531,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Press selection and pane visibility hold both row and Markdown updates. The mount also carries the ★ list's items playlist and the entrances of a listenable entry (speakable, listenFrom), which read this mount and a saved copy only through loadBody.,
+  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Where the page loads item-tags.js it mounts that module's tag bar under the head and hands it this mount's repaint, shown keys and labels. Press selection and pane visibility hold both row and Markdown updates. The mount also carries the ★ list's items playlist and the entrances of a listenable entry (speakable, listenFrom), which read this mount and a saved copy only through loadBody.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
@@ -1579,6 +1601,14 @@
     }, {root: items});
     else items.addEventListener('scroll', () => paintVisibleNotes(owner), {passive: true});
     if (list.noteFolds) list.noteFolds.onLayout = () => paintVisibleNotes(owner);
+    // The tag bar (item-tags.js), under the head: it filters this mount through scoped, and tags its rows by key.
+    list.tagBar = tagging()?.bar(doc, {
+      repaint: (keys, structure) => { if (list === owner) paintList(false, keys, structure); },
+      refilter: () => { if (list === owner) { owner.anchor = null; paintList(true); } },
+      shown: () => list === owner ? [...owner.rows.keys()] : [],
+      label: key => { const entry = adoptedEntry(key) || owner.rows.get(key)?.entry; return entry ? what(entry) : ''; },
+    }) || null;
+    if (list.tagBar) top.after(list.tagBar.node);
     host.replaceChildren(panel);
     // A press inside holds repaints until it ends, wherever the finger lifts (the document hears every lift).
     host.onpointerdown = () => { if (list) list.pressed = true; };
@@ -1703,7 +1733,7 @@
   //   id=opc-pane@opcItemStars.aimList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
+  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and any lit tag chips and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
   // ]
   function aimList({scope = null, kind = null} = {}) {
     if (!list) return false;
@@ -1711,7 +1741,8 @@
     if (scope) list.scope = scope;
     if (kind && list.kinds !== kind && list.kinds !== 'both') list.kinds = list.kinds === 'none' ? kind : 'both';
     if (list.filter) list.filter = list.filterBox.value = '';
-    if (list.scope + list.kinds + list.filter !== before) { list.anchor = null; rememberList(); paintList(true); }
+    const untagged = !!list.tagBar && !!tagging()?.clearFilter();  // a way in shows what it promises: no tag filter either
+    if (untagged || list.scope + list.kinds + list.filter !== before) { list.anchor = null; rememberList(); paintList(true); }
     return true;
   }
   // @beacon[
@@ -1728,7 +1759,8 @@
   function closeList() {
     if (!list) return;
     closeExpanded({repaint: false});
-    const {host, corner, release, selection, unhold, noteFolds, observer} = list; list = null;
+    const {host, corner, release, selection, unhold, noteFolds, observer, tagBar} = list; list = null;
+    tagBar?.dispose();
     observer?.disconnect();
     unhold?.();
     noteFolds?.unwire();

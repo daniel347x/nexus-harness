@@ -48,6 +48,9 @@ SUITES += ('u25-p55-piece-check',)
 # The Starred hide/show witness counts geometry reads of note bodies inside closed folds on the real desktop panes and
 # the actual /m page; its access count is the assertion (timings are evidence only), so it runs by default.
 SUITES += ('starred-hide-witness',)
+# The ★ list's tags (item-tags.js over the item-tags marks kind) on a real Starred host of each device: the tag bar, a
+# row's chips, the item's and the manage panel, the filter, tag-all-shown and Undo.
+SUITES += ('starred-tags',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -66,6 +69,13 @@ CDP_SUITES += ('item-stars',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
+# Opt-in measurements of the tagged ★ list at 3,000 and 10,000 fixture items on both hosts (mount, one tag change, a lit
+# chip, the text filter): real frames, observations only, never a pass threshold or part of the default run.
+STARRED_TAGS_SCALE = {f'starred-tags-scale-{items}': f'starred-tags.html?scale={items}' for items in (3000, 10000)}
+# The same measurements with content-visibility:auto injected on the fixture's rows: evidence for a recommendation only.
+STARRED_TAGS_SCALE.update({f'starred-tags-scale-{items}-cv': f'starred-tags.html?scale={items}&cv=1' for items in (3000, 10000)})
+MEASUREMENT_SUITES.update(STARRED_TAGS_SCALE)
+CDP_SUITES += tuple(STARRED_TAGS_SCALE)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -83,6 +93,7 @@ CDP_OBSERVER_MS['item-stars'] = 90000
 # notes; on a regression such as the removed capture the hide handler alone can take tens of seconds. Collection room
 # so the failing witness trail lands in the receipt; never a pass threshold.
 CDP_OBSERVER_MS['starred-hide-witness'] = 180000
+CDP_OBSERVER_MS.update(dict.fromkeys(STARRED_TAGS_SCALE, 240000))
 # The focused U10 matrix mounts two actual desktop editor/viewer pairs and a phone, then remounts one pane.
 CDP_OBSERVER_MS['captured-read-operations'] = 90000
 # This native 10k-item case already approached the old horizon before its previously

@@ -1442,7 +1442,18 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
   **Item favorites** (`item-favorites`, over the one `ItemStars` store the `/api/item-stars` alias uses) are a kind on
   the same client: capture, restore-only Star again, unstar and the item note. A list read pairs the entries with the
-  revision under both store locks; a malformed index is 502, not an empty list. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
+  revision under both store locks; a malformed index is 502, not an empty list. **Item tags** (`item-tags`,
+  `marks.ItemTagsKind`: `app-marks/item-tags.json`, lock `item-tags.json.lock`) are the ★ list's colour-coded tags, one
+  more single-document kind with two key forms in its one document: `tag:<id>` → `{name, color, created}` (the id
+  opaque and permanent, `[a-z0-9]{4,24}`, so a rename or recolour is one entry; `name` at most 40 printable characters
+  on one line; `color` one of red, orange, amber, green, teal, cyan, blue, purple, pink, gray) and `item:<item key>` →
+  `{tags:[<id>…]}` (at most 32), keyed by the ★ list's own permanent item key and never a copy of the item. Commands
+  are partial and merge into the entry a fresh locked read yields, so two devices keep each other's changes: a tag takes
+  `{name}` and/or `{color}`; an item `{add:[ids]}` and/or `{remove:[ids]}`, or `{tags:[ids]}` to set its list whole
+  (the page's Undo sends an entry back as it was). An item left with no tag has no entry; `null` removes an entry, and
+  removing a tag takes its id off every item in that same publication. An id no tag defines is ignored by readers, so
+  a stale page cannot fail on another device's delete. The kind never reads or writes the item index, a star, a note
+  or a saved copy. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
   change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
   unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
   `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
@@ -3251,6 +3262,29 @@ program ★ and trimming: a starred item never keeps its program or conversation
   a reading stays yours, and the walk follows it (an entry that leaves the list leaves the walk, Next being the entry that
   took its place, while an entry you unstar here stays dimmed in the list and keeps its place). The saved copy, never the
   conversation, is what is spoken; a tool call and a partly saved copy are skipped.
+- **🏷 Tags.** Colour-coded tags group the list without deleting anything (`static/item-tags.js`, `opcItemTags`, loaded
+  by the sessions frame and `/m`; the ★ list consults it where it is loaded and is exactly as it was without it). They
+  are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
+  the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except which
+  chips are lit. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
+  with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
+  items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet, **All** puts every
+  chip out; the count line then says "N shown". The choice is remembered per device (`pane_stars_tags_v1`); a way in
+  (`aimList`) puts the chips out as it clears the text filter. The desktop's bar wraps; the phone's is one line that
+  slides sideways. **A tagged entry** shows its chips, by name, under its heading and above its note; an untagged
+  entry gains no element, and the phone's one-line row is unchanged. **To tag an entry:** its ⋯ → **🏷 Tags** (the top
+  and the bottom ⋯; on the phone the press-and-hold menu), or a press on its chips. The panel lists every tag: a press
+  puts one on or takes it off at once (no Save, no question), and a name typed under them makes a new tag, with a colour
+  no other tag uses, already on that entry. Under a lit chip the entry stays listed while its panel is open and leaves
+  only when the panel closes, so several tags can go on. **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
+  in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
+  **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
+  **Undo** that puts each entry's tags back exactly) and **Delete tag** (asked once, naming how many entries it comes
+  off; the entries, their stars and notes stay). Read Aloud walks the list as the chips leave it. Tags stay with an
+  item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
+  copy. A failed save says so on the page's status line and the list reads back the store. **Activation:** the kind
+  needs the pane-server restart, then a reload of the desktop App and `/m`; a page reloaded before the restart shows no
+  tags until its next reload (an older server's 404 hides them for that page).
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
   with ★ Starred beside it; the phone goes to Chat, and the ★ tab comes back to the list), without ever changing the Send
@@ -5930,6 +5964,13 @@ exercise angles, Wrap off at the right end, sideways containment and keyboard sc
 notes. It records fixture hashes, read and write receipts, exact-key presence in each scope, first usable list,
 note repaint and Show timings. These are isolated Chrome measurements, not a latency threshold, native iPhone
 evidence or a claim about cold start on real data.
+The ★ list's tags: `tests/test_item_tags.py` proves the `item-tags` kind on a scratch Library (declaration and paths,
+the two key forms, partial merges from two devices, limits, the one-publication delete, a damaged document, the one
+marks route), and `--suite starred-tags` drives the actual list, tags module and marks client on a desktop and a phone
+host over an in-memory kind: the list without the module and on an older server, the bar and its counts, a row's
+chips, the filter, an entry's panel, the manage panel, tag-all-shown in chunks with Undo, U19's row identity, a way in
+and no write to the item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of
+the tagged list on both hosts (mount, one tag change, a lit chip, the text filter), observations only.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and
