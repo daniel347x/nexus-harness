@@ -16,10 +16,22 @@ from oc_claude_view import session_of
 from oc_running import program_handle
 from oc_telemetry import role_of_label, role_of_title
 from oc_view_entries import ViewEntries
+from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
 from usage_db_store import state_get, state_put, upsert_call, upsert_session
 
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
+# An assistant row's split parts (OpenCode 2.4.2's session_part), read in SQL like its inline content: the tools in
+# ordinal order, and the first reasoning/tool/text part's start wrapped in an array (NULL: no such part). OpenCode
+# reads the parts back ahead of any inline content (opencode_parts.with_parts); only a database with the table.
+PART_COLUMNS = """,
+        (SELECT json_group_array(json_object('name',json_extract(p.data,'$.name'),
+                  'parallel',json_extract(p.data,'$.state.input.tool_uses')))
+         FROM (SELECT data FROM session_part WHERE message_id=session_message.id AND type='tool'
+               AND session_message.type='assistant' ORDER BY ordinal) p) AS part_tools,
+        (SELECT json_array(json_extract(data,'$.time.created')) FROM session_part
+         WHERE message_id=session_message.id AND type IN ('reasoning','tool','text')
+         AND session_message.type='assistant' ORDER BY ordinal LIMIT 1) AS part_first"""
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 TAP = Path.home() / ".local/state/opencode-companion/openai-usage.jsonl"
 BILLING = Path.home() / ".local/state/opencode-companion/billing-identity"
@@ -233,17 +245,24 @@ def _stamp_columns(stamp):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
+#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Tool names and first output come from the inline content and from OpenCode 2.4.2's split parts (session_part); the first build that reads parts re-reads, once, every call since the first part. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
 # ]
 def ingest_opencode(db, source, since, until):
     """Continue the source cursor and observe native, unattributed ChatGPT failures."""
-    key = "opencode:" + str(source.execute("PRAGMA database_list").fetchone()[2])
+    path = str(source.execute("PRAGMA database_list").fetchone()[2])
+    key = "opencode:" + path
     previous = state_get(db, key, {})
     # The index is on creation, not update. Revisit recent starts plus every
     # unfinished row already in the ledger; delayed tool settlement is not lost.
     low = since
     if previous.get("since", since + 1) <= since and previous.get("until", until + 1) < until:
         low = max(previous["since"], previous["until"] - 300)
+    split = has_parts(source)
+    # Calls loaded before this reader saw split parts carry no tools and no first output: re-read them once.
+    parts_key = "opencode-parts:" + path
+    catch_up = split and state_get(db, parts_key) is None
+    first_part = source.execute("SELECT min(time_created) FROM session_part").fetchone()[0] if catch_up else None
+    reread = min(low, first_part / 1000) if first_part is not None else low
     pending = [r[0].removeprefix("opencode:") for r in db.execute(
         "SELECT id FROM calls WHERE source='opencode' AND (usage_known=0 OR finish IS NULL OR duration_ms IS NULL)")]
     query = """SELECT id,session_id,seq,time_created,time_updated,
@@ -252,20 +271,26 @@ def ingest_opencode(db, source, since, until):
                   'parallel',json_extract(t.value,'$.state.input.tool_uses')))
          FROM json_each(data,'$.content') t WHERE json_extract(t.value,'$.type')='tool') AS tools,
         (SELECT json_extract(t.value,'$.time.created') FROM json_each(data,'$.content') t
-         WHERE json_extract(t.value,'$.type') IN ('reasoning','tool','text') ORDER BY t.key LIMIT 1) AS first_output
+         WHERE json_extract(t.value,'$.type') IN ('reasoning','tool','text') ORDER BY t.key LIMIT 1) AS first_output""" + (
+        PART_COLUMNS if split else "") + """
         FROM session_message WHERE {where}
         AND type IN ('assistant','compaction')
         AND length(id)-length(replace(id,'_',''))=1"""
     diagnostics = Counter()
-    def consume(rows, lower=low):
+    def consume(rows, lower=reread):
         for row in rows:
             created = row["time_created"] / 1000
             if created >= until or (lower is not None and created < lower):
                 continue
             model, tokens, clock, provider_state, finish, error, cost = json.loads(row["fields"])
             model, clock, provider_state = model or {}, clock or {}, provider_state or {}
+            tools, first = json.loads(row["tools"] or "[]"), row["first_output"]
+            if split:   # the parts come first, then any inline content, as OpenCode reads them back
+                tools = json.loads(row["part_tools"] or "[]") + tools
+                if row["part_first"] is not None:
+                    first = json.loads(row["part_first"])[0]
             names = []
-            for tool in json.loads(row["tools"] or "[]"):
+            for tool in tools:
                 parallel = decoded(tool.get("parallel"), [])
                 if parallel and "parallel" in str(tool.get("name")):
                     names.extend(str(p.get("recipient_name") or p.get("name") or "unknown") for p in parallel)
@@ -279,8 +304,7 @@ def ingest_opencode(db, source, since, until):
                 value = clock.get(field)
                 return max(0, value - start * 1000) if value is not None else None
             # Time to first output, as telemetry measures it: the first reasoning/tool/text item's
-            # stored start. A text item usually has none, so the call keeps NULL, never a guess.
-            first = row["first_output"]
+            # stored start (`first`, above). A text item usually has none, so the call keeps NULL, never a guess.
             completed = clock.get("completed")
             first_output_ms = (first - start * 1000 if isinstance(first, (int, float)) and first >= start * 1000
                                and (completed is None or first <= completed) else None)
@@ -313,12 +337,15 @@ def ingest_opencode(db, source, since, until):
             diagnostics["changed_calls"] += upsert_call(db, call)
             record_native_login_failure(db, call, error, completed)
             diagnostics["rows_selected"] += 1
-    consume(source.execute(query.format(where="time_created>=? AND time_created<?"), (int(low * 1000), int(until * 1000))))
+    consume(source.execute(query.format(where="time_created>=? AND time_created<?"), (int(reread * 1000), int(until * 1000))))
     for offset in range(0, len(pending), 400):
         ids = pending[offset:offset + 400]
         consume(source.execute(query.format(where="id IN (" + ",".join("?" for _ in ids) + ")"), ids), lower=None)
     record_unscoped_authorizations(db, source, low, until)
     state_put(db, key, {"since": min(since, previous.get("since", since)), "until": max(until, previous.get("until", until))})
+    if catch_up:
+        state_put(db, parts_key, {"since": first_part / 1000 if first_part is not None else None})
+        diagnostics["parts_reread_since"] = first_part / 1000 if first_part is not None else None
     return dict(diagnostics)
 
 
