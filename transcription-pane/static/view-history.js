@@ -1084,7 +1084,7 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewHistory.paintPanel,
     //   slice_labels=opc-pane,opc-marks,
     //   kind=ast,
-    //   comment=Paints the existing Recent-roots or saved-view catalogue with its original card and note owners. In Saved mode small hooks mount the shared tags bar with exact view keys and device-local filters; the tags module decorates those same cards. Unfiltered tag changes patch matching chips only and never rerender notes or open a view. Recent roots remain unfiltered; note editing and every saved open path are unchanged.,
+    //   comment=Paints the existing Recent-roots or saved-view catalogue with its original card and note owners. Saved mode mounts the shared tags bar with exact view keys and device-local filters; the tags module decorates those same cards. An unchanged saved-card projection including note status and versions keeps its DOM; assignment-only updates patch matching chips. No note rerender or open from tagging. Recent roots note editing and every saved open path remain unchanged.,
     // ]
     function paintPanel(force = false) {
       const list = $('roots-list'); if (!list) return;
@@ -1103,7 +1103,7 @@ const opcViewHistory = (() => {
           refilter: () => paintPanel(true),
           repaint(keys, filtering) {
             if ($('roots-panel').hidden || !savedMode()) return;
-            if (filtering) { paintPanel(); return; }
+            if (filtering) paintPanel();
             const changed = new Set(keys);
             for (const node of list.children) if (node.dataset.saved === 'true' && changed.has(savedKey(node.dataset.key))) decorate(node);
           },
@@ -1121,8 +1121,11 @@ const opcViewHistory = (() => {
       if ($('roots-foot')) $('roots-foot').hidden = only;
       paintUndo();
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
-      if (!typing) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); }
-      if (tagBar) { for (const node of list.children) tagBar.decorate(node); tagBar.counted(pool.map(card => savedKey(card.key))); }
+      const stamp = tagBar && JSON.stringify(shown.map(card => [card, views.busy.has(card.key), noteStatus(savedKey(card.key)),
+        noteApi()?.versionLabel?.(noteApi()?.versionState?.(savedKey(card.key)))]));
+      const rebuild = !tagBar || force || tagBar.stamp !== stamp;
+      if (!typing && rebuild) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); if (tagBar) tagBar.stamp = stamp; }
+      if (tagBar) { if (!typing && rebuild) for (const node of list.children) tagBar.decorate(node); tagBar.counted(pool.map(card => savedKey(card.key))); }
       if (only) {
         const unknown = !!(saved && !saved.available && saved.status?.() === 'unavailable');
         $('roots-status').textContent = outer.note ? outer.note : unknown ? '⚠ unavailable'

@@ -1,0 +1,336 @@
+<!doctype html><meta charset="utf-8"><title>Saved-view tags on the actual View page, desktop and phone</title>
+<style>body{margin:0;display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}iframe{border:0;display:block}#m-glimpse-frame{width:390px;height:844px}#desktop-view-frame{width:900px;height:700px}pre{white-space:pre-wrap;width:100%}</style>
+<iframe id="m-glimpse-frame" title="The phone's actual View frame"></iframe>
+<iframe id="desktop-view-frame" title="The desktop's actual View frame"></iframe>
+<pre id="results">running…</pre>
+<script src="view-roots-fake.js"></script>
+<script>
+(async () => {
+  'use strict';
+  const checks = [], timings = [], copy = value => JSON.parse(JSON.stringify(value));
+  const check = (name, passed, detail = null) => { checks.push({name, passed: !!passed, detail}); if (!passed) throw new Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, name = 'fixture wait') => { for (let n = 0; n < 800; n++) { if (fn()) return; await sleep(5); } throw new Error(name); };
+  const A = 'view:node:ap:ROOTAA', B = 'view:node:ap:ROOTBB', C = 'view:node:ap:ROOTCC', D = 'view:node:ap:ROOTDD';
+  const ITEM = 'item:opencode:ses_fixture256abc@msg_1';
+  const alpha = 'alpha001', beta = 'beta0002', retired = 'retired3', turns = 'turn0004', views = 'view0005', extra = 'extra006';
+  const makeSaved = (key, n) => ({entries: [{id: 0, root: true, handle: '[ap:' + key.split(':').at(-1) + ']', how: 'node',
+    name: 'Report ' + key.split(':').at(-1), description: 'Catalogue fixture ' + n, metadataVersion: 1, from: 'outside'}],
+    cursor: 0, note: '**Kept note** ' + n + '\n\nExact source stays.', device: 'phone', saved: 1000 + n, noted: 900 + n});
+  const definitions = () => Object.fromEntries([[alpha, 'Alpha', 'blue'], [beta, 'Beta', 'green'], [retired, 'Retired', 'gray'],
+    [turns, 'Turns only', 'orange'], [views, 'Views only', 'purple'], [extra, 'Unrelated', 'cyan']]
+    .map(([id, name, color]) => ['tag:' + id, {name, color, created: 1}]));
+  const initialTags = () => ({...definitions(), [A]: {tags: [alpha]}, [B]: {tags: [beta, retired]},
+    [D]: {tags: [alpha, beta, views]}, [ITEM]: {tags: [turns]}});
+  const fx = window.viewTagsFixture = {
+    stores: {phone: new Map(), desktop: new Map()}, roots: viewRootsFake(), errors: [], requests: [], renders: [],
+    confirms: [], confirm: true, saved: {entries: {}, rev: 1}, tags: {entries: initialTags(), rev: 1, status: 200}, posts: [],
+  };
+  const envelope = (kind, store) => ({schemaVersion: 1, kind, revision: String(store.rev), entries: copy(store.entries)});
+  // Only transport is simulated. Product code is loaded unchanged. The real Python kind's merge, publication,
+  // preservation and old-client behavior are independently tested in test_item_tags.py.
+  fx.handle = (kind, method, body, query) => {
+    const store = kind === 'item-tags' ? fx.tags : fx.saved;
+    if (store.status && store.status !== 200) return {status: store.status, body: {schemaVersion: 1, error: 'fixture read failure'}};
+    if (method === 'GET') return {status: 200, body: query.get('rev') === String(store.rev)
+      ? {schemaVersion: 1, kind, revision: String(store.rev), unchanged: true} : envelope(kind, store)};
+    fx.posts.push({kind, body: copy(body)});
+    for (const [key, value] of Object.entries(body.set || {})) {
+      if (value === null) {
+        delete store.entries[key];
+        if (kind === 'item-tags' && key.startsWith('tag:')) {
+          for (const [entity, assignment] of Object.entries(store.entries)) if (/^(item|view):/.test(entity)) {
+            assignment.tags = assignment.tags.filter(id => id !== key.slice(4));
+            if (!assignment.tags.length) delete store.entries[entity];
+          }
+        }
+      } else if (kind === 'item-tags' && key.startsWith('tag:')) store.entries[key] = {...(store.entries[key] || {created: 1}), ...value};
+      else if (kind === 'item-tags') {
+        const tags = value.tags || [...new Set([...(store.entries[key]?.tags || []).filter(id => !(value.remove || []).includes(id)), ...(value.add || [])])];
+        if (tags.length) store.entries[key] = {tags}; else delete store.entries[key];
+      } else {
+        const {whole, ...entry} = value;
+        store.entries[key] = 'text' in value ? {...store.entries[key], note: value.text} : {...entry, saved: entry.saved || 2000};
+      }
+    }
+    store.rev++;
+    return {status: 200, body: envelope(kind, store)};
+  };
+  window.opcProgramPosition = async () => null;
+  window.opcRevealSession = () => true;
+  window.opcViewMaximized = on => on;
+  window.opcShowTurn = () => true;
+  const mock = `
+    const fx = parent.viewTagsFixture, embed = frameElement.id === 'm-glimpse-frame' ? 'phone' : 'desktop', store = fx.stores[embed];
+    addEventListener('error', event => fx.errors.push(embed + ': ' + event.message));
+    addEventListener('unhandledrejection', event => fx.errors.push(embed + ': ' + String(event.reason?.stack || event.reason)));
+    Object.defineProperty(window, 'localStorage', {configurable: true, value: {
+      getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: key => store.delete(key),
+      key: n => [...store.keys()][n] ?? null, get length() { return store.size; }
+    }});
+    window.confirm = text => { fx.confirms.push(String(text)); return fx.confirm; };
+    const realFetch = window.fetch.bind(window);
+    const json = (status, data) => new Response(JSON.stringify(data), {status, headers: {'Content-Type': 'application/json'}});
+    window.fetch = async (url, init = {}) => {
+      const u = new URL(String(url), parent.location.href), method = init.method || 'GET', body = init.body ? JSON.parse(init.body) : null;
+      if (!u.pathname.startsWith('/api/')) return realFetch(url, init);
+      fx.requests.push({embed, path: u.pathname, method, body: body && JSON.parse(JSON.stringify(body))});
+      if (u.pathname === '/api/glimpse/catalog') return json(200, {schemaVersion: 1, docks: [], groups: [], errors: []});
+      if (u.pathname === '/api/glimpse/render') {
+        fx.renders.push({embed, body}); const markdown = '# Fixture report\\n\\nKept body.';
+        return json(200, {schemaVersion: 1, markdown, bytes: markdown.length, renderedAt: '2026-11-30T12:00:00Z', request: body});
+      }
+      if (u.pathname === '/api/marks/view-roots') { const r = fx.roots.mark(method, u.searchParams, body); return json(r.status, r.body); }
+      if (u.pathname === '/api/marks/item-tags' || u.pathname === '/api/marks/view-saved') {
+        const r = fx.handle(u.pathname.split('/').at(-1), method, body, u.searchParams); return json(r.status, r.body);
+      }
+      throw new Error('No live transport: ' + u.pathname);
+    };`;
+  let html;
+  const frames = {phone: document.getElementById('m-glimpse-frame'), desktop: document.getElementById('desktop-view-frame')};
+  const frameSettle = async h => { for (let i = 0; i < 3; i++) await new Promise(resolve => h.w.requestAnimationFrame(resolve)); };
+  async function load(embed, withTags = true) {
+    const frame = frames[embed], store = fx.stores[embed];
+    // Starred and View share an origin in production but have independent catalogue choices.
+    store.set('pane_stars_tags_v1', JSON.stringify([turns]));
+    if (!store.has('pane_view_tags_v1:' + embed)) store.set('pane_view_tags_v1:' + embed, '[]');
+    let page = html;
+    if (!withTags) page = page.replace('  <script src="/item-tags.js"><' + '/script>\n', '');
+    page = page.replace('<script>', () => '<script>' + mock.replace(/<\/script/gi, '<\\/script') + '<' + '/script>\n<script>')
+      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|item-tags|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,
+        (_, attr, file) => attr + '="/transcription-pane/static/' + file + '"');
+    const ready = new Promise(resolve => frame.onload = resolve); frame.srcdoc = page; await ready;
+    const w = frame.contentWindow, d = w.document;
+    await until(() => w.opcGlimpseView?.history() && w.opcMarks.kind('view-saved').available, embed + ' View ready');
+    const h = {w, d, frame, hist: w.opcGlimpseView.history(), api: w.opcGlimpseView, g: id => d.getElementById('g-' + id),
+      kind: withTags ? w.opcMarks.kind('item-tags') : null};
+    if (withTags) await until(() => h.kind.available && w.opcItemTags.usable(), 'warm tags');
+    return h;
+  }
+  const nodes = h => [...h.g('roots-list').children].filter(node => node.dataset.saved === 'true');
+  const keys = h => nodes(h).map(node => 'view:' + node.dataset.key).sort().join();
+  const card = (h, key) => nodes(h).find(node => node.dataset.key === key.slice(5));
+  const bar = h => h.d.querySelector('.opc-tags-bar');
+  const chip = (h, id) => bar(h).querySelector('.opc-tag-chip[data-tag="' + id + '"]');
+  const panel = h => h.d.querySelector('.opc-tags-panel:popover-open');
+  const close = async h => { panel(h)?.querySelector('.opc-tags-panel-close').click(); await frameSettle(h); };
+  const all = async h => { chip(h, '').click(); await frameSettle(h); };
+  const refresh = async h => { await h.kind.refresh(); await frameSettle(h); };
+  async function edit(h, key) {
+    card(h, key).querySelector('.opc-tags-entry-more').click();
+    h.d.querySelector('.opc-tags-entry-menu:popover-open .opc-tags-entry-action').click();
+    await until(() => panel(h), 'saved-view Tags panel');
+  }
+  async function negate(h, id, phone) {
+    const button = chip(h, id);
+    if (phone) {
+      button.dispatchEvent(new h.w.PointerEvent('pointerdown', {bubbles: true, pointerType: 'touch', button: 0}));
+      await sleep(530);
+      button.dispatchEvent(new h.w.PointerEvent('pointerup', {bubbles: true, cancelable: true, pointerType: 'touch', button: 0}));
+      button.click(); // The generated click belongs to the hold, not a positive selection.
+    } else button.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true}));
+    h.d.querySelector('.opc-tags-not-menu:popover-open .opc-tags-not-toggle').click();
+    await frameSettle(h);
+  }
+  const count = (h, id) => chip(h, id).querySelector('.opc-tag-n').textContent;
+  async function features(embed) {
+    fx.tags.entries = initialTags(); fx.tags.rev++;
+    fx.saved.entries = Object.fromEntries([A, B, C, D].map((key, n) => [key, makeSaved(key, n)])); fx.saved.rev++;
+    fx.stores[embed].set('pane_view_tags_v1:' + embed, '[]');
+    const h = await load(embed), phone = embed === 'phone';
+    h.hist.openRoots('saved'); await frameSettle(h);
+    const original = JSON.stringify(fx.saved.entries), renderCount = fx.renders.length;
+    const originalRows = new Map(nodes(h).map(node => [node.dataset.key, node]));
+    check(embed + ': all four saved cards use the existing list, with one shared bar and a zero-count turn-only chip',
+      keys(h) === [A, B, C, D].sort().join() && count(h, alpha) === '2' && count(h, turns) === '0' &&
+      !chip(h, turns).hidden && h.d.querySelectorAll('.opc-tags-bar').length === 1);
+    await edit(h, C);
+    check(embed + ': the new entry menu opens the shared editor on a saved view, without the Rounds-only explanation',
+      panel(h).getAttribute('aria-label') === 'Tags of this saved view' && panel(h).querySelectorAll('.opc-tags-hint')[1].hidden);
+    const start = fx.posts.length;
+    panel(h).querySelector('[data-tag="' + alpha + '"]').click();
+    await until(() => fx.posts.length > start && fx.tags.entries[C]?.tags.includes(alpha), 'assigned view tag');
+    await frameSettle(h);
+    check(embed + ': tagging sends only a partial view-key command, preserves every saved value and keeps every row node',
+      JSON.stringify(fx.posts[start]) === JSON.stringify({kind: 'item-tags', body: {schemaVersion: 1, set: {[C]: {add: [alpha]}}}}) &&
+      JSON.stringify(fx.saved.entries) === original && fx.renders.length === renderCount &&
+      nodes(h).every(node => originalRows.get(node.dataset.key) === node) && !!card(h, C).querySelector('.opc-stars-tags'));
+    panel(h).querySelector('[data-tag="' + alpha + '"]').click();
+    await until(() => !fx.tags.entries[C], 'remove the only tag'); await close(h);
+    check(embed + ': removing the last tag removes only its chips; the saved note and card remain',
+      !card(h, C).querySelector('.opc-stars-tags') && JSON.stringify(fx.saved.entries) === original);
+    card(h, A).querySelector('.opc-stars-tags').click(); await until(() => panel(h), 'chips open Tags');
+    check(embed + ': pressing the chips never opens or renders the saved trail', fx.renders.length === renderCount);
+    await close(h);
+    chip(h, alpha).click(); await frameSettle(h);
+    check(embed + ': a positive chip admits its saved views only', keys(h) === [A, D].sort().join());
+    chip(h, beta).click(); await frameSettle(h);
+    check(embed + ': several positive chips are OR', keys(h) === [A, B, D].sort().join());
+    await negate(h, retired, phone);
+    check(embed + ': NOT wins over an overlapping positive, keeps its count and visibly excluded state',
+      keys(h) === [A, D].sort().join() && chip(h, retired).dataset.excluded === 'true' && count(h, retired) === '1');
+    await all(h); await negate(h, retired, phone);
+    check(embed + ': NOT alone admits everything except the excluded views', keys(h) === [A, C, D].sort().join());
+    chip(h, '-').click(); await frameSettle(h);
+    check(embed + ': Untagged composes with NOT', keys(h) === C);
+    await all(h);
+    chip(h, beta).click(); await negate(h, retired, phone);
+    const preference = fx.stores[embed].get('pane_view_tags_v1:' + embed);
+    h.hist.closeRoots(); h.hist.openRoots('saved'); await frameSettle(h);
+    check(embed + ': reopening keeps View positive/NOT choices without changing Starred choices',
+      keys(h) === D && fx.stores[embed].get('pane_view_tags_v1:' + embed) === preference &&
+      fx.stores[embed].get('pane_stars_tags_v1') === JSON.stringify([turns]));
+    h.hist.saved.show('all'); await frameSettle(h);
+    check(embed + ': Recent roots get no View filter, picker or tag bar', !h.d.querySelector('.opc-tags-bar') &&
+      !h.g('roots-list').querySelector('.opc-tags-entry-pick,.opc-tags-entry-more'));
+    h.hist.openRoots('saved'); await frameSettle(h); await all(h);
+    const beforePicking = fx.posts.length;
+    bar(h).querySelector('.opc-tags-select').click();
+    for (const key of [A, C]) card(h, key).querySelector('.opc-tags-entry-pick').click();
+    h.g('roots-filter').value = 'ROOTDD'; h.g('roots-filter').dispatchEvent(new h.w.Event('input')); await frameSettle(h);
+    check(embed + ': picks are transient and hidden picks stay explicitly counted', fx.posts.length === beforePicking &&
+      bar(h).querySelector('.opc-tags-picked-count').textContent.includes('2 hidden'));
+    bar(h).querySelector('.opc-tags-picked-edit').click(); await until(() => panel(h), 'manage picked views');
+    panel(h).querySelector('[data-tag="' + views + '"]').click();
+    panel(h).querySelector('.opc-tags-all').click();
+    await until(() => fx.tags.entries[A]?.tags.includes(views) && fx.tags.entries[C]?.tags.includes(views), 'bulk view add');
+    await until(() => !panel(h).querySelector('.opc-tags-undo').hidden, 'bulk Undo receipt');
+    // A device that the command page has not read adds an unrelated tag before Undo.
+    fx.tags.entries[C].tags.push(extra); fx.tags.rev++;
+    panel(h).querySelector('.opc-tags-undo').click();
+    await until(() => !fx.tags.entries[A]?.tags.includes(views) && !fx.tags.entries[C]?.tags.includes(views), 'partial bulk Undo');
+    check(embed + ': the existing bulk path targets picked view keys and inverse Undo preserves an unrelated device tag',
+      fx.tags.entries[C]?.tags.includes(extra) && fx.posts.at(-1).kind === 'item-tags' &&
+      Object.values(fx.posts.at(-1).body.set).every(value => JSON.stringify(value) === JSON.stringify({remove: [views]})) &&
+      JSON.stringify(fx.saved.entries) === original);
+    await close(h);
+    h.g('roots-filter').value = ''; h.g('roots-filter').dispatchEvent(new h.w.Event('input')); await frameSettle(h);
+    h.hist.closeRoots(); h.hist.openRoots('saved'); await frameSettle(h);
+    check(embed + ': closing forgets picks, not tag assignments', bar(h).querySelector('.opc-tags-select').getAttribute('aria-pressed') === 'false' &&
+      !nodes(h).some(node => node.dataset.tagPicked === 'true'));
+    bar(h).querySelector('.opc-tags-manage').click(); await until(() => panel(h), 'manage shared vocabulary');
+    const newName = panel(h).querySelector('.opc-tags-new-name');
+    newName.value = 'Catalogue'; panel(h).querySelector('form').dispatchEvent(new h.w.Event('submit', {bubbles: true, cancelable: true}));
+    await until(() => Object.values(fx.tags.entries).some(value => value.name === 'Catalogue'), 'new definition');
+    const id = Object.keys(fx.tags.entries).find(key => fx.tags.entries[key].name === 'Catalogue').slice(4);
+    await frameSettle(h);
+    const name = panel(h).querySelector('.opc-tags-rename');
+    name.value = 'Catalogue renamed'; name.dispatchEvent(new h.w.Event('change'));
+    panel(h).querySelector('.opc-tags-swatch[data-tag-color="pink"]').click();
+    await until(() => fx.tags.entries['tag:' + id]?.color === 'pink' && fx.tags.entries['tag:' + id]?.name === 'Catalogue renamed', 'definition edits');
+    fx.tags.entries[A].tags.push(id); fx.tags.entries[ITEM].tags.push(id); fx.tags.rev++; await refresh(h);
+    panel(h).querySelector('.opc-tags-delete').click();
+    await until(() => !fx.tags.entries['tag:' + id], 'definition deletion');
+    check(embed + ': create, rename, recolour and delete use one vocabulary; deletion counts turns and saved views separately',
+      fx.confirms.at(-1).includes('1 item') && fx.confirms.at(-1).includes('1 saved view') &&
+      !fx.tags.entries[A].tags.includes(id) && !fx.tags.entries[ITEM].tags.includes(id) && JSON.stringify(fx.saved.entries) === original);
+    await close(h);
+    const viewTags = JSON.stringify(fx.tags.entries[A]);
+    await h.hist.saved.unstar(A.slice(5)); await frameSettle(h);
+    await h.hist.saved.undo(); await frameSettle(h);
+    check(embed + ': explicit Unstar and Undo preserve the separate tags and exact saved value',
+      JSON.stringify(fx.tags.entries[A]) === viewTags && JSON.stringify(fx.saved.entries[A]) === JSON.stringify(JSON.parse(original)[A]));
+    const hoverTarget = card(h, A).querySelector('.g-rcard-head');
+    hoverTarget.dispatchEvent(new h.w.PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
+    await sleep(410);
+    if (phone) check(embed + ': phone cards never acquire desktop hover', !panel(h));
+    else {
+      check(embed + ': desktop dwell opens the same transient preview', panel(h)?.dataset.hover === 'true' && panel(h).dataset.sticky === 'false');
+      h.g('roots-list').dispatchEvent(new h.w.Event('scroll')); await frameSettle(h);
+      check(embed + ': an untouched hover preview leaves on scroll', !panel(h));
+      hoverTarget.dispatchEvent(new h.w.PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
+      await sleep(410);
+      panel(h).dispatchEvent(new h.w.PointerEvent('pointerdown', {bubbles: true, pointerType: 'mouse'}));
+      h.g('roots-list').dispatchEvent(new h.w.Event('scroll')); await frameSettle(h);
+      check(embed + ': interaction pins the existing editor through scrolling', panel(h)?.dataset.sticky === 'true');
+      h.d.dispatchEvent(new h.w.KeyboardEvent('keydown', {bubbles: true, cancelable: true, key: 'Escape'})); await frameSettle(h);
+      check(embed + ': Escape closes Tags alone, leaving the Saved list open', !panel(h) && !h.g('roots-panel').hidden);
+    }
+    for (const width of phone ? [375, 390] : [900]) {
+      h.frame.style.width = width + 'px'; await frameSettle(h);
+      const row = bar(h).getBoundingClientRect(), line = bar(h).querySelector('.opc-tags-chips');
+      check(embed + ': the catalogue, chips and action menu fit at ' + width + ' pixels',
+        row.right <= h.w.innerWidth + 1 && h.d.documentElement.scrollWidth <= h.w.innerWidth + 1 &&
+        h.g('roots-list').scrollWidth <= h.g('roots-list').clientWidth + 1 && (!phone || h.w.getComputedStyle(line).flexWrap === 'nowrap'));
+    }
+    await edit(h, A);
+    const rect = panel(h).getBoundingClientRect();
+    check(embed + ': the actual saved-view editor fits its viewport', rect.left >= 0 && rect.right <= h.w.innerWidth + 1 &&
+      rect.top >= 0 && rect.bottom <= h.w.innerHeight + 1);
+    await close(h);
+    const kept = nodes(h);
+    h.hist.paint(); await frameSettle(h);
+    check(embed + ': an unchanged saved-list paint keeps its existing card nodes', nodes(h).every((node, i) => node === kept[i]));
+    const known = copy(fx.tags.entries[A]);
+    fx.tags.status = 503; await refresh(h);
+    check(embed + ': a failed marks read keeps last-good chips usable', !!card(h, A).querySelector('.opc-stars-tags') && h.w.opcItemTags.usable());
+    fx.tags.status = 200; await refresh(h);
+    check(embed + ': tags never rewrote saved values or opened a trail during catalogue actions',
+      JSON.stringify(fx.saved.entries) === original && fx.renders.length === renderCount && JSON.stringify(fx.tags.entries[A]) === JSON.stringify(known));
+    return h;
+  }
+  async function scale(n) {
+    fx.tags.entries = definitions();
+    const viewKeys = Array.from({length: n}, (_, i) => 'view:node:ap:V' + String(i).padStart(7, '0'));
+    fx.saved.entries = Object.fromEntries(viewKeys.map((key, i) => [key, makeSaved(key, i)])); fx.saved.rev++;
+    for (let i = 0; i < 10000; i++) fx.tags.entries['item:opencode:ses_fixture256abc@msg_' + i] = {tags: [alpha, beta]};
+    viewKeys.forEach((key, i) => { if (i % 5) fx.tags.entries[key] = {tags: [alpha, i % 2 ? beta : views]}; });
+    fx.tags.rev++;
+    for (const embed of ['desktop', 'phone']) {
+      const measure = async (h, name, action) => {
+        const before = performance.now(); action(); const synchronous = performance.now() - before;
+        await frameSettle(h); const settled = performance.now() - before;
+        timings.push({embed, operation: name, views: n, synchronous, settled}); return settled;
+      };
+      const base = await load(embed, false);
+      await measure(base, 'first paint without tags', () => base.hist.openRoots('saved'));
+      await measure(base, 'unchanged paint without tags', () => base.hist.paint());
+      check(embed + ': baseline mounts every fixture view without the tags module', nodes(base).length === n && !base.w.opcItemTags);
+      const h = await load(embed, true);
+      await measure(h, 'warm first paint with tags', () => h.hist.openRoots('saved'));
+      const kept = nodes(h), notes = kept.map(node => node.querySelector('.g-rcard-note'));
+      await measure(h, 'unchanged paint with tags', () => h.hist.paint());
+      check(embed + ': tagged fixture mounts every view and counts from its own pool', nodes(h).length === n &&
+        count(h, alpha) === String(viewKeys.filter((_, i) => i % 5).length));
+      const target = viewKeys.find(key => card(h, key)?.querySelector('.opc-stars-tags')), node = card(h, target);
+      let mutations = 0; const observer = new h.w.MutationObserver(records => { mutations += records.length; });
+      observer.observe(h.g('roots-list'), {subtree: true, childList: true, attributes: true});
+      const before = performance.now();
+      fx.tags.entries[target].tags.push(extra); fx.tags.rev++; await h.kind.refresh(); await frameSettle(h);
+      timings.push({embed, operation: 'one changed assignment', views: n, settled: performance.now() - before, mutations});
+      observer.disconnect();
+      check(embed + ': one-key tag arrival preserves every card and unrelated note node', nodes(h).every((current, i) => current === kept[i]) &&
+        nodes(h).every((current, i) => current.querySelector('.g-rcard-note') === notes[i]) && card(h, target) === node);
+      await measure(h, 'positive chip filter', () => chip(h, views).click());
+      check(embed + ': filter builds only matching views, never the 10,000 unrelated turns',
+        nodes(h).length === viewKeys.filter((_, i) => i % 5 && !(i % 2)).length);
+    }
+  }
+  try {
+    html = await (await fetch('../static/glimpse.html')).text();
+    const n = Number(new URLSearchParams(location.search).get('scale'));
+    if (n) await scale(n);
+    else {
+      const phone = await features('phone'), desktop = await features('desktop');
+      await refresh(phone);
+      await edit(desktop, C);
+      panel(desktop).querySelector('[data-tag="' + alpha + '"]').click();
+      await until(() => fx.tags.entries[C]?.tags.includes(alpha), 'other device assignment'); await close(desktop);
+      await refresh(phone);
+      check('A change made in the desktop View arrives through the same kind on the phone',
+        card(phone, C).querySelector('.opc-stars-tags').textContent.includes('Alpha'));
+      fx.tags.status = 404; await refresh(desktop);
+      check('An older server hides only optional tags, not saved views, their notes or the existing actions',
+        bar(desktop).hidden && nodes(desktop).length === 4 && nodes(desktop).every(node =>
+          node.querySelector('.g-rcard-note') && node.querySelector('[data-act="star"]') && !node.querySelector('.opc-tags-entry-more')));
+    }
+    check('No fixture escaped to live transport or raised a browser exception', fx.errors.length === 0, fx.errors);
+    document.body.dataset.testPassed = 'true';
+  } catch (error) {
+    checks.push({name: String(error.stack || error), passed: false}); document.body.dataset.testPassed = 'false';
+  }
+  window.fixtureTimings = timings;
+  document.getElementById('results').textContent = JSON.stringify({checks, timings, passed: checks.filter(row => row.passed).length,
+    failed: checks.filter(row => !row.passed).length}, null, 2);
+})();
+</script>
