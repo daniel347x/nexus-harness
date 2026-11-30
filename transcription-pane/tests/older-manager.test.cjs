@@ -34,29 +34,23 @@ test('the first name carrying a number decides, as the Manager order reads it', 
 });
 
 const now = 1_800_000_000_000, delivered = {id: 'one', text: 'what I said', at: now - 60_000, delivered: true};
-const none = {has: () => false};
 
 test('the unsent draft comes first, even beside a just-sent text', () => {
-  assert.deepEqual(plain(older.offer({draft: 'unsent', sent: delivered, moved: none, now})), {kind: 'draft'});
+  assert.deepEqual(plain(older.offer({draft: 'unsent', sent: delivered, now})), {kind: 'draft'});
 });
 
 test('anything on its way offers nothing: a Send still holds its text in the draft', () => {
-  assert.equal(older.offer({draft: 'being sent', busy: true, sent: null, moved: none, now}), null);
-  assert.equal(older.offer({draft: '', busy: true, sent: delivered, moved: none, now}), null);
+  assert.equal(older.offer({draft: 'being sent', busy: true}), null);
+  assert.equal(older.offer({draft: '', busy: true, sent: delivered, now}), null);
 });
 
-test('just-sent text is offered only while it is unambiguous', () => {
-  assert.deepEqual(plain(older.offer({draft: '  ', sent: delivered, moved: none, now})), {kind: 'sent', id: 'one', text: 'what I said'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: {...delivered, delivered: false}, moved: none, now})), {kind: 'go'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: {...delivered, at: now - older.JUST_SENT_MS - 1}, moved: none, now})), {kind: 'go'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: {...delivered, at: now - older.JUST_SENT_MS}, moved: none, now})), {kind: 'sent', id: 'one', text: 'what I said'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: {...delivered, text: ' '}, moved: none, now})), {kind: 'go'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: delivered, moved: {has: id => id === 'one'}, now})), {kind: 'go'});
-  assert.deepEqual(plain(older.offer({draft: '', sent: null, moved: none, now})), {kind: 'go'});
-});
-
-test('a time that cannot be read is never just-sent', () => {
-  assert.deepEqual(plain(older.offer({draft: '', sent: {...delivered, at: undefined}, moved: none, now})), {kind: 'go'});
+test('an empty box only offers navigation, even immediately after a delivered Send', () => {
+  // Old callers' journal facts cannot turn navigation into a resend.
+  for (const draft of ['', '  \n']) {
+    for (const sent of [delivered, {...delivered, at: now}, {...delivered, delivered: false}, null]) {
+      assert.deepEqual(plain(older.offer({draft, sent, now})), {kind: 'go'});
+    }
+  }
 });
 
 test('the bar names both Managers and says what the tap does', () => {
@@ -65,10 +59,7 @@ test('the bar names both Managers and says what the tap does', () => {
   assert.equal(older.words(verdict, {kind: 'draft'}, {compact: true}).line, 'Send goes to 246. The current Manager is 247.');
   assert.equal(older.words(verdict, {kind: 'draft'}).button, 'Send to 247');
   assert.equal(older.words(verdict, {kind: 'go'}).button, 'Go to 247');
-  const sent = older.words(verdict, {kind: 'sent', id: 'x', text: 'a\n  message   with\nlines'});
-  assert.equal(sent.button, 'Send it to 247 too');
-  assert.equal(sent.note, 'Just sent: “a message with lines”. 246 keeps it.');
-  assert.match(sent.title, /undoes nothing/);
+  assert.match(older.words(verdict, {kind: 'go'}).title, /Nothing is sent/);
   const none = older.words(verdict, null);
   assert.equal(none.button, null);
   const moving = older.words(verdict, null, {moving: true});
@@ -76,30 +67,12 @@ test('the bar names both Managers and says what the tap does', () => {
   assert.equal(moving.disabled, true);
 });
 
-test('a long just-sent text is cut in the note, never in what is moved', () => {
-  const text = 'word '.repeat(100), choice = older.offer({draft: '', sent: {...delivered, text}, moved: none, now});
-  assert.equal(choice.text, text);
-  assert.ok(older.words({here: '1', current: '2'}, choice).note.length < 90);
-});
-
-test('moved Sends are remembered across a reload, bounded, and a damaged list only forgets', () => {
-  let stored = null;
-  const store = () => older.movedStore(() => stored, value => { stored = value; });
-  const first = store();
-  first.add('a');
-  assert.ok(first.has('a'));
-  assert.ok(store().has('a'));
-  for (let i = 0; i < 60; i++) first.add('id' + i);
-  assert.equal(JSON.parse(stored).length, 40);
-  stored = '{broken';
-  assert.equal(store().has('a'), false);
-  const refusing = older.movedStore(() => null, () => { throw new Error('quota'); });
-  refusing.add('kept');
-  assert.ok(refusing.has('kept'));
+test('the shared bar has no delivered-message carry store or timer', () => {
+  assert.deepEqual(Object.keys(older).sort(), ['judge', 'offer', 'paint', 'words']);
 });
 
 test('paint touches the bar only when it changed, so the button under a press stays', () => {
-  const nodes = {'.older-line': {textContent: ''}, '.older-note': {textContent: '', hidden: true}};
+  const nodes = {'.older-line': {textContent: ''}};
   const button = {hidden: true, textContent: '', title: '', disabled: false};
   const bar = {dataset: {}, hidden: true, querySelector: selector => selector === 'button' ? button : nodes[selector]};
   const view = older.words({here: '246', current: '247'}, {kind: 'draft'});
