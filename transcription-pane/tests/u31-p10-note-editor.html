@@ -69,7 +69,7 @@
       const layout=sheet?'sheet':'panel';
       E.configure({sheet});
       await scenario('unavailable first item read is retried by the next Refine / '+layout,async()=>{
-        fx.unavailable=true;fx.failure=false;open('unavailable_'+layout);const n=fx.contexts.length;
+        fx.version=1;fx.unavailable=true;fx.failure=false;open('unavailable_'+layout);const n=fx.contexts.length;
         await refine();const disclosed=/unavailable/.test(status());
         fx.unavailable=false;const body=await refine();
         check('unavailable first item read is retried by the next Refine / '+layout,
