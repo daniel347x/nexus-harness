@@ -95,7 +95,7 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
     if expect is not None and expect != found:
         raise HandoverConflict(f"{role}: expected tenure {expect or 'none'} open, found "
                                f"{current.title if current else 'no holder'}; nothing changed")
-    pick = None
+    pick, prepared = None, to is None
     if to is None:
         if decl.how != "held":
             raise ValueError(f"{role} is {decl.how}: its holder is read, never started (pass --to SESSION)")
@@ -112,10 +112,15 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
         to = starter.start(decl, page, name, agent, explicit=pick == "named")
     try:
         tenure = tenures.hand_over(seats.store, seats.roles, role, to=to, page=page, title=title, agent=agent,
-                                   expect=found, ending=ending, now=now)
+                                   expect=found if prepared or expect is not None else None, ending=ending, now=now)
     except HandoverConflict as conflict:
         raise HandoverConflict(f"{conflict} (the session started for it, {to}, holds nothing: end it)") from None
     told = None
+    if tenure.successor_of is not None and (current is None or current.number != tenure.successor_of):
+        row = seats.store.read("SELECT * FROM seats_tenures WHERE role=? AND number=?", (role, tenure.successor_of))
+        current = tenures._tenure(row[0]) if row else None   # the tenure this commit actually ended
+    elif tenure.successor_of is None:
+        current = None
     if tell and current is not None:
         told = _tell(seats, current, f"You are retired: {tenure.title} holds the {role}. End your turn.",
                      key=f"{role}:retired:{current.number}")
