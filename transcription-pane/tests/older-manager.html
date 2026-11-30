@@ -208,13 +208,6 @@
       await until(()=>f.sends.length>sends,'the OpenCode Send');await quiet();await sleep(40);
       const sent=f.ops.get(f.sends.at(-1).operationId);
       check('an older Claude Manager to an OpenCode current: one journalled intent and one execute, nothing to the host',f.sends.length===sends+1&&sent.intent.submitted==='to an OpenCode Manager'&&sent.intent.target.sessionId===OC_NEWEST.id&&f.posts.length===posts&&st.ocManagerTarget?.sessionId===OC_NEWEST.id);
-      await until(()=>box.value==='','the OpenCode draft clearing');
-      await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');await parent.send();await quiet();await until(()=>box.value==='','the older OpenCode draft clearing');paint();
-      check('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 248'&&/Nothing is sent/.test(move.title));
-      const counts=[f.posts.length,f.intents.length,f.sends.length],draftCount=parent.drafts().list().length;
-      move.click();await until(()=>!st.managerMove,'the OpenCode navigation');await quiet();
-      check('Go to after an OpenCode delivery selects the current Manager without any POST or staged draft',
-        st.ocManagerTarget?.sessionId===OC_NEWEST.id&&!shown()&&f.posts.length===counts[0]&&f.intents.length===counts[1]&&f.sends.length===counts[2]&&parent.drafts().list().length===draftCount);
     });
 
     await section('Reply still observes its ordinary receipt across backends',async()=>{
@@ -251,6 +244,16 @@
       await settle();await until(()=>amount()===0,'the off-selection Claude receipt clears the staged chip');
       check('Claude query-only receipt settles off-selection without a second Send or main box clear',f.posts.length===posts+1&&box.value==='Leave the desktop composer here.');
       f.ack=true;
+    });
+
+    await section('going immediately after an OpenCode delivery',async()=>{
+      f.oc=[OC_OLDER,OC_NEWEST];hs.oc.rows=f.oc;api.inventory(true);
+      await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');await parent.send();await quiet();await until(()=>box.value==='','the older OpenCode draft clearing');paint();
+      check('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 248'&&/Nothing is sent/.test(move.title));
+      const counts=[f.posts.length,f.intents.length,f.sends.length],draftIds=new Set(parent.drafts().list().map(draft=>draft.id));
+      move.click();await until(()=>!st.managerMove,'the OpenCode navigation');await quiet();
+      check('Go to after an OpenCode delivery selects the current Manager without any POST or staged draft',
+        st.ocManagerTarget?.sessionId===OC_NEWEST.id&&!shown()&&f.posts.length===counts[0]&&f.intents.length===counts[1]&&f.sends.length===counts[2]&&parent.drafts().list().every(draft=>draftIds.has(draft.id)));
     });
 
     check('no uncaught errors and no confirmation: '+f.errors.join('; '),f.errors.length===0&&f.confirms===0);
