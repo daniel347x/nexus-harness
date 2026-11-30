@@ -151,7 +151,7 @@
   //   id=opc-conversation@createConversationSelection,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=One selection owner per shell: every press allocates an intent before any await and every continuation checks it, including descriptor presentation before reporting attachment, so a slow lookup never republishes an older conversation. A view or Show never chooses the composer's Send target, and a Manager choice publishes its destination and revision in the press task.,
+  //   comment=One selection owner per shell: every press allocates an intent before any await and every continuation checks it, including descriptor presentation before reporting attachment, so a slow lookup never republishes an older conversation. A null view id never matches the same-view step. A view or Show never chooses the composer's Send target, and a Manager choice publishes its destination and revision in the press task.,
   // ]
   function createConversationSelection({resolveBinding, present, targetOwner, itemReader = null, clock = {now: () => Date.now()}} = {}) {
     const private_ = {seq:0, intent:null, lastPressAt:0, descriptor:null, binding:null, destination:null, selectionRevision:0, attached:new Map()};
@@ -176,7 +176,7 @@
     async function chooseView(target, {readOnly = false, intent = null, reload = false} = {}) {
       if (!intent) intent = begin(readOnly ? 'readOnly' : 'view', target);
       else if (!current(intent)) return {outcome:'superseded', intent};
-      if (!reload && private_.descriptor?.viewId === target.viewId && private_.attached.has(target.viewId))
+      if (!reload && target.viewId != null && private_.descriptor?.viewId === target.viewId && private_.attached.has(target.viewId))
         return {outcome:'attached', intent, descriptor: private_.descriptor, same:true};
       if (target.session) {
         private_.descriptor = describe(target.facts || target.session, target);

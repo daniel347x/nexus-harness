@@ -2741,11 +2741,12 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
+    //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps before beginning either intent, leaving a newer pending jump current, and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
     // ]
-    async function showTurn(turn, intent=beginReadingNavigation(), viewIntent=null) {
+    async function showTurn(turn, intent=null, viewIntent=null) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
       if(Number.isFinite(turn.pressedAt) && turn.pressedAt<selection.snapshot().lastPressAt)return false;
+      intent ??= beginReadingNavigation();
       viewIntent ||= selection.begin('show');
       if(!selection.current(viewIntent))return false;
       const key=typeof turn.key==='string'?turn.key:null,readOnly=true;
