@@ -139,9 +139,10 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
   background: var(--panel); box-shadow: 0 4px 16px rgba(0,0,0,.5); color: var(--text); font-size: 12px; line-height: 1.4;
   overflow-wrap: anywhere; pointer-events: none; }
 .rs-card[hidden] { display: none; }
-.rs-card[role="menu"] { pointer-events: auto; max-height: calc(100dvh - 12px); overflow-y: auto; }
+.rs-card[role="menu"] { pointer-events: auto; box-sizing: border-box; width: max-content; max-width: min(360px, 92vw); max-height: calc(100dvh - 12px); overflow-y: auto; }
 .rs-card[role="menu"] :is(.rs-card-action, .rs-card-close) { display: block; width: 100%; min-height: 30px; margin-top: 3px; padding: 3px 8px;
   border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.rs-card[role="menu"] :is(.rs-card-action, .rs-card-close):is(:hover, :focus-visible) { background: color-mix(in srgb, var(--focus, #73a9ff) 18%, var(--panel)); border-color: var(--focus, #73a9ff); }
 .rs-card-title { font-weight: 600; }
 .rs-card-kind, .rs-card-line { color: var(--dim); }
 .rs-card-head { margin-top: 4px; font-weight: 600; }

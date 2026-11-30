@@ -104,6 +104,7 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # with real frames, which a ResizeObserver needs and virtual time does not give; View's table grips, which only a real
 # mouse drags: a scripted event never moves Chrome's resizer).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
+CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real

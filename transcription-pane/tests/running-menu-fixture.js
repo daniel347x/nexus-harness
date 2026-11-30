@@ -117,6 +117,22 @@
       const row = core => root.querySelector('.rs-line[data-key="p:' + core + '"]'), menu = () => root.querySelector('.rs-card');
       const action = name => menu().querySelector('[data-action="' + name + '"]');
       const click = node => { if (!node) throw Error(label + ' missing click target'); node.click(); };
+      const mouse = async (action, node) => {
+        const outer = frame.getBoundingClientRect(), at = node?.getBoundingClientRect();
+        const token = label + '-mouse-' + Math.random();
+        window.mouseRequest = {action, x: at ? outer.left + at.left + at.width / 2 : 5,
+          y: at ? outer.top + at.top + at.height / 2 : 5, token};
+        await until(() => window.mouseApplied === token, label + ' trusted mouse input');
+      };
+      const placement = (core, detail) => {
+        const dot = row(core).querySelector('.rs-menu').getBoundingClientRect(), popup = menu().getBoundingClientRect(), pane = root.getBoundingClientRect();
+        const low = Math.max(4, pane.left + 4), high = Math.min(w.innerWidth - 4, pane.right - 4);
+        const left = Math.max(low, Math.min(dot.right - popup.width, high - popup.width));
+        const top = dot.bottom + 2 + popup.height > w.innerHeight ? Math.max(4, dot.top - popup.height - 2) : dot.bottom + 2;
+        check(label + ' entry menu anchors to the pressed dots ' + detail,
+          Math.abs(popup.left - left) <= 1 && Math.abs(popup.top - top) <= 1 &&
+          popup.left >= low - 1 && popup.right <= high + 1 && popup.top >= 3 && popup.bottom <= w.innerHeight + 1);
+      };
       const settle = async () => { await until(() => !api.state.seals.pending.size && !api.state.cards.pending.size && !api.state.select.busy, label + ' action'); await sleep(5); strip.tick(true); };
       const refresh = async () => { await api.loadProgramCards(true); strip.tick(true); };
       const show = core => { click(row(core).querySelector('.rs-menu')); check(label + ' menu is visible', !menu().hidden && menu().getAttribute('role') === 'menu'); };
@@ -128,6 +144,43 @@
         click(panel.querySelector('[data-bulk="' + what + '"]')); };
       check(label + ' both lists have visible sibling menu buttons, not nested buttons',
         root.querySelectorAll('.rs-menu').length === 4 && root.querySelectorAll('.rs-line').length === 4 && !root.querySelector('button button'));
+      const dot = row('FULLAA').querySelector('.rs-menu');
+      await mouse('move', dot); await mouse('press', dot); await mouse('release', dot);
+      placement('FULLAA', 'after a real click');
+      strip.tick(true); placement('FULLAA', 'after the next repaint');
+      await mouse('move', null);
+      const neutral = w.getComputedStyle(action('star')).backgroundColor;
+      await mouse('move', action('star'));
+      const hovered = action('star').matches(':hover'), hoverColor = w.getComputedStyle(action('star')).backgroundColor;
+      check(label + ' entry actions visibly highlight under a real mouse ' + JSON.stringify({hovered, neutral, hoverColor}),
+        hovered && hoverColor !== neutral);
+      await mouse('move', null); action('star').focus();
+      const keyToken = label + '-focus';
+      window.keyRequest = {key: 'Tab', code: 'Tab', token: keyToken};
+      await until(() => window.keyApplied === keyToken, label + ' trusted keyboard input');
+      check(label + ' entry actions visibly highlight at keyboard focus',
+        action('pin').matches(':focus-visible') && w.getComputedStyle(action('pin')).backgroundColor !== neutral);
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      click(row('DONEAA').querySelector('.rs-menu')); placement('DONEAA', 'on Recently finished');
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      const program = api.state.tree.programs.find(program => program.core === 'FULLAA'), originalTitle = program.title;
+      program.title = 'A long program title with readable words and an unbroken tail ' + 'LongTitle'.repeat(35); strip.tick(true);
+      if (!phone) { root.style.maxWidth = '280px'; root.style.marginLeft = '20px'; }
+      click(row('FULLAA').querySelector('.rs-menu')); placement('FULLAA', 'with a long title in a narrow pane');
+      check(label + ' long titles stay inside a bounded readable menu',
+        menu().getBoundingClientRect().width <= 361 && menu().scrollWidth <= menu().clientWidth + 1 &&
+        menu().querySelector('.rs-card-title').textContent === program.title);
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      root.style.maxWidth = root.style.marginLeft = ''; program.title = originalTitle; strip.tick(true);
+      if (phone) {
+        const target = row('FULLAA'), at = target.getBoundingClientRect();
+        const finger = type => target.dispatchEvent(new w.PointerEvent(type, {bubbles: true, isPrimary: true, button: 0,
+          pointerType: 'touch', pointerId: 7, clientX: at.left + 15, clientY: at.top + 15}));
+        finger('pointerdown'); await sleep(470); finger('pointerup'); click(target.querySelector('.rs-entry'));
+        check('Phone press and hold still opens the same entry menu', !menu().hidden && menu().getAttribute('role') === 'menu');
+        placement('FULLAA', 'after a phone hold and its release tap');
+        d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      }
       show('FULLAA');
       check(label + ' program menu adds the existing seal and selection actions', !!action('star') && !!action('pin') && !!action('program-seal') &&
         !!action('program-seal-accept') && !!action('select') && !!action('programs') && !fx.opens.length);

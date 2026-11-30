@@ -97,7 +97,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=One Running / Recently finished component on desktop and phone. Every entry has a visible ⋯ into its existing showMenu / fillMenu; the phone hold opens that same menu. Star, pin and notes use runningAction; program seals, status lines and selection boxes come from Programs' existing controls, and its one selection bar is hosted here with the same bulk actions, Undo, queue progress and Cancel. Native row and menu buttons are siblings. Desktop hover / open and phone details taps stay unchanged outside selection; keyed menus survive repaints. No new route, store, action path or poll.,
+   //   comment=One Running / Recently finished component on desktop and phone. Every entry has a visible ⋯ into its existing showMenu / fillMenu; the phone hold opens that same menu. Menus sit below their own ⋯, right-aligned within the pane and viewport, with a bounded wrapping title and highlighted hover / keyboard focus. Star, pin and notes use runningAction; program seals, status lines and selection boxes come from Programs' existing controls, and its one selection bar is hosted here with the same bulk actions, Undo, queue progress and Cancel. Native row and menu buttons are siblings. Desktop hover / open and phone details taps stay unchanged outside selection; keyed menus survive repaints. No new route, store, action path or poll.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -465,9 +465,13 @@
       renderCard(nodes);
     }
     function place(anchor) {
-      const view = doc.defaultView, at = anchor.getBoundingClientRect(), width = card.offsetWidth, height = card.offsetHeight;
+      const view = doc.defaultView, menu = hover?.menu, at = (menu ? parts.get(anchor)?.menu || anchor : anchor).getBoundingClientRect();
       const room = view?.innerHeight || 800, screenWidth = touch ? doc.documentElement?.clientWidth || view?.innerWidth || 1200 : view?.innerWidth || 1200;
-      const left = Math.max(4, Math.min(at.left, screenWidth - width - 4));
+      const pane = menu ? box.getBoundingClientRect() : null, low = menu ? Math.max(4, pane.left + 4) : 4;
+      const high = menu ? Math.min(screenWidth - 4, (pane.right ?? screenWidth) - 4) : screenWidth - 4;
+      card.style.maxWidth = menu ? Math.max(0, Math.min(360, high - low)) + 'px' : '';
+      const width = card.offsetWidth, height = card.offsetHeight;
+      const left = Math.max(low, Math.min(menu ? (at.right ?? at.left) - width : at.left, high - width));
       card.style.left = left + 'px';
       card.style.top = (at.bottom + 2 + height > room ? Math.max(4, at.top - height - 2) : at.bottom + 2) + 'px';
     }

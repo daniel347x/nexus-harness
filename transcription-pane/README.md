@@ -2358,7 +2358,9 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   **Seal again**, **Finish** or **Unseal**, as applicable. The same queue, availability rules and Unseal / restore-star
   behavior apply; a freestanding worker has no seal. Queued, Cancel, Sealing and refusals use the program's original status
   line under the entry. A choice, Escape or an outside press closes the menu; arrow keys move through it. The phone's
-  press-and-hold opens this same menu, not another one.
+  press-and-hold opens this same menu, not another one. It opens just below its own ⋯, right-aligned and kept inside the
+  pane and viewport (above the button when there is no room below). Its width is capped at 360 px or the available pane
+  width, whichever is smaller; a long title wraps. Items highlight on hover and keyboard focus.
 - **☑ Select** in a program's menu starts bulk selection with that program ticked. Tick other program entries in either
   list (or tap their main area while selecting), then use **Actions ▾** above the list: **Star**, **Unstar**, **Pin**,
   **Unpin**, **Seal** or **Seal and accept**, each counting just the programs it applies to. These are the Programs pane's
