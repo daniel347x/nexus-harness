@@ -3863,8 +3863,8 @@ and read by ElevenLabs in a pop-over player.
   opted-in outer policy; explicit Read & next still works without proving every earlier section was heard.
 - **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
   default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel** and says
-  "Next unread in five seconds." (the pane server's ElevenLabs voice: an ordinary saved reading under one fixed key,
-  `read-aloud-cue` / `next-unread-v1`, saved and synthesized once for every device, its MP3 then kept in the page; played
+  "Next unread in five seconds." (the pane server's current ElevenLabs voice: cached by the exact text and synthesis
+  voice across devices, requested again for each cue so a changed voice is not shadowed by an old page clip; played
   in the same unlocked audio element; Cancel stops the cue and the countdown together), then goes on
   exactly as ✓ Read & next does (that reply marked read, the next unread by the same rule and notice; with none left it
   marks it read and says "All read" at once, and stops). Only a genuine end counts (`createPlayer` `view.ended`: the last
@@ -3986,11 +3986,18 @@ and read by ElevenLabs in a pop-over player.
   medium, high, xhigh, max), chosen independently of the model and saved in the same file; each provider receives it
   exactly as Refine sends that level, and the rewrite's time limit scales with it. **ElevenLabs API key:** paste to set or replace it; it is written to
   `elevenlabs.json` (mode 600) and only its last four characters come back; **Test** makes one subscription read (no
-  characters billed) and says OK with the usage, or why not. **Voice:** your account's voices, read only on **↻ Load
-  voices** (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`).
+  characters billed) and says OK with the usage, or why not. **Voice:** a named account-backed dropdown. Opening this
+  section reads the saved choice and automatically loads an uncached account list; **↻ Load voices** refreshes it
+  (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`). A failed or
+  malformed list leaves the saved choice and last-good options intact and says so beside the dropdown. The private
+  `configPath` is shown there: voice id/name are real preferences in `~/.config/opencode-companion/elevenlabs.json`,
+  alongside the server-only key, not a second Engine Room settings system or a browser-only default.
   **Speech model:** the account's TTS models, else a fixed list; default `eleven_multilingual_v2`. A new voice or model
   applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
-  ElevenLabs is called only on Test, ↻ Load voices and playback.
+  Changing the choice never interrupts current speech, deletes a reading or rewrites it automatically. Newly requested
+  lead-ins and countdown cues use the current choice through the server's text/voice cache; old legacy cue items stay
+  untouched, but no page-global clip can hold their old voice over a successful save. Account reads occur on Test or
+  catalogue load/refresh; synthesis occurs only for playback.
   **Spoken lead-ins** is separate and origin-local (`pane_read_aloud_lead_ins_v1`, `on`/`off`, default on even when
   storage is unavailable), alongside the existing local rate and default-off Auto-play opt-in. It speaks known raw
   reading date/time, transition, document last-change/name and section n/N/title facts, never a date guessed from
@@ -4021,7 +4028,7 @@ and read by ElevenLabs in a pop-over player.
   - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
-    its fixed key remain compatible; structured lead-ins use this route, shortening optional labels to fit, never body words.
+    its old fixed-key items remain untouched; all current cues use this route, shortening optional labels to fit, never body words.
   - **Captured audio:** `POST /api/read-aloud/audio` keeps `{schemaVersion: 1, id, chunk}` and accepts optional
     `generation: {createdAt, sourceHash}` (the saved item's finite numeric timestamp and 64 lowercase hex source hash).
     Player loads/refetches always send both captured fields; the store checks them before synthesis or a cached return

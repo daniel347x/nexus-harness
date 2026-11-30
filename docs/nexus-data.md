@@ -15,8 +15,9 @@ and artifacts in Git* in 🧩 shared tooling.
   `max_wait_seconds` 900), written when the first `oc.sh export run` creates the repository. Without it the export
   is **not set up**.
 - **Code:** `scripts/oc_export.py` (verbs, engine, the daemon seam), `scripts/oc_export_layout.py` (names, the file
-  rule, the header, `CARD.md`, the index), `scripts/oc_export_git.py` (the committer); units
-  `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`. Slice Catalog tag `opc-export`.
+  rule, the header, `CARD.md`, the index), `scripts/oc_export_git.py` (the committer), `scripts/phone_links_server.py`
+  (a report's address); units `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`,
+  `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`, `opc-html-report`.
 - **Local bookkeeping:** `.git/nexus-export/` in the repository (the cursor between commits, the known programs and
   Docks, the last sweep, the render scratch). Never committed.
 
@@ -33,7 +34,7 @@ nexus-data/
     ‹Dock name›--‹AP›/README.md …            a Dock inside is a folder, by the same rule
     artifacts/‹AP›/‹file›                    diagrams and reports, under the page they belong to
   docks/‹AP›--‹name›/                        a Dock tagged #git--nexus
-  reports/‹yyyy›/‹mm›/                       a report on a page in no program and no tagged Dock
+  reports/‹yyyy›/‹mm›/‹AP›/                  a report on a page in no program and no tagged Dock
 ```
 
 - **The date** is the root's creation day in Eastern time (the Programs list's first date), read once. Afterwards a
@@ -42,6 +43,11 @@ nexus-data/
   further whenever the whole Windows path would pass 250.
 - **The one move:** a quick program promoted to the full procedure (its root note's `policy.profile` is no longer
   `quick`) moves out of `quick/` in a commit that only renames, then the changes follow in a second commit.
+- **An HTML report's folder** is named by the report's own Anchor Point (`artifacts/‹AP›/index.html`) and found again
+  by that name wherever its program's folder has moved (`oc_export.artifact_dir`). The phone-links server
+  (`scripts/phone_links_server.py`, user unit `oc-phone-links`) answers it at `https://…:8505/r/‹AP›/`, finding the
+  folder at each request; `phone_links_server.address` is the one place that address is composed, so no stored link
+  holds a path.
 - **Book or chapters, one way:** a program that grows past the cap becomes chapters in one commit and never goes back.
   Completed nodes are not rendered (the composer skips them); a program root inside a program or Dock stays its own.
 - **Each file's header:** `node`, `ap`, `program`, `created` (UTC), `state` (`live` or `frozen`) between `---` lines.
@@ -57,7 +63,7 @@ All through the launcher, `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-
 ```
 oc.sh export run [--sweep]               the timer's tick; creates the repository the first time (and only sets the cursor)
 oc.sh export now "[ap:X]" --reason "…"   export everything at, above or beneath X now, one commit per program
-oc.sh export dir "[ap:X]"                the artifacts folder for X (created), else reports/‹yyyy›/‹mm›/
+oc.sh export dir "[ap:X]"                the artifacts folder for X (found by its name, else created), else reports/‹yyyy›/‹mm›/‹AP›/
 oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer
 oc.sh export timer --install | --on | --off | --status
 ```
@@ -73,7 +79,9 @@ oc.sh export timer --install | --on | --off | --status
   and fails (exit 1) if any of them fails. With the export not set up it refuses with exit 2 and changes nothing.
 - **`dir`** answers by AP-ID, so a promotion breaks nothing: write a report about a page into
   `‹folder›/artifacts/‹AP›/`, name it in the page by a line relative to the program's folder, and the program's next
-  commit carries it. Files over 5 MB are not committed (keep them in the Library and write a pointer).
+  commit carries it. A folder of that name that already exists is the answer, wherever the page now sits (outside its
+  program, archived): so `dir` on a report's own page prints the folder its report was written into. Files over 5 MB
+  are not committed (keep them in the Library and write a pointer).
 - **`status`** also names any folder written to after it moved out of `quick/` (a stored path that went stale).
 
 ## Before anything leaves Workflowy: the checkpoint
@@ -118,6 +126,11 @@ and two trailers: `Reason:` (`journal: N writes, quiet two minutes`, `nightly sw
 its position in `.git/nexus-export/state.json`, so the next tick does not render the same lines again. A killed run
 repeats cleanly: files are written beside and renamed, a failed program's staging is dropped, and the cursor never
 passes a change that is not committed.
+
+An HTML report's landing commits its folder at once (`Exporter.commit_artifact`, under the repository's lock): one
+commit, `‹AP› · HTML report · ‹name›`, with the current `Journal-Through:` carried forward unchanged. For a live program
+it only brings the commit forward; for a report on a page in no program, or on a program gone from Workflowy, it is the
+only commit.
 
 The committer adds exact paths and never asks Git for a status: the working tree on E: is never walked.
 

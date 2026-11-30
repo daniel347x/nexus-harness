@@ -103,9 +103,10 @@
 .ra-set-line > button { flex:none; width:auto; }
 .ra-set-keynow { font-variant-numeric:tabular-nums; opacity:.85; }
 .ra-set-hint { margin:2px 0; font-size:.85em; opacity:.7; }
-.ra-set-status { min-height:1.3em; font-size:.9em; overflow-wrap:anywhere; }
-.ra-set-status[data-kind="ok"] { color:#7ee2a6; }
-.ra-set-status[data-kind="error"] { color:#ff9c9c; }
+.ra-set-status, .ra-set-voice-status { min-height:1.3em; font-size:.9em; overflow-wrap:anywhere; }
+.ra-set-status[data-kind="ok"], .ra-set-voice-status[data-kind="ok"] { color:#7ee2a6; }
+.ra-set-status[data-kind="error"], .ra-set-voice-status[data-kind="error"] { color:#ff9c9c; }
+.ra-set-voice-status:empty { display:none; }
 /* The phone (and any narrow frame): a full-screen sheet with thumb-sized controls. */
 @media (max-width: 600px) {
   .ra-overlay { align-items:stretch; }

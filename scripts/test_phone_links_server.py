@@ -1,0 +1,123 @@
+"""The phone-links server: the old files at their old addresses, every HTML report at /r/‹ID›/ (found in nexus-data by
+its identifier at each request, contained in its own folder), and address(), the one composer of a report's address.
+
+A real server on an ephemeral port, a temporary nexus-data (no Git needed: the route reads the disk), no Workflowy.
+"""
+from __future__ import annotations
+
+import functools
+import http.client
+import http.server
+import json
+import os
+import threading
+
+import pytest
+
+import phone_links_server as S
+
+PROGRAM = "programs/2026/11/quick/28--EU5RD2--program-data-on-disk"
+INDEX = "<!doctype html><title>The design</title><p>[ap:RPT001]</p>"
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    repo = tmp_path / "nexus-data"
+    report = repo / PROGRAM / "artifacts" / "RPT001"
+    (report / "pictures").mkdir(parents=True)
+    (report / "index.html").write_text(INDEX, encoding="utf-8")
+    (report / "pictures" / "map.svg").write_text("<svg/>", encoding="utf-8")
+    (repo / PROGRAM / "CARD.md").write_text("a program record, never served", encoding="utf-8")
+    (report / "leak.md").symlink_to(repo / PROGRAM / "CARD.md")
+    (repo / "reports/2026/11/LOOSE1").mkdir(parents=True)
+    (repo / "reports/2026/11/LOOSE1/index.html").write_text("<title>loose</title>", encoding="utf-8")
+    settings = tmp_path / "export.json"
+    settings.write_text(json.dumps({"repository": str(repo)}), encoding="utf-8")
+    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings))
+    old = tmp_path / "phone-links"
+    old.mkdir()
+    (old / "safe-archiving-gap-2.html").write_text("<title>old page</title>", encoding="utf-8")
+    (old / "diagram.mmd").write_text("graph TD; A-->B", encoding="utf-8")
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(S.Handler, directory=str(old)))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield {"port": httpd.server_address[1], "repo": repo, "report": report}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def get(server, path, method="GET"):
+    connection = http.client.HTTPConnection("127.0.0.1", server["port"], timeout=10)
+    try:
+        connection.request(method, path)          # sent as written: no client-side normalization of '..'
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+def test_a_report_answers_at_its_address_with_its_index_and_its_files(server):
+    status, headers, body = get(server, "/r/RPT001/")
+    assert status == 200 and body.decode("utf-8") == INDEX
+    assert headers["Content-type"] == "text/html; charset=utf-8" and headers["Cache-Control"] == "no-store"
+    status, headers, body = get(server, "/r/RPT001/pictures/map.svg")
+    assert (status, headers["Content-type"], body) == (200, "image/svg+xml", b"<svg/>")
+    status, headers, body = get(server, "/r/RPT001/index.html?v=2")
+    assert status == 200 and body.decode("utf-8") == INDEX
+    status, headers, body = get(server, "/r/RPT001/", method="HEAD")
+    assert status == 200 and body == b"" and headers["Content-Length"] == str(len(INDEX.encode("utf-8")))
+    assert get(server, "/r/LOOSE1/")[0] == 200                          # a report on a page in no program
+
+
+def test_a_folder_without_its_slash_redirects_and_a_subfolder_lists_nothing(server):
+    status, headers, _ = get(server, "/r/RPT001")
+    assert status == 301 and headers["Location"] == "/r/RPT001/"
+    status, headers, _ = get(server, "/r/RPT001/pictures")
+    assert status == 301 and headers["Location"] == "/r/RPT001/pictures/"
+    assert get(server, "/r/RPT001/pictures/")[0] == 404                 # no index.html there, and no listing
+
+
+@pytest.mark.parametrize("path", [
+    "/r/RPT001/../../CARD.md", "/r/RPT001/%2e%2e/%2e%2e/CARD.md", "/r/RPT001/..%2f..%2fCARD.md",
+    "/r/RPT001/leak.md", "/r/RPT001//etc/hostname", "/r/RPT001/%00",
+])
+def test_nothing_outside_the_reports_own_folder_is_reachable(server, path):
+    assert get(server, path)[0] == 404
+
+
+@pytest.mark.parametrize("path", ["/r/ZZZZZZ/", "/r/ZZZZZZ", "/r/bad!!/", "/r/rpt001/", "/r/", "/r",
+                                  "/r/RPT001%2f..%2f..%2fCARD.md"])
+def test_an_unknown_or_malformed_identifier_is_404(server, path):
+    assert get(server, path)[0] == 404
+
+
+def test_the_old_files_still_answer_at_their_old_addresses(server):
+    status, headers, body = get(server, "/safe-archiving-gap-2.html")
+    assert status == 200 and body == b"<title>old page</title>" and headers["Cache-Control"] == "no-store"
+    status, headers, _ = get(server, "/diagram.mmd")
+    assert status == 200 and headers["Content-type"] == "text/plain; charset=utf-8"
+
+
+def test_the_folder_is_found_at_each_request_so_a_promotion_moves_nothing(server):
+    repo = server["repo"]
+    moved = repo / PROGRAM.replace("/quick/", "/")
+    os.rename(repo / PROGRAM, moved)
+    status, _, body = get(server, "/r/RPT001/")
+    assert status == 200 and body.decode("utf-8") == INDEX
+
+
+def test_address_reads_the_origin_from_pane_remote(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "LIVE_REMOTE_CONFIG", tmp_path / "missing.json")
+    assert S.address("ABC123") == "https://workstation1.tailnet42a.ts.net:8505/r/ABC123/"   # the repository's copy
+    live = tmp_path / "pane-remote.json"
+    live.write_text(json.dumps({"origin": "https://elsewhere.example.ts.net/", "login": "x"}), encoding="utf-8")
+    monkeypatch.setattr(S, "LIVE_REMOTE_CONFIG", live)
+    assert S.address("3e03f393") == "https://elsewhere.example.ts.net:8505/r/3e03f393/"     # the live copy wins
+    for bad in ("../x", "abc123", "[ap:ABC123]", ""):
+        with pytest.raises(ValueError):
+            S.address(bad)
+    live.write_text(json.dumps({"login": "x"}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        S.address("ABC123")

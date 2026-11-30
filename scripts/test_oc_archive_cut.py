@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import io
 import json
+import signal
 import unittest
 from unittest.mock import patch
 
@@ -121,3 +122,26 @@ class ExportFolderTests(unittest.TestCase):
         self.assertEqual(self.printed_export("/mnt/e/__daniel347x/__Files/ManagerLibrary"),
                          r"E:\__daniel347x\__Files\ManagerLibrary\workflowy\builder-ABC123-earlier-record-007.json")
         self.assertEqual(self.printed_export("/mnt/d/Library"), r"D:\Library\workflowy\builder-ABC123-earlier-record-007.json")
+
+
+class SignalHandlerTests(unittest.TestCase):
+    def test_main_restores_the_callers_sigterm_and_sighup_handlers(self):
+        """main() runs in-process in other tests and the daily: a leaked handler turned every later SIGTERM
+        in the same process into a KeyboardInterrupt."""
+        def callers(signum, frame):
+            pass
+        saved = {s: signal.signal(s, callers) for s in (signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(s, signal.SIG_DFL if h is None else h) for s, h in saved.items()])
+
+        async def cut_returns(args):
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), callers)  # the cut's own handler while it runs
+            return 0
+
+        async def cut_fails(args):
+            raise ValueError("no such program")
+
+        for fake, code in ((cut_returns, 0), (cut_fails, 1)):
+            with patch.object(A, "run", fake), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(A.main(["[ap:ROOT]"]), code)
+            self.assertIs(signal.getsignal(signal.SIGTERM), callers)
+            self.assertIs(signal.getsignal(signal.SIGHUP), callers)

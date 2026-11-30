@@ -5,8 +5,16 @@ import json
 import pytest
 
 import oc_card as cli
+import program_cards
 from test_program_cards import Workflowy, ROOT, record, store, quick_note
 from test_workflowy_invocation import adapter, Peer, serving  # noqa: F401 — parametrized real adapters
+
+
+@pytest.fixture(autouse=True)
+def done_rule_off(monkeypatch):
+    """The done rule is tested on its own below, both ways; the other tests pin it off, so the release's one-line
+    switch changes none of their expectations."""
+    monkeypatch.setattr(program_cards, 'DONE_NEEDS_REPORT', False)
 
 
 @pytest.fixture
@@ -309,3 +317,54 @@ def test_pin_accompanies_halted(env, capsys):
     assert cli.main([ROOT, '--result', 'Landed', '--done', '--pin', '[ap:HALT01]']) == 1
     assert '--pin accompanies --halted' in capsys.readouterr().err
     assert not wf.children
+
+
+# ----------------------------------------------------------------------------- the done call and its HTML report
+
+@pytest.mark.parametrize('rule', [False, True])
+def test_a_done_call_names_its_report_or_says_why_none(env, capsys, monkeypatch, rule):
+    wf, cards = env
+    monkeypatch.setattr(program_cards, 'DONE_NEEDS_REPORT', rule)
+    wf.root['note'] = ''
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    capsys.readouterr()
+    code = cli.main([ROOT, '--result', 'Landed.', '--done', '--by', 'Conductor -001'])
+    if rule:
+        err = capsys.readouterr().err
+        assert code == 1 and err.startswith('card: ❌ A done Result names its HTML report, or says why there is none.')
+        assert 'oc.sh html open --about "[ap:ABC123]"' in err and '(newest on this card: none yet)' in err
+        assert cards.load(ROOT)['result'] is None and '**Result**' not in wf.children[0]['note']
+    else:
+        assert code == 0 and cards.load(ROOT)['result']['text'] == 'Landed.'
+    assert cli.main([ROOT, '--result', 'Landed.', '--done', '--no-report', 'a test', '--by', 'Conductor -001']) == 0
+    assert cards.load(ROOT)['result']['text'] == 'Landed.\n\nHTML report: none — a test'
+    assert 'HTML report: none — a test' in wf.children[0]['note']
+    assert cli.main([ROOT, '--result', 'Still going.', '--running']) == 0      # a running Result needs neither
+
+
+def test_report_names_a_report_on_this_card_and_show_prints_the_part(env, capsys):
+    wf, cards = env
+    wf.root['note'] = quick_note('done')
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    address = 'https://workstation1.tailnet42a.ts.net:8505/r/RPT001/'
+    asyncio.run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'The design',
+                                                                   'address': address}))
+    capsys.readouterr()
+    assert cli.main([ROOT, '--result', 'Delivered.', '--report', '[ap:RPT001]', '--show']) == 0
+    out = capsys.readouterr().out
+    assert f'Delivered.\n\nHTML report → The design · [ap:RPT001] · {address}' in out
+    assert '**Reports** · ' in out and f'- The design · [ap:RPT001] · {address}' in out
+    assert cards.load(ROOT)['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'address': address}]
+    assert cli.main([ROOT, '--result', 'Again.', '--report', '[ap:ZZZZZZ]']) == 1
+    assert 'HTML report [ap:ZZZZZZ] is not on this card (newest: The design [ap:RPT001])' in capsys.readouterr().err
+
+
+def test_report_flags_ride_only_with_a_result_and_never_together(env, capsys):
+    wf, cards = env
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    for flag in (['--report', '[ap:RPT001]'], ['--no-report', 'why']):
+        assert cli.main([ROOT, *flag]) == 1
+        assert '--report and --no-report accompany --result' in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main([ROOT, '--result', 'x', '--report', '[ap:RPT001]', '--no-report', 'why'])
+    assert cards.load(ROOT)['result'] is None

@@ -1464,6 +1464,35 @@ class SettingsTests(unittest.TestCase):
         view = self.settings.refresh()
         self.assertEqual((view["models"], view["modelsFromAccount"]), (ra.FALLBACK_TTS_MODELS, False))
 
+    def test_voice_selection_persists_and_new_readings_and_cues_use_the_saved_voice(self):
+        self.settings.update({"apiKey": SECRET, "voiceId": "v-a", "voiceName": "Adam"})
+        voice = FakeVoice()
+        store = ra.ReadAloudStore(self.root / "readings", config=self.config, voice=voice)
+        first = store.save(KEY, SOURCE_HASH, "Original saved reading.")
+        store.audio(first["id"], 0)
+        store.cue("Next unread in five seconds.")
+        self.settings.update({"voiceId": "v-b", "voiceName": "Bella"})
+        reopened = ra.ReadAloudSettings(ra.ReadAloudConfig(self.config.path), self.account, self.settings.path, self.settings.catalog_path)
+        self.assertEqual((reopened.view()["voiceId"], reopened.view()["voiceName"]), ("v-b", "Bella"))
+        second = store.save({**KEY, "message": "new-generation"}, SOURCE_HASH, "New reading after the successful settings save.")
+        store.audio(second["id"], 0)
+        store.cue("Next unread in five seconds.")
+        self.assertEqual([call["voice"]["voice_id"] for call in voice.calls], ["v-a", "v-a", "v-b", "v-b"])
+        self.assertEqual(store.get(KEY)["item"]["voice"]["voiceId"], "v-a")
+        self.assertEqual(store.get({**KEY, "message": "new-generation"})["item"]["voice"]["voiceId"], "v-b")
+        self.assertEqual(json.loads(self.config.path.read_text())["api_key"], SECRET)
+        self.assertEqual(self.config.path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_catalog_refresh_does_not_discard_the_selected_voice_or_cached_list(self):
+        self.settings.update({"apiKey": SECRET, "voiceId": "v-a", "voiceName": "Adam"})
+        good = self.settings.refresh()
+        self.account.error = ra.ReadAloudError(502, "tts-unavailable", "Account offline")
+        with self.assertRaises(ra.ReadAloudError):
+            self.settings.refresh()
+        current = self.settings.view()
+        self.assertEqual((current["voiceId"], current["voiceName"]), ("v-a", "Adam"))
+        self.assertEqual(current["voices"], good["voices"])
+
     def test_the_key_test_reports_ok_with_usage_or_the_error(self):
         self.settings.update({"apiKey": SECRET})
         result = self.settings.test()

@@ -20,7 +20,7 @@ Rewrites increment `rev N · ‹why›`. No owner/role gate is imposed in the mo
 high confidence is a judgement the role makes. Result and Owed belong to the
 Conductor at every stop, or the Manager on Dan's word.
 
-The note's exact order and grammar (Progress, Result and Owed absent until first written):
+The note's exact order and grammar (Progress, Result, Reports and Owed absent until first written):
 
 ```markdown
 **Purpose** · YYYY-MM-DD HH:MM · writer[ · rev N · why]
@@ -34,6 +34,14 @@ One paragraph, two at most.
 **Result** · YYYY-MM-DD HH:MM · writer · done|halted|running
 
 What came out and what it means for Dan.
+
+HTML report → ‹name› · [ap:‹ID›] · ‹address›
+
+**Reports** · YYYY-MM-DD HH:MM · oc.sh html
+
+- ‹name› · [ap:‹ID›] · https://workstation1.tailnet42a.ts.net:8505/r/‹ID›/
+- ‹name› · [ap:‹ID›] · being written since HH:MM
+- +N earlier, tagged #prog-html under this program
 
 **Owed** · YYYY-MM-DD HH:MM · writer
 
@@ -55,6 +63,17 @@ boundary to 240 characters with an ellipsis. Dots inside versions and decimals d
 not end a sentence. With no excerpt that fits, the line is just `100% · done`.
 The excerpt budget does not limit explicit Progress. Halted and running Results
 leave an omitted Progress alone.
+
+Reports lists the program's HTML reports and is written only by their door, `oc.sh html`:
+newest first, at most `REPORT_LINES` (5) report lines, the ones that leave counted on one
+closing line (each report keeps its page, its folder in Git and its address; the `#prog-html`
+tag is the complete list). A report landed again moves to the top; a line Dan edits by hand
+is kept as he wrote it. `oc.sh card` has no flag that adds a line. A Result ends with one line
+when its call names a report or says why there is none: `HTML report → ‹name› · [ap:‹ID›] ·
+‹address›` (with ` (being written)` until the report lands; the landing removes the mark and
+leaves the Result's stamp) or `HTML report: none — ‹why›`. An older reader (a process that
+loaded this module before Reports existed) reads the block as the last lines of the Result's
+text, which is harmless: that is why the part sits between Result and Owed.
 
 Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
 above **700** characters and refuses above **1,400**, per supplied part. Reading
@@ -87,7 +106,10 @@ card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001',
                          progress='~40% · Leg 3 of 5')  # at a worker return
 card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001', state='done',
                          result='The full account of what came out and what it means for Dan.',
-                         progress='100% · done — The local defect was fixed on desktop and phone.')
+                         progress='100% · done — The local defect was fixed on desktop and phone.',
+                         report='[ap:K7M2QF]')  # or no_report='why this stop has none'
+card = await cards.write(wf, '[ap:ABC123]', by='oc.sh html',  # the HTML report door only
+                         report_add={'id': 'K7M2QF', 'name': '…', 'since': '18:02'})  # address='…' once landed
 
 cached = cards.load('ABC123')  # local only, deep copy or None
 selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
@@ -101,7 +123,7 @@ key, reason = group(card, live=True, quiet_since=None, sealed=False, mark=None)
 `wf` is the existing async Workflowy client (`call`, `read_note`), not a second
 transport. `write`/`sync` accept root UUIDs too; local-only operations take a CORE
 or `[ap:CORE]`. Public pure helpers: `parse_note`, `render_note`, `replace_parts`, `display_card`,
-`find_card`, `core_of`, `program_title`. `parse_note` internally retains
+`find_card`, `core_of`, `program_title`, `report_line` (one Reports item as its line). `parse_note` internally retains
 `purpose.why` so changing another part preserves the revision reason; it is
 prose-only and is deliberately not added to the locked local schema.
 
@@ -120,6 +142,17 @@ pass `kind='quick'` before oc_quick writes the root policy. Subsequent sync read
 policy through the existing `oc_common.quick_policy`; promotion changes kind to
 full without moving/replacing the card.
 
+**HTML reports:** `report_add={id, name, address | since}` (the door's only; `since` is
+the Eastern `HH:MM` it was opened, epoch seconds are formatted so) puts that report first
+in Reports, replacing a line with the same identifier; a program with no card is refused
+as a new card without Purpose is. `report='[ap:ID]'` (a report on this card, landed or
+being written) or `no_report='‹why›'` (one line, at most 200 characters), each only with
+`result` and never both, ends the Result's text with its line; the length limits count the
+caller's own text. **The done rule:** while `DONE_NEEDS_REPORT` is true, a done Result with
+neither is refused before any write, with a message naming the newest report on the card,
+how to start one and the flag that says why there is none; halted and running Results need
+neither and may carry either. It ships `False` and is switched on by one line at the release.
+
 ## Local projection
 
 `‹app-marks›/program-cards/‹CORE›.json`, exactly:
@@ -129,6 +162,7 @@ full without moving/replacing the card.
  purpose: {text, at, by, rev},
  progress: {text, at, by} | null,
  result: {text, at, by, state: done|halted|running} | null,
+ reports: {items: [{id, name, address} | {id, name, since} | {earlier: N} | {text}], at, by} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
  resumed_at, workflowy_modified, written_at, source: write|sync|fresh}
@@ -265,7 +299,7 @@ seals. The popup reads on the existing sidebar's ten-second cycle.
 ## Locked CLI (implemented by piece B)
 
 ```text
-oc.sh card "[ap:ROOT]" [--progress T] [--purpose T | --result T [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
+oc.sh card "[ap:ROOT]" [--progress T] [--purpose T | --result T [--report "[ap:ID]" | --no-report WHY] [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
 oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
 ```
 
@@ -281,6 +315,9 @@ yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
 or beside another part, and reports an unchanged line without rewriting it.
 A done Result supplies the opening-sentence fallback itself unless that call
 includes `--progress`; an authored `100% · done — ‹one sentence›` wins.
+`--report "[ap:ID]"` or `--no-report "‹why›"` (one of them, only with `--result`) ends the
+Result with its HTML report's line; with the done rule on, a done Result with neither is
+refused (exit 1, nothing written) with the teaching message.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
 running inventory as liveness input. `--clear` with no cores selects only

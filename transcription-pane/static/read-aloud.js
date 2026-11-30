@@ -22,11 +22,10 @@
   let sinkInfo = '', sinkTail = null, sinkRevision = 0, receiverDevice = null;
   const leadPainters = new Set();
   const SECTION = Symbol('read-aloud section'), PREPARED = Symbol('read-aloud preparation');
-  // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
+  // Fixed cue wording; the server caches each text with the current synthesis voice, never a page-global voice choice.
   const CUE_TEXT = 'Next unread in five seconds.';
   const ITEMS_CUE_TEXT = 'Next starred item in five seconds.';
   const AUTO_TITLES = { rounds: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)', items: 'When an item plays to its end, play the next one as the list shows it; nothing is marked (kept in this browser)' };
-  const CUE_KEY = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const PROVIDER_LABEL = { anthropic: 'Anthropic', openrouter: 'OpenRouter', deepinfra: 'DeepInfra' };
@@ -692,15 +691,14 @@
     return job;
   }
 
-  let cueUrl = null, cueAsked = null;  // the cue's MP3 in this page, and its fetch in flight
   // @beacon[
   //   id=opc-pane@readAloudCue,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Optional metadata lead-ins use the bounded schemaVersion/text cue POST; the fixed Auto-play text retains its CUE_KEY saved-item/audio compatibility and page URL. Dynamic URLs belong to the current playback intent and are released by the sheet. Cue failure never rejects a usable reading.,
+  //   comment=Every optional lead-in and Auto-play cue uses the existing text-plus-current-synthesis-voice server cache. No page-global clip can retain an earlier selected voice after a settings save. Returned URLs belong to one playback intent or preparation and are released by that owner. Legacy saved cue items are untouched; cue failure never rejects usable body speech.,
   // ]
   function cueAudio(text = CUE_TEXT, signal) {
-    if (text !== CUE_TEXT) return (async () => {
+    return (async () => {
       try {
         const response = await fetch('/api/read-aloud/cue', { method: 'POST', cache: 'no-store', signal,
           headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemaVersion: 1, text }) });
@@ -709,17 +707,6 @@
         return signal?.aborted ? null : URL.createObjectURL(blob);
       } catch (_) { return null; }
     })();
-    if (cueUrl) return Promise.resolve(cueUrl);
-    return cueAsked || (cueAsked = (async () => {
-      let got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(CUE_KEY));
-      if (got.config && got.config.configured === false) return null;
-      if (!got.found) got = await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: CUE_KEY, sourceHash: await sha256(CUE_TEXT), text: CUE_TEXT,
-        meta: { cue: true, title: 'Read Aloud · Auto-play cue', sourceChars: CUE_TEXT.length } });
-      const response = await fetch('/api/read-aloud/audio', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ schemaVersion: 1, id: got.item.id, chunk: 0 }) });
-      if (!response.ok) return null;
-      return (cueUrl = URL.createObjectURL(await response.blob()));
-    })().catch(() => null).finally(() => { cueAsked = null; }));
   }
 
   // @beacon[
@@ -1089,7 +1076,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice plus local listening preferences. The phone has the same live speaker or best-effort earpiece request as the player. Confirmed rewrite thinking saves repaint pre-click warnings across panes. Default-on spoken lead-ins remain separate from rate and default-off Auto-play; mounted switches follow storage changes. Speech off releases only optional cues. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Voice saves use the existing private server configuration and explain when saved readings retain their captured voice. Rewrite settings local listening preferences prompt reset and warnings keep their existing owners; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -1108,6 +1095,8 @@
     const keyTest = button('Test', 'One cheap ElevenLabs call (the subscription read; no characters billed)');
     const voiceSel = element(doc, 'select', null, 'ra-set-voice', { 'aria-label': 'ElevenLabs voice' });
     const voiceLoad = button('↻ Load voices', 'Read the voices (and TTS models) of your ElevenLabs account now');
+    const voiceStatus = element(doc, 'div', '', 'ra-set-voice-status', { role: 'status' });
+    const configLocation = element(doc, 'p', '', 'ra-set-hint ra-set-config-location');
     const modelSel = element(doc, 'select', null, 'ra-set-model', { 'aria-label': 'ElevenLabs model' });
     const promptReset = button('Restore Read Aloud prompt defaults', 'Remove only this browser’s four Read aloud prompt overrides; Refine prompts and saved readings stay unchanged');
     const leadToggle = button('', 'Speak date/time and playlist lead-ins; kept only in this browser');
@@ -1127,9 +1116,9 @@
       label('Rewrite thinking'), line(thinkSel),
       element(doc, 'p', 'Both Same as Refine by default, each chosen on its own. Another model uses that provider\'s Refine API key in this browser; the thinking level is Refine\'s scale, applied to whichever model rewrites; history stays Refine\'s.', 'ra-set-hint'),
       label('ElevenLabs API key'), line(keyNow), line(keyIn, keySave, keyTest),
-      label('Voice'), line(voiceSel, voiceLoad),
+      label('Voice'), line(voiceSel, voiceLoad), voiceStatus, configLocation,
       label('Speech model'), line(modelSel),
-      element(doc, 'p', 'Voice and speech model apply to readings made from now on; ↻ Regenerate re-reads a saved one. Kept on the pane server, the same on the phone and the desktop.', 'ra-set-hint'),
+      element(doc, 'p', 'New readings and newly requested lead-ins use the saved voice. Existing readings keep their original voice; ↻ Regenerate makes a new reading with the saved choice. Changing this setting does not interrupt current speech. The choice is shared by phone and desktop.', 'ra-set-hint'),
       label('Listening prompt'), line(promptReset),
       element(doc, 'p', 'New readings use section headings. A saved prompt override can keep the older plain-text rewrite; restoring these defaults affects this browser only, not Refine or saved audio.', 'ra-set-hint'),
       label('Playback in this browser'), line(leadToggle),
@@ -1159,6 +1148,8 @@
       if (!voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: v.voiceName || v.voiceId });
       voiceSel.replaceChildren(...voices.map(x => option(x.id, x.name + (x.category ? ' · ' + x.category : ''))));
       voiceSel.value = v.voiceId;
+      configLocation.textContent = v.configPath ? 'Stored privately on the pane server in ' + v.configPath :
+        'Stored in the pane server’s private ElevenLabs configuration, shared by phone and desktop.';
       const models = (v.models || []).slice();
       if (!models.some(x => x.id === v.modelId)) models.unshift({ id: v.modelId, name: v.modelId });
       modelSel.replaceChildren(...models.map(x => option(x.id, x.name + (x.id === v.defaultModelId ? ' (default)' : ''))));
@@ -1167,10 +1158,10 @@
       for (const c of [rewriteSel, thinkSel, keyIn, keySave]) c.disabled = busy;
       for (const c of [keyTest, voiceLoad, voiceSel, modelSel]) c.disabled = busy || keyless;
     }
-    async function call(method, path, payload, done) {
+    async function call(method, path, payload, done, failed = null) {
       busy = true; paint();
       try { const got = await api(method, path, payload ? { schemaVersion: 1, ...payload } : (method === 'POST' ? { schemaVersion: 1 } : undefined)); return done(got); }
-      catch (e) { say(e.message || String(e), 'error'); return null; }
+      catch (e) { if (failed) failed(e); else say(e.message || String(e), 'error'); return null; }
       finally { busy = false; paint(); }
     }
     const save = (payload, what) => call('POST', '/api/read-aloud/settings', payload, got => {
@@ -1180,13 +1171,29 @@
         rewriteUpdates()?.postMessage(got.rewrite?.thinking ?? null);
       }
     });
+    function loadVoices() {
+      voiceStatus.textContent = 'Reading your account’s voices…'; voiceStatus.dataset.kind = '';
+      return call('POST', '/api/read-aloud/settings/catalog', null, got => {
+        if (!got || !Array.isArray(got.voices)) throw plain('The pane server returned no voice list.');
+        view = got;
+        voiceStatus.textContent = (got.voices || []).length ? (got.voices || []).length + ' account voices available' :
+          'The account returned no voices; your saved choice is kept.';
+        voiceStatus.dataset.kind = 'ok';
+        return got;
+      }, error => {
+        voiceStatus.textContent = 'Voice list unavailable; your saved choice and last loaded list are kept. ' + (error.message || String(error));
+        voiceStatus.dataset.kind = 'error';
+      });
+    }
     function load() {
       const revision = warningRevision;
       return call('GET', '/api/read-aloud/settings', null, got => {
         view = got;
         if (revision === warningRevision) observeRewriteWarning(got.rewrite);
         if (!got.configured && got.error) say(got.error);
-      });
+        if (Array.isArray(got.voices)) voiceStatus.textContent = got.voices.length + ' account voices from the last refresh';
+        return got;
+      }).then(got => got?.key?.set && !Array.isArray(got.voices) ? loadVoices() : got);
     }
     rewriteSel.onchange = () => {
       const [p, m] = rewriteSel.value.split('|');
@@ -1201,10 +1208,7 @@
       void save({ apiKey: key }, 'ElevenLabs key').then(() => { if (status.dataset.kind === 'ok') keyIn.value = ''; });
     };
     keyTest.onclick = () => { say('Testing the key with ElevenLabs…'); void call('POST', '/api/read-aloud/settings/test', null, got => say(got.message, got.ok ? 'ok' : 'error')); };
-    voiceLoad.onclick = () => {
-      say('Reading your ElevenLabs voices…');
-      void call('POST', '/api/read-aloud/settings/catalog', null, got => { view = got; say((got.voices || []).length + ' voices' + (got.modelsFromAccount ? ' and ' + got.models.length + ' speech models' : '') + ' from your ElevenLabs account', 'ok'); });
-    };
+    voiceLoad.onclick = () => { void loadVoices(); };
     voiceSel.onchange = () => {
       const pick = (view.voices || []).find(x => x.id === voiceSel.value);
       void save({ voiceId: voiceSel.value, voiceName: pick ? pick.name : null }, 'Voice ' + (pick ? pick.name : voiceSel.value));
@@ -1238,7 +1242,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One unlocked sheet and media element for bodies cues playlists and Contents. Capture release and output policy precede speech. Foreground pageshow and supported session-active events recover only the intended player; an interrupted optional cue is released so body playback can continue. Native Media Session play pause and stop delegate to the same player intents and close owner. No visibility event aborts the producer or marks a round. Existing section keys preparation marks full words Copy generation failures selection and rewrite warnings retain their owners.,
+  //   comment=One unlocked sheet and media element for bodies cues playlists and Contents. Capture release and output policy precede speech. Foreground recovery and native Play Pause Stop use the same intended player. Every cue requests the current voice through the server cache; owned preparation and playback URLs are released without changing current body speech or saved readings. Interrupted optional cues cannot hold the body. Visibility never aborts the producer or marks a round. Existing keys preparation marks full words generation failures selection and rewrite warnings retain their owners.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1663,8 +1667,8 @@
       if (ahead && ahead.key === key && ahead.adapter === adapter) return ahead;
       dropAhead();
       if (!want) return null;
-      if (adapter.kind === 'rounds' && autoOn() && leadInsOn()) void cueAudio();
-      if (adapter.kind === 'items' && autoOn() && leadInsOn()) void cueAudio(ITEMS_CUE_TEXT).then(url => { if (url) URL.revokeObjectURL(url); });
+      if (['rounds', 'items'].includes(adapter.kind) && autoOn() && leadInsOn())
+        void cueAudio(adapter.kind === 'items' ? ITEMS_CUE_TEXT : CUE_TEXT).then(url => { if (url) URL.revokeObjectURL(url); });
       const mine = ahead = { key, adapter, source: reading.text, generation: view.generation, handle: null, spec: null, dropped: false, error: null };
       const valid = () => !mine.dropped && !view.closed && mine.generation === view.generation && mine.source === reading.text &&
         preparationOwner() === adapter && keyString(playlistState(adapter)?.upcoming || {}) === mine.key;
@@ -1822,7 +1826,10 @@
       stopCountdown(); say(); autoRow.hidden = false; nextLine('');
       countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); if (adapter.kind === 'items') goPlaylist(adapter, 'next', false, true); else goPlaylist(adapter, 'next', true); }, 1000);
       const intent = playbackIntent;
-      if (leadInsOn() && adapter.kind === 'items') cueAudio(ITEMS_CUE_TEXT).then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent, true); else if (url) URL.revokeObjectURL(url); }); else if (leadInsOn()) cueAudio().then(url => { if (countdown && intent === playbackIntent) void playCue(url, intent); });
+      if (leadInsOn()) cueAudio(adapter.kind === 'items' ? ITEMS_CUE_TEXT : CUE_TEXT).then(url => {
+        if (countdown && intent === playbackIntent) void playCue(url, intent, true);
+        else if (url) URL.revokeObjectURL(url);
+      });
     };
     autoCancel.onclick = () => { if (stopCountdown()) nextLine('Auto-play cancelled · this reply stays as it is'); };
     autoToggle.onclick = () => {

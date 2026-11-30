@@ -677,7 +677,8 @@ test('phone/pop-over prompt reset removes only Read Aloud overrides and never re
 });
 
 const VIEW = { configured: true, key: { set: true, masked: '…WXYZ' }, voiceId: 'v-old', voiceName: 'Rachel', modelId: 'eleven_multilingual_v2',
-  defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: null,
+  configPath: '/private-fixture/elevenlabs.json',
+  defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: [{ id: 'v-old', name: 'Rachel' }],
   models: [{ id: 'eleven_multilingual_v2', name: 'Eleven Multilingual v2' }, { id: 'eleven_v3', name: 'Eleven v3' }], modelsFromAccount: false };
 
 test('the settings section reads nothing until opened, then shows the masked key and today\'s choices', async () => {
@@ -713,6 +714,73 @@ test('↻ Load voices fills the picker from the account and a pick is saved serv
   await settle();
   assert.deepEqual(plain(f.calls.at(-1)), { url: '/api/read-aloud/settings', method: 'POST', body: { schemaVersion: 1, voiceId: 'v-a', voiceName: 'Adam' } });
   assert.equal(host.querySelector('.ra-set-status').textContent, 'Voice Adam saved');
+});
+
+test('voice settings: an uncached account list loads automatically on opening, with a real saved choice and configuration home', async () => {
+  const loaded = { ...VIEW, voices: [{ id: 'v-old', name: 'Rachel' }, { id: 'v-new', name: 'Narrator' }] };
+  const f = settingsPage({ '/api/read-aloud/settings': { ...VIEW, voices: null },
+    '/api/read-aloud/settings/catalog': loaded });
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true }); await settle();
+  assert.deepEqual(f.calls.map(call => call.method + ' ' + call.url),
+    ['GET /api/read-aloud/settings', 'POST /api/read-aloud/settings/catalog']);
+  assert.deepEqual(host.querySelector('.ra-set-voice').children.map(option => option.textContent), ['Rachel', 'Narrator']);
+  assert.equal(host.querySelector('.ra-set-voice').value, 'v-old');
+  assert.match(host.querySelector('.ra-set-config-location').textContent, /private-fixture\/elevenlabs\.json/);
+  assert.match(host.querySelector('.ra-set-voice-status').textContent, /2 account voices/);
+});
+
+test('voice settings: unavailable or malformed voice lists keep the saved choice and the last-good account list', async () => {
+  for (const response of [{ status: 'tts-unavailable', error: 'Account offline' }, {}]) {
+    const f = settingsPage({ '/api/read-aloud/settings': VIEW, '/api/read-aloud/settings/catalog': response });
+    const host = f.page.doc.createElement('div');
+    const panel = f.api.settingsPanel(host, { doc: f.page.doc, open: true }); await settle();
+    host.all().find(node => node.textContent === '↻ Load voices').onclick(); await settle();
+    assert.equal(panel.view.voiceId, 'v-old');
+    assert.equal(host.querySelector('.ra-set-voice').value, 'v-old');
+    assert.deepEqual(host.querySelector('.ra-set-voice').children.map(option => option.textContent), ['Rachel']);
+    assert.match(host.querySelector('.ra-set-voice-status').textContent, /unavailable.*saved choice.*kept/i);
+    assert.equal(host.querySelector('.ra-set-voice').disabled, false);
+  }
+});
+
+test('voice settings: a successful voice save changes future cues without replacing current speech or saved readings', async () => {
+  let selected = 'voice-a';
+  const rig = documentRig({ cueVoice: () => selected, seconds: 30,
+    saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on' } });
+  const first = { ...NATIVE, time: null, message: 'voice-before', text: 'First source.' };
+  const next = { ...NATIVE, time: null, message: 'voice-after', text: 'New source after the voice save.' };
+  rig.save(first);
+  const originalFetch = rig.context.fetch;
+  rig.context.fetch = (url, init = {}) => {
+    if (String(url) !== '/api/read-aloud/settings') return originalFetch(url, init);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (body?.voiceId) selected = body.voiceId;
+    return rig.json({ ...VIEW, voiceId: selected, voiceName: selected === 'voice-a' ? 'Alpha' : 'Beta',
+      voices: [{ id: 'voice-a', name: 'Alpha' }, { id: 'voice-b', name: 'Beta' }] });
+  };
+  const playlist = { kind: 'rounds', state: () => ({ next: true, labels: { next: 'Next', markNext: 'Read & next' } }), go() {} };
+  let view = rig.api.open({ ...first, doc: rig.page.doc, playlist });
+  try {
+    await u60Body(rig, view); endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    const oldCue = view.audio.src, oldWords = view.item.text;
+    assert.equal(rig.urls.get(oldCue).selectedVoice, 'voice-a');
+    const host = rig.page.doc.createElement('div'); rig.page.body.append(host);
+    rig.api.settingsPanel(host, { doc: rig.page.doc, open: true }); await settle();
+    const select = host.querySelector('.ra-set-voice'); select.value = 'voice-b'; select.onchange(); await settle();
+    assert.equal(selected, 'voice-b');
+    assert.match(host.querySelector('.ra-set-status').textContent, /Voice Beta saved/);
+    assert.equal(view.audio.src, oldCue, 'the settings save never interrupts or replaces current speech');
+    assert.equal(view.item.text, oldWords);
+    rig.save(next);
+    view = rig.api.open({ ...next, audio: view.audio, doc: rig.page.doc, playlist });
+    await u60Body(rig, view); endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    assert.equal(rig.urls.get(view.audio.src).selectedVoice, 'voice-b', 'there is no stale page-global countdown clip');
+    assert.ok(rig.revoked.includes(oldCue), 'the previous cue URL is released by its owner');
+    assert.equal(rig.page.audios.length, 1);
+  } finally { rig.close(); await settle(); }
 });
 
 test('a pasted key is sent once and cleared from the field; the rewrite model saves provider and model', async () => {
@@ -1621,11 +1689,15 @@ for (const hasNext of [false, true]) test('U58 W2: captured open player rejects 
   } finally { f.api.close(); }
 });
 
-test('U58 W2 compatibility: preparation and the fixed Auto-play cue remain old unpinned audio callers', async () => {
-  const p = pipeline(), requests = [], page = fakePage();
+test('U58 W2 compatibility: preparation remains unpinned and Auto-play cues use the current-voice cache route', async () => {
+  const p = pipeline(), requests = [], cues = [], page = fakePage();
   p.replace({ sourceHash: 'a'.repeat(64) });
   const fetch = (url, init) => {
     if (String(url) === '/api/read-aloud/audio') requests.push(JSON.parse(init.body));
+    if (String(url) === '/api/read-aloud/cue') {
+      cues.push(JSON.parse(init.body));
+      return Promise.resolve({ ok: true, blob: async () => new Blob(['inert cue']) });
+    }
     return p.fetch(url, init);
   };
   const f = autoPolicyRig(fetch, page, true), prepared = f.api.prepare({ ...SPEC, text: 'A saved reply.' });
@@ -1637,7 +1709,7 @@ test('U58 W2 compatibility: preparation and the fixed Auto-play cue remain old u
     assert.deepEqual(requests[1].generation, { createdAt: view.item.createdAt, sourceHash: view.item.sourceHash });
     endPageAudio(view.audio); await settle();
     assert.equal(f.countdown().hidden, false);
-    assert.deepEqual(requests.at(-1), { schemaVersion: 1, id: 'item-1', chunk: 0 }, 'the legacy fixed cue has no captured reading to pin');
+    assert.deepEqual(cues.at(-1), { schemaVersion: 1, text: 'Next unread in five seconds.' }, 'the server chooses the current synthesis voice');
     assert.equal(p.posts.length, 0, 'no save or rewrite was needed');
     assert.deepEqual(f.marks, [], 'warming and the cue do not mark');
   } finally { prepared.cancel(); f.api.close(); }
@@ -2189,7 +2261,7 @@ function documentRig(options = {}) {
     if (path === '/api/read-aloud/cue') {
       const make = () => {
         if (options.failCue) return bad('optional cue failed');
-        const blob = new Blob(['inert cue']); blob.role = 'cue';
+        const blob = new Blob(['inert cue']); blob.role = 'cue'; blob.selectedVoice = options.cueVoice?.();
         return { ok: true, blob: async () => blob };
       };
       if (options.holdCue) { const gate = held(); cueWaits.push({ ...gate, release: () => gate.resolve(make()) }); return gate.promise; }
@@ -2695,7 +2767,7 @@ test('U59 C8 legacy mechanism: a body tap during the fixed countdown cue restore
     await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
     rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
     view.player.jump(2); await settle(); endPageAudio(view.audio);
-    await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false);
     view.player.jump(0); await settle();
     endPageAudio(view.audio); await settle();
@@ -2813,7 +2885,7 @@ for (const which of ['first lead-in', 'Auto-play countdown cue']) test('Lead-in:
       endPageAudio(audio); // the opening lead-in ends; the reading plays
       await until(() => rig.urls.get(audio.src)?.role === 'reading' && view.player?.playing);
       audio.defaultPlaybackRate = audio.playbackRate = 1; // whatever the element held before (a new src resets it on Safari)
-      endPageAudio(audio); await until(() => String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'));
+      endPageAudio(audio); await until(() => rig.urls.get(audio.src)?.role === 'cue');
     }
     assert.equal(view.rate, 1.75);
     assert.equal(audio.playbackRate, 1.75); assert.equal(audio.defaultPlaybackRate, 1.75);
@@ -2828,7 +2900,7 @@ test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only sp
   try {
     await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
     rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
-    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
     press(rig.page.body.querySelector('.ra-set-lead-ins'));
     assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false, 'speech off is not countdown Cancel');
@@ -3056,7 +3128,7 @@ async function u60EarnedCountdown({ pending = false } = {}) {
     rig.context.localStorage.setItem(U60_LEAD_KEY, 'on');
     endPageAudio(view.audio);
     await until(() => !rig.page.body.querySelector('.ra-countdown').hidden &&
-      String(rig.urls.get(view.audio.src)?.request?.id || '').includes('read-aloud-cue'));
+      rig.urls.get(view.audio.src)?.role === 'cue');
     return { rig, view, commands, audio: view.audio };
   } catch (error) { await u60Close(rig); throw error; }
 }
@@ -3072,7 +3144,7 @@ test('U60 P3 Regenerate during the countdown with a pending pass advances nothin
     assert.deepEqual(commands, [], 'the earned old countdown neither marks nor advances during the pending pass');
     assert.equal(rig.api.current, view); assert.equal(view.audio, audio);
     assert.equal(rig.page.audios.length, 1);
-    assert.ok(!String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'),
+    assert.ok(rig.urls.get(audio.src)?.role !== 'cue',
       'the old cue no longer owns the element');
   } finally { await u60Close(rig); }
 });
@@ -3343,7 +3415,7 @@ test('U60 P7 the items countdown speaks the starred cue', async () => {
   } finally { await u60Close(rig); }
 });
 
-test('U60 P7 rounds Auto-play, marks and cue are unchanged', async () => {
+test('U60 P7 rounds Auto-play, marks and cue wording are unchanged with voice-aware cue caching', async () => {
   const rig = documentRig({ seconds: 30, saved: {
     pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on',
   } }), commands = [];
@@ -3363,9 +3435,11 @@ test('U60 P7 rounds Auto-play, marks and cue are unchanged', async () => {
     assert.deepEqual(commands.map(command => command.mark), [false, true]);
     commands.length = 0;
     endPageAudio(view.audio);
-    await until(() => rig.urls.get(view.audio.src)?.request?.id === cueItem.id);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next unread plays in 5 s');
-    assert.ok(rig.requests.some(request => request.path.startsWith('/api/read-aloud/item?') &&
+    assert.ok(rig.requests.some(request => request.path === '/api/read-aloud/cue' &&
+      request.body?.text === 'Next unread in five seconds.'));
+    assert.ok(!rig.requests.some(request => request.path.startsWith('/api/read-aloud/item?') &&
       new URLSearchParams(request.path.split('?')[1]).get('message') === 'next-unread-v1'));
     assert.equal(cueItem.text, 'Next unread in five seconds.');
     assert.ok(!rig.requests.some(request => request.path === '/api/read-aloud/cue' && request.body?.text === U60_ITEMS_CUE));

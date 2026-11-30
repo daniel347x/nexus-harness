@@ -411,12 +411,131 @@ def test_artifacts_are_committed_with_their_program(world):
     assert again.commits == 1 and f"{out.folder}/artifacts/QC9R2T/diagram.svg" in repo.ls_files(out.folder)
 
 
-def test_dir_outside_any_program_is_reports(world):
-    src = world["src"]
+def test_dir_outside_any_program_is_a_reports_folder_of_its_own(world):
+    src, repo = world["src"], world["repo"]
     src.add(uid(0), "Manager-Session-336 #wfy-ns--local")
     src.add(uid(50), "[ap:TODO01] a to-do", parent=uid(0))
     path = run(world["ex"].folder_for(uid(50)))
-    assert "/reports/2026/" in str(path)
+    assert path == repo.path / "reports/2026/11/TODO01" and path.is_dir()   # the clock: 2026-11-28 20:14 Eastern
+
+
+# ----------------------------------------------------------------------------- a report's folder, by its name
+
+def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_path):
+    repo = tmp_path / "nexus-data"
+    made = {"FULL01": "programs/2026/11/28--RT86BM--claude-host/artifacts/FULL01",
+            "QUICK1": "programs/2026/11/quick/28--EU5RD2--program-data/artifacts/QUICK1",
+            "DOCK01": "docks/DOCKAA--research-notes-demo/artifacts/DOCK01",
+            "LOOSE1": "reports/2026/11/LOOSE1",
+            "3e03f393": "programs/2026/11/28--RT86BM--claude-host/artifacts/3e03f393"}
+    for rel in made.values():
+        (repo / rel).mkdir(parents=True)
+    (repo / "programs/2026/11/28--RT86BM--claude-host/working-notes--GUBBSL/artifacts/NESTED").mkdir(parents=True)
+    for ident, rel in made.items():
+        assert E.artifact_dir(repo, ident) == repo / rel
+    assert E.artifact_dir(repo, "ZZZZZZ") is None
+    assert E.artifact_dir(repo, "NESTED") is None          # only a unit's own artifacts/ folder, never deeper
+    for bad in ("../x", "abc123", "ABCDEFG", "[ap:FULL01]", "", "FULL0/", None):
+        with pytest.raises(ValueError):
+            E.artifact_dir(repo, bad)
+    # A stale copy beside a promoted folder: the promoted one first.
+    (repo / "programs/2026/11/quick/28--RT86BM--claude-host/artifacts/FULL01").mkdir(parents=True)
+    assert E.artifact_dir(repo, "FULL01") == repo / made["FULL01"]
+
+
+def test_dir_with_a_token_names_the_folder_and_finds_it_again_wherever_the_page_is(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    path = run(ex.folder_for(uid(3), token="RPT001"))
+    assert path == repo.path / "programs/2026/11/quick/28--EU5RD2--program-data-on-disk/artifacts/RPT001"
+    # The report's own page, outside its program (under the session, say): its folder is found, not recomputed.
+    src.add(uid(40), "[ap:RPT001] 🖼️ HTML report · the design #prog-html", parent=uid(0))
+    assert run(ex.folder_for(uid(40))) == path
+    assert run(ex.folder_for("[ap:RPT001]", token="RPT001")) == path
+
+    async def archived(handle):
+        raise AssertionError("an existing folder named by the token needs no daemon call")
+    monkeypatch.setattr(src, "ancestors", archived)
+    assert run(ex.folder_for("[ap:RPT001]", token="RPT001")) == path
+    with pytest.raises(ValueError):
+        run(ex.folder_for(uid(3), token="../../x"))
+
+
+def test_the_folder_is_found_not_recomputed_after_a_promotion(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    world["ex"].settings.cap = 10
+    path = run(ex.folder_for(uid(3), token="RPT001"))
+    (path / "index.html").write_text("<title>x</title> [ap:RPT001]", encoding="utf-8")
+    export(world)
+    src.nodes[uid(1)]["note"] = POLICY_FULL
+    out = export(world)
+    assert "/quick/" not in out.folder and not path.exists()
+
+    async def unreachable(handle):
+        raise AssertionError("found by its name, never recomputed")
+    monkeypatch.setattr(src, "ancestors", unreachable)
+    again = run(ex.folder_for("[ap:RPT001]", token="RPT001"))
+    assert again == repo.path / out.folder / "artifacts/RPT001" and (again / "index.html").is_file()
+
+
+def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    export(world, through="activity-2026-11.jsonl:42")
+    cursor = ex.cursor()
+    path = run(ex.folder_for(uid(3), token="RPT001"))
+    (path / "index.html").write_text("<title>The design</title> [ap:RPT001]", encoding="utf-8")
+    (path / "pictures").mkdir()
+    (path / "pictures" / "map.svg").write_text("<svg/>", encoding="utf-8")
+    (path / ".index.html.nexus-tmp").write_text("half", encoding="utf-8")
+    (path / "huge.bin").write_bytes(b"x" * 200)
+    monkeypatch.setattr(L, "ARTIFACT_LIMIT", 100)
+    other = repo.path / "programs/2026/11/quick/28--EU5RD2--program-data-on-disk/unrelated.md"
+    other.write_text("not this commit's", encoding="utf-8")
+    repo.add([str(other.relative_to(repo.path))])         # something staged before: never in the report's commit
+    before = commits(repo)
+    sha = ex.commit_artifact(path, title="The design:\n edge cases", reason="oc.sh html land")
+    assert sha == repo.head() and commits(repo) == before + 1
+    rel = str(path.relative_to(repo.path))
+    assert sorted(repo.git("show", "--format=", "--name-only", sha).split()) == [f"{rel}/index.html",
+                                                                                f"{rel}/pictures/map.svg"]
+    message = repo.head_message()
+    assert message.startswith("RPT001 · HTML report · The design: edge cases\n\n")
+    assert f"a  {rel}/index.html" in message and "Reason: oc.sh html land" in message
+    assert "Journal-Through: activity-2026-11.jsonl:42" in message
+    assert ex.cursor() == cursor and not repo.staged()
+    assert ex.commit_artifact(path, title="The design", reason="again") is None and commits(repo) == before + 1
+
+
+def test_commit_artifact_for_a_page_in_no_program_and_a_program_gone_from_workflowy(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    out = export(world)
+    loose = src.add(uid(50), "[ap:LOOSE1] 🖼️ HTML report · a loose page #prog-html", parent=uid(0))
+    nowhere = run(ex.folder_for(loose))
+    (nowhere / "index.html").write_text("<title>x</title> [ap:LOOSE1]", encoding="utf-8")
+    assert ex.commit_artifact(nowhere, title="a loose page", reason="land") == repo.head()
+    assert repo.ls_files("reports") == ["reports/2026/11/LOOSE1/index.html"]
+    folder = run(ex.folder_for(uid(3), token="RPT002"))
+    (folder / "index.html").write_text("<title>x</title> [ap:RPT002]", encoding="utf-8")
+
+    async def gone(handle):
+        raise E.ExportFailed(f"node.export {handle}: Node not found")
+    monkeypatch.setattr(src, "records", gone)
+    assert export(world).skipped.startswith("gone from Workflowy")
+    assert ex.commit_artifact(folder, title="the last report", reason="land") == repo.head()
+    assert f"{out.folder}/artifacts/RPT002/index.html" in repo.ls_files(out.folder)
+
+
+def test_commit_artifact_takes_only_an_artifact_folder_inside_the_repository(world, tmp_path):
+    repo, ex = world["repo"], world["ex"]
+    (tmp_path / "elsewhere" / "RPT001").mkdir(parents=True)
+    (repo.path / "programs/2026/11/quick/28--EU5RD2--x/RPT001").mkdir(parents=True)
+    for folder in (tmp_path / "elsewhere" / "RPT001", repo.path / "programs/2026/11/quick/28--EU5RD2--x/RPT001",
+                   repo.path / "programs" / "2026", repo.path / "programs"):
+        with pytest.raises(ValueError):
+            ex.commit_artifact(folder, title="x", reason="x")
 
 
 # ----------------------------------------------------------------------------- phase 3: Docks by tag
