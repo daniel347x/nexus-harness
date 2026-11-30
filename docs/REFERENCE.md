@@ -1207,16 +1207,18 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   route as `Inbox-NNN writes:`, `hold N --text … [--recommends …] [--urgent]` puts it in the next batch, and
   `rule N --text …` is its own ruling on a halt the halt bar clearly answers, `Inbox-NNN rules, under [ap:9YT8P2]:`
   (Dan's standing permission; logged `ruled`). Any other `--rules` from it is refused.
-- **The batch:** `tick` (in the inbox's background shell) sends one `📦 Batch B0007` to the current primary once the
-  primary's turn is closed (urgent: at once), 15 minutes after the window opened (an hour while `oc.sh posture` reads
-  Claude hot). The primary answers in its own chat, one line per item: `B0007.N → [ap:TARGET]: …`, with
-  `(rules, under [ap:X])` or `(Dan rules)` after the handle for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
-  finish notice points to `(noted)` to settle it without waking the Conductor. The tick reads the reply from the
-  primary's conversation and sends each reply line verbatim under the primary's own label,
-  naming the inbox in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`. Only those lines are sent;
-  a reply without one is asked about once, never guessed; unanswered items ride the next batch. Use the program
-  root or the standing agent's current page. A current allocator notice includes its reply page; a steer to
-  that page wakes its session even when idle. `collect BATCH` re-attaches to a batch still out.
+- **The batch:** the role's batch duty (`engine.seats.batch.advance`, one step per pass of the engine's keeper; `tick
+  --now` runs it by hand; no background process) sends one `📦 Batch B0007` to the primary's holder once its turn is
+  closed (urgent: at once), at the window's stored due time: 15 minutes after the window opened (an hour while `oc.sh
+  posture` reads Claude hot). Each line shows where its answer goes, a program's root or a standing role by name
+  (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
+  `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
+  finish notice points to `(noted)` to settle it without waking the Conductor. The duty reads the reply from the
+  primary's conversation and sends each reply line verbatim, once, under the primary's own label, naming the inbox in
+  the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`: a role's to its holder now (an old page of it
+  redirects), a program's through `oc_steer`. Only those lines are sent; a reply without one is asked about once,
+  never guessed; unanswered items ride the next batch, and an item the inbox never disposed of rides it after 40
+  minutes, marked `not seen by the inbox`. An allocator notice is answered to the allocator role, never a page.
 - **Doorbells:** while it covers or is starting, every Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's,
   a self-resume) registers its program with the inbox, printed in place of the wake line; by hand,
   `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
@@ -1248,18 +1250,31 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
 
 ## Standing agent seats and recovery
 
-On `start`, the inbox and allocator choose the first rung on their role's ladder [ap:UM3CSW] outside `hot` and
-`wall`, in tier order. With no cooler rung, they use the first `hot` rung; if all usable rungs read `wall`, they
-say so and take the first anyway. The pick line shows the band and skipped rungs. A broken reading keeps the old
-default (Grok 4.7 high for the inbox, Opus 5.5 max for the allocator). `--agent` and the inbox's `--model` still
-override and keep the quick seat posture warning.
+The inbox, the allocator, the primary and the watch are **roles** of the standing seats core (`scripts/engine/seats`,
+spec [ap:D0GOY0]; declared in `config/standing_roles.toml`): each is held by one session at a time, its tenures
+numbered by the role alone (Inbox-040, Allocator-060), and only a handover changes the holder. The role's queue (the
+inbox's items, batches, 📥N and B-number counters, batch window) is the role's, in the engine's store.
+
+- `oc.sh standing holder ROLE [--json]`: who holds the role now (number, session, page, since).
+- `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
+  opens the next: the first rung on the role's ladder [ap:UM3CSW] outside `hot` and `wall` (else the first `hot`;
+  all at `wall`: said, and the first taken; unreadable: the declared fallback, Grok 4.7 high for the inbox, Opus 5.5
+  max for the allocator), a page in the role's Dock from its launch template with the next number filled in, the
+  start, then one stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder).
+- `oc.sh standing stop ROLE`: stands the role down (no successor; programs' messages reach the primary).
+- `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped).
+- `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as
+  their pages are titled; `--apply` writes once (a second run changes nothing).
+- A role's page or session of any tenure is a record that redirects: `oc.sh steer "[ap:‹an old allocator page›]"`
+  reaches the allocator's holder now, with one line saying so; `oc.sh steer --manager allocator` reaches it too. A
+  retired holder's verbs print `You are retired: Inbox-040 holds the inbox; end your turn.` and change nothing.
+- `oc.sh inbox_agent start|stop|beat` and `oc.sh allocator_agent start|stop|beat` are one release's shims onto these.
 
 `oc.sh standing ensure` leaves healthy and deliberately stood-down agents alone, wakes overdue sessions it can
-still reach, and starts a ladder-picked successor for a missing session or a family at its wall. A successor
-gets the next numbered page in its Dock and reads its predecessor's handoff. Use `--dry-run` to see the plan
-without writing or sending, or `--json` for machine-readable outcomes. `scripts/start_after_reboot.sh` runs the
-same check after waiting briefly for OpenCode, the Claude host and a connected Workflowy tab. If the tab was
-not ready, open it and run `oc.sh standing ensure` once.
+still reach, and hands a missing session's role (or one whose family is at its wall) over to a ladder-picked
+successor through the same handover. Use `--dry-run` to see the plan without writing or sending, or `--json` for
+machine-readable outcomes. `scripts/start_after_reboot.sh` runs the same check after waiting briefly for OpenCode,
+the Claude host and a connected Workflowy tab. If the tab was not ready, open it and run `oc.sh standing ensure` once.
 
 ## The frozen state: freeze, unfreeze, frozen, pin, unpin, release
 
