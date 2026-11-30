@@ -15,6 +15,10 @@
   // Auto-play the next unread reply when one plays to its end: this browser's choice ('on'; off by default), and its countdown.
   const AUTO_KEY = 'pane_read_aloud_autoplay_v1', AUTO_SECONDS = 5;
   const LEAD_KEY = 'pane_read_aloud_lead_ins_v1';
+  const ROUTE_KEY = 'pane_read_aloud_route_v1';
+  const routePainters = new Set();
+  let routeChoice = null, routeError = '';
+  let sinkInfo = '', sinkTail = null, sinkRevision = 0, receiverDevice = null;
   const leadPainters = new Set();
   const SECTION = Symbol('read-aloud section'), PREPARED = Symbol('read-aloud preparation');
   // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
@@ -47,6 +51,119 @@
 
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
   function setting(key, fallback = null) { try { const v = store()?.getItem(key); return v === null || v === undefined ? fallback : v; } catch (_) { return fallback; } }
+  const audioRoute = () => routeChoice || (setting(ROUTE_KEY) === 'earpiece' ? 'earpiece' : 'speaker');
+  function audioSession() { try { return globalThis.navigator?.audioSession || null; } catch (_) { return null; } }
+  function paintRoutes() {
+    for (const row of routePainters) {
+      if (row.node.isConnected === false) routePainters.delete(row); else row.paint();
+    }
+  }
+  // @beacon[
+  //   id=opc-pane@readAloudAudioRoute,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Requests the device-local listening policy before every body cue and unlock play and after foreground return. Playback is the default; a receiver request uses play-and-record plus a genuine enumerated receiver sink when available without opening a microphone. Readback proves only accepted intent not a physical port. Unsupported refused and best-effort choices remain visible. Dictation requests recording separately and never changes this preference.,
+  // ]
+  function applyAudioRoute(recording = false) {
+    const session = audioSession(), type = recording || audioRoute() === 'earpiece' ? 'play-and-record' : 'playback';
+    routeError = '';
+    if (session) {
+      try {
+        session.type = type;
+        if (session.type !== type) routeError = 'The browser did not accept the audio session request.';
+      } catch (_) { routeError = 'The browser refused the audio session request.'; }
+    }
+    paintRoutes();
+    return !!session && !routeError;
+  }
+  function chooseAudioRoute(choice) {
+    routeChoice = choice === 'earpiece' ? 'earpiece' : 'speaker';
+    sinkInfo = ''; receiverDevice = null;
+    try { store()?.setItem(ROUTE_KEY, routeChoice); } catch (_) {}
+    // Settings may be open during dictation. This is the next listening choice, never a recording-mode change.
+    if (current) {
+      applyAudioRoute();
+      const view = current;
+      void selectAudioOutput(view.audio, () => !view.closed);
+    } else { routeError = ''; paintRoutes(); }
+  }
+  // Safari 26 can expose a real receiver output. Use only a labelled audiooutput, never an input, a guessed device id,
+  // a new microphone permission or a Web Audio relay. Serialize sink writes so a late earpiece choice cannot beat Speaker.
+  // @beacon[
+  //   id=opc-pane@readAloudSelectOutput,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Feature-detected receiver sink selection on the existing audio element: enumerate only on an earpiece request match a labelled audiooutput and serialize setSinkId writes. Speaker clears the explicit sink. Missing or refused receiver outputs keep usable speech and show the limitation; no microphone acquisition permission prompt guessed id or audio relay is introduced.,
+  // ]
+  function selectAudioOutput(audio, active = () => true) {
+    if (typeof audio.setSinkId !== 'function') return null;
+    if (audioRoute() === 'speaker' && !audio.sinkId && !sinkTail) return null;
+    const revision = ++sinkRevision;
+    const run = async () => {
+      if (!active() || revision !== sinkRevision) return;
+      if (audioRoute() === 'speaker') {
+        sinkInfo = '';
+        try { if (audio.sinkId) await audio.setSinkId(''); }
+        catch (_) { sinkInfo = 'The browser could not reset the selected output.'; }
+      } else {
+        try {
+          const devices = receiverDevice ? [receiverDevice] : await globalThis.navigator?.mediaDevices?.enumerateDevices?.();
+          if (!active() || revision !== sinkRevision) return;
+          receiverDevice = devices?.find(d => d.kind === 'audiooutput' && /\b(earpiece|receiver)\b/i.test(d.label || ''));
+          if (!receiverDevice) sinkInfo = 'No earpiece output is exposed. iOS may keep the loud speaker.';
+          else {
+            await audio.setSinkId(receiverDevice.deviceId);
+            sinkInfo = 'Earpiece output accepted by the browser; the physical route is not detectable.';
+          }
+        } catch (_) { sinkInfo = 'The browser could not select the earpiece output; iOS may keep the loud speaker.'; }
+      }
+      if (active() && revision === sinkRevision) paintRoutes();
+    };
+    const task = sinkTail ? sinkTail.then(run, run) : run();
+    sinkTail = task;
+    void task.finally(() => { if (sinkTail === task) sinkTail = null; });
+    return task;
+  }
+  // A held microphone is still a live capture even when the worklet is paused. Flush it and close its context before
+  // audible playback. No await on the ordinary no-microphone path: a Play tap keeps its browser activation.
+  function playAudio(audio, active = () => true, beforePlay = () => {}) {
+    const play = () => {
+      if (!active()) return Promise.resolve();
+      applyAudioRoute();
+      beforePlay();
+      try { return Promise.resolve(audio.play()); } catch (e) { return Promise.reject(e); }
+    };
+    const ready = () => {
+      if (!active()) return Promise.resolve();
+      applyAudioRoute();
+      const selected = selectAudioOutput(audio, active);
+      return selected?.then ? selected.then(async () => {
+        // A route tap made during enumeration or setSinkId wins before speech, not just after it starts.
+        while (sinkTail) { const pending = sinkTail; await pending; if (sinkTail === pending) break; }
+        return play();
+      }) : play();
+    };
+    const released = globalThis.opcDictation?.preparePlayback?.();
+    return released?.then ? released.then(ready) : ready();
+  }
+  function routeControl(doc) {
+    const box = element(doc, 'div', null, 'ra-route');
+    const button = element(doc, 'button', '', 'ra-route-toggle', { type: 'button' });
+    const note = element(doc, 'span', '', 'ra-route-note', { role: 'status' });
+    const paint = () => {
+      const ear = audioRoute() === 'earpiece', supported = !!audioSession();
+      button.textContent = ear ? 'Earpiece requested' : 'Loud speaker';
+      button.setAttribute('aria-pressed', String(ear));
+      button.setAttribute('aria-label', (ear ? 'Earpiece requested' : 'Loud speaker selected') + '. Switch to ' + (ear ? 'loud speaker' : 'earpiece'));
+      note.textContent = !supported ? sinkInfo || 'This browser cannot select the output. The microphone is released before playback; iOS chooses the speaker.' :
+        routeError || (ear ? sinkInfo || 'Best effort: iOS may keep the loud speaker. The web cannot force or verify the earpiece.' :
+          sinkInfo || 'Playback requested. iOS chooses the actual output; connected headphones or Bluetooth may take priority.');
+    };
+    button.onclick = () => chooseAudioRoute(audioRoute() === 'earpiece' ? 'speaker' : 'earpiece');
+    box.append(button, note); paint(); routePainters.add({ node: box, paint });
+    return box;
+  }
+  const phoneRoutes = doc => !!doc.getElementById?.('m-mic');
   // The one resolver's storage adapter (refine-settings.js): unavailable storage resolves to
   // the shared defaults, never a refusal.
   const resolverStorage = {
@@ -644,7 +761,7 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One audio/load/timeline owner: eight earlier URLs plus protected audible/switch/one-ahead tickets and captured generation on every load. Measured times survive eviction. First part and optional lead-in prepare concurrently; one element sequences sources/handlers. User playback intents fence late cues/navigation; automatic part advances do not supersede a requested next reading. Full-item growth/sticky failed-end eligibility survive; only genuine completion reaches playlist policy.,
+  //   comment=One audio/load/timeline owner: eight earlier URLs plus protected audible/switch/one-ahead tickets and captured generation on every load. Measured times survive eviction. First part and optional lead-in prepare concurrently; one element sequences sources/handlers. Every audible play releases dictation capture and reapplies the chosen session policy under the same playback ticket. User intents fence late cues/navigation; automatic part advances do not supersede a requested next reading. Full-item growth/sticky failed-end eligibility survive; only genuine completion reaches playlist policy.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
@@ -743,14 +860,17 @@
         P.switching = false;
         if (play) {
           try {
-            await audio.play();
+            P.waitingPlay = true;
+            await playAudio(audio, () => ticket === P.ticket && !P.destroyed && P.intent, () => { P.waitingPlay = false; });
             if (ticket !== P.ticket || P.destroyed) return;
+            P.waitingPlay = false;
             P.playing = !audio.paused; view.ready(P.playing ? 'Playing ' + of(i) : 'Paused · ' + of(i));
           } catch (_) {
             if (ticket !== P.ticket || P.destroyed) return;
+            P.waitingPlay = false;
             P.playing = false; view.ready('Ready · press ▶ to play');
           }
-        } else { P.playing = false; view.ready('Paused · ' + of(i)); }
+        } else { P.switching = false; P.playing = false; view.ready('Paused · ' + of(i)); }
         view.paint();
         prefetch(); // paused taps don't spend on the next part
       } catch (e) {
@@ -812,6 +932,11 @@
       },
       toggle() {
         view.interruptCue?.();
+        if (P.waitingPlay) {
+          P.intent = !P.intent;
+          if (!P.intent) audio.pause();
+          view.status(P.intent ? 'Waiting to play · ' + of(P.index) : 'Paused · ' + of(P.index)); view.paint(); return;
+        }
         if (P.held) {
           P.held.play = !P.held.play;
           view.status(P.held.play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten'); view.paint(); return;
@@ -826,11 +951,13 @@
         if (!audio.src || audio.src === SILENT_WAV || P.loaded.get(P.index)?.url !== audio.src) return run(playFrom(P.index, P.offset));
         audio.defaultPlaybackRate = audio.playbackRate = view.rate;
         const ticket = P.ticket;
-        audio.play().then(() => {
+        P.intent = true; P.waitingPlay = true;
+        playAudio(audio, () => ticket === P.ticket && !P.destroyed && P.intent, () => { P.waitingPlay = false; }).then(() => {
           if (ticket !== P.ticket || P.destroyed) return;
+          P.waitingPlay = false;
           P.playing = !audio.paused; view.status((P.playing ? 'Playing ' : 'Paused · ') + of(P.index)); view.paint();
           prefetch();
-        }, e => { if (ticket === P.ticket && !P.destroyed) view.fail(e); });
+        }, e => { if (ticket === P.ticket && !P.destroyed) { P.waitingPlay = false; view.fail(e); } });
       },
       restart() { view.interruptCue?.(); run(playFrom(0, 0, true)); },
       seek(seconds) {
@@ -897,7 +1024,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice, a provider-only choice showing the resolver's saved model. A confirmed rewrite thinking save repaints the pre-click warning, including other panes. Default-on origin-local spoken lead-ins use the current playback speed; every mounted switch shows the stored value (a press and a storage event repaint them all); the switch is separate from local rate and default-off Auto-play. Speech off releases only optional cue speech, not the visual countdown or mark opt-in. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
+  //   comment=Existing phone/desktop/player settings: shared rewrite model/thinking and voice plus local listening preferences. The phone has the same live speaker or best-effort earpiece request as the player. Confirmed rewrite thinking saves repaint pre-click warnings across panes. Default-on spoken lead-ins remain separate from rate and default-off Auto-play; mounted switches follow storage changes. Speech off releases only optional cues. Restore deletes only four listening overrides; saved words/audio and ordinary Refine prompts stay unchanged. Account calls remain explicit.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -943,6 +1070,7 @@
       label('Playback in this browser'), line(leadToggle),
       element(doc, 'p', 'Spoken lead-ins (the date, and how many unread replies are below) default on and play at the current speed. This switch does not change speed, Auto-play next, read marks or shared rewrite/voice settings.', 'ra-set-hint'),
       status);
+    if (phoneRoutes(doc)) body.prepend(routeControl(doc));
     let view = null, busy = false;
     const say = (text, kind = '') => { status.textContent = text; status.dataset.kind = kind; };
     const option = (value, text) => { const o = element(doc, 'option', text); o.value = value; return o; };
@@ -1045,7 +1173,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The synchronous unlocked sheet: normalized playlists and append-only saved-heading Contents; A4 fixed plans/oversized-native admission keep cache keys separate from captured native context/outer rounds, and a direct oversized open keeps the outer conversation, transition and unread-below facts. One bounded future reading and same-element cues extend show/grow/start; speech-only changes preserve visual countdown/mark intent, user transport supersedes navigation, and internal sections never mark. Regenerate aborts and replaces the held job. Items playlists share this one sheet, countdown and Auto-play switch but mark nothing, with their own starred cue and their own countdown wording; saved topic rows show their minutes and listening state. Controls that can start a rewrite show the rewrite thinking warning; ordinary playback does not. U58 full words/Copy/generation/failure and selection remain intact.,
+  //   comment=The synchronous unlocked sheet keeps one element for bodies cues playlists and Contents. Opening hands live dictation capture back before audible play and requests the remembered session policy before the silent unlock; the phone shows its route switch outside settings too. Captured native context and outer rounds stay separate from section keys. One bounded future reading and latest playback intents fence late cues/navigation; internal sections never mark. Regenerate replaces the held job. Items share countdown and Auto-play but mark nothing. Existing full words Copy generation failures selection and rewrite warnings remain intact.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1057,6 +1185,10 @@
     let reading = spec;
     const doc = spec.doc || document, win = doc.defaultView || globalThis;
     const audio = spec.audio || new (win.Audio || Audio)();
+    // Start releasing capture inside the opening tap, but never await before the SAME element's silent unlock.
+    // Real speech goes through playAudio and waits for the handoff; the prime itself contains only silence.
+    globalThis.opcDictation?.preparePlayback?.()?.catch?.(() => {});
+    applyAudioRoute();
     try { audio.src = SILENT_WAV; const p = audio.play(); if (p && p.then) p.then(() => { if (audio.src === SILENT_WAV) audio.pause(); }, () => {}); } catch (_) {}
     const overlay = element(doc, 'div', null, 'ra-overlay', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Read aloud' });
     const panel = element(doc, 'div', null, 'ra-panel');
@@ -1124,6 +1256,7 @@
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy, retry);
     panel.append(head, contentsBar, sectionRow, nextRow, autoRow, nextNote, settingsHost, statusRow, jobText, controls, readingArea, foot, info);
+    if (phoneRoutes(doc)) controls.after(routeControl(doc));
     overlay.append(panel);
     for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
@@ -1555,7 +1688,8 @@
         try {
           audio.src = url;
           audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
-          const p = audio.play(); if (p && p.catch) p.catch(() => { if (cue?.url === url) stopCue(); });
+          const p = playAudio(audio, () => !view.closed && intent === playbackIntent && cue?.url === url);
+          if (p && p.catch) p.catch(() => { if (cue?.url === url) stopCue(); });
         } catch (_) { stopCue(); }
       });
     }
@@ -1665,9 +1799,16 @@
 
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
-  globalThis.addEventListener?.('storage', e => { if (e.key === LEAD_KEY) for (const paint of leadPainters) paint(); });
+  globalThis.addEventListener?.('storage', e => {
+    if (e.key === LEAD_KEY) for (const paint of leadPainters) paint();
+    if (e.key === ROUTE_KEY || e.key === null) { routeChoice = null; if (current) applyAudioRoute(); else paintRoutes(); }
+  });
+  globalThis.document?.addEventListener?.('visibilitychange', () => {
+    if (!document.hidden && current) applyAudioRoute();
+  });
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, warnRewrite, splitPasses, continueHeadings, PASSES,
+    audioRoute, chooseAudioRoute, applyAudioRoute,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

@@ -38,7 +38,7 @@
   // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
   const SYNTH_MS=4000;
   // leadRates: each spoken lead-in's playbackRate as its element starts it.
-  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[]};
+  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[],routes:[],plays:[]};
   window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
     const g=RA.growing;
@@ -93,6 +93,11 @@
     return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
   };
   const AUDIO=`
+      let sessionType='auto';
+      Object.defineProperty(navigator,'audioSession',{configurable:true,value:{
+        get type(){return sessionType;},
+        set type(value){sessionType=value;parent.RA.routes.push(value);}
+      }});
       const leadUrls=new Set(),createURL=URL.createObjectURL.bind(URL);
       URL.createObjectURL=blob=>{const url=createURL(blob);if(blob.type==='audio/x-fixture-lead')leadUrls.add(url);return url;};
       class FixtureAudio {
@@ -103,7 +108,7 @@
           setTimeout(()=>{if(this._src===v){this.readyState=1;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
         addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
         removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
-        play(){this.paused=false;if(this.onplay)this.onplay();const src=this.src;
+        play(){parent.RA.plays.push({type:navigator.audioSession.type,src:this.src});this.paused=false;if(this.onplay)this.onplay();const src=this.src;
           if(leadUrls.has(src)){parent.RA.leadRates.push(this.playbackRate);setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);}
           return Promise.resolve();}
         pause(){this.paused=true;if(this.onpause)this.onpause();}
@@ -291,6 +296,24 @@
       check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
         pl.shown()&&beforeButtons?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
         ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
+      if(dev==='phone'){
+        const d=P.w.document,route=d.querySelector('.ra-panel > .ra-route .ra-route-toggle');
+        check('phone: loud speaker is the default, visible beside transport with a 44 px target',
+          route?.textContent==='Loud speaker'&&route.getBoundingClientRect().height>=44&&route.closest('.ra-route').previousElementSibling?.classList.contains('ra-controls'));
+        const audio=RA.audios.at(-1),at=audio.currentTime;
+        route.click();
+        check('phone: the live earpiece request changes policy without replacing the media element or its position',
+          route.textContent==='Earpiece requested'&&P.w.navigator.audioSession.type==='play-and-record'&&RA.audios.at(-1)===audio&&audio.currentTime===at);
+        d.querySelector('.ra-gear').click();
+        const mirror=d.querySelector('.ra-settings-host .ra-route-toggle');
+        check('phone: player settings show the same choice and explicitly name the receiver limitation',
+          mirror?.textContent==='Earpiece requested'&&/cannot force or verify the earpiece/.test(mirror.parentNode.textContent));
+        mirror.click();
+        check('phone: switching either control restores playback and synchronizes both route switches',
+          route.textContent==='Loud speaker'&&mirror.textContent==='Loud speaker'&&P.w.navigator.audioSession.type==='playback'&&
+          F.phoneStore.get('pane_read_aloud_route_v1')==='speaker');
+        d.querySelector('.ra-gear').click();
+      }
       // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
       const posts=RR.posts.length;
       await tap(pl,'skip');await until(()=>playing('Bravo'),dev+' Next unread opens Bravo');await sleep(80);
@@ -317,6 +340,8 @@
       check(dev+': ✓ Read & next on the last unread marks it read, stays on it and says All read ['+pl.note()+']',
         playing('Delta')&&P.state('Delta')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&pl.skip().disabled);
       check(dev+': one audio element (the first tap unlocked it) plays every reading ['+RA.audios.length+'] · no page error ['+F.errors.join(' | ')+']',RA.audios.length===1&&F.errors.length===0);
+      check(dev+': every block and unlock play requests playback after the local speaker choice',
+        RA.plays.every(p=>p.type==='playback'));
     };
 
     // ================================================================ the walk, phone and desktop
