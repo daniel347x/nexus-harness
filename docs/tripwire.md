@@ -109,7 +109,7 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
   `OPENCODE_SESSION_ID` from its environment), plus the event-to-frozen time. Then `state.json` says *halted*:
   `status`, `resume` and History read it.
 - **The timers paused** (`pause_timers`): each active one of `wsl-backup-15m`, `-1h`, `-6h`, `-daily`, `-weekly`,
-  `oc-history-capture`, `oc-archive-daily` (system) and `usage-db-backup`, `oc-strands` (user) is stopped. A service of
+  `oc-history-capture`, `oc-archive-daily`, `oc-export` (system) and `usage-db-backup`, `oc-strands` (user) is stopped. A service of
   the same name caught mid-run is frozen (`systemctl freeze`). That way no thinning rotates a good copy out and no
   timer starts new work. Exactly what was changed is recorded, so `resume` undoes only that. History's sweep also
   skips by itself while the halt stands.

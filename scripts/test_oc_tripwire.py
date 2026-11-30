@@ -330,3 +330,13 @@ def test_windows_heartbeat_is_not_starved_by_events():
     assert "if (((Get-Date) - $script:lastBeat).TotalSeconds -ge 300) { Heartbeat $cfg }" in loop
     assert loop.index('Heartbeat $cfg') < loop.index('if (-not $e) { continue }')   # before, on any pass
     assert '300 - ((Get-Date) - $script:lastBeat).TotalSeconds' in loop                 # the wait ends when it is due
+
+
+def test_halt_pauses_the_nexus_data_export_timer(tmp_path):
+    """A halt must stop the nexus-data export (oc_export's system timer) too: it commits and rewrites files every minute."""
+    import ast
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oc_export.py'), encoding='utf-8').read()
+    unit = next(n.value.value for n in ast.parse(src).body
+                if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == 'UNIT' for t in n.targets))
+    assert unit in tw.DEFAULT_TIMERS['system']
+    assert unit in make_cfg(tmp_path).timers_system
