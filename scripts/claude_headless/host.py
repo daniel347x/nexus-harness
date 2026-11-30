@@ -2634,7 +2634,7 @@ class Host:
             if record.get('archived'):
                 continue
             try:
-                finished = unsettled is not None and self.finished_at_start(record, *unsettled)
+                finished = unsettled is not None and self.finished_at_start(record, unsettled)
             except Exception:
                 finished = False  # a record shape the rule cannot read is reconstruction's to judge and mark
             if finished:
@@ -3132,42 +3132,33 @@ class Host:
     #   id=opc@Host.unsettled_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=What a start owes beyond the records themselves: each conversation with an open recovery and each armed watch, both from the agenda (contract rev 1 §9; the journal tables themselves without one). Every receipt that still gates input is in its record's pending_message_uuids, which the record rule judges ([ap:BQKQDF] 90(1)): no receipt scan. None (walk every record) after an older writer or when anything is unreadable.,
+    #   comment=What a start owes beyond the records themselves: each conversation with an open recovery, from the agenda (contract rev 1 §9; the recoveries table itself without one). Every receipt that still gates input is in its record's pending_message_uuids, which the record rule judges ([ap:BQKQDF] 90(1)): no receipt scan. None (walk every record) after an older writer or when anything is unreadable.,
     # ]
     def unsettled_at_start(self):
-        """``(sids, watched)``: the conversations startup walks whatever their records say, or None (walk every one).
+        """``sids``: the conversations startup walks whatever their records say, or None (walk every one).
 
         ``sids`` holds each conversation with a recovery not yet completed, blocked or cancelled (the agenda's
         ``recovery`` entries). An input with no result and no release needs no scan: every one that still gates input
         is in its record's ``pending_message_uuids`` (``rules.start_settled``), and a steer the native queue cancelled
-        no longer gates input, so it keeps its status ([ap:BQKQDF] 90(1)). ``watched`` holds the (execution id,
-        generation) pairs an armed, checking or starting watch names (the agenda's ``watch`` entries, each row read by
-        its key). Without an agenda the journal tables are read whole, as before. Anything unreadable returns None, and
-        so does a start after an older writer (Store.older_writer: its stream-end cache was dropped, so every record is
-        checked)."""
+        no longer gates input, so it keeps its status ([ap:BQKQDF] 90(1)). Without an agenda the recoveries table is
+        read whole, as before. Anything unreadable returns None, and so does a start after an older writer
+        (Store.older_writer: its stream-end cache was dropped, so every record is checked)."""
         if getattr(self.store, 'older_writer', False):
             return None
         try:
             agenda = getattr(self, 'agenda', None)
             if agenda is None:
-                sids = {sid for sid, body in self.store.db.execute('SELECT sid, body FROM recoveries')
+                return {sid for sid, body in self.store.db.execute('SELECT sid, body FROM recoveries')
                         if json.loads(body).get('status') not in ('completed', 'blocked', 'cancelled')}
-                watches = [r for r in self.store.records('watch_coverage')]
-            else:
-                sids = {sid for sid, _, _ in agenda.entries('recovery')}
-                watches = [r for r in (self.store.get('watch_coverage', sid, rid)
-                                       for sid, rid, _ in agenda.entries('watch')) if r is not None]
-            watched ={(r.get('conversation'), r.get('generation')) for r in watches
-                       if r.get('phase') in ('armed', 'checking', 'starting')}
+            return {sid for sid, _, _ in agenda.entries('recovery')}
         except Exception:
             return None
-        return sids, watched
 
     # @beacon[
     #   id=opc@Host.walk_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The start by index: the sids of every card not settled and not a tombstone, every conversation the agenda names (open recoveries, armed watches) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.start_basis: what another writer touched); a restage for a line A body or derivation bump too, when line E's stamp (settled_stamp) says start_settled did not change. None (walk every record) while a first build is pending or nothing vouches for the cards, while a restage is pending whose start_settled changed, after an older writer, or with the start's facts unknown. Never reads history; the caller reads each record by its key.,
+    #   comment=The start by index: the sids of every card not settled and not a tombstone, every conversation the agenda names (open recoveries) and every record in the Catalog's pending repair range whose card is missing or behind (Cards.start_basis: what another writer touched); a restage for a line A body or derivation bump too, when line E's stamp (settled_stamp) says start_settled did not change. None (walk every record) while a first build is pending or nothing vouches for the cards, while a restage is pending whose start_settled changed, after an older writer, or with the start's facts unknown. Never reads history; the caller reads each record by its key.,
     # ]
     def walk_at_start(self, unsettled):
         """The sids this start walks (the caller reads each by its key, in table order): every card not settled and
@@ -3185,10 +3176,7 @@ class Host:
         basis = catalog_.start_basis()
         if basis is None or not self.settled_stamp(basis[0]):
             return None
-        sids, watched = unsettled
-        wanted = set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(sids) | set(basis[1])
-        wanted |= {execution[3:] for execution, _ in watched if isinstance(execution, str) and execution.startswith('cc-')}
-        return wanted
+        return set(self.card_sids("settled=0 AND phase!='tombstone'")) | set(unsettled) | set(basis[1])
 
     def settled_stamp(self, restaging_from):
         """Line E's stamp in catalog_meta (``START_SETTLED_STAMP``, [ap:BQKQDF] 99(4)(b), 114(1)): whether the cards'
@@ -3317,16 +3305,15 @@ class Host:
     #   id=opc@Host.finished_at_start,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Startup's skip rule for a finished record: the card's record-only rule (catalog.rules.start_settled) plus what a record cannot say: no open recovery or receipt (sids), no armed watch, and a missing directory already recorded. Reconstruction would leave such a record exactly as it is; anything uncertain is walked. No probe but one directory stat for an unmarked record; never a write.,
+    #   comment=Startup's skip rule for a finished record: the card's record-only rule (catalog.rules.start_settled) plus what a record cannot say: no open recovery or receipt (sids) and a missing directory already recorded. Reconstruction would leave such a record exactly as it is; anything uncertain is walked. No probe but one directory stat for an unmarked record; never a write.,
     # ]
-    def finished_at_start(self, record, sids, watched):
+    def finished_at_start(self, record, sids):
         """True when reconstruction would leave this record (read, never changed) exactly as it is, so startup skips
         it as it skips a tombstone. ``rules.start_settled`` judges the record itself (the card's ``settled``); the
-        clauses here are what a record cannot say: an open recovery or input (``sids``), a watch to mark lost
-        (``watched``), or a directory gone since it was last walked."""
+        clauses here are what a record cannot say: an open recovery or input (``sids``), or a directory gone since it
+        was last walked."""
         sid = record.get('native_uuid')
-        if (not start_settled(record) or sid in sids
-                or (record.get('execution_id'), record.get('generation')) in watched):
+        if not start_settled(record) or sid in sids:
             return False
         return bool(record.get('session_directory_missing')) or (self.root / sid).is_dir()
 
@@ -4861,14 +4848,14 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability, with watch coverage registration/status (a sub-session page or the inbox agent) beside native controls, accounts and observations. list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health advertises the supervision-owned bridge and its inbox capability and merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); under group sync receipt, session's last_receipt, permission_receipt and a pending control_receipt are answered only after the barrier covering what they report (clarifications 141, 143: syncer.unsynced_acceptance; they wait, never refuse); after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=One local verb per capability: native controls, accounts and observations (watch coverage is the engine's, oc-engine.service). list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); under group sync receipt, session's last_receipt, permission_receipt and a pending control_receipt are answered only after the barrier covering what they report (clarifications 141, 143: syncer.unsynced_acceptance; they wait, never refuse); after SIGTERM only read-only verbs enter while admitted writers drain.,
     # ]
     async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if self.stopping and method not in {
-                'health', 'account_status', 'quota_checks', 'watch_status', 'observer_recoveries', 'observer_retirement',
+                'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
                 'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
                 'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries', *catalog.QUESTIONS}:
@@ -4887,14 +4874,10 @@ class Host:
                           'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                             'quota_checks', 'quota_check_control', 'watch_status', 'watch_update', 'forget', 'reinstate',
+                             'quota_checks', 'quota_check_control', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
-                    # inbox: watch_update proves the inbox agent's check-in (session 'inbox'); oc.sh timer --watch
-                    # --inbox reports "registration not confirmed" to a host without it, never calling it.
-                    'watch_coordination': {'version': 1, 'cadence_seconds': 60, 'grace_seconds': 600, 'inbox': 1,
-                                           'coverage': self.supervisor.watch.status()},
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
                     'warm': {key: list(ids) for key, ids in self.warm.items()},
@@ -5012,10 +4995,6 @@ class Host:
                     'takes_effect': 'next warm restart'}
         if method == 'quota_checks':
             return self.store.records('quota_checks')
-        if method == 'watch_status':
-            return self.supervisor.watch.status()
-        if method == 'watch_update':
-            return await self.supervisor.watch.update(**params)
         if method == 'quota_check_control':
             return self.supervisor.quota_wake.control_episode(**params)
         if method == 'observer_inventory':
@@ -5416,7 +5395,6 @@ class Host:
             await asyncio.gather(self.ready_task, return_exceptions=True)
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
-            await self.supervisor.watch.shutdown()
             self.loop_lag_task.cancel()
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.

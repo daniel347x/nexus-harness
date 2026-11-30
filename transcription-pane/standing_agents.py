@@ -1,13 +1,14 @@
-"""🎛️ 📥 Standing agents in the Manager App: the allocator agent's and the inbox agent's status, and the inbox's history.
+"""🎛️ 📥 Standing agents in the Manager App: the allocator's and the inbox's health, and the inbox's history.
 
-    GET /api/standing-agents[?refresh=1]                      both agents: each one's own `status --json` object
+    GET /api/standing-agents[?refresh=1]                      both roles: each one's reading from `standing health --json`
     GET /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]   the inbox's history: `inbox_agent log --json`
 
 server.Handler._standing_agents_route → StandingAgents.status() / .inbox_log(since) → one `bash scripts/oc.sh …` child
-per reading (`allocator_agent status --json`, `inbox_agent status --json`, `inbox_agent log --json --since …`), each in
-its own process group on a worker thread, never in a request thread. The answers are those objects unchanged, the very
-readings `oc.sh managers` and the CLI print (oc_allocator_agent.status, oc_inbox_agent.status and read_log), beside when
-they were read: nothing here is a second store of program or conversation truth. A reading answers again for
+per reading (`standing health --json` for both roles at once, spec [ap:D0GOY0] §16; `inbox_agent log --json --since …`),
+each in its own process group on a worker thread, never in a request thread. A role's answer is its object from that one
+reading, in the status shape the page reads (status, session, page, title, reason, the wake and batch times), the very
+reading `oc.sh managers` prints, beside when it was read: nothing here is a second store of program or conversation
+truth. A reading answers again for
 STATUS_SECONDS (a log window for LOG_SECONDS), so the desktop and the phone polling together start one child; identical
 reads in flight share it; refresh=1 reads again. A child silent for CHILD_SECONDS is stopped with its group and answered
 as unavailable. The browser names no flag, path or command: only `since`, one of three fixed windows.
@@ -28,9 +29,8 @@ SCHEMA = 1
 STATUS_SECONDS = 15.0   # one status reading answers again for this long (the page polls every 20 s while shown)
 LOG_SECONDS = 10.0      # one log window answers again for this long
 CHILD_SECONDS = 60.0    # a status or log child that has not answered by then is stopped
-AGENTS = (('allocator', 'allocator_agent'), ('inbox', 'inbox_agent'))
-WORDS = ('covering', 'starting', 'overdue', 'stopped')
-STATUS_EXITS = (0, 3, 4, 5)  # covering · starting · overdue · stopped: every one of them is a reading
+AGENTS = ('allocator', 'inbox')   # the roles the page shows, by their names in `standing health --json`
+WORDS = ('covering', 'starting', 'overdue', 'stopped', 'unknown')
 SINCE = {'24h': '24h', '7d': '7d', 'all': '0'}  # the page's window → the CLI's --since (0 = everything)
 
 
@@ -80,7 +80,7 @@ class _Job:
 #   id=opc-pane@StandingAgents,
 #   slice_labels=opc-pane,opc-allocator-agent,
 #   kind=ast,
-#   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: both agents' `oc.sh allocator_agent status --json` and `oc.sh inbox_agent status --json` (two children at once; exit 0·3·4·5 with its JSON is a reading, anything else that agent's plain error) and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, each an own-process-group child on a worker thread, stopped after 60 s. Answers the CLI's objects unchanged beside readAt/servedAt/cacheHit; a status reading is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share one child, and nothing is stored.,
+#   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: both roles from one `oc.sh standing health --json` child (Seats' one reading per role, spec D0GOY0 §16; a role's object with a health word is its reading, anything else that role's plain error) and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, each an own-process-group child on a worker thread, stopped after 60 s. Answers the CLI's objects unchanged beside readAt/servedAt/cacheHit; a status reading is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share one child, and nothing is stored.,
 # ]
 class StandingAgents:
     def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -144,34 +144,27 @@ class StandingAgents:
             job.done.set()
 
     def _read_status(self):
-        """Both status children at once (about two seconds each); each agent's answer stands on its own."""
-        agents = {}
-
-        def one(name, script):
-            agents[name] = self._reading(name, [script, 'status', '--json'])
-
-        threads = [threading.Thread(target=one, args=pair, name='standing-agents-' + pair[0], daemon=True) for pair in AGENTS]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        return 200, {'schemaVersion': SCHEMA, 'agents': {name: agents[name] for name, _ in AGENTS}}
-
-    def _reading(self, name, args):
-        code, out, err = self.runner(self.argv(args), self.cwd, self.child_seconds)
+        """Both roles from one `standing health --json` child; each role's answer stands on its own."""
+        code, out, err = self.runner(self.argv(['standing', 'health', '--json']), self.cwd, self.child_seconds)
         read_at = int(self.clock() * 1000)
         text = (out or '').strip()
         try:
             data = json.loads(text) if text else None
         except ValueError:
             data = None
-        if code in STATUS_EXITS and isinstance(data, dict) and data.get('status') in WORDS:
-            return {'ok': True, 'readAt': read_at, 'exit': code, 'status': data}
-        tail = ' '.join((err or '').split())[-300:]
-        what = 'no output' if not text else 'output that is not its status JSON'
-        exit_word = 'no exit: stopped' if code is None else f'exit {code}'
-        return {'ok': False, 'readAt': read_at, 'exit': code,
-                'error': f'oc.sh {args[0]} status --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')}
+        agents = {}
+        for name in AGENTS:
+            reading = data.get(name) if code == 0 and isinstance(data, dict) else None
+            if isinstance(reading, dict) and reading.get('status') in WORDS:
+                agents[name] = {'ok': True, 'readAt': read_at, 'exit': code, 'status': reading}
+                continue
+            tail = ' '.join((err or '').split())[-300:]
+            what = ('no output' if not text else 'output that is not its health JSON' if not isinstance(data, dict)
+                    else f'no {name} reading in its health JSON')
+            exit_word = 'no exit: stopped' if code is None else f'exit {code}'
+            agents[name] = {'ok': False, 'readAt': read_at, 'exit': code,
+                            'error': f'oc.sh standing health --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')}
+        return 200, {'schemaVersion': SCHEMA, 'agents': agents}
 
     def _read_log(self, since):
         code, out, err = self.runner(self.argv(['inbox_agent', 'log', '--json', '--since', SINCE[since]]),

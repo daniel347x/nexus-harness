@@ -9,7 +9,10 @@
     oc.sh standing health [ROLE] [--json]        one reading per role: covering · starting · overdue · stopped
     oc.sh standing migrate [--apply] [--inbox-state F] [--allocator-state F] [--titles F] [--coverage F]
                                                  today's registries into the store, numbered as their pages are titled
-    oc.sh standing ensure [--dry-run]            recover the inbox and allocator after a reboot, a missed wake, a wall
+    oc.sh standing done ROLE DUTY [--next 15m]   the holder's report that a duty's work is complete (check-in, wake)
+    oc.sh standing ack REV                       the primary acknowledges the watch's coverage notice of revision REV
+    oc.sh standing ensure [--dry-run]            one recovery pass by hand: a holder proved gone or at its wall is
+                                                 handed over (the keeper runs the same step every minute)
 """
 from __future__ import annotations
 
@@ -20,13 +23,10 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-NAMES = {"inbox_agent": "Inbox", "allocator_agent": "Allocator"}
-ROLE_OF = {"inbox_agent": "inbox", "allocator_agent": "allocator"}   # ensure's names → the declared roles
 AP = r"\[ap:[A-Za-z0-9]+\]"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
@@ -109,76 +109,6 @@ def boot_time() -> int | None:
         return None
 
 
-def plan(role: str, status: dict, *, family: str | None, band: str | None, boot_at: int | None,
-         can_resume: bool = False) -> dict:
-    """Decide from status evidence and the current family band. A deliberate stop wins over every recovery."""
-    sid, state = status.get("session"), status["status"]
-    last = status.get("last_wake_at") or status.get("started_at")
-    if status.get("stopped_at") is not None:
-        action, reason = "leave", f"deliberately stood down ({status['reason']})"
-    elif not sid:
-        action, reason = "leave", status["reason"]
-    elif band == "wall" or (status.get("alive") is False and not can_resume):
-        action = "successor"
-        reason = f"{family} is at its wall" if band == "wall" else status.get("host") or "session is gone"
-    elif boot_at is not None and last is not None and last < boot_at:
-        action, reason = "wake", "the conversation survived, but its last wake or start predates this boot"
-    elif can_resume or state in ("overdue", "stopped"):
-        action, reason = "wake", status["reason"]
-    else:
-        action, reason = "leave", status["reason"]
-    if sid and status.get("alive") is None and status.get("stopped_at") is None:
-        reason += f"; {status.get('host') or 'session liveness unknown'}"
-    return {"role": role, "title": status.get("title") or NAMES[role], "session": sid, "page": status.get("page"),
-            "family": family, "band": band, "status": state, "action": action, "reason": reason}
-
-
-def command(argv: list[str], *, text: str | None = None, selected: bool = False) -> None:
-    """Use the existing CLI paths; keep their multi-line receipts off the two-line ensure output."""
-    env = {**os.environ, "OC_SEAT_POSTURE": "off"} if selected else None
-    result = subprocess.run(["bash", str(HERE / "oc.sh"), *argv], input=text,
-                            stdin=None if text is not None else subprocess.DEVNULL, capture_output=True,
-                            encoding="utf-8", errors="replace", env=env)
-    if result.returncode:
-        lines = (result.stderr.strip() or result.stdout.strip()).splitlines()
-        raise RuntimeError(f"{' '.join(argv[:2])} exit {result.returncode}: {one_line(' '.join(lines[-2:]))}")
-
-
-def wake(item: dict) -> None:
-    from oc_common import newest_manager_session
-    from oc_managers import caller_identity
-
-    if item["session"].startswith("ses_"):
-        # The OpenCode service may have come up before the daemon. Use the same quick-folder MCP
-        # connect and settle step a fresh standing seat gets; a failed check warns, not blocks delivery.
-        from oc_seat import wait_quick_mcp
-
-        try:
-            wait_quick_mcp(max_s=30)
-        except (Exception, SystemExit) as exc:
-            item["warning"] = f"OpenCode's Workflowy connection is unconfirmed ({one_line(exc)})"
-
-    if item["role"] == "inbox_agent":
-        route = ["--manager", "inbox"]
-        text = ("Standing agent recovery: settle this message and the open queue. If no collector runs for an "
-                "outstanding batch, reattach; if a batch waits with no tick, re-arm it. Re-arm your bell if down "
-                "and resume the hourly check-in if it is not already armed and the inbox owns it.")
-    else:
-        if not item["page"]:
-            raise ValueError("no allocator session page is registered")
-        route = [item["page"], "--sid", item["session"], "--socket", item["page"], "--force", "--no-reminder"]
-        text = "Standing agent recovery: run one allocator wake now and re-arm your timer if it is not already armed."
-    caller = caller_identity()
-    if caller.get("manager") and caller.get("stamp"):
-        route += ["--session", caller["stamp"]]
-    elif not caller.get("conversation"):
-        # The boot script acts for the current Manager without requiring a prior interactive --remember.
-        nnn = asyncio.run(newest_manager_session())
-        if nnn is not None:
-            route += ["--session", f"{nnn:03d}"]
-    command(["steer", *route, "--asks", "--file", "-"], text=text)
-
-
 def readiness() -> str | None:
     from oc_backend import connect
     from oc_client import oc_request
@@ -220,80 +150,36 @@ def wait_ready(probe=readiness, *, seconds=90, clock=time.monotonic, sleep=time.
     return None
 
 
-def ensure(dry_run: bool) -> list[dict]:
-    import oc_allocator_agent
-    import oc_inbox_agent
-    import oc_seat_posture as posture
-
-    reading = (None, None, "posture check off") if posture.disabled() else posture.read_bands()
-    bands = reading[0] or {}
-    families, boot_at = posture.call_families(), boot_time()
-    ladder_read = None
-    items = []
-    for role, module in (("inbox_agent", oc_inbox_agent), ("allocator_agent", oc_allocator_agent)):
-        state = module.load()
-        seen = SessionReading(None, "session not read")
-
-        def alive(sid):
-            nonlocal seen
-            seen = read_session(sid, resumable=(role == "inbox_agent"))
-            return seen.alive, seen.reason
-
-        report = module.status(state=state, alive=alive)
-        try:
-            model = seen.model or posture.model_of_agent(seen.agent or report["agent"])
-        except (OSError, UnicodeError):
-            model = None
-        family = posture.family_of(model, families)
-        item = plan(role, report, family=family, band=bands.get(family), boot_at=boot_at, can_resume=seen.can_resume)
-        if not bands and reading[2]:
-            item["posture"] = reading[2]
-            if item["action"] != "successor":
-                item["reason"] += f"; posture: {reading[2]}"
-        item["outcome"] = "unchanged" if item["action"] == "leave" else "planned"
-        items.append(item)
-        try:
-            if item["action"] == "wake" and not dry_run:
-                wake(item)
-                item["outcome"] = "woken"
-            elif item["action"] == "successor":   # Seats' prepared handover: page from the template, start, tell
-                if ladder_read is None and bands:
-                    ladder_read = posture.read_ladders()
-                pick = posture.standing_seat(role, module.AGENT, reading=reading, ladder_read=ladder_read)
-                item.update(next_agent=pick.agent, pick=pick.detail)
-                from engine.seats import Seats
-                from engine.seats.handover import next_number
-                seat_role, s = ROLE_OF[role], Seats.open()
-                holder = s.holder(seat_role)
-                item["next_title"] = f"{NAMES[role]}-{next_number(s.store, seat_role):03d}"
-                if not dry_run:
-                    done = s.hand_over(seat_role, agent=pick.agent, expect=holder.number if holder else 0,
-                                       ending="recovered")
-                    item.update(next_title=done.title, next_page=done.page, outcome="started")
-        except Exception as exc:  # noqa: BLE001 — a problem with one role must not strand the other
-            item["error"] = one_line(exc)
-            if item["outcome"] != "started":
-                item["outcome"] = "error"
-    return items
+# @beacon[
+#   id=oc-standing@ensure,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh standing ensure: one pass of the keeper's recovery step by hand (engine.seats.recover.step): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab.,
+# ]
+def ensure(dry_run: bool) -> list[str]:
+    """One recovery pass (§14.2), the keeper's step by hand → what it did or would do."""
+    from engine.seats import Seats, recover
+    return recover.step(Seats.open(), dry_run=dry_run) or ["every held role's holder is alive: nothing to recover"]
 
 
-def line(item: dict) -> str:
-    action, outcome = item["action"], item["outcome"]
-    if action == "successor":
-        verb = "started" if outcome == "started" else "would start" if outcome == "planned" else "could not start"
-        effect = f"{verb} {item.get('next_title') or 'successor'}"
-        if item.get("next_page"):
-            effect += f" {item['next_page']}"
-        effect += f" on {item['next_agent']} ({item['pick']})" if item.get("next_agent") else ""
-    elif action == "wake":
-        effect = {"woken": "woke", "planned": "would wake", "error": "could not wake"}[outcome]
-    else:
-        effect = "left alone" if outcome == "unchanged" else "waiting"
-    family, band = item.get("family"), item.get("band")
-    meter = f"{family} {band or 'band unknown'}" if family else "family unknown"
-    warning = f" · {item['warning']}" if "warning" in item else ""
-    error = f" · {item['error']}" if "error" in item else ""
-    return " ".join(f"{item['title']}: {effect} · {meter} · {item['reason']}{warning}{error}".split())
+def reading_json(r) -> dict:
+    """One role's health as JSON: Seats' reading, in the status shape the App's Standing agents list and the agents'
+    old `status --json` share (status · session · page · title · reason · last_wake_at · next_wake_at · due_at · open ·
+    unhandled · out · host), beside the reading itself (state · facts · holder)."""
+    h, f = r.holder, r.facts or {}
+    return {"status": r.state, "state": r.state, "reason": r.reason, "session": h.session if h else None,
+            "page": h.page if h else None, "title": h.title if h else None, "agent": h.agent if h else None,
+            "started_at": h.started_at if h else None, "last_wake_at": f.get("last_done_at"),
+            "next_wake_at": f.get("next_due_at", f.get("due_at")), "due_at": f.get("due_at"), "open": f.get("open", 0),
+            "unhandled": f.get("unhandled", 0), "out": f.get("out"), "host": f.get("host"), "alive": f.get("alive"),
+            "facts": f, "holder": h.__dict__ if h else None}
+
+
+def caller_session() -> str | None:
+    """The calling conversation's exact id, as the runtime sets it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID)."""
+    from oc_doorbell import nearest_runtime
+    runtime = nearest_runtime(os.environ)
+    return os.environ.get("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID") or None
 
 
 def _hhmm(ts) -> str:
@@ -380,13 +266,13 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), migrate (the registries into the store, numbered as their pages are titled; --apply once) and ensure (wakes overdue survivors or hands a gone holder over through Seats; reboot readiness waits for OpenCode, the Claude host and a Workflowy tab).,
+#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), done (a holder's duty complete, from its own session; a retired one refused, exit 6), ack (the primary acknowledges the watch's coverage notice), migrate (the registries into the store; --apply once) and ensure (one recovery pass by hand; at boot it first waits for OpenCode, the Claude host and a Workflowy tab).,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh standing", description=__doc__.split("\n\n")[0])
     verbs = parser.add_subparsers(dest="verb", required=True)
-    repair = verbs.add_parser("ensure", help="wake surviving standing sessions or start successors")
-    repair.add_argument("--dry-run", action="store_true", help="show the same plan without writing or sending")
+    repair = verbs.add_parser("ensure", help="one recovery pass: hand over a holder proved gone or at its wall")
+    repair.add_argument("--dry-run", action="store_true", help="say what it would do; write and send nothing")
     repair.add_argument("--json", action="store_true", help="emit the plan and outcomes as JSON")
     repair.add_argument("--wait-ready", action="store_true", help="at boot, give the services and Workflowy tab time")
     held = verbs.add_parser("holder", help="who holds the role now")
@@ -406,6 +292,12 @@ def main(argv=None) -> int:
     healths.add_argument("role", nargs="?")
     healths.add_argument("--json", action="store_true")
     healths.add_argument("--no-host", action="store_true", help="skip the holders' liveness reads")
+    dones = verbs.add_parser("done", help="the holder's report that a duty's work is complete")
+    dones.add_argument("role")
+    dones.add_argument("duty")
+    dones.add_argument("--next", help="when it is next due (90s, 15m, 1h; at most 2h; default the duty's every)")
+    acks = verbs.add_parser("ack", help="the primary acknowledges the watch's coverage notice")
+    acks.add_argument("revision", type=int)
     moves = verbs.add_parser("migrate", help="today's registries into the engine's store (plan; --apply writes)")
     moves.add_argument("--apply", action="store_true")
     moves.add_argument("--inbox-state", help="the inbox's state.json (default: the live one)")
@@ -417,10 +309,31 @@ def main(argv=None) -> int:
     if args.verb == "migrate":
         return migrate(args)
     if args.verb != "ensure":
-        from engine.seats import HandoverConflict, Seats, Unheld
+        from engine.seats import HandoverConflict, Refused, Seats, Unheld
         from engine.seats.roles import UnknownRole
         try:
             s = Seats.open()
+            if args.verb in ("done", "ack"):
+                session = caller_session()
+                if not session:
+                    print(f"oc.sh standing {args.verb}: this shell names no conversation (CC_CONTEXT_EXECUTION_ID or "
+                          "OPENCODE_SESSION_ID): run it from the holder's own session", file=sys.stderr)
+                    return 2
+                try:
+                    if args.verb == "ack":
+                        from engine.seats import health as seat_health
+                        answer = seat_health.acknowledge(s, args.revision, session=session)
+                        print(f"Coverage revision {args.revision}: " + ("acknowledged" if answer["acknowledged"]
+                                                                        else answer["reason"]))
+                        return 0 if answer["acknowledged"] else 2
+                    from oc_timer import parse_duration
+                    row = s.done(args.role, args.duty, session=session,
+                                 next=parse_duration(args.next) if args.next else None)
+                    print(f"{args.role}: {args.duty} done; next due {_hhmm(row['due_at'])}")
+                    return 0
+                except Refused as refused:
+                    print(str(refused))
+                    return 6
             if args.verb == "holder":
                 tenure = s.holder(args.role)
                 if args.json:
@@ -432,9 +345,8 @@ def main(argv=None) -> int:
                 names = [args.role] if args.role else list(s.roles.roles)
                 readings = {n: s.health(n, check_host=not args.no_host) for n in names}
                 if args.json:
-                    print(json.dumps({n: {"state": r.state, "reason": r.reason, "facts": r.facts,
-                                          "holder": r.holder.__dict__ if r.holder else None}
-                                      for n, r in readings.items()}, ensure_ascii=False, indent=1, default=str))
+                    print(json.dumps({n: reading_json(r) for n, r in readings.items()}, ensure_ascii=False, indent=1,
+                                     default=str))
                 else:
                     for n, r in readings.items():
                         print(f"{n}: {r.state} · {r.reason}")
@@ -466,16 +378,18 @@ def main(argv=None) -> int:
             return 2
     pending = wait_ready() if args.wait_ready else None
     if pending:
-        items = [{"role": role, "title": title, "action": "wait", "outcome": "pending",
-                  "reason": f"{pending}; run oc.sh standing ensure when ready"} for role, title in NAMES.items()]
+        said, failed = [f"recovery waits: {pending}; run oc.sh standing ensure when ready"], True
     else:
-        items = ensure(args.dry_run)
+        try:
+            said, failed = ensure(args.dry_run), False
+        except Exception as exc:  # noqa: BLE001
+            said, failed = [f"recovery could not run: {one_line(exc)}"], True
     if args.json:
-        print(json.dumps({"dry_run": args.dry_run, "agents": items}, ensure_ascii=False, indent=2))
+        print(json.dumps({"dry_run": args.dry_run, "recovery": said}, ensure_ascii=False, indent=2))
     else:
-        for item in items:
-            print(line(item))
-    return 2 if any("error" in item for item in items) else 0
+        for line_ in said:
+            print(line_)
+    return 2 if failed or any("start failed" in x or "could not" in x for x in said) else 0
 
 
 if __name__ == "__main__":

@@ -79,7 +79,7 @@ from .store import Store
 from .wire import write_packet
 
 # The verb table, fixed by §6. Everything else (every verb that changes anything, health, context_status and
-# get_context_usage, control_receipt, tool_snapshot, the observation family, watch_status, account_status) stays on
+# get_context_usage, control_receipt, tool_snapshot, the observation family, account_status) stays on
 # the core.
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((

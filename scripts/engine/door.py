@@ -276,7 +276,8 @@ class ClaudeAdapter:
     """Claude Code through the host: the Send gate (``oc_steer.claude_gate``), then ``oc_steer.claude_send`` (open or
     resume) or ``oc_claude.steer`` (mid-turn), each with the Door's pre-chosen message UUID; the receipt by that UUID."""
     backend = "claude"
-    STEER_WATCH = 5.0   # seconds a mid-turn steer's delivery is watched before it is reported pending (observation only)
+    STEER_WATCH = 5.0   # seconds a send's acknowledgement is watched before it is reported pending (observation only;
+    #                     S-0's point 8b: a keeper pass never waits oc_claude.deliver's 120 s; the receipt reads it later)
 
     def mint(self) -> str:
         return str(uuid.uuid4())
@@ -307,7 +308,8 @@ class ClaudeAdapter:
                                               out=out.write, stamp=stamp, message_uuid=message_id)
                 else:
                     receipt = oc_steer.claude_send(host, session, verdict, record, message, out=out.write,
-                                                   stamp=stamp, only_if_idle=when == "idle", message_uuid=message_id)
+                                                   stamp=stamp, only_if_idle=when == "idle", message_uuid=message_id,
+                                                   budget=self.STEER_WATCH)
         except oc_backend.SeatBusy as busy:
             return Native("refused", f"busy ({busy.reason}): nothing was delivered")
         except oc_backend.SeatError as error:

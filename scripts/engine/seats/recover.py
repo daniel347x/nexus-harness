@@ -81,9 +81,10 @@ class Walls:
 #   kind=ast,
 #   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing; a stood-down role is left alone.,
 # ]
-def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None) -> list[str]:
-    """One recovery look over the held roles → what it did. ``alive(session) → (bool | None, why, model)`` and
-    ``wall(model, agent) → family | None`` replace the backend and posture reads; ``starter`` the world of handover."""
+def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None, dry_run: bool = False) -> list[str]:
+    """One recovery look over the held roles → what it did (``dry_run``: what it would do, writing and sending
+    nothing). ``alive(session) → (bool | None, why, model)`` and ``wall(model, agent) → family | None`` replace the
+    backend and posture reads; ``starter`` the world of handover."""
     now = time.time() if now is None else now
     alive, wall = alive or _alive, wall if wall is not None else Walls()
     ensure(seats.store)
@@ -96,12 +97,21 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
             continue   # stood down (the Manager's stop) or never held: left alone
         live, why, model = alive(holder.session)
         if live is None:
+            if dry_run:
+                did.append(f"{name}: {holder.title} left alone: {why} (an unreadable source decides nothing)")
             continue   # an unreadable source decides nothing
         family = wall(model, holder.agent) if live else None
         if live and not family:
+            if dry_run:
+                did.append(f"{name}: {holder.title} left alone: {why}")
             continue
         reason = why if not live else f"its family ({family}) is at its wall"
         last = next(iter(attempts(seats.store, name)), None)
+        if dry_run:
+            inside = last is not None and now - last["at"] < WINDOW
+            did.append(f"{name}: {holder.title} {reason}; would " + ("tell the primary (a second failure inside 30 "
+                       "minutes)" if inside else "hand it over (recovered)"))
+            continue
         if last is not None and now - last["at"] < WINDOW:
             if last["outcome"] != "told" or last["tenure"] != holder.number:
                 text = (f"The {name} could not be kept: {holder.title} ({holder.session}): {reason}, and the keeper "

@@ -871,10 +871,12 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
                 out=print, stamp: dict | None = None, only_if_idle: bool = False,
-                message_uuid: str | None = None) -> dict:
+                message_uuid: str | None = None, budget: float | None = None) -> dict:
     """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
     model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
-    fresh or preassigned message UUID, observed until Claude echoes it; `only_if_idle` as oc_claude.deliver takes it). Raises
+    fresh or preassigned message UUID, observed until Claude echoes it, for at most `budget` seconds when given, else
+    oc_claude.deliver's own 120: the engine's Door passes a few seconds, so a keeper pass never waits on an
+    acknowledgement and reads a later one by the message UUID; `only_if_idle` as oc_claude.deliver takes it). Raises
     oc_backend.SeatError (oc_backend.SeatBusy when an only-if-idle Send is refused)."""
     if verdict == "resume":
         out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
@@ -884,7 +886,8 @@ def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, cha
         record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
     return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp,
                              **({"only_if_idle": True} if only_if_idle else {}),
-                             **({"message_uuid": message_uuid} if message_uuid else {}))
+                             **({"message_uuid": message_uuid} if message_uuid else {}),
+                             **({"budget": budget} if budget is not None else {}))
 
 
 def delivered_hook(manager: dict | None, conversation: str, message_id: str | None, detail: str) -> None:

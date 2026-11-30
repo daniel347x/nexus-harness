@@ -110,7 +110,8 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
   `status`, `resume` and History read it.
 - **The timers paused** (`pause_timers`): each active one of `wsl-backup-15m`, `-1h`, `-6h`, `-daily`, `-weekly`,
   `oc-history-capture`, `oc-archive-daily`, `oc-export` (system) and `usage-db-backup`, `oc-strands` (user) is stopped. A service of
-  the same name caught mid-run is frozen (`systemctl freeze`). That way no thinning rotates a good copy out and no
+  the same name caught mid-run is frozen (`systemctl freeze`); so is the engine's keeper, `oc-engine` (a service with no timer: no
+  pass runs, so no standing agent is woken or recovered, until `resume`). That way no thinning rotates a good copy out and no
   timer starts new work. Exactly what was changed is recorded, so `resume` undoes only that. History's sweep also
   skips by itself while the halt stands.
 - **Then, in the background (`aftermath`):**

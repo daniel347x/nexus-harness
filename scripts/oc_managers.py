@@ -43,6 +43,7 @@ import re
 import shlex
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -378,7 +379,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
     elif kind_of(caller) in NON_MANAGER:
         state["may_steer"] = {s["id"]: steer_rule(state, None, s["id"], who=caller) for s in sessions}
     state["programs_ask"] = current_target(state)
-    state["watch"] = {**current_watch(state), **watch_health(state, None)}
+    state["watch"] = {**current_watch(state), **watch_coverage(None)}
     return state
 
 
@@ -386,7 +387,7 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared Manager directory and its primary/inbox routing, plus selected watch versus receipt-backed host coverage, the allocator agent's status (oc_allocator_agent.status) and the inbox agent's (oc_inbox_agent.status, read with the pages so the Manager on duty can be it); either unreadable reads unknown. An unreadable or stale bridge is unknown, never confirmed coverage; the host uses its own records rather than polling itself.,
+#   comment=The shared Manager directory and its primary/inbox routing: the pages and conversations, the primary adopted and the watch elected into their tenures from that reading, then Seats' one reading of every standing role (read_standing: the keeper's heartbeat, the watch's coverage, the allocator and inbox lines); anything unreadable reads unknown, never covering.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None) -> dict:
@@ -418,8 +419,12 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
         await asyncio.to_thread(adopt_primary, reading=(newest, convs))
     except Exception as e:  # noqa: BLE001 — never fails the directory
         notes.append(f"the primary's tenure was not reconciled ({str(e)[:120]})")
-    coverage = await asyncio.to_thread(read_coverage)
-    state["watch"].update(watch_health(state, coverage))
+    try:   # a #mgr-watch page elected from this reading holds the watch's tenure; else the inbox holds it (§11.3)
+        await asyncio.to_thread(elect_watch, state)
+    except Exception as e:  # noqa: BLE001 — never fails the directory
+        notes.append(f"the watch's tenure was not reconciled ({str(e)[:120]})")
+    state["standing"] = await asyncio.to_thread(read_standing)
+    state["watch"].update(watch_coverage(state["standing"]))
     state["allocator"] = await asyncio.to_thread(read_allocator)
     return state
 
@@ -513,41 +518,85 @@ def _inbox_entry(agent: dict) -> dict:
             "backend": "claude" if str(sid).startswith("cc-") else "opencode"}
 
 
-def read_coverage():
-    """One bounded read, no model call and no mutation. Old/unreachable hosts prove no coverage. `inbox_watch`: the
-    host can prove the inbox agent's coverage (health watch_coordination.inbox)."""
+# @beacon[
+#   id=oc-managers@read_standing,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=Seats' one health reading of every declared standing role (spec D0GOY0 §16), with the engine keeper's heartbeat and the watch's coverage record: what oc.sh managers' Engine, Watch, Allocator and Inbox lines and its JSON read, in place of the host's coverage record (read_coverage, watch_health: deleted). Unreadable: {error}, never covering.,
+# ]
+def read_standing(now=None) -> dict:
+    """{"roles": {role: {state, reason, title, session, page, facts}}, "keeper": {pass, at, errors} | None,
+    "coverage": the watch's coverage record | None}; {"error": why} when the engine's store cannot be read."""
     try:
-        import oc_backend
-        host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-        status = host.call("watch_status", wait=False)
-        if isinstance(status, dict):
-            status = {**status, "inbox_watch": bool((host.health.get("watch_coordination") or {}).get("inbox"))}
-        return status
-    except Exception:
-        return None
+        from engine.seats import Seats, health as seat_health
+        s = Seats.open()
+        roles = {}
+        for name in s.roles.roles:
+            r = s.health(name, now=now)
+            roles[name] = {"state": r.state, "reason": r.reason, "title": r.holder.title if r.holder else None,
+                           "session": r.holder.session if r.holder else None,
+                           "page": r.holder.page if r.holder else None, "facts": r.facts}
+        beat = seat_health.keeper(s.store)
+        keeper = {k: beat.get(k) for k in ("pass", "at", "errors")} if beat else None
+        return {"roles": roles, "keeper": keeper, "coverage": seat_health.coverage(s.store)}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"the engine's store could not be read ({str(e)[:160]})"}
 
 
-def watch_health(state, coverage, now=None):
-    """Project health beside election; never let a stale bridge or a different page (or the inbox) claim coverage."""
+def watch_coverage(standing: dict | None) -> dict:
+    """The watch's coverage as the Watch line shows it: Seats' reading of the watch role (covering while its check-in
+    is not late and the keeper runs) and the revision of its last coverage notice; unknown when not read."""
+    if not standing or standing.get("error") or "watch" not in (standing.get("roles") or {}):
+        return {"health": "unknown", "covering": False, "owner": "primary",
+                "reason": (standing or {}).get("error") or "coverage not read"}
+    reading = standing["roles"]["watch"]
+    coverage = standing.get("coverage") or {}
+    facts = reading.get("facts") or {}
+    covering = reading["state"] == "covering"
+    return {"health": reading["state"], "covering": covering, "owner": "watch" if covering else "primary",
+            "reason": reading["reason"], "holder": reading.get("title"), "revision": coverage.get("revision"),
+            "acknowledged_by": coverage.get("acknowledged_by"), "last_check_at": facts.get("last_done_at"),
+            "next_wake_at": facts.get("next_due_at")}
+
+
+def keeper_line(standing: dict | None, now=None) -> str | None:
+    """The engine line `oc.sh managers` prints first when the keeper is not running (§13.2), else None."""
+    from engine.seats.health import STALE_AFTER
+    if not standing or standing.get("error"):
+        return f"⚠️  Engine: {(standing or {}).get('error') or 'not read'}"
+    beat = standing.get("keeper")
+    if beat is None:
+        return ("⚠️  Engine: the engine's keeper has never run on this store: nothing wakes the standing roles' "
+                "duties or sends the inbox's batch (oc.sh engine status; systemctl start oc-engine)")
     now = time.time() if now is None else now
-    selected = current_watch(state)
-    health = {"health": "unknown", "covering": False, "owner": "primary", "reason": "coverage unproved"}
-    if state.get("current") is not None and selected["id"] is None:
-        health.update(health="stopped", reason="no watch covers; the primary keeps its own check-in")
-    if selected["id"] == INBOX_ID and isinstance(coverage, dict) and not coverage.get("inbox_watch"):
-        health["reason"] = ("the running Claude host predates the inbox agent's coverage (its warm restart puts it "
-                            "live); the primary keeps its own check-in")
-    if not isinstance(coverage, dict):
-        return health
-    if (state.get("current") is None or coverage.get("selected") != selected["id"]
-            or not isinstance(coverage.get("observed_at"), (int, float))
-            or not 0 <= now - coverage["observed_at"] <= 120):
-        return health
-    health.update({k: coverage.get(k) for k in ("health", "reason", "revision", "last_check_at", "next_wake_at",
-                                               "obligation", "notices", "observed_at")})
-    health["covering"] = coverage.get("health") == "covering" and coverage.get("covering") is True
-    health["owner"] = "watch" if health["covering"] else "primary"
-    return health
+    if now - float(beat.get("at") or 0) > STALE_AFTER:
+        when = datetime.fromtimestamp(float(beat.get("at") or 0), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return (f"⚠️  Engine: the engine's keeper has not run since {when}: every standing role reads unknown and "
+                "programs reach the primary (oc.sh engine status; systemctl status oc-engine)")
+    return None
+
+
+def elect_watch(state: dict, seats=None):
+    """Reconcile the watch's tenure with this reading (§11.3): the newest open #mgr-watch page whose conversation is
+    known holds it (a tenure titled Manager-Session-NNN-x on its page); with no such page, its tenure ends and the
+    inbox holds the watch again. Only a complete reading decides (the current primary known). → the watch's tenure."""
+    from engine.seats import Seats, tenures
+    if state.get("current") is None:
+        return None
+    seats = seats or Seats.open()
+    own = tenures.holder(seats.store, seats.roles, "watch")
+    chosen = current_watch(state)
+    conv = (chosen.get("conversation") or {}).get("id") if chosen.get("kind") != "inbox" else None
+    if chosen.get("id") and chosen.get("kind") != "inbox" and conv:
+        row = next((x for x in state.get("sessions") or [] if x["id"] == chosen["id"]), {})
+        title, page = f"Manager-Session-{chosen['id']}", row.get("page_uuid") or row.get("page")
+        if own is not None and (own.session, own.title) == (conv, title):
+            return own
+        return seats.hand_over("watch", to=conv, title=title, page=page, ending="adopted",
+                               expect=own.number if own else 0, tell=False).tenure
+    if own is not None and not (chosen.get("id") and chosen.get("kind") != "inbox"):
+        seats.stand_down("watch", tell=False)   # no page holds the watch now: the inbox holds it again
+    return seats.holder("watch")
 
 
 def classify(state: dict, sid: str) -> dict:
@@ -804,6 +853,9 @@ def you_line(state: dict) -> str:
 
 def render(state: dict) -> str:
     lines = []
+    engine = keeper_line(state.get("standing")) if "standing" in state else None
+    if engine:
+        lines.append(engine)   # said first (§13.2): no keeper, no duties woken, no batch sent
     primary = next((s for s in state["sessions"] if s["kind"] == "primary"), None)
     if primary:
         lines.append(f"Current Manager: Manager-Session-{primary['id']} · Dock {(primary['dock'] or '?')[:8]} · "
@@ -836,12 +888,16 @@ def render(state: dict) -> str:
                      f"Watch: none open (no open sub-session carries #{WATCH_TAG}; `oc.sh session sub --watch` starts one)")
     lines.extend(f"  ⚠️  {w}" for w in watch.get("warnings") or [])
     health = watch.get("health", "unknown")
-    lines.append(f"  Coverage: {health} · " + ("watch covers; stop only your own check-in/quota timers"
-                 if watch.get("covering") else "no selected watch has confirmed current coverage; primary checks")
-                 + f" · {watch.get('reason', 'coverage unproved')}")
+    lines.append(f"  Coverage: {health} · " + ("the watch covers: the engine wakes its check-in; stop only your own "
+                 "check-in/quota timers" if watch.get("covering") else "no watch covers the check-in now; primary "
+                 "checks") + f" · {watch.get('reason', 'coverage not read')}")
     if watch.get("revision") is not None:
-        lines.append(f"  Revision {watch['revision']} · last completed check {watch.get('last_check_at')} · "
-                     f"next wake {watch.get('next_wake_at')} · obligation {watch.get('obligation')}")
+        def at(ts):
+            return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%H:%M UTC") if ts else "none"
+        ack = (f"acknowledged" if watch.get("acknowledged_by") else
+               f"acknowledge with oc.sh standing ack {watch['revision']}")
+        lines.append(f"  Revision {watch['revision']} ({ack}) · last check-in {at(watch.get('last_check_at'))} · "
+                     f"next due {at(watch.get('next_wake_at'))}")
     allocator = state.get("allocator")
     if allocator is not None:
         import oc_allocator_agent
@@ -851,6 +907,11 @@ def render(state: dict) -> str:
     if agent is not None:
         import oc_inbox_agent
         lines.append("Inbox: " + oc_inbox_agent.line({"title": None, "page": None, "host": None, **agent}))
+    shown = ("inbox", "allocator", "primary", "watch")
+    for name, reading in ((state.get("standing") or {}).get("roles") or {}).items():
+        if name not in shown:   # any other declared standing role: one line from the same reading (§11.2)
+            who = " ".join(x for x in (reading.get("title"), reading.get("session")) if x) or "none"
+            lines.append(f"{name.capitalize()}: {reading['state']} · {who} · {reading['reason']}")
     lines.extend(f"⚠️  {login['warning']}" for login in state.get("claude_logins", []) if login.get("warning"))
     if state.get("archive"):
         lines.append(f"Archive: {state['archive']['line']} (oc.sh archive_schedule --status)")
@@ -865,8 +926,8 @@ def render(state: dict) -> str:
 
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
-    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "claude_logins", "caller",
-                                  "may_steer", "notes", "archive") if k in state}
+    return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "standing",
+                                  "claude_logins", "caller", "may_steer", "notes", "archive") if k in state}
 
 
 def archive_health() -> dict | None:
@@ -884,7 +945,7 @@ def archive_health() -> dict | None:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing and coverage, Allocator and Inbox lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up with real sizes, and every program that needs a fix named beneath it). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing: the engine's keeper line first when it is not running, the watch's coverage from Seats, Allocator, Inbox and any other standing role's lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up with real sizes, and every program that needs a fix named beneath it). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):

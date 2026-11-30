@@ -16,8 +16,6 @@ session). The kinds, each from its journal table:
   attempt (``Host.publish_observer_reports``' own retry cadence).
 - ``notice`` (``observer_recoveries``): a Conductor notice still due or sending, due at its earliest
   ``next_attempt_at`` (``ConductorNotices.tick``).
-- ``watch`` (``watch_coverage``): a registration armed, checking or starting: due on every coverage observation, and
-  what a start's walk must reach (``Host.unsettled_at_start``'s ``watched``).
 - ``retirement`` (``observations``, [ap:BQKQDF] 95): an observer owner's retirement in flight (``RETIREMENT_PHASES``),
   ``NULL``: owed to the start (``ObservationLedger.recover_frozen_retirements``), never to a clock pass. Its rows are
   read for ``$.retirement.phase`` alone, never decoded whole.
@@ -51,9 +49,9 @@ this the same way: a rollback happens only in those two funnels, never in the Sy
 import json
 import math
 
-KINDS = ('recovery', 'quota_episode', 'notice', 'watch', 'observer_publish', 'retirement', 'transition')
+KINDS = ('recovery', 'quota_episode', 'notice', 'observer_publish', 'retirement', 'transition')
 TABLES = {'recoveries': ('recovery',), 'quota_checks': ('quota_episode',),
-          'observer_recoveries': ('observer_publish', 'notice', 'transition'), 'watch_coverage': ('watch',),
+          'observer_recoveries': ('observer_publish', 'notice', 'transition'),
           'observations': ('retirement',)}
 """The journal tables the agenda is derived from, and the kinds each one feeds."""
 THROUGH = 'agenda_through'
@@ -67,7 +65,6 @@ SCHEMA = ('CREATE TABLE IF NOT EXISTS agenda(kind TEXT NOT NULL, sid TEXT NOT NU
 DUE_LIMIT = 1000
 OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')  # quota_wake.OPERATOR_STATUSES
 OPEN_NOTICES = ('due', 'sending')                                       # conductor_notice.OPEN
-OPEN_WATCH = ('armed', 'checking', 'starting')
 CLOSED_RECOVERY = ('completed', 'blocked', 'cancelled')
 PUBLISH_RETRY = 30  # Host.publish_observer_reports: the notice queue's outage retry cadence
 RETIREMENT_PHASES = ('intended', 'frozen', 'shutdown_authorized', 'shutdown_issued', 'uncertain',
@@ -117,10 +114,6 @@ def _observer(body):
     return kinds
 
 
-def _watch(body):
-    return {'watch': 0.0} if body.get('phase') in OPEN_WATCH and body.get('session') else {}
-
-
 def _retirement(body):
     retirement = body.get('retirement')
     phase = retirement.get('phase') if isinstance(retirement, dict) else None
@@ -158,7 +151,7 @@ def _operation(body):
 
 
 _DERIVE = {'recoveries': _recovery, 'quota_checks': _quota_episode, 'observer_recoveries': _operation,
-           'watch_coverage': _watch, 'observations': _retirement}
+           'observations': _retirement}
 
 
 # @beacon[

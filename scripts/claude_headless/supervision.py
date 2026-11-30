@@ -304,8 +304,6 @@ class Supervisor:
         self.quota_closers, self.quota_close_next = {}, {}  # sid -> close_halted task / next check (clock seconds)
         from .quota_wake import QuotaWake
         self.quota_wake = QuotaWake(host, clock)
-        from .watch_coordination import WatchCoordination
-        self.watch = WatchCoordination(host, clock)
         from .conductor_notice import ConductorNotices
         self.conductor_notices = ConductorNotices(host, clock)
 
@@ -778,7 +776,7 @@ class Supervisor:
     #   id=opc@Supervisor.proved_loss,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=The one proved-loss classifier: retain watch coverage loss and exact login expiry before the distinct quota, interruption and crash cases. An unconfirmed annual auth hint is retained rather than treated as either a login failure or a generic resume.,
+    #   comment=The one proved-loss classifier: retain exact login expiry before the distinct quota, interruption and crash cases. An unconfirmed annual auth hint is retained rather than treated as either a login failure or a generic resume.,
     # ]
     def proved_loss(self, record, cursor, pending, stale, basis, save=None):
         """What a proved loss of this generation's process owes. ``pending`` is its unanswered input, ``stale`` the
@@ -786,7 +784,6 @@ class Supervisor:
         any recovery. ``save`` writes record fields (a live session's update); ``cursor`` is None when a reconstruction
         found the process gone, so there is no exit of its own to judge. Repeated reconstruction cannot make a second
         recovery: the background incident's key is stable per lost generation and a recovery is keyed by its incident."""
-        self.watch.proved_loss(record)
         def recorded(**values):
             record.update(values)
             self.store.put('sessions', record['native_uuid'], record)
@@ -938,14 +935,13 @@ class Supervisor:
     #   id=opc@Supervisor.tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice, watch and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
+    #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
     # ]
     async def tick(self):
         """Observe coverage and live-host sign-in deadlines without holding this lifecycle loop."""
         await self.host.lifecycle_tick()
         now = self.clock()
         self.quota_wake.tick(now)
-        self.watch.tick(now)
         self.conductor_notices.tick(now)
         if getattr(self.host, 'login_warnings', None) is not None:
             self.host.login_warnings.tick(now)

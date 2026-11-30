@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -296,7 +297,7 @@ def also_open(pages: list[dict], sid: str, tag: str) -> str:
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and tagged Residue/Board page with the SUB_KINDS flag (--watch, its topic and job pointer). A watch publishes starting to the coverage bridge only after page creation, never readiness; its actual first completed check and timer establish coverage.,
+#   comment=Create the sub-Dock and tagged Residue/Board page with the SUB_KINDS flag (--watch, its topic and job pointer). A watch page opens the watch's tenure on the calling conversation (Seats), so the engine's keeper wakes it for the check-in.,
 # ]
 async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
     kind = SUB_KINDS.get(getattr(a, "kind", None) or "")
@@ -390,7 +391,7 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
         print(f"   page     : {page_ap}  {new_uuid(ack)}  ({CONTAINER_MARK})")
         print(f"   stamp    : --session {sid}")
     if WATCH_TAG in tags:
-        await publish_watch('starting', sid, new_uuid(ack))
+        print(f"   Watch    : {await watch_tenure('open', sid, new_uuid(ack))}")
     for t in tags:
         if t in TAG_ROLES:
             print(f"   {TAG_ROLES[t]['print']}")
@@ -490,7 +491,7 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
 #   id=oc-session@cmd_close,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Close the curated sub-session page and remove its kind tag (#mgr-watch); a watch publishes closure for primary fallback even if tag removal fails. A closed page is never elected and this command stops no task or process.,
+#   comment=Close the curated sub-session page and remove its kind tag (#mgr-watch); a watch page ends the watch's tenure (the inbox holds the watch again) even if tag removal fails. A closed page is never elected and this command stops no task or process.,
 # ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     inbox = ""
@@ -517,19 +518,41 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
     print(f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "
           f"and Board sections, then `oc_session.py fold {p['id']} --merged`.")
     if WATCH_TAG in carried:
-        await publish_watch('close', p['id'], p['uuid'])
+        print(f"   Watch    : {await watch_tenure('close', p['id'], p['uuid'])}")
     return 0
 
 
-async def publish_watch(action, session, page):
-    """A failed bridge hook never rolls back a successful page mutation; observation reconciles its postcondition."""
-    from oc_timer import coverage_call
+async def watch_tenure(action, sid, page):
+    """A #mgr-watch page holds the watch role while it is open (spec [ap:D0GOY0] §11.3): `sub --watch`, run by the
+    sub-session's own conversation, opens the watch's tenure on that conversation and page, so the engine's keeper wakes
+    it for the check-in; `close` ends it, and the inbox holds the watch again. A failure never undoes the page."""
+    def work():
+        from engine.seats import Seats, tenures
+        s = Seats.open()
+        own = tenures.holder(s.store, s.roles, "watch")
+        if action == "close":
+            if own is None or own.page != page:
+                return "this page held no watch tenure; nothing changed"
+            s.stand_down("watch", tell=False)
+            after = s.holder("watch")
+            return f"{own.title} no longer holds the watch; " + (f"{after.title} (the inbox) holds it again"
+                                                                  if after else "nobody holds it: the primary keeps "
+                                                                                "its own check-in")
+        from oc_doorbell import nearest_runtime
+        runtime = nearest_runtime(os.environ)
+        conversation = os.environ.get("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID")
+        if not conversation:
+            return ("⚠️ not opened: this shell names no conversation; from the sub-session itself run `oc.sh standing "
+                    f"hand-over watch --to SESSION --title Manager-Session-{sid} --page {page}`")
+        if own is not None and own.session == conversation:
+            return f"{own.title} already holds the watch"
+        done = s.hand_over("watch", to=conversation, title=f"Manager-Session-{sid}", page=page, ending="adopted",
+                           expect=own.number if own else 0, tell=False)
+        return f"{done.title} holds the watch: the engine's keeper wakes it for the check-in (no timer to arm)"
     try:
-        await asyncio.to_thread(coverage_call, action, session=session, page=page)
-        print(f'   Watch coverage: {action} published (page presence is not readiness).')
-    except Exception as error:
-        print(f'   ⚠️ Watch coverage hook unavailable ({type(error).__name__}); coverage is unproved. '
-              'The host reconciles the page; the primary keeps its own loop.')
+        return await asyncio.to_thread(work)
+    except Exception as error:  # noqa: BLE001 — the page stands; `oc.sh standing hand-over watch` repairs it
+        return f"⚠️ the watch's tenure was not changed ({type(error).__name__}: {' '.join(str(error).split())[:160]})"
 
 
 async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
