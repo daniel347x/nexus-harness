@@ -32,16 +32,22 @@ CARD_TAG = 'prog-card'
 FOOTER = 'Kept by oc.sh card · a hand edit shows the next time the card is opened.'
 GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
 GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
-PARTS = ('purpose', 'progress', 'result', 'owed')
+PARTS = ('purpose', 'progress', 'result', 'reports', 'owed')
 WARN_CHARS, MAX_CHARS = 700, 1400
 DONE_SUMMARY_CHARS = 240
+REPORT_LINES = 5                # HTML report lines on a card, newest first; the ones that leave are counted
+NO_REPORT_CHARS = 200           # --no-report: why a done stop has no report, in a line
+DONE_NEEDS_REPORT = False       # the done rule (a done Result names its report or says why none); on at the release
 QUIET_GRACE = 600
 EASTERN = ZoneInfo('America/New_York')
 _CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
 _AP = re.compile(r'\[ap:([A-Z0-9]{6})\]')
 _TAGS = re.compile(r'(?:\s+#[\w-]+)+\s*\Z')
-_HEADER = re.compile(r'^\*\*(Purpose|Progress|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
-_SECTION = re.compile(r'^\*\*(Purpose|Progress|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
+_HEADER = re.compile(r'^\*\*(Purpose|Progress|Result|Reports|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
+_SECTION = re.compile(r'^\*\*(Purpose|Progress|Result|Reports|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
+_REPORT = re.compile(r'(?P<name>.+) · \[ap:(?P<id>[A-Z0-9]{6})\] · '
+                     r'(?:being written since (?P<since>\d\d:\d\d)|(?P<address>\S+))')
+_EARLIER = re.compile(r'\+(\d+) earlier, tagged #prog-html under this program')
 
 
 def core_of(handle: str) -> str:
@@ -112,19 +118,130 @@ def _owed(value):
     return items
 
 
+def report_line(item: dict) -> str:
+    """One Reports item as its card line (no leading '- '); the one place the line grammar is written."""
+    if 'earlier' in item:
+        return f"+{item['earlier']} earlier, tagged #prog-html under this program"
+    if 'id' not in item:
+        return item.get('text') or ''
+    return f"{item['name']} · [ap:{item['id']}] · {item.get('address') or 'being written since ' + item['since']}"
+
+
+def _report_item(line):
+    """A Reports line as data: {id, name, address} | {id, name, since} | {earlier: N} | {text} (anything else)."""
+    if match := _REPORT.fullmatch(line):
+        return {'id': match['id'], 'name': match['name'],
+                **({'since': match['since']} if match['since'] else {'address': match['address']})}
+    if match := _EARLIER.fullmatch(line):
+        return {'earlier': int(match[1])}
+    return {'text': line}
+
+
+def _report_add(value):
+    """The door's report as one card item: {id, name, address} once landed, else {id, name, since} (Eastern HH:MM;
+    epoch seconds are formatted so)."""
+    if not isinstance(value, dict) or not isinstance(value.get('id'), str) or not _CORE.fullmatch(value['id']):
+        raise ValueError("report_add needs the report's id, its CORE or [ap:CORE]")
+    name = ' '.join(str(value.get('name') or '').split())
+    address, since = value.get('address'), value.get('since')
+    if not name:
+        raise ValueError('report_add needs the report\'s name')
+    if (address is None) == (since is None):
+        raise ValueError('report_add takes address (landed) or since (being written), one of the two')
+    if address is not None:
+        if not isinstance(address, str) or len(address.split()) != 1:
+            raise ValueError('a report\'s address is one URL')
+        return {'id': core_of(value['id']), 'name': name, 'address': address.strip()}
+    if isinstance(since, (int, float)) and not isinstance(since, bool):
+        since = datetime.fromtimestamp(since, EASTERN).strftime('%H:%M')
+    if not isinstance(since, str) or not re.fullmatch(r'\d\d:\d\d', since):
+        raise ValueError('since is the Eastern HH:MM the report was opened')
+    return {'id': core_of(value['id']), 'name': name, 'since': since}
+
+
+def _with_report(prior, item, *, at, by):
+    """The Reports part with `item` first: the same identifier replaced, never repeated; at most REPORT_LINES report
+    lines, the ones that leave counted on one closing line; a hand-edited (text) line kept as written."""
+    items = (prior or {}).get('items') or []
+    reports = [item] + [i for i in items if i.get('id') and i['id'] != item['id']]
+    earlier = sum(i['earlier'] for i in items if 'earlier' in i) + max(0, len(reports) - REPORT_LINES)
+    kept = reports[:REPORT_LINES] + [i for i in items if 'text' in i]
+    return {'items': kept + ([{'earlier': earlier}] if earlier else []), 'at': at, 'by': by}
+
+
+def _landed(result, item):
+    """A landing takes ' (being written)' off the Result's last line for that report; the Result's stamp stays."""
+    if 'address' not in item:
+        return result
+    lines = (result.get('text') or '').split('\n')
+    if re.fullmatch(rf'HTML report → .+ · \[ap:{item["id"]}\] · \S+ \(being written\)', lines[-1]):
+        lines[-1] = lines[-1][:-len(' (being written)')]
+        return {**result, 'text': '\n'.join(lines)}
+    return result
+
+
+def _newest(reports):
+    item = next((i for i in (reports or {}).get('items') or [] if i.get('id')), None)
+    return f"{item['name']} [ap:{item['id']}]" if item else 'none yet'
+
+
+def _report_flags(result, report, no_report):
+    """--report/--no-report: each only with a Result, never both; checked before anything is read or written."""
+    if (report is not None or no_report is not None) and result is None:
+        raise ValueError('--report and --no-report accompany --result')
+    if report is not None and no_report is not None:
+        raise ValueError('--report or --no-report, not both')
+    if report is not None and (not isinstance(report, str) or not _CORE.fullmatch(report)):
+        raise ValueError('--report takes the report\'s [ap:CORE]')
+    if no_report is not None:
+        why = ' '.join(no_report.split()) if isinstance(no_report, str) else ''
+        if not why:
+            raise ValueError('--no-report needs its reason, in a line')
+        if len(why) > NO_REPORT_CHARS:
+            raise ValueError(f'--no-report is {len(why)} characters; maximum {NO_REPORT_CHARS}')
+        return f'HTML report: none — {why}'
+    return None
+
+
+def _report_result_line(reports, report):
+    """--report's line for the Result: the report must be on this card, landed or still being written."""
+    ident = core_of(report)
+    item = next((i for i in (reports or {}).get('items') or [] if i.get('id') == ident), None)
+    if item is None:
+        raise ValueError(f'HTML report [ap:{ident}] is not on this card (newest: {_newest(reports)}); '
+                         'oc.sh html open puts a report on its card')
+    if item.get('address'):
+        return f"HTML report → {item['name']} · [ap:{ident}] · {item['address']}"
+    import phone_links_server  # the one composer of a report's address (B §4)
+    return f"HTML report → {item['name']} · [ap:{ident}] · {phone_links_server.address(ident)} (being written)"
+
+
+def _report_refusal(reports):
+    """The done rule's teaching refusal (page B §2); ProgramCards.write puts the program's root in for ‹ROOT›."""
+    return ('❌ A done Result names its HTML report, or says why there is none. Nothing was written.\n'
+            '   · it has landed, or is being written:   add  --report "[ap:‹ID›]"     '
+            f'(newest on this card: {_newest(reports)})\n'
+            '   · none yet: start one, then run this again (about 15 minutes; 🎼 HTML REPORT · taking a request '
+            '[ap:GHP6FU] §0):\n'
+            '       oc.sh html open --about "[ap:‹ROOT›]" --name "‹what the page is›" --trigger stop --brief-file -'
+            '     (then the two commands it prints)\n'
+            '   · this stop has none:   add  --no-report "‹why, in a line›"     (it is shown on the card)')
+
+
 # @beacon[
 #   id=program-cards@parse_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Parse stamped Purpose/Progress/Result/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax.,
+#   comment=Parse stamped Purpose/Progress/Result/Reports/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax. Reports lines become items: {id, name, address} or {id, name, since} for the door's lines, {earlier: N} for the counting line, {text} for any other (a hand edit, kept as written).,
 # ]
 def parse_note(note: str, *, replacing=()) -> dict:
-    """Return purpose/progress/result/owed (None when absent), including purpose.why.
+    """Return purpose/progress/result/reports/owed (None when absent), including purpose.why.
 
     Empty notes are useful before birth. Read-side parsing does not enforce the
     writer's length advice/refusal: a long hand edit is still Dan's readable text.
     The door can skip parts it is explicitly replacing, so a damaged stamp in
     that part never prevents its repair; other parts remain read verbatim.
+    Reports items are data, so no reader parses card text again.
     """
     parts = dict.fromkeys(PARTS)
     body = '\n'.join(line for line in note.strip().splitlines() if line.strip() != FOOTER)
@@ -135,7 +252,9 @@ def parse_note(note: str, *, replacing=()) -> dict:
             continue
         header = _HEADER.fullmatch(match.group())
         if not header:
-            raise ValueError(f'{key.title()} stamp is not recognized; replace it with oc.sh card --{key}')
+            raise ValueError(f'{key.title()} stamp is not recognized; ' + (
+                'the next oc.sh html land rewrites the part' if key == 'reports' else
+                f'replace it with oc.sh card --{key}'))
         text = body[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(body)].strip()
         by, extra = header.group(3), {}
         if key == 'purpose':
@@ -147,10 +266,13 @@ def parse_note(note: str, *, replacing=()) -> dict:
                 raise ValueError('Result stamp needs done, halted or running; replace it with oc.sh card --result')
             extra = {'state': state.lower()}
         part = {'at': _at(header.group(2)), 'by': by, **extra}
-        if key == 'owed':
+        if key in ('owed', 'reports'):
             # Keep informal hand-edited items visible, rather than rejecting a card.
             lines = [re.sub(r'^\s*-\s*', '', line).strip() for line in text.splitlines() if line.strip()]
-            part['items'] = lines[1:] if lines and lines[0].lower() == 'none' else lines
+            if key == 'owed':
+                part['items'] = lines[1:] if lines and lines[0].lower() == 'none' else lines
+            else:
+                part['items'] = [_report_item(line) for line in lines]
         else:
             part['text'] = text
         parts[key] = part
@@ -161,10 +283,10 @@ def parse_note(note: str, *, replacing=()) -> dict:
 #   id=program-cards@render_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Render the locked short card note in Purpose/Progress/Result/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent.,
+#   comment=Render the locked short card note in Purpose/Progress/Result/Reports/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent, so a card with no Reports part renders exactly as before. Reports items render through report_line.,
 # ]
 def render_note(parts: dict) -> str:
-    """Render only the four parts, not local projection/state fields."""
+    """Render only the card's parts, not local projection/state fields."""
     blocks = []
     for key in PARTS:
         part = parts.get(key)
@@ -175,6 +297,10 @@ def render_note(parts: dict) -> str:
             heading += f' · rev {part["rev"]} · {part.get("why") or "revised"}'
         elif key == 'result':
             heading += f' · {part["state"]}'
+        if key == 'reports':
+            lines = '\n'.join(f'- {report_line(item)}' for item in part['items'])
+            blocks.append(f'{heading}\n\n{lines}' if lines else heading)
+            continue
         text = ('\n'.join(f'- {item}' for item in part['items']) or 'none') if key == 'owed' else part['text']
         blocks.append(f'{heading}\n\n{text}')
     return '\n\n'.join([*blocks, FOOTER])
@@ -182,12 +308,13 @@ def render_note(parts: dict) -> str:
 
 # @beacon[
 #   id=program-cards@replace_parts,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-html-report,
 #   kind=ast,
-#   comment=Replace supplied card parts and stamp omitted done Progress as 100% · done — an opening-sentence excerpt of the agent's Result; explicit Progress wins and halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes.,
+#   comment=Replace supplied card parts and stamp omitted done Progress as 100% · done — an opening-sentence excerpt of the agent's Result; explicit Progress wins and halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes. report_add (the door's only) puts a report first in Reports, five lines at most and the rest counted, and a landing clears its Result line's (being written) mark with the stamp kept; report/no_report end a Result with its report's line; while DONE_NEEDS_REPORT a done Result with neither is refused, nothing written.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
-                  owed=None, state=None, state_seen=None, why='revised', warn=_warn) -> dict:
+                  owed=None, state=None, state_seen=None, why='revised', warn=_warn,
+                  report_add=None, report=None, no_report=None) -> dict:
     """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
 
     Ownership/high-confidence judgement belongs to the calling role, not a gate
@@ -198,10 +325,21 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     A done Result stamps omitted Progress as 100% · done with a short excerpt
     of its opening sentence. Explicit Progress wins, including an authored summary.
     Halted and running Results leave an omitted Progress untouched.
+    report_add={id, name, address | since} writes the Reports part with that
+    report first (only oc.sh html calls it). report="[ap:CORE]" (on this card) or
+    no_report="why", each only with result, ends the Result's text with its
+    report's line; the length limits count the caller's own text. While
+    DONE_NEEDS_REPORT, a done Result with neither is refused.
     """
     updated = deepcopy(parts)
     if not isinstance(by, str) or not by.strip() or '\n' in by:
         raise ValueError('writer must be one non-empty line')
+    none_line = _report_flags(result, report, no_report)
+    if report_add is not None:
+        item = _report_add(report_add)
+        updated['reports'] = _with_report(updated.get('reports'), item, at=at, by=by)
+        if updated.get('result'):
+            updated['result'] = _landed(updated['result'], item)
     if purpose is not None:
         prior = parts.get('purpose')
         rev = prior.get('rev', 1) + 1 if prior else 1
@@ -218,9 +356,13 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
                 raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
         elif state not in ('done', 'halted', 'running'):
             raise ValueError('Result needs quick_state done/halted, or explicit done/halted for a full program')
-        updated['result'] = {'text': _text(result, 'Result', warn), 'at': at, 'by': by, 'state': state}
+        if state == 'done' and report is None and no_report is None and DONE_NEEDS_REPORT:
+            raise ValueError(_report_refusal(updated.get('reports')))
+        text = _text(result, 'Result', warn)
+        line = none_line or (_report_result_line(updated.get('reports'), report) if report is not None else None)
+        updated['result'] = {'text': f'{text}\n\n{line}' if line else text, 'at': at, 'by': by, 'state': state}
         if state == 'done' and progress is None:
-            updated['progress'] = {'text': _done_progress(updated['result']['text']), 'at': at, 'by': by}
+            updated['progress'] = {'text': _done_progress(text), 'at': at, 'by': by}
         if owed is None:
             question = (state_seen or {}).get('question')
             if state == 'halted' and question:
@@ -418,7 +560,7 @@ def _retain_precision(parts, previous, modified=None):
         if old and new and _stamp(old['at']) == _stamp(new['at']):
             comparable = (('by', 'rev', 'text') if key == 'purpose' else
                           ('by', 'state', 'text') if key == 'result' else
-                          ('by', 'items') if key == 'owed' else ('by', 'text'))
+                          ('by', 'items') if key in ('owed', 'reports') else ('by', 'text'))
             if all(old.get(k) == new.get(k) for k in comparable):
                 new['at'] = old['at']
                 continue
@@ -541,10 +683,11 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including the Result-excerpt fallback for omitted done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal.,
+    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including the Result-excerpt fallback for omitted done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal. report_add (the HTML report door's), report and no_report pass through, validated before any mutation; report_add re-reads the live Reports part (or repairs its damaged stamp from the last local card); the done rule's refusal names the program.,
     # ]
-    async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None, why='revised', kind=None):
-        """Plumbing for oc.sh card and births; errors leave the last local card.
+    async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
+                    why='revised', kind=None, report_add=None, report=None, no_report=None):
+        """Plumbing for oc.sh card, oc.sh html and births; errors leave the last local card.
 
         A strict previous-card read precedes all Workflowy mutation. A failure
         after a Workflowy acknowledgement is healed by sync, never by
@@ -558,6 +701,9 @@ class ProgramCards:
         Birth may pass kind='quick' before oc_quick has written the root policy.
         Only a current quick profile's transition to done starts the queue remover;
         it does not wait on that child or change the acknowledged card on failure.
+        report_add is the HTML report door's (oc.sh html): a program with no card
+        is refused as any new card without Purpose is. report/no_report end a
+        Result with its report's line (replace_parts).
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
@@ -567,6 +713,9 @@ class ProgramCards:
             _progress_text(progress, self.warn)
         if owed is not None:
             _text('\n'.join(_owed(owed)) or 'none', 'Owed', self.warn)
+        _report_flags(result, report, no_report)
+        if report_add is not None:
+            _report_add(report_add)
         core = await _root_core(wf, root)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
@@ -582,7 +731,7 @@ class ProgramCards:
                         found.get('modifiedAt', found.get('modified')))['result'] or {}
                 except ValueError:
                     pass  # A supplied Result can still repair its damaged old stamp.
-                if progress is not None and purpose is None and result is None and owed is None:
+                if progress is not None and purpose is None and result is None and owed is None and report_add is None:
                     try:
                         live = parse_note(note)
                     except ValueError:
@@ -593,7 +742,7 @@ class ProgramCards:
                             return display_card(previous)
                         return self._save(self._project(identity, found, live, previous, 'sync', kind))
                 replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
-                                                   ('result', result), ('owed', owed))
+                                                   ('result', result), ('reports', report_add), ('owed', owed))
                              if value is not None}
                 parts = _retain_precision(parse_note(note, replacing=replacing), previous,
                                           found.get('modifiedAt', found.get('modified')))
@@ -602,13 +751,24 @@ class ProgramCards:
                 # revision, without inventing a second Purpose or a new gate.
                 if purpose is not None:
                     try:
-                        parts['purpose'] = parse_note(note, replacing={'progress', 'result', 'owed'})['purpose']
+                        parts['purpose'] = parse_note(note, replacing={'progress', 'result', 'reports', 'owed'})['purpose']
                     except ValueError:
                         parts['purpose'] = (previous or {}).get('purpose')
+                # A report joins the lines already there; a malformed Reports stamp is
+                # repaired from the last local card, as Purpose's is.
+                if report_add is not None:
+                    try:
+                        parts['reports'] = parse_note(note, replacing=set(PARTS) - {'reports'})['reports']
+                    except ValueError:
+                        parts['reports'] = (previous or {}).get('reports')
             _, seen = _state(identity)
-            updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress, result=result,
-                                    owed=owed, state=state, state_seen=seen, why=why,
-                                    warn=lambda _: None)  # advice was already emitted once above
+            try:
+                updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress,
+                                        result=result, owed=owed, state=state, state_seen=seen, why=why,
+                                        warn=lambda _: None,  # advice was already emitted once above
+                                        report_add=report_add, report=report, no_report=no_report)
+            except ValueError as error:  # the done rule's refusal names this program's root
+                raise ValueError(str(error).replace('[ap:‹ROOT›]', f'[ap:{core}]')) from None
             note = render_note(updated)
             if found:
                 await _call(wf, 'node', 'edit', {'node_handle': found['id'],

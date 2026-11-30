@@ -737,7 +737,7 @@ def _card_lines(card: dict | None) -> list[str]:
     if not card:
         return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose … writes one)"]
     out = []
-    for key in ("purpose", "progress", "result", "owed"):
+    for key in ("purpose", "progress", "result", "reports", "owed"):
         part = card.get(key)
         if not part:
             continue
@@ -747,6 +747,9 @@ def _card_lines(card: dict | None) -> list[str]:
         out.append(f"📇 {key.title()} · {stamp}")
         if key == "owed":
             out.extend(f"   - {item}" for item in part.get("items") or ["none"])
+        elif key == "reports":
+            from program_cards import report_line
+            out.extend(f"   - {report_line(item)}" for item in part.get("items") or [])
         else:
             out.extend("   " + line for line in str(part.get("text") or "").splitlines() if line.strip())
     resumed = card.get("resumed_at")

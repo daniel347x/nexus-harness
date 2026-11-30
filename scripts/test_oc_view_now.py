@@ -47,6 +47,20 @@ def test_verbose_card_progress_is_printed_after_purpose():
     assert "📇 Progress · " in text and "Conductor -001" in text and "   ~40% · Leg 3 of 5" in text
 
 
+def test_verbose_card_prints_reports_between_result_and_owed():
+    current = card("done", owed=["Dan: look"])
+    current["reports"] = {"at": 3, "by": "oc.sh html", "items": [
+        {"id": "RPT002", "name": "The design", "address": "https://h.example.ts.net:8505/r/RPT002/"},
+        {"id": "RPT001", "name": "Who writes", "since": "18:02"},
+        {"text": "a line Dan edited"}, {"earlier": 3}]}
+    text = "\n".join(N._card_lines(current))
+    assert text.index("📇 Result") < text.index("📇 Reports · ") < text.index("📇 Owed")
+    assert ("   - The design · [ap:RPT002] · https://h.example.ts.net:8505/r/RPT002/\n"
+            "   - Who writes · [ap:RPT001] · being written since 18:02\n"
+            "   - a line Dan edited\n"
+            "   - +3 earlier, tagged #prog-html under this program\n📇 Owed") in text
+
+
 @pytest.mark.parametrize("legacy", ["~98% · report remains", "100% · done"])
 def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp_path, legacy):
     from test_program_cards import CORE, store
