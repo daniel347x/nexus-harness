@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""oc.sh html: the one door of an HTML report. A report is one Anchor Point with one folder and one address.
+
+    oc.sh html open --about "[ap:X]" --name "‹60 characters at most›" --trigger stop|wave|discretion|request
+                    --brief-file ‹file | -› [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
+                    [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
+    oc.sh html land "[ap:‹ID›]" [--name "…"] [--human "[ap:…]" …] [--also "[ap:…]" …]
+
+open finds the home (the program X sits in: live, sealed, archived or none), mints the report page (🖼️ HTML report ·
+‹name›, #prog-html; its own AP-ID is the report's identifier) under the home's root or --under, writes its head, the
+brief and the writer's briefing into it, makes its folder in nexus-data (Exporter.folder_for), puts its line on the
+card as being written, and prints the writer's start command and the land command. --reuse takes an existing report
+up again (a dead writer's, or one to update) and mints nothing.
+
+land checks index.html, commits the folder (Exporter.commit_artifact, under the export's lock), marks the page landed,
+puts the landed line on the card(s) and on each For-the-human page that can still be written (looked at first, never
+tried), checks the address answers, and prints the report's line first. Run again, it repeats nothing already done.
+
+Spec: [ap:7KCEA8] rev 2, page B §1 and §6; the contract is page D §1, locked by DECISION [ap:OHVTJN].
+Exit 0 done (warnings included) · 1 refused or a failed check, nothing published · 2 bad use.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import urllib.request
+
+import oc_export
+import oc_export_layout as L
+import phone_links_server
+import program_cards
+from program_cards import ProgramCards
+
+HERE = Path(__file__).resolve().parent
+NAME_CHARS = 60
+TRIGGERS = ('stop', 'wave', 'discretion', 'request')
+TAG = 'prog-html'
+TITLE = '🖼️ HTML report · '
+WRITER_AGENT = 'quick-opus55-xhigh'   # the default writer of a report page; CAST [ap:DDXU5A] owns this choice
+FIRST = '**HTML report** · '
+STAMP = r'\d{4}-\d\d-\d\d \d\d:\d\d'
+AP = re.compile(r'\[ap:([A-Za-z0-9]{6})\]')
+BRIEFING = '## How this page is written and landed'
+FOR_AGENT = ('For an agent: read the file itself; its source carries every diagram. `oc.sh export dir "[ap:{id}]"` '
+             'prints its folder, and `curl -s {address}` gives the same source. Never a summarizing fetch.')
+
+
+class Refused(Exception):
+    """Refused, or a failed check: nothing was published (exit 1)."""
+
+
+# ----------------------------------------------------------------------------- small pieces
+
+async def _call(wf, family, verb, params):
+    answer = await wf.call(family, verb, params)
+    if isinstance(answer, str):
+        try:
+            answer = json.loads(answer)
+        except ValueError:
+            raise RuntimeError(f'{family}.{verb}: {answer[:300]}') from None
+    if not isinstance(answer, dict) or answer.get('error') or answer.get('success') is False:
+        raise RuntimeError(f'{family}.{verb} failed: {str(answer)[:300]}')
+    return answer
+
+
+def _stamp(at: float) -> str:
+    return f'{L.eastern(at):%Y-%m-%d %H:%M}'
+
+
+def _ap(handle: str) -> str:
+    """[ap:CORE] for an AP-shaped handle; any other handle as given."""
+    match = AP.fullmatch(handle.strip()) or re.fullmatch(r'([A-Za-z0-9]{6})', handle.strip())
+    return f'[ap:{match[1].upper()}]' if match else handle.strip()
+
+
+def _caller() -> str:
+    """The session running the door, as oc_card.default_writer finds a card's writer."""
+    from oc_launch import launched_by
+    return os.environ.get('OC_CARD_BY') or launched_by() or 'a session not recorded'
+
+
+def _exporter(wf=None) -> oc_export.Exporter:
+    settings = oc_export.load_settings()
+    repo = oc_export.open_repo(settings, create=False)
+    source = oc_export.Source(wf, repo.state_dir() / 'render') if wf is not None else None
+    return oc_export.Exporter(repo, source, settings, journal=None, log=lambda *a: None)
+
+
+def probe(ident: str) -> bool:
+    """Does the address answer? Asked of the phone-links server itself."""
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{phone_links_server.PORT}/r/{ident}/', timeout=5) as reply:
+            return reply.status == 200
+    except OSError:
+        return False
+
+
+def _archived(reply: dict, rows: list[dict]) -> bool:
+    return bool(reply.get('archived') or reply.get('archive_warning') or any(r.get('archived') for r in rows))
+
+
+async def chain(wf, handle: str) -> tuple[list[dict], bool]:
+    """One node.ancestors read: the rows from the Workflowy root to the handle, and whether an archive answered."""
+    reply = await _call(wf, 'node', 'ancestors', {'node_handle': handle, 'detail': 'full', 'metrics': False,
+                                                  'markers': False})
+    rows = [r for r in reply.get('rows') or [] if r.get('id')]
+    if not rows:
+        raise Refused(f'{handle}: not found')
+    return rows, _archived(reply, rows)
+
+
+async def writable(wf, handle: str) -> str | None:
+    """Look, never try (a refused write marks a frozen page contested): None, or why the page takes no write."""
+    rows, archived = await chain(wf, handle)
+    if archived:
+        return 'archived'
+    frozen = next((r for r in reversed(rows) if L.is_frozen(r.get('name'))), None)
+    if frozen is None:
+        return None
+    return 'frozen' if frozen is rows[-1] else f'inside a frozen page ({frozen.get("ap_id") or frozen["id"][:8]})'
+
+
+async def find_home(wf, handle: str) -> dict:
+    """The program a handle sits in (the handle itself when it is a root): live, sealed, archived or none. Only a live
+    home takes a write beneath its root; its direct children come with it (one scry, as ProgramCards reads them)."""
+    rows, archived = await chain(wf, handle)
+    target = rows[-1]
+    root = next((r for r in reversed(rows) if L.is_program_root(r.get('name'))), None)
+    home = {'target': target, 'subject': target.get('ap_id') or target['id'], 'root': root, 'core': None,
+            'state': 'none', 'why': 'it sits in no program', 'children': [], 'git_none': False}
+    if root is None:
+        return home
+    core = L.ap_of(root.get('name')) or root['id'][:8]
+    home.update(core=core, git_none=L.has_tag(root.get('name'), L.OPT_OUT_TAG))
+    if archived:
+        return {**home, 'state': 'archived', 'why': f'its program [ap:{core}] is archived'}
+    import oc_seal_status
+    identity, children = await program_cards._terrain(wf, root['id'])
+    sealed, why = await oc_seal_status.sealed_now(core, identity.get('note') or '', wf.read_note)
+    if sealed == 'sealed':
+        return {**home, 'state': 'sealed', 'why': f'its program [ap:{core}] is sealed ({why})'}
+    return {**home, 'state': 'live', 'why': None, 'children': children}
+
+
+# ----------------------------------------------------------------------------- the report page's note
+
+def first_line(head: dict) -> str:
+    """The head's first line: being written, landed, updated, taken up again (D §1.1)."""
+    if not head.get('landed'):
+        return f"{FIRST}being written since {head['since']} · opened by {head['opened_by']} · trigger: {head['trigger']}"
+    line = f"{FIRST}landed {head['landed']} · written by {head['writer']} · trigger: {head['trigger']}"
+    line += f" · updated {head['updated']}" if head.get('updated') else ''
+    return line + (f" · being written since {head['since']}" if head.get('since') else '')
+
+
+def read_head(note: str) -> dict | None:
+    """The door's head, as data; None when the note does not open with one."""
+    lines = note.split('\n')
+    if not lines or not lines[0].startswith(FIRST):
+        return None
+    first = lines[0]
+    head = {'about': None, 'home': None, 'human': [], 'also': [], 'address': None, 'landed': None, 'writer': None,
+            'updated': None, 'since': None, 'opened_by': None,
+            'trigger': (re.search(r' · trigger: (\w+)', first) or [None, None])[1]}
+    if landed := re.match(rf'{re.escape(FIRST)}landed ({STAMP}) · written by (.+?) · trigger: ', first):
+        head.update(landed=landed[1], writer=landed[2])
+        head['updated'] = (re.search(rf' · updated ({STAMP})', first) or [None, None])[1]
+        head['since'] = (re.search(rf' · being written since ({STAMP})$', first) or [None, None])[1]
+    elif opened := re.match(rf'{re.escape(FIRST)}being written since ({STAMP}) · opened by (.+?) · trigger: ', first):
+        head.update(since=opened[1], opened_by=opened[2])
+    for line in lines[1:]:
+        key, sep, value = line.partition(' → ')
+        if not sep:
+            if not line.strip():
+                break
+            continue
+        if key in ('About', 'Home', 'Address'):
+            head[key.lower()] = value.strip()
+        elif key == 'For the human':
+            head['human'].append(value.strip())
+        elif key == 'Also on':
+            head['also'].append(value.strip())
+    # The latest taker: the opener of the last --reuse (its brief's heading), else the first line's opener.
+    reused = re.findall(r'^## Brief · .+? · opened by (.+)$', note, re.M)
+    head['taker'] = reused[-1] if reused else head['opened_by']
+    return head
+
+
+def head_block(head: dict, *, ident: str, file_line: str) -> str:
+    lines = [first_line(head), f"About → {head['about']}"]
+    lines += [f"Home → {head['home']}"] if head.get('home') else []
+    lines += [f'For the human → {page}' for page in head['human']]
+    lines += [f'Also on → {page}' for page in head['also']]
+    lines += [f"Address → {head['address']}", f'File → {file_line}',
+              FOR_AGENT.format(id=ident, address=head['address'])]
+    return '\n'.join(lines)
+
+
+def briefing(ident: str, home_core: str | None) -> str:
+    """The writer's fixed briefing (D §1.1), the same every time: with it the note is a fresh writer's whole prompt."""
+    boom = (f'- For a gap the records leave: a question to the boom about the program (oc.sh view "[ap:{home_core}]" -v '
+            f'--no-modal --hint-file - --wait 3000 --keep-under "[ap:{ident}]", in the background), and oc.sh ask to '
+            "the program's Conductor or to the worker who did the piece (--max 540 --when-idle 300).\n"
+            if home_core else '')
+    return (f'{BRIEFING}\n\n'
+            'You are the writer of this report: a quick worker started on this page, or the taker itself. Either way:\n'
+            f'- Write the page as index.html in the folder `oc.sh export dir "[ap:{ident}]"` prints: one self-contained '
+            'file, pictures inline. Commit nothing yourself.\n'
+            f'- Its head shows its name and [ap:{ident}], as text Dan can copy.\n'
+            '- Read HTML REPORT [ap:JMH50D] before you write.\n'
+            f'{boom}'
+            f'- When it is written: oc.sh html land "[ap:{ident}]". Its first printed line opens your Result, which you '
+            'write below as ## Result: what you read, what you checked yourself, what you inferred.')
+
+
+def _split(note: str) -> tuple[str, str]:
+    """(head block, the rest) of a report page's note."""
+    head, sep, rest = note.partition('\n\n')
+    return head, rest
+
+
+def report_line(name: str, ident: str, address: str) -> str:
+    return f'HTML report → {name} · [ap:{ident}] · {address}'
+
+
+def page_name(name: str) -> str:
+    return TITLE + name
+
+
+def _name_of(page_title: str) -> str:
+    """The report's name from its page's title (AP-ID, emoji run, prefix and tags left out)."""
+    return re.sub(r'^.*?HTML report · ', '', L.plain_title(page_title)).strip()
+
+
+def _file_line(repository: Path, folder: Path, ident: str) -> str:
+    rel = folder.resolve().relative_to(repository.resolve()).as_posix()
+    if rel.startswith(('programs/', 'docks/')):
+        return f"artifacts/{ident}/index.html, in the home's nexus-data folder"
+    return f'{rel}/index.html, in nexus-data'
+
+
+# ----------------------------------------------------------------------------- the card lines
+
+async def _card_lines(wf, programs: list[tuple[str, str]], item: dict, *, skip_if_first=False) -> list[str]:
+    """report_add on each live program's card; a missing card or a failed write is one ⚠️ line, never a failure."""
+    out, cards = [], ProgramCards()
+    for core, state in programs:
+        if state != 'live':
+            out.append(f'⚠️ no card line: [ap:{core}] is {state}')
+            continue
+        if skip_if_first:
+            shown = (cards.load(core) or {}).get('reports') or {}
+            if (shown.get('items') or [None])[0] == item:
+                out.append(f'card     [ap:{core}] already shows it first')
+                continue
+        try:
+            await cards.write(wf, f'[ap:{core}]', by='oc.sh html', report_add=item)
+            out.append(f'card     [ap:{core}] · {program_cards.report_line(item)}')
+        except Exception as error:  # noqa: BLE001 — once the page exists, a card is a warning
+            out.append(f'⚠️ no card line: [ap:{core}]: {error}')
+    return out
+
+
+async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """The home (if any) and each --also program, as (core, state); --also handles resolved to their program roots."""
+    programs = [(home['core'], home['state'])] if home.get('core') else []
+    resolved = []
+    for handle in also:
+        other = await find_home(wf, handle)
+        if other['core'] is None:
+            raise Refused(f'--also {handle}: {other["why"]}')
+        resolved.append(f"[ap:{other['core']}]")
+        if all(core != other['core'] for core, _ in programs):
+            programs.append((other['core'], other['state']))
+    return programs, resolved
+
+
+# ----------------------------------------------------------------------------- open
+
+# @beacon[
+#   id=oc-html@open_report,
+#   slice_labels=opc-html-report,opc-basic,
+#   kind=ast,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60 or an empty brief before any write, warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief; nothing minted), which also completes a half-failed open.,
+# ]
+async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
+                      reuse=None, by=None, clock=time.time) -> list[str]:
+    """Open (or take up again) one report; returns the printed lines. Raises Refused before anything is written."""
+    name = ' '.join((name or '').split())
+    if not name or len(name) > NAME_CHARS:
+        raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(name)} given)')
+    if not (brief or '').strip():
+        raise Refused('the brief is empty: say what the page is about, its centrepiece and the records to read')
+    if trigger not in TRIGGERS:
+        raise Refused(f'--trigger is one of {", ".join(TRIGGERS)}')
+    home = await find_home(wf, about)
+    if home['state'] != 'live' and not under:
+        raise Refused(f'no report page can sit under its home: {home["why"]}. Add --under "[ap:‹a page that takes a '
+                      'write›]" (your own result page, say); its file still goes to the right folder.')
+    programs, also_cores = await _programs(wf, home, list(also))
+    exporter = _exporter(wf)                     # the export set up, and the address composable: before any write
+    phone_links_server.address('AAAAAA')
+    by = by or _caller()
+    now = clock()
+    lines = []
+    reused = _ap(reuse) if reuse else None
+    for child in home['children']:               # a live home's direct children (none otherwise)
+        note = child.get('note') or ''
+        if (L.has_tag(child.get('name'), TAG) and (reused is None or reused not in child['name'])
+                and 'being written since' in note.split('\n', 1)[0]):
+            since = (re.search(rf'being written since ({STAMP})', note) or [None, '?'])[1]
+            lines.append(f"⚠️ already open: [ap:{L.ap_of(child['name'])}] · {_name_of(child['name'])} · being "
+                         f"written since {since}")
+    parent = under or (home['root'] or {}).get('id')
+    words = brief.strip()
+    if reuse:
+        if not AP.fullmatch(reused):
+            raise Refused('--reuse takes the report\'s [ap:ID]')
+        ident = AP.fullmatch(reused)[1].upper()
+        page_title, note = await wf.read_note(f'[ap:{ident}]')
+        old = read_head(note)
+        if old is None or not L.has_tag(page_title, TAG):
+            raise Refused(f'--reuse [ap:{ident}] is not a report page opened by oc.sh html')
+        head = {**old, 'since': _stamp(now), 'trigger': trigger, **({} if old.get('landed') else {'opened_by': by})}
+        briefs, tail = _body(_split(note)[1])
+        dated = f'## Brief · {_stamp(now)} · opened by {by}' if briefs.strip() else '## Brief'
+        rest = '\n\n'.join(part for part in (briefs.strip(), f'{dated}\n\n{words}', briefing(ident, home['core']),
+                                             tail.strip()) if part)
+    else:
+        try:
+            reply = await _call(wf, 'anchor', 'point.capture', {
+                'parent_handle': parent, 'name': page_name(name), 'tags': [TAG], 'ap_id': 'auto',
+                'content': f'{FIRST}being written since {_stamp(now)} · opened by {by} · trigger: {trigger}'})
+        except Exception as error:  # noqa: BLE001 — never retried blindly: read back first
+            raise Refused(f'the report page capture under {parent} failed or its outcome is unknown ({error}): read '
+                          'that page\'s children before running open again; a page already made is taken up with '
+                          '--reuse "[ap:‹its ID›]"') from None
+        minted = reply.get('ap_id') or (reply.get('detail') or {}).get('ap_id') or ''
+        match = re.search(r'([A-Z0-9]{6})', str(minted))
+        if not match:
+            raise Refused(f'the capture returned no AP-ID ({json.dumps(reply)[:200]}); read back {parent} first')
+        ident, page_title, head = match[1], page_name(name), {'landed': None, 'since': _stamp(now), 'opened_by': by,
+                                                              'trigger': trigger, 'human': [], 'also': []}
+        rest = f'## Brief\n\n{words}\n\n{briefing(ident, home["core"])}'
+    address = phone_links_server.address(ident)
+    head.update(about=_ap(home['subject']), home=f"[ap:{home['core']}]" if home['core'] else None, address=address,
+                human=_merge(head.get('human') or [], [_ap(h) for h in human]),
+                also=_merge(head.get('also') or [], also_cores))
+    try:
+        folder = await exporter.folder_for(about, token=ident)
+    except Exception as error:  # noqa: BLE001
+        raise Refused(f'the report page [ap:{ident}] exists, but its folder was not made ({error}): fix that and run '
+                      f'open again with --reuse "[ap:{ident}]"') from None
+    note = f'{head_block(head, ident=ident, file_line=_file_line(exporter.repo.path, folder, ident))}\n\n{rest.strip()}'
+    await _call(wf, 'node', 'edit', {'node_handle': f'[ap:{ident}]', 'note': note, 'diff': 'none'})
+    cards = await _card_lines(wf, programs, {'id': ident, 'name': _name_of(page_title) or name,
+                                             'since': f'{L.eastern(now):%H:%M}'})
+    seat = f'bash {HERE / "oc_seat.sh"} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
+    seat += f' --program "[ap:{home["core"]}]" --no-map' if home['state'] == 'live' else ''
+    lines += [f'🖼️ report [ap:{ident}] · {_name_of(page_title) or name} · being written',
+              f'folder   {folder}', f'address  {address}',
+              f'start    {seat} --row RESEARCH.explain --no-wait',
+              f'land     bash {HERE / "oc.sh"} html land "[ap:{ident}]"']
+    return lines + [line for line in cards if line.startswith('⚠️')]
+
+
+def _body(rest: str) -> tuple[str, str]:
+    """(the briefs before the briefing, whatever follows the briefing: a writer's Result, kept as written)."""
+    at = rest.find(BRIEFING)
+    if at < 0:
+        return rest, ''
+    cut = re.search(r'^## (?!How this page is written and landed)', rest[at:], re.M)
+    return rest[:at], rest[at + cut.start():] if cut else ''
+
+
+def _merge(old: list[str], new: list[str]) -> list[str]:
+    return old + [item for item in new if item not in old]
+
+
+# ----------------------------------------------------------------------------- the checks on the file
+
+def check_page(folder: Path, ident: str) -> tuple[list[str], list[str]]:
+    """(errors, warnings): index.html there and not empty, no file over 5 MB, its identifier and a <title> in it."""
+    errors, warnings = [], []
+    index = folder / 'index.html'
+    if not index.is_file() or index.stat().st_size == 0:
+        return [f'index.html is missing or empty in {folder}: write the page there'], warnings
+    big = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*')
+                 if p.is_file() and p.stat().st_size > L.ARTIFACT_LIMIT)
+    if big:
+        errors.append(f'over 5 MB: {", ".join(big)}: keep it in the Library and link it from the page')
+    text = index.read_text(encoding='utf-8', errors='replace')
+    if f'[ap:{ident}]' not in text:
+        errors.append(f'the page does not show its own identifier [ap:{ident}]: put it in its head, as text')
+    if not re.search(r'<title>\s*[^<\s]', text, re.I):
+        errors.append('the page has no <title>: give it one')
+    if re.search(r'mermaid', text, re.I) and 'deterministicIds' not in text:
+        warnings.append('Mermaid without deterministicIds: true (set it in mermaid.initialize)')
+    return errors, warnings
+
+
+# ----------------------------------------------------------------------------- the For-the-human line
+
+async def link_human(wf, page: str, line: str, ident: str) -> str:
+    """The report's line above the page's `Full record →` line (appended when it has none). Looked at first, never
+    tried: a frozen or archived page is skipped. One edit; a page already carrying the identifier is left alone."""
+    try:
+        why = await writable(wf, page)
+    except Refused as error:
+        return f'skipped  For the human {page}: {error}'
+    if why:
+        return f'skipped  For the human {page}: {why}, so nothing was tried'
+    _, note = await wf.read_note(page)
+    if f'[ap:{ident}]' in note:
+        return f'linked   For the human {page} (already)'
+    rows = note.split('\n')
+    at = next((i for i, row in enumerate(rows) if row.lstrip().startswith('Full record →')), None)
+    new = ('\n'.join(rows[:at] + [line, ''] + rows[at:]) if at is not None
+           else f'{note.rstrip()}\n\n{line}' if note.strip() else line)
+    await _call(wf, 'node', 'edit', {'node_handle': page, 'note': new, 'diff': 'none'})
+    return f'linked   For the human {page}'
+
+
+# ----------------------------------------------------------------------------- land
+
+# @beacon[
+#   id=oc-html@land_report,
+#   slice_labels=opc-html-report,opc-basic,
+#   kind=ast,
+#   comment=oc.sh html land: reads the report page's head, checks index.html (there, not empty, nothing over 5 MB, its identifier and a <title>; Mermaid without deterministicIds warns) and publishes nothing when a check fails; then commits the folder under the export's lock (busy, or #git--none: a line), marks the head landed or updated and adds a one-line Result when there is none (a frozen or archived page is left as it is), puts the landed line first on each live card, adds it above Full record on each For-the-human page that can still be written, and checks the address answers. Run again, it repeats nothing already done.,
+# ]
+async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
+                      lock_wait=120.0) -> list[str]:
+    """Land (or publish again) one report; returns the printed lines. Raises Refused when nothing was published."""
+    match = AP.fullmatch(_ap(ident))
+    if not match:
+        raise Refused('land takes the report\'s [ap:ID]')
+    ident, by, now = match[1].upper(), by or _caller(), clock()
+    page_title, note = await wf.read_note(f'[ap:{ident}]')
+    head = read_head(note)
+    if head is None or not L.has_tag(page_title, TAG):
+        raise Refused(f'[ap:{ident}] is not a report page opened by oc.sh html (no head, or no #{TAG})')
+    new_name = ' '.join((name or '').split()) or None
+    if new_name and len(new_name) > NAME_CHARS:
+        raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(new_name)} given)')
+    title = new_name or _name_of(page_title)
+    exporter = _exporter()
+    folder = oc_export.artifact_dir(exporter.repo.path, ident)
+    if folder is None:
+        raise Refused(f'no folder named {ident} in nexus-data: open made one; `oc.sh export dir "[ap:{ident}]"` '
+                      'prints where it belongs')
+    errors, warnings = check_page(folder, ident)
+    if errors:
+        raise Refused('\n'.join(['the page did not pass its checks; nothing was published:', *errors]))
+    address = head.get('address') or phone_links_server.address(ident)
+    line = report_line(title, ident, address)
+    home = await find_home(wf, head['home']) if head.get('home') else {'core': None, 'state': 'none',
+                                                                      'git_none': False}
+    programs, also_cores = await _programs(wf, home, _merge(head.get('also') or [], [_ap(a) for a in also]))
+    out = [line, *(f'⚠️ {w}' for w in warnings)]
+    # The commit: the folder's file as Dan reads it, in Git at once.
+    commit = None
+    if home.get('git_none'):
+        out.append(f"commit   none: [ap:{home['core']}] carries #git--none")
+    else:
+        try:
+            oc_export.acquire(exporter.repo, lock_wait)
+        except oc_export.Busy:
+            out.append('⚠️ commit   nexus-data is busy: run land again to commit it' + (
+                " (the program's next export also takes it)" if home['state'] == 'live' else ''))
+        else:
+            try:
+                commit = exporter.commit_artifact(folder, title=title, reason=f'oc.sh html land [ap:{ident}]')
+            finally:
+                exporter.repo.unlock()
+            out.append(f'commit   {commit[:12]}' if commit else 'commit   none: nothing changed since the last one')
+    # The report page: landed (or updated); its name; a one-line Result when it has none.
+    pending = not head.get('landed') or bool(head.get('since'))
+    renamed = bool(new_name) and new_name != _name_of(page_title)
+    humans = _merge(head['human'], [_ap(h) for h in human])
+    alsos = _merge(head.get('also') or [], also_cores)
+    _, rest = _split(note)
+    has_result = re.search(r'^## Result\b', rest, re.M) is not None
+    why = await writable(wf, f'[ap:{ident}]')
+    if why:
+        out.append(f'⚠️ page     [ap:{ident}] is {why}: left as it is')
+    elif pending or commit or renamed or humans != head['human'] or alsos != head['also'] or not has_result:
+        kind = 'the taker itself' if head.get('taker') == by else 'a fresh writer'
+        new_head = {**head, 'landed': head.get('landed') or _stamp(now), 'since': None, 'human': humans,
+                    'also': alsos, 'writer': f'{by}, {kind}' if pending or not head.get('writer') else head['writer'],
+                    'updated': _stamp(now) if head.get('landed') and (pending or commit) else head.get('updated')}
+        body = rest.strip() + ('' if has_result else f'\n\n## Result\n\n{line}')
+        file_line = _file_line(exporter.repo.path, folder, ident)
+        params = {'node_handle': f'[ap:{ident}]', 'diff': 'none',
+                  'note': f'{head_block(new_head, ident=ident, file_line=file_line)}\n\n{body.strip()}'}
+        if renamed:
+            params.update(name=page_name(new_name), replace_emoji=True)
+        await _call(wf, 'node', 'edit', params)
+        out.append(f'page     [ap:{ident}] · ' + ('updated' if head.get('landed') else 'landed'))
+    out += await _card_lines(wf, programs, {'id': ident, 'name': title, 'address': address},
+                             skip_if_first=not (pending or commit or renamed))
+    for page in humans:
+        out.append(await link_human(wf, page, line, ident))
+    if not probe(ident):
+        out.append(f'⚠️ address  {address} does not answer yet (the phone-links server on :{phone_links_server.PORT})')
+    out.append(f"next     {_next(head.get('trigger'), home, ident, line)}")
+    return out
+
+
+def _next(trigger, home, ident, line) -> str:
+    root = f"[ap:{home['core']}]" if home.get('core') else '[ap:‹ROOT›]'
+    if trigger == 'stop':
+        return f'oc.sh card "{root}" --result "…" --report "[ap:{ident}]"   (the done call names it)'
+    if trigger == 'wave':
+        return f'mention it in your next progress line: oc.sh card "{root}" --progress "… · HTML report [ap:{ident}]"'
+    if trigger == 'discretion':
+        return f'tell the Manager once: oc.sh steer --manager --writes --file -   (this line: {line})'
+    return 'give Dan the line above: it opens your answer'
+
+
+# ----------------------------------------------------------------------------- the CLI
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog='oc.sh html', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='verb', required=True)
+    o = sub.add_parser('open', help='open (or take up again) one HTML report')
+    o.add_argument('--about', required=True, help='[ap:X]: what the report explains; its program is the home')
+    o.add_argument('--name', required=True, help=f'the report\'s name, {NAME_CHARS} characters at most')
+    o.add_argument('--trigger', required=True, choices=TRIGGERS)
+    o.add_argument('--brief-file', required=True, help="the taker's brief, a UTF-8 file; '-' = standard input")
+    o.add_argument('--under', help='[ap:page]: where the report page sits when its home takes no write')
+    o.add_argument('--reuse', help='[ap:ID]: take an existing report up again (nothing minted)')
+    land = sub.add_parser('land', help='check the page and publish it: page, cards, For-the-human pages, Git')
+    land.add_argument('report', help='[ap:ID]')
+    land.add_argument('--name', help='a new name for the report')
+    for verb in (o, land):
+        verb.add_argument('--human', action='append', default=[], help='[ap:…] a For-the-human page; repeatable')
+        verb.add_argument('--also', action='append', default=[], help='[ap:…] another program; repeatable')
+    return p
+
+
+async def _run(args) -> list[str]:
+    from oc_common import WorkflowyHTTP
+    async with WorkflowyHTTP() as wf:
+        if args.verb == 'open':
+            brief = sys.stdin.read() if args.brief_file == '-' else Path(args.brief_file).read_text(encoding='utf-8')
+            return await open_report(wf, about=args.about, name=args.name, trigger=args.trigger, brief=brief,
+                                     human=args.human, also=args.also, under=args.under, reuse=args.reuse)
+        return await land_report(wf, args.report, name=args.name, human=args.human, also=args.also)
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        lines = asyncio.run(_run(args))
+    except Refused as error:
+        print(f'❌ {error}', file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError, ValueError, oc_export.NotSetUp) as error:
+        print(f'❌ oc.sh html {args.verb}: {error}', file=sys.stderr)
+        return 1
+    print('\n'.join(lines))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
