@@ -384,6 +384,9 @@ def test_the_run_on_alert_picks_todays_manager_and_sends_once(seed, asked):
     rows = [dict(r, role="Manager") if i % 5 == 0 else r for i, r in enumerate(records(seed))]
     for r in rows:
         r["last_input_at"] = r["last_activity_at"]
+    today = max((r for r in rows if r["role"] == "Manager"), key=lambda r: r["last_input_at"])
+    from engine.seats import Seats   # the primary is elected once, by Seats (spec D0GOY0 §12.4): adopt today's Manager
+    Seats.open().hand_over("primary", to=today["execution_id"], title="Manager-Session-341", tell=False)
     results = []
     for everything in (True, False):
         if not everything:

@@ -111,11 +111,15 @@ def old_list(host, params):
     return list_view(list(rows.values()), params, now=host.supervisor.clock())
 
 
-def old_manager(host):
+def primary_manager(host):
+    """The primary's Manager record (spec D0GOY0 §12.4: elected by Seats), or None when no primary is adopted."""
+    from engine.seats import Seats
+    tenure = Seats.open().holder("primary")
+    if tenure is None:
+        return None
     records = {r['native_uuid']: r for r in host.store.sessions() if r.get('role') == 'Manager'}
     records.update({sid: s.record for sid, s in host.sessions.items() if s.record.get('role') == 'Manager'})
-    return max(records.values(), key=lambda r: (r.get('last_input_at') or r.get('first_launched_at') or 0,
-                                                r.get('first_launched_at') or 0, r['native_uuid'])) if records else None
+    return next((r for r in records.values() if tenure.session in (r.get('execution_id'), r.get('native_uuid'))), None)
 
 
 def orphans_handed(host):
@@ -141,7 +145,7 @@ async def agree(host, params_list):
         got = await host.dispatch({'method': 'list', 'params': params})
         want = old_list(host, params)
         assert json.dumps(got) == json.dumps(want), params  # the same rows, the same order, byte for byte
-    assert host.supervisor.quota_wake.current_manager() == old_manager(host)
+    assert host.supervisor.quota_wake.current_manager() == primary_manager(host)
     assert orphans_handed(host) == [r for r in store.sessions() if r.get('state') == 'ownership_unknown'
                                     and r.get('native_uuid') not in host.sessions]
 
@@ -171,6 +175,8 @@ def test_the_cache_is_the_table_after_every_host_write(tmp_path):
             for record in (a1, a2, b1, orphan, manager, held):
                 store.put('sessions', record['native_uuid'], record)
             await agree(host, modes)
+            from engine.seats import Seats   # the primary is elected by Seats: adopt the newest Manager
+            Seats.open().hand_over("primary", to=manager["execution_id"], title="Manager-Session-341", tell=False)
             assert host.supervisor.quota_wake.current_manager()['native_uuid'] == manager['native_uuid']
 
             # 2 · writes inside a batch: seen mid-batch as before, cached only at the commit, in the table's new order

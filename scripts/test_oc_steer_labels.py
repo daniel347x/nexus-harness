@@ -320,9 +320,9 @@ def test_the_inbox_agents_ruling_round_trips_every_parser(text):
 
 
 def test_a_primarys_reply_route_names_the_manager_on_duty_while_the_inbox_agent_covers():
-    import oc_inbox_agent
+    from engine.seats import Seats
     assert program_message(MANAGER, False).endswith("reply with oc.sh steer --manager 261)")
-    oc_inbox_agent.beat("ses_inbox00000000000000001", "[ap:INBX01]")
+    Seats.open().hand_over("inbox", to="ses_inbox00000000000000001", page="[ap:INBX01]", tell=False)
     assert oc_steer.voice(MANAGER, False, "261")["reply"] == "oc.sh steer --manager"
     assert oc_steer.voice(MANAGER, False, "261-a")["reply"] == "oc.sh steer --manager 261-a"   # a sub-session's own
     assert oc_steer.voice(MANAGER, True, "261")["reply"] is None                              # Dan's relay: none

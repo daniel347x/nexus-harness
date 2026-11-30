@@ -296,6 +296,8 @@ def lifecycle_alarm(host, monkeypatch):
     selected = {'label': 'personal', 'config_dir': None, 'identity': 'old-id', 'epoch': 7}
     host.manager.update(state='ready', pid=9001, process_witness=wit(9001), setting_control_pending=False)
     host.store.put('sessions', host.manager['native_uuid'], host.manager)
+    from engine.seats import Seats   # the primary is elected once, by Seats (spec D0GOY0 §12.4): this Manager
+    Seats.open().hand_over("primary", to=host.manager["execution_id"], title="Manager-Session-341", tell=False)
     monkeypatch.setattr(host_module, 'witness', lambda pid: wit(pid) if pid in (5151, 9001) else None)
     request = {'kind': 'account_switch', 'account': 'work', 'close_idle': True,
         'namespace': {'state_root': str(root), 'socket_path': str(root / 'fixture.sock')},
@@ -390,11 +392,14 @@ def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_p
             elif mode == 'changed':
                 original = host.reconnect
                 async def change(**kw):
+                    from engine.seats import Seats
                     old = await original(**kw)
                     sid = str(uuid.uuid4())
                     host.manager = {**old, 'native_uuid': sid, 'execution_id': 'cc-' + sid, 'last_input_at': 1001}
                     host.sessions[sid] = SimpleNamespace(record=host.manager, generation=1, send=host.send)
                     host.store.put('sessions', sid, host.manager)
+                    Seats.open().hand_over("primary", to=host.manager["execution_id"], title="Manager-Session-341",
+                                           tell=False)   # Dan moved to another Manager: Seats elects the new one
                     return old
                 host.reconnect = change
                 await wake.advance(key)

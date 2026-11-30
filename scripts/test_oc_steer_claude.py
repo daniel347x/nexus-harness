@@ -439,31 +439,34 @@ def test_an_idle_claude_worker_is_refused_unless_force_and_its_socket_places_the
     assert steer_env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
 
 
-def test_batch_relay_to_an_idle_claude_allocator_by_page(steer_env, tmp_path):
-    import oc_allocator_agent
+def test_batch_relay_to_the_allocator_by_page_goes_to_its_holder_now(steer_env, tmp_path, monkeypatch):
+    """A batch's answer line naming the allocator's page is delivered by Seats to the role's holder now; a
+    predecessor's page redirects to the holder, never waking the retired session."""
     import oc_inbox_agent
+    from engine.seats import Seats
+    from test_engine_seats import wired
 
     page, prior_page = "[ap:ALLOC2]", "[ap:ALLOC1]"
     wid = worker(steer_env, program=None, socket=None, native_session_state="idle")
     prior = worker(steer_env, n=6, program=None, socket=None, native_session_state="idle")
-    steer_env.wf.notes[page] = {"name": "Allocator-002", "note": "Standing agent, no program registry."}
-    steer_env.wf.notes[prior_page] = {"name": "Allocator-001", "note": "Predecessor."}
-    oc_allocator_agent.save({"current": wid, "sessions": {wid: {"page": page}, prior: {"page": prior_page}}})
+    s, backend = wired()
+    s.hand_over("allocator", to=prior, page=prior_page, tell=False)    # Allocator-001
+    s.hand_over("allocator", to=wid, page=page, tell=False)            # Allocator-002 holds it now
+    monkeypatch.setattr(Seats, "open", classmethod(lambda cls, roles=None: s))   # the steer's Seats: this store, this Door
 
     def relay(target):
         return oc_inbox_agent.relay_send(target=target, sid=None, text=STEER_TEXT, kind="writes", under=None,
                                          number="316", via="Inbox-005", state_dir=tmp_path)
 
+    message = (f"Manager-Session-316 writes: {STEER_TEXT} (from Manager-Session-316 via Inbox-005, not Dan; reply "
+               f"with oc.sh steer --manager)")
     rc, out = relay(prior_page)
-    assert rc == 1 and "no `sessions` registry rows" in out
-    assert steer_env.host.sent == []
+    assert rc == 0 and "is Allocator-001's page (handed over" in out and "delivered to the allocator" in out, out
+    assert [(m["session"], m["message"]) for m in backend.sent] == [(wid, message)]
     rc, out = relay(page)
-    assert rc == 0 and "acknowledged" in out and "[standing agent page]" in out, out
-    assert steer_env.host.sent == [
-        f"Manager-Session-316 writes: {STEER_TEXT} (from Manager-Session-316 via Inbox-005, not Dan)"]
-    args, kwargs = steer_env.recorded[0]
-    assert args[3] == wid and kwargs["worker_socket"] == page
-    assert steer_env.resumed == []
+    assert rc == 0 and "delivered" in out, out
+    assert [(m["session"], m["message"]) for m in backend.sent] == [(wid, message), (wid, message)]
+    assert steer_env.host.sent == [] and steer_env.recorded == [] and steer_env.resumed == []
 
 
 def test_a_claude_seat_started_by_oc_seat_dispatch_is_steered_as_a_worker(steer_env):

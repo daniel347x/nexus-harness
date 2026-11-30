@@ -476,3 +476,22 @@ def test_the_handover_race_a_message_to_the_inbox_stays_the_roles_and_the_retire
     monkeypatch.setenv("OPENCODE_SESSION_ID", B)
     held = oc_inbox_agent.hold(n, "Finished: R1", now=1_020.0, state_dir=tmp_path, band_reader=lambda: ("cold", ""))
     assert held["n"] == n and role_queue.waiting(role_queue.read(s.store, "inbox"))[0]["n"] == n
+
+
+def test_the_inbox_answers_an_allocator_item_to_the_allocator_role_never_to_a_page(monkeypatch, tmp_path):
+    """§12.2: an allocator's notice is answered to `role:allocator`; the inbox's own `reply` reaches the role's holder
+    now (`oc.sh steer --manager allocator`), so an answer cannot go to a retired allocator's page."""
+    import oc_inbox_agent
+    s, _ = wired()
+    monkeypatch.setattr(oc_inbox_agent, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=1_000.0)
+    n = oc_inbox_agent.admit(session=A, sender="Seat allocator", sender_kind="allocator", program=None,
+                             reply="role:allocator", sid=None, verb="writes", under=None, text="Top-up needed?",
+                             now=1_000.0, state_dir=tmp_path)
+    oc_inbox_agent.arrived(n, now=1_001.0, state_dir=tmp_path)
+    sent = []
+    assert oc_inbox_agent.route_of(oc_inbox_agent.load(tmp_path)["items"][str(n)]) == ("allocator", None)
+    rc = oc_inbox_agent.reply(n, "Relayed to Dan.", session=A, state_dir=tmp_path,
+                              send=lambda argv: (sent.append(argv), (0, ""))[1])
+    assert rc == 0 and sent[0][:3] == ["--manager", "allocator", "--asks"]
+    assert oc_inbox_agent.load(tmp_path)["items"][str(n)]["state"] == "answered"

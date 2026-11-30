@@ -13,16 +13,6 @@ import oc_standing as standing
 
 INBOX_ID = "ses_inbox0001"
 ALLOCATOR_ID = "cc-00000000-0000-0000-0000-000000000005"
-INBOX_PROMPT = """You are **Inbox-001**, Dan's inbox agent: a standing OpenCode session, alone in this job. Your page is [ap:P4IUX5]; your job page is [ap:Z08PJ3].
-
-Settle the queue, then arm your bell. You have no predecessor."""
-ALLOCATOR_PROMPT = """## 🎛️ STATE · Allocator-005
-- **mode:** DRY RUN per the Manager
-- **wakes:** 1
-
----
-
-You are **Allocator-005**, Dan's allocator agent: a top-level Claude Code session on Opus 5.5 max, alone in this job. Your page is [ap:9RVJM0]; your job page is [ap:51IP7G]. Your predecessor is Allocator-004 (page [ap:R7RI2Z]): read it, then run your first wake. You are in **live** mode (Manager-Session-305 rules [ap:VTV6ZY]); only Dan's word relayed by the Manager changes the mode. Your job is to decide."""
 
 
 @pytest.mark.parametrize("state,alive,stood_down,band,boot_at,can_resume,action", [
@@ -55,22 +45,23 @@ def test_never_registered_is_not_a_successor():
                          family=None, band=None, boot_at=None)["action"] == "leave"
 
 
-def test_copy_current_allocator_mode_and_only_the_launch_prompt():
-    old, prompt = standing.successor_prompt(ALLOCATOR_PROMPT, "Allocator", "[ap:9RVJM0]", "Allocator-006")
-    assert old == "Allocator-005"
-    assert prompt.startswith("You are **Allocator-006**") and f"Your page is {standing.PAGE_SLOT}" in prompt
-    assert "Your predecessor is Allocator-005 (page [ap:9RVJM0])" in prompt
-    assert "Allocator-004" not in prompt and "Opus 5.5" not in prompt
-    assert "You are in **dry run** mode" in prompt and "Your job is to decide." in prompt
-    assert "STATE" not in prompt and "your job page is [ap:51IP7G]" in prompt
+def test_the_launch_prompt_is_filled_from_the_role_template():
+    """handover.fill: the role's template with {number}, {page} and {predecessor} filled, and the carry below it."""
+    from engine.seats.handover import FIRST, PAGE_SLOT, fill
+    from engine.seats.tenures import Tenure
 
-
-def test_inbox_prompt_can_be_used_again_after_a_successor():
-    _, first = standing.successor_prompt(INBOX_PROMPT, "Inbox", "[ap:P4IUX5]", "Inbox-002")
-    first = first.replace(standing.PAGE_SLOT, "[ap:INBX02]")
-    old, second = standing.successor_prompt(first, "Inbox", "[ap:INBX02]", "Inbox-003")
-    assert old == "Inbox-002" and "Your predecessor is Inbox-002 (page [ap:INBX02])." in second
-    assert "Inbox-001" not in second and second.count("Your predecessor is") == 1
+    template = ("You are **{number}**, Dan's allocator: your page is {page}. Your predecessor: {predecessor}. "
+                "Read your job page.")
+    first = fill(template, title="Allocator-001", predecessor=None)
+    assert first == ("You are **Allocator-001**, Dan's allocator: your page is " + PAGE_SLOT +
+                     ". Your predecessor: " + FIRST + ". Read your job page.")
+    predecessor = Tenure("allocator", 1, "Allocator-001", ALLOCATOR_ID, "claude", "[ap:9RVJM0]", 1.0)
+    later = fill(template, title="Allocator-002", predecessor=predecessor, carry="Two items wait; 5 runs.")
+    assert later.startswith("You are **Allocator-002**, Dan's allocator: your page is {{new session page}}. "
+                            "Your predecessor: Allocator-001 (page [ap:9RVJM0]).")
+    assert later.endswith("## From your predecessor\n\nTwo items wait; 5 runs.")
+    with pytest.raises(ValueError, match="launch template is empty"):
+        fill("  ", title="Allocator-003", predecessor=predecessor)
 
 
 def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatch):
@@ -104,58 +95,48 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
 
 @pytest.fixture
 def recovery(monkeypatch, tmp_path):
+    """Seats' tenures for both roles (the store is who holds them), a boot after both started, and fakes."""
+    from engine.seats import handover, Seats
+
     now = time.time()
+    s = Seats.open()
+    s.hand_over("inbox", to=INBOX_ID, page="[ap:P4IUX5]", now=now - 7200)
+    s.hand_over("allocator", to=ALLOCATOR_ID, page="[ap:9RVJM0]", now=now - 7200)
     monkeypatch.setattr(allocator, "STATE_DIR", tmp_path / "allocator")
-    allocator.save({"current": ALLOCATOR_ID, "sessions": {ALLOCATOR_ID: {
-        "title": "Allocator-005", "page": "[ap:9RVJM0]", "last_wake_at": now, "next_wake_at": now + 3000,
-    }}})  # an older registration has no `agent` field
-    inbox.save({"current": INBOX_ID, "sessions": {INBOX_ID: {
-        "title": "Inbox-001", "page": "[ap:P4IUX5]", "agent": "quick-grok47sub-high", "started_at": now - 7200,
-    }}})
+    monkeypatch.setattr(inbox, "STATE_DIR", tmp_path / "inbox")
     monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
-    monkeypatch.setattr(standing, "boot_time", lambda: None)
+    monkeypatch.setattr(standing, "boot_time", lambda: now - 3600)   # both conversations predate this boot
     monkeypatch.setattr(standing, "read_session", lambda sid, **_k: standing.SessionReading(
         True, "alive", model="anthropic/claude-opus-5-5" if sid == ALLOCATOR_ID else None))
     calls = []
 
     def bands():
-        calls.append("posture")
         return {"claude": "wall", "chatgpt": "cold", "grok": "on line"}, "14:19 UTC", None
 
     monkeypatch.setattr(posture, "read_bands", bands)
     monkeypatch.setattr(posture, "read_ladders", lambda: ({"allocator_agent": {
         "preferred": ["opus55-max", "fable52-max"], "last_resort": ["sol62-high"]}}, posture.LADDERS_PAGE))
 
-    class Workflowy:
-        async def __aenter__(self):
-            return self
+    class Starter:
+        """A prepared handover's world: the template, its page and the seat start, recorded (never a live seat)."""
 
-        async def __aexit__(self, *exc):
-            pass
+        def pick(self, role):
+            return "quick-sol62-high", "fable52-max (claude wall)"
 
-        async def read_note(self, handle):
-            calls.append(("note", handle))
-            assert handle == "[ap:9RVJM0]"
-            return "Allocator-005", ALLOCATOR_PROMPT
+        def template(self, role):
+            return ("You are **{number}**, Dan's allocator: your page is {page}. Your predecessor: {predecessor}. "
+                    "Read your job page, then `oc.sh standing holder allocator`.")
 
-        async def call(self, family, verb, params):
-            calls.append((family, verb, params))
-            if verb == "dock.peek":
-                assert params["dock_handle"] == "[ap:5HJ140]"
-                return json.dumps({"success": True, "rows": [{"name": "[ap:NEW66] Allocator-006"}]})
-            if verb == "point.capture":
-                assert params["name"] == "Allocator-007" and params["ap_id"] == "auto"
-                assert "Your predecessor is Allocator-005" in params["content"]
-                return json.dumps({"success": True, "ap_id": "NEW77"})
-            if verb == "edit":
-                assert params["node_handle"] == "[ap:NEW77]" and not params.get("note")
-                assert params["note_replace"] == "Your page is [ap:NEW77]"
-                return json.dumps({"success": True, "edits_applied": 1})
-            raise AssertionError(f"unexpected operation: {verb}")
+        def page(self, role, title, text):
+            calls.append(("page", title, text))
+            return "[ap:NEW77]"
 
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
+        def start(self, role, page, title, agent, *, explicit):
+            calls.append(("start", role.name, page, title, agent, explicit))
+            return "ses_successor0002"
+
+    monkeypatch.setattr(handover, "RealStarter", Starter)
     monkeypatch.setattr(standing, "wake", lambda item: calls.append(("wake", item["session"])))
-    monkeypatch.setattr(standing, "command", lambda argv, **kw: calls.append(("command", argv, kw)))
     return calls
 
 
@@ -164,34 +145,34 @@ def test_dry_run_is_read_only_and_reports_both_actions_as_json(recovery, capsys)
     output = json.loads(capsys.readouterr().out)
     woke, successor = output["agents"]
     assert output["dry_run"] and woke["action"] == "wake" and successor["action"] == "successor"
-    assert successor["family"] == "claude" and successor["next_title"] == "Allocator-007"
+    assert successor["family"] == "claude" and successor["next_title"] == "Allocator-002"
     assert successor["next_agent"] == "quick-sol62-high" and "fable52-max (claude wall)" in successor["pick"]
-    assert recovery == ["posture", ("note", "[ap:9RVJM0]"), ("anchor", "dock.peek", {
-        "dock_handle": "[ap:5HJ140]", "detail": "full", "include_completed": True})]
+    assert recovery == []                     # nothing woken, written or started
 
 
-def test_apply_uses_the_existing_launch_and_stand_down_paths_after_the_page_edit(recovery, capsys):
+def test_apply_wakes_the_inbox_and_hands_the_allocator_over_through_seats(recovery, capsys):
+    from engine.seats import Seats
+
     assert standing.main(["ensure"]) == 0
     first, second = capsys.readouterr().out.splitlines()
-    assert "Inbox-001: woke" in first and "Allocator-005: started Allocator-007 [ap:NEW77]" in second
-    assert recovery[1] == ("wake", INBOX_ID)
-    assert [(e[0], e[1]) for e in recovery[4:6]] == [("anchor", "point.capture"), ("node", "edit")]
-    assert recovery[-2:] == [
-        ("command", ["allocator_agent", "start", "--page", "[ap:NEW77]", "--title", "Allocator-007",
-                     "--successor-of", ALLOCATOR_ID, "--agent", "quick-sol62-high"], {"selected": True}),
-        ("command", ["allocator_agent", "stop", "--session", ALLOCATOR_ID], {}),
-    ]
+    assert "Inbox-001: woke" in first and "Allocator-001: started Allocator-002 [ap:NEW77]" in second
+    assert recovery[0] == ("wake", INBOX_ID)
+    page_call = next(entry for entry in recovery if entry[0] == "page")
+    assert page_call[1] == "Allocator-002" and "You are **Allocator-002**" in page_call[2]
+    assert ("start", "allocator", "[ap:NEW77]", "Allocator-002", "quick-sol62-high", True) in recovery
+    holder = Seats.open().holder("allocator")
+    assert (holder.title, holder.session) == ("Allocator-002", "ses_successor0002")
 
 
-def test_failed_launch_leaves_the_old_session_unstopped(recovery, monkeypatch):
-    def command(argv, **_kw):
-        assert argv[1] == "start"
+def test_a_failed_start_leaves_the_old_holder_in_place(recovery, monkeypatch):
+    from engine.seats import handover, Seats
+
+    def start(self, role, page, title, agent, *, explicit):
         raise RuntimeError("send failed")
-
-    monkeypatch.setattr(standing, "command", command)
+    monkeypatch.setattr(handover.RealStarter, "start", start)
     _, successor = standing.ensure(dry_run=False)
-    assert successor["outcome"] == "error" and successor["next_page"] == "[ap:NEW77]"
-    assert successor["error"] == "send failed"
+    assert successor["outcome"] == "error" and successor["error"] == "send failed"
+    assert Seats.open().holder("allocator").session == ALLOCATOR_ID   # nothing was stood down or replaced
 
 
 @pytest.mark.parametrize("role,target", [

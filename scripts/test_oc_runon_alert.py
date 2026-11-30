@@ -24,6 +24,12 @@ def test_notice_has_source_and_label_and_is_bounded():
     assert len(alert_text({**PAYLOAD, "hits": [{"field": "text", "excerpt": "🌍" * 10000}] * 100}).encode()) <= 4096
 
 
+def adopt_primary(execution_id="cc-2", title="Manager-Session-341"):
+    """The primary is elected by Seats (spec D0GOY0 §12.4): adopt the Manager the alert must notify."""
+    from engine.seats import Seats
+    Seats.open().hand_over("primary", to=execution_id, title=title, tell=False)
+
+
 class FakeClient:
     def __init__(self, lost=False):
         self.calls, self.lost = [], lost
@@ -43,6 +49,7 @@ class FakeClient:
 
 
 def test_existing_current_manager_selection_and_one_exact_steer():
+    adopt_primary()   # the newest Manager is the primary the alert resolves through Seats
     client = FakeClient()
     result = notify_manager("Notice", client)
     assert result["recipient"] == "cc-2"
@@ -51,6 +58,7 @@ def test_existing_current_manager_selection_and_one_exact_steer():
 
 
 def test_lost_send_reply_queries_same_receipt_never_resends():
+    adopt_primary()
     client = FakeClient(lost=True)
     result = notify_manager("Notice", client)
     assert result["status"] == "notice accepted"
@@ -59,6 +67,7 @@ def test_lost_send_reply_queries_same_receipt_never_resends():
 
 
 def test_an_uncertain_receipt_is_not_reported_as_a_delivered_notice():
+    adopt_primary()
     class UncertainClient(FakeClient):
         def request(self, method, **params):
             return super().request(method, **params) if method in ("list", *("session", "live", "inventory", "changes", "quota", "seat_facts")) else {"status": "uncertain"}

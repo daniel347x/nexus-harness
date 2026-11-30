@@ -256,7 +256,8 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
 
 
 def host_alive(session: str) -> tuple[bool | None, str]:
-    """(alive, why) from the Claude host's record or the OpenCode session; (None, why) when it cannot be read."""
+    """(alive, why) from the Claude host's record or the OpenCode session; (None, why) when it cannot be read. Only the
+    host's watch_coordination reads it now (status reads Seats' health); S-B deletes both."""
     from oc_standing import read_session
 
     seen = read_session(session, resumable=True)
@@ -545,7 +546,7 @@ def window_every(band: str | None) -> float:
 #   id=oc-inbox-agent@hold,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation. The first item into an empty window opens it at 15 minutes, or an hour while oc.sh posture reads Claude hot or at its wall (--every overrides); --urgent sends at once (a critical program's HALT, a message for Dan, a runaway spike). Prints the background tick to arm. The bell holds a program's stop itself (wake=False): a script's disposition, not a wake of the inbox.,
+#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation. The first item into an empty window opens it at 15 minutes, or an hour while oc.sh posture reads Claude hot or at its wall (--every overrides); --urgent sends at once (a critical program's HALT, a message for Dan, a runaway spike); the window's due time is stored and the engine's keeper sends the batch (nothing to arm). A retired holder is refused. The bell holds a program's stop itself (wake=False): a script's disposition, not a wake of the inbox.,
 # ]
 def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = False, every: float | None = None,
          session: str | None = None, now: float | None = None, state_dir=None, band_reader=None,
@@ -630,7 +631,7 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
 #   id=oc-inbox-agent@pending_relay,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A fork that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay comes back to the Manager in a batch. Deduped by receipt. Not covering, or no inbox: nothing filed. Does not arm the tick; when the result says none runs, the caller wakes the inbox to arm its own.,
+#   comment=A fork that ended STEERED pending leaves one held batch item while the inbox covers or is starting, so an unlaunched relay comes back to the Manager in a batch. Deduped by receipt. Not covering, or no inbox: nothing filed. The engine's keeper sends the batch that carries it (nothing to arm).,
 # ]
 def pending_relay(receipt: str, text: str, *, program: str | None = None, recommends: str | None = None,
                   now: float | None = None, state_dir=None, band_reader=None) -> dict:
@@ -677,15 +678,6 @@ def done(n: int, note: str | None = None, *, session: str | None = None, now: fl
         item.update(state="done", note=note, settled_at=now)
     log_event("done", state_dir=state_dir, now=now, n=n, note=note)
     return item
-
-
-def route_of(item: dict) -> tuple[str | None, str | None]:
-    """(target handle, session id) from the sender's steer route, else its program, else (None, None)."""
-    route = item.get("reply") or ""
-    m = re.search(r'oc\.sh steer "(\[ap:[A-Za-z0-9]+\])"(?:\s+--sid\s+(\S+))?', route)
-    if m:
-        return m.group(1), m.group(2)
-    return (item.get("program"), None) if item.get("program") else (None, None)
 
 
 # @beacon[

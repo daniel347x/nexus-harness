@@ -99,19 +99,26 @@ def test_an_idle_dispatched_seat_is_refused_unless_force(env):
     assert oc_steer.WORKER_REMINDER in env.sent[0][1]
 
 
-def test_a_batch_can_wake_the_registered_opencode_inbox_by_page(env):
-    import oc_inbox_agent
+def test_a_batch_can_wake_the_registered_inbox_by_its_standings_page(env, monkeypatch):
+    """A batch's answer line naming the inbox's own page is delivered by Seats to the role's holder now (the Door);
+    the page is a record of the role, not a session's route."""
+    from engine.seats import Seats
+    from test_engine_seats import wired
 
     page = "[ap:INBX01]"
     seat = dispatched(sid="ses_inbox1", socket=None, program=None)
     env.sessions = [seat]
-    oc_inbox_agent.save({"current": seat["id"], "sessions": {seat["id"]: {"page": page}}})
+    s, backend = wired()
+    s.hand_over("inbox", to=seat["id"], page=page, tell=False)
+    monkeypatch.setattr(Seats, "open", classmethod(lambda cls, roles=None: s))   # the steer's Seats: this store, this Door
     code, out = steer(env, program=page, rules=False, asks=True, record=True,
                       relay={"number": "316", "via": "Inbox-005"})
-    assert code == 0 and "[standing agent page]" in out and "the prompt wakes it" in out, out
-    message = f"Manager-Session-316 writes: {TEXT} (from Manager-Session-316 via Inbox-005, not Dan)"
-    assert env.sent == [(seat["id"], message, "steer")]
-    assert env.recorded[0][1]["worker_socket"] == page and not env.resumed
+    assert code == 0 and f"STEER → the inbox (Inbox-001, {seat['id']})" in out and "delivered" in out, out
+    message = (f"Manager-Session-316 writes: {TEXT} (from Manager-Session-316 via Inbox-005, not Dan; reply with "
+               f"oc.sh steer --manager)")
+    [sent] = backend.sent
+    assert sent["session"] == seat["id"] and sent["message"] == message
+    assert env.sent == [] and env.recorded == [] and not env.resumed
 
 
 def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_under_its_socket(env):
@@ -462,7 +469,7 @@ def test_allocator_manager_route_uses_automation_not_caller_stamp(env, monkeypat
         assert env.recorded[0][1]["parent"] == home
 
 
-def test_current_allocators_inbox_notice_carries_its_page_without_a_pinned_sid(env, monkeypatch):
+def test_current_allocators_inbox_notice_carries_its_role_route_without_a_pinned_sid(env, monkeypatch):
     import oc_inbox_agent
 
     page, sid = "[ap:ALLOC2]", "ses_allocator2"
@@ -477,9 +484,10 @@ def test_current_allocators_inbox_notice_carries_its_page_without_a_pinned_sid(e
     assert code == 0, out
     [(target, body, _)] = env.sent
     assert target == inbox_id and body == (
-        f'Seat allocator writes: 📥1 · {TEXT} (from Seat allocator, not Dan; reply with oc.sh steer "{page}")')
+        f'Seat allocator writes: 📥1 · {TEXT} (from Seat allocator, not Dan; reply with '
+        f'oc.sh steer --manager allocator)')
     item = oc_inbox_agent.load()["items"]["1"]
-    assert item["program"] is None and oc_inbox_agent.route_of(item) == (page, None)
+    assert item["program"] is None and item["reply"] == "role:allocator"   # answered to the role, resolved at delivery
 
 
 def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reaches_the_primary(env, monkeypatch):
@@ -526,7 +534,7 @@ def test_a_conductor_naming_the_current_primary_uses_the_inbox_without_dropping_
     env.file.write_text(question, encoding="utf-8")
     code, out = ask_manager(env, manager="260", dry_run=True)
     assert code == 0 and "Inbox-001" in out and "DRY RUN" in out
-    assert not inbox.load() and not env.sent and not env.recorded
+    assert not inbox.load()["items"] and not env.sent and not env.recorded
     for n, manager in enumerate(("260", "current"), 1):
         code, out = ask_manager(env, manager=manager)
         assert code == 0, out

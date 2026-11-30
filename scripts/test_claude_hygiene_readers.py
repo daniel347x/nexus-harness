@@ -50,11 +50,14 @@ def managers_and_workers(host):
 
 
 def test_current_manager_chooses_among_the_managers_alone_as_the_cache_did(host, monkeypatch):
-    managers_and_workers(host)
+    _old, _new, quiet = managers_and_workers(host)
+    from engine.seats import Seats   # the primary is elected once, by Seats (spec D0GOY0 §12.4)
+    Seats.open().hand_over("primary", to=quiet["execution_id"], title="Manager-Session-341", tell=False)
     wake = host.supervisor.quota_wake
-    monkeypatch.setattr(host.catalog, 'serving', lambda: False)  # item 89's window: the record cache, as before
+    serving = {"on": False}
+    monkeypatch.setattr(host.catalog, 'serving', lambda: serving["on"])  # item 89's window: the record cache, as before
     expected = wake.current_manager()
-    monkeypatch.undo()
+    serving["on"] = True
     assert host.catalog.serving()
     no_cache(host, monkeypatch)
     assert wake.current_manager() == expected and expected['first_launched_at'] == 95
