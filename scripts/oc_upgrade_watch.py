@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""oc_upgrade_watch.py: the weekly check that we have not fallen behind OpenCode or Claude Code.
+"""oc_upgrade_watch.py: the weekly check that we have not fallen behind OpenCode, Claude Code or Pocock's skills.
 
 Why: upstream OpenCode deletes old releases, so falling weeks behind can leave no small upgrade
 step (2026-11-08: every 2.0.x/2.1.x release was gone and 2.2.x needed a port). Once a week this
 script compares what is installed with the newest downloadable release of each, runs
 `oc_upgrade.sh --check` against a newer OpenCode (read-only: a sparse source clone and the contract
-checks, nothing installed), and tells the Manager on duty when anything is behind. Up to date: it
-prints nothing and only appends one line to the history file.
+checks, nothing installed), and tells the Manager on duty when anything is behind. Its third look
+is Matt Pocock's skills, the HTML REPORT writer's copied files (oc_pocock.weekly): his newest version
+is fetched and checked, never adopted; the Manager hears only when a file we copy changed (adopt with
+`oc.sh pocock --adopt`), no longer fits (nothing adopted), or a sentence our texts carry was reworded.
+Up to date: it prints nothing and only appends one line to the history file.
 
     oc.sh upgrade_watch                 # one check now (notifies the Manager only when behind)
     oc.sh upgrade_watch --no-notify     # one check, report only
@@ -112,9 +115,41 @@ def message(found: dict) -> str:
                       ("opencode_installed", "the installed OpenCode"), ("claude_installed", "the installed Claude Code")):
         if not found.get(key):
             lines.append(f"Could not read {what} (network or tool failure); see the report.")
+    lines += pocock_lines(found.get("pocock"))
     lines.append(f"Report: {found['report']}. How to upgrade, and the risks: docs page [ap:H4D5FQ]. "
                  "Upstream deletes old OpenCode releases, so a small step now beats a port later.")
     return "\n".join(lines)
+
+
+def pocock_look() -> dict:
+    """The third look: Pocock's skills fetched and checked, never adopted (oc_pocock.weekly). Never raises."""
+    try:
+        import oc_pocock
+        return oc_pocock.weekly()
+    except Exception as error:  # the OpenCode and Claude Code looks never depend on this one
+        return {"status": "unreadable", "problems": [f"{type(error).__name__}: {error}"[:300]], "notices": []}
+
+
+def pocock_lines(look: dict | None) -> list[str]:
+    """oc_pocock's own wording for the look; none when it is current, or was not taken."""
+    if not look:
+        return []
+    try:
+        import oc_pocock
+        return oc_pocock.message_lines(look)
+    except Exception as error:
+        return [f"Could not look at Pocock's skills ({type(error).__name__}: {error})"[:300]]
+
+
+def needs_attention(found: dict) -> bool:
+    """Something is behind or could not be read, or Pocock's skills need the Manager (a file we copy changed, no
+    longer fits, or a sentence our texts carry was reworded)."""
+    pocock = found.get("pocock")
+    return (behind(found["opencode_installed"], found["opencode_newest"])
+            or behind(found["claude_installed"], found["claude_newest"])
+            or not all(found.get(k) for k in ("opencode_installed", "opencode_newest",
+                                                "claude_installed", "claude_newest"))
+            or bool(pocock) and (pocock.get("status") != "current" or bool(pocock.get("notices"))))
 
 
 def check(notify: bool) -> int:
@@ -123,18 +158,17 @@ def check(notify: bool) -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     if behind(found["opencode_installed"], found["opencode_newest"]):
         found["opencode_check"] = contract_check("v" + found["opencode_newest"], STATE)
+    found["pocock"] = pocock_look()
     found["report"] = str(STATE / f"report-{stamp}.txt")
-    attention = (behind(found["opencode_installed"], found["opencode_newest"])
-                 or behind(found["claude_installed"], found["claude_newest"])
-                 or not all(found.get(k) for k in ("opencode_installed", "opencode_newest",
-                                                     "claude_installed", "claude_newest")))
-    text = message(found) if attention else "UPGRADE WATCH: OpenCode and Claude Code are current."
+    attention = needs_attention(found)
+    text = message(found) if attention else "UPGRADE WATCH: OpenCode, Claude Code and Pocock's skills are current."
     Path(found["report"]).write_text(text + "\n\n" + json.dumps(found, indent=2) + "\n", encoding="utf-8")
     (STATE / "latest.json").write_text(json.dumps(found, indent=2) + "\n", encoding="utf-8")
     with (STATE / "history.tsv").open("a", encoding="utf-8") as history:
         history.write("\t".join([found["at"], str(found["opencode_installed"]), str(found["opencode_newest"]),
                                  (found.get("opencode_check") or {}).get("verdict", "-"),
-                                 str(found["claude_installed"]), str(found["claude_newest"])]) + "\n")
+                                 str(found["claude_installed"]), str(found["claude_newest"]),
+                                 str((found.get("pocock") or {}).get("status", "-"))]) + "\n")
     if not attention:
         return 0
     print(text)
@@ -192,7 +226,7 @@ def status() -> int:
 #   id=opc@upgrade_watch_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; tells the Manager on duty only when behind; --install sets the weekly systemd user timer.,
+#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; Pocock's skills fetched and checked, never adopted (oc_pocock.weekly); tells the Manager on duty only when something is behind, changed or unreadable; --install sets the weekly systemd user timer.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

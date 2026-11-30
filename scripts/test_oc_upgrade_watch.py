@@ -50,3 +50,32 @@ def test_message_reports_unreadable_versions():
              "claude_installed": "2.1.319", "claude_newest": "2.1.319", "report": "/x/r.txt"}
     text = w.message(found)
     assert "Could not read the newest OpenCode release" in text and "OpenCode: installed" not in text
+
+
+CURRENT = {"opencode_installed": "2.2.6", "opencode_newest": "2.2.6", "claude_installed": "2.1.319",
+           "claude_newest": "2.1.319", "report": "/x/r.txt"}
+
+
+def test_pocock_look_is_silent_when_nothing_we_use_changed():
+    assert not w.needs_attention(dict(CURRENT))
+    assert not w.needs_attention(dict(CURRENT, pocock={"status": "current", "notices": []}))
+    assert w.pocock_lines({"status": "current", "notices": []}) == []
+
+
+def test_pocock_look_tells_the_manager_what_to_do_on_each_outcome():
+    look = {"status": "adoptable", "pinned": "a" * 40, "newest": "b" * 40, "changed": ["PR.md"], "problems": [],
+            "notices": []}
+    found = dict(CURRENT, pocock=look)
+    assert w.needs_attention(found)
+    text = w.message(found)
+    assert "he changed PR.md since aaaaaaa (now bbbbbbb)" in text and "oc.sh pocock --adopt" in text
+    miss = dict(look, status="miss", problems=["PR.md: passage 'glossary' must match exactly once, found 0"])
+    text = w.message(dict(CURRENT, pocock=miss))
+    assert "no longer fits" in text and "Not adopted" in text and "passage 'glossary'" in text
+    reworded = {"status": "current", "pinned": "a" * 40, "newest": "a" * 40, "changed": [], "problems": [],
+                "notices": [{"kind": "reworded", "source": "skills/productivity/teach/SKILL.md",
+                             "sentence": "Think Tufte.", "closest": "Think Tufte, always."}]}
+    found = dict(CURRENT, pocock=reworded)
+    assert w.needs_attention(found)
+    assert "ours «Think Tufte.»; his closest line now: «Think Tufte, always.»" in w.message(found)
+    assert "nothing waits on it" in w.message(found)
