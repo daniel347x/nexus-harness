@@ -155,6 +155,22 @@ def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | Non
                   agent=agent)
 
 
+def stand_down(store: Store, roles: Roles, role: str, *, now: float | None = None) -> Tenure:
+    """End the role's open tenure with no successor (``stood_down``) → the ended tenure. Only the Manager's
+    ``oc.sh standing stop`` stands a role down; a stood-down role is left alone until a ``hand_over`` restarts it."""
+    roles.role(role)
+    ensure(store)
+    at = time.time() if now is None else now
+    with store.write("seats") as tx:
+        current = tx.execute("SELECT * FROM seats_tenures WHERE role=? AND ended_at IS NULL", (role,)).fetchone()
+        if current is None:
+            raise ValueError(f"nobody holds the {role}: nothing to stand down")
+        tx.execute("UPDATE seats_tenures SET ended_at=?, ending='stood_down' WHERE role=? AND number=?",
+                   (at, role, current["number"]))
+        row = tx.execute("SELECT * FROM seats_tenures WHERE role=? AND number=?", (role, current["number"])).fetchone()
+    return _tenure(row)
+
+
 # @beacon[
 #   id=engine-seats@holds,
 #   slice_labels=opc-engine,

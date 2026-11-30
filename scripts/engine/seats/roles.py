@@ -29,6 +29,7 @@ ROLES_PATH = Path(__file__).resolve().parents[3] / "config" / "standing_roles.to
 ROLES_ENV = "OC_STANDING_ROLES"   # another declarations file (tests and the third-seat proof)
 
 HELD_KEYS = ("title", "dock", "template", "ladder", "row", "target", "grace")
+HELD_OPTIONAL = ("agent",)   # the seat a prepared handover starts when the ladder cannot be read
 ADOPT_RULES = ("manager-sessions",)                  # read by oc_managers.read_pages and read_conversations (§11.3)
 ELECT_RULES = ("mgr-watch",)                         # oc_managers.current_watch's rule, else the inbox (§11.3)
 ADDRESS_RULES = {"inbox-if-covering-else-primary": ("inbox", "primary")}   # rule → the roles it reads
@@ -74,6 +75,7 @@ class Role:
     adopt: str | None = None
     elect: str | None = None
     duties: tuple[Duty, ...] = ()
+    agent: str | None = None      # the fallback seat when the ladder cannot be read (held roles; optional)
 
 
 @dataclass(frozen=True)
@@ -155,8 +157,11 @@ def _role(name: str, body: Mapping, where: str) -> Role:
         if body[key] not in rules:
             raise DeclarationError(f"{where}: unknown {key} rule {body[key]!r} (known: {', '.join(rules)})")
         return Role(name, "adopted" if key == "adopt" else "elected", duties=found, **{key: body[key]})
-    _keys(body, HELD_KEYS + ("duties",), where, required=HELD_KEYS)
+    _keys(body, HELD_KEYS + HELD_OPTIONAL + ("duties",), where, required=HELD_KEYS)
     title, dock, template, ladder, row = (body[k] for k in ("title", "dock", "template", "ladder", "row"))
+    agent = body.get("agent")
+    if agent is not None and (not isinstance(agent, str) or not re.fullmatch(r"quick-[a-z0-9.-]+", agent)):
+        raise DeclarationError(f"{where}: agent is a quick agent's name (quick-…), the ladder's fallback")
     if not isinstance(title, str) or not _TITLE.match(title):
         raise DeclarationError(f"{where}: title is a capitalised word (its tenures are {title!r}-NNN)")
     if not isinstance(dock, str) or not _HANDLE.match(dock):
@@ -172,7 +177,7 @@ def _role(name: str, body: Mapping, where: str) -> Role:
     if isinstance(target, bool) or not isinstance(target, (int, float)) or not 0 < target <= 1:
         raise DeclarationError(f"{where}: target is a fraction of the context window, above 0 and at most 1")
     return Role(name, "held", title=title, dock=dock, template=template, ladder=ladder, row=row, target=float(target),
-                grace=_seconds(body["grace"], f"{where} grace"), duties=found)
+                grace=_seconds(body["grace"], f"{where} grace"), duties=found, agent=agent)
 
 
 def _duties(items, where: str) -> tuple[Duty, ...]:

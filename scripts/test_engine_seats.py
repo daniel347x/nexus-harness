@@ -12,7 +12,9 @@ import time
 
 import pytest
 
-from engine.seats import HandoverConflict, Seats, load
+from engine.door import Door, Native
+from engine.seats import HandoverConflict, Seats, Unheld, load
+from engine.seats import queue as role_queue
 from engine.seats.roles import ROLES_PATH, DeclarationError, Duty, UnknownRole, parse
 from engine.store import FILE_NAME, Store
 
@@ -126,7 +128,7 @@ def test_only_hand_over_changes_the_holder_and_it_refuses_what_it_cannot_do():
         s.hand_over("inbox", to="Inbox-037")
     with pytest.raises(ValueError, match="a handover ends the open tenure as one of"):
         s.hand_over("inbox", to=A, ending="stood_down")
-    with pytest.raises(NotImplementedError, match="arrives with S-A"):
+    with pytest.raises(ValueError, match="no launch template page declared"):   # prepared: refused before any start
         s.hand_over("inbox")
     with pytest.raises(UnknownRole):
         s.hand_over("archivist", to=A)
@@ -230,13 +232,15 @@ duties = [ { name = "wake", kind = "wake", every = "30m", text = "Archivist wake
 
 
 def test_third_role_is_one_declaration(tmp_path, monkeypatch):
-    """§11.2, as far as S-0 reaches: one [role.archivist] entry, and through the interface only its holder, handover,
-    numbering and refusals work; no engine file names it. (Delivery, the keeper's wake, health and the CLI listings
-    join this proof with S-A and S-B.)"""
+    """§11.2, as far as S-0 and S-A reach: one [role.archivist] entry, and through the interface only its holder,
+    handover, numbering, refusals and delivery work (a message to role:archivist lands on its holder now, never on the
+    retired one); no engine file names it. (The keeper's wake and the CLI listings join this proof with S-B.)"""
     path = tmp_path / "standing_roles.toml"
     path.write_text(ROLES_PATH.read_text(encoding="utf-8") + ARCHIVIST, encoding="utf-8")
     monkeypatch.setenv("OC_STANDING_ROLES", str(path))
-    s = Seats(Store.open())
+    store = Store.open()
+    backend = FakeBackend()
+    s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
 
     archivist = s.roles.role("archivist")
     assert (archivist.how, archivist.title, archivist.grace) == ("held", "Archivist", 1800.0)
@@ -247,9 +251,204 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     assert s.holder("archivist").session == A and s.holds("archivist", A).ok
     second = s.hand_over("archivist", to=B, page="[ap:ARCH02]", expect=1)
     assert (second.title, second.number, second.successor_of) == ("Archivist-002", 2, 1)
-    assert s.holder("archivist") == second
+    assert s.holder("archivist") == second.tenure
     assert s.holds("archivist", A).refusal == "You are retired: Archivist-002 holds the archivist; end your turn."
     assert s.holder("inbox") is None   # the other roles are untouched by it
+    assert [m["session"] for m in backend.sent] == [A]   # the stand-down line, the one message a retired holder gets
+    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Archivist-002")
+
+    got = s.deliver("role:archivist", "Run one pass over the archive.", label="Seat allocator", key="arch:1")
+    assert (got.state, got.session, got.resolved.redirect) == ("delivered", B, None)
+    old_page = s.deliver("[ap:ARCH01]", "And this one.", label="Seat allocator", key="arch:2")
+    assert old_page.session == B and old_page.resolved.redirect.startswith(
+        "[ap:ARCH01] is Archivist-001's page (handed over ") and old_page.resolved.redirect.endswith(
+        "UTC); delivered to the archivist, Archivist-002.")
+    assert [m["session"] for m in backend.sent] == [A, B, B]
 
     engine = SCRIPTS / "engine"
     assert [str(p) for p in engine.rglob("*.py") if "archivist" in p.read_text(encoding="utf-8").lower()] == []
+
+
+# ------------------------------------------------------------------ S-A: addresses, handover's prepare and tell, health
+
+class FakeBackend:
+    """Admits a message id once, as the host and OpenCode do; ``sent`` lists every admitted message in order."""
+
+    def __init__(self, backend: str = "claude"):
+        self.backend = backend
+        self.ids = iter(range(1, 10_000))
+        self.sent: list[dict] = []
+        self.busy: set[str] = set()      # sessions mid-turn: an idle send to one is refused
+        self.on_send = None
+
+    def mint(self) -> str:
+        return f"m{next(self.ids)}"
+
+    def send(self, session, message, *, message_id, stamp, when):
+        if when == "idle" and session in self.busy:
+            return Native("refused", "busy: its own turn is open")
+        if self.on_send:
+            self.on_send(session, message)
+        self.sent.append({"session": session, "message": message, "message_id": message_id, "when": when})
+        return Native("delivered", "fake delivered", message)
+
+    def look(self, session, message_id):
+        hit = next((m for m in self.sent if m["message_id"] == message_id), None)
+        return Native("delivered", "fake delivered", hit["message"]) if hit else None
+
+
+class FakeStarter:
+    """The world behind handover's prepare: a ladder, a template page, page creation and seat starts, recorded."""
+
+    TEMPLATE = ("You are **{number}**, Dan's {role}: a standing session. Your page is {page}. Your predecessor: "
+                "{predecessor}. Read your job page, then `oc.sh standing holder {role}`.")
+
+    def __init__(self, *sessions, fail: bool = False):
+        self.sessions = list(sessions)
+        self.fail = fail
+        self.pages: dict[str, str] = {}
+        self.starts: list[tuple] = []
+
+    def pick(self, role):
+        return "quick-ladder-pick", "fake ladder: cold"
+
+    def template(self, role):
+        return self.TEMPLATE.replace("{role}", role.name)
+
+    def page(self, role, title, text):
+        handle = f"[ap:PG{len(self.pages) + 1:04d}]"
+        self.pages[handle] = text.replace("{{new session page}}", handle)
+        return handle
+
+    def start(self, role, page, title, agent, *, explicit):
+        if self.fail:
+            raise RuntimeError("the seat start failed (exit 1): quota; nothing was registered")
+        self.starts.append((role.name, page, title, agent, explicit))
+        return self.sessions.pop(0)
+
+
+def wired(roles=None) -> tuple[Seats, FakeBackend]:
+    store = Store.memory()
+    backend = FakeBackend()
+    return Seats(store, roles or load(), door=Door(store, {"claude": backend, "opencode": backend})), backend
+
+
+def test_a_prepared_handover_picks_the_seat_writes_the_page_from_the_template_starts_it_and_tells_the_predecessor():
+    s, backend = wired()
+    s.hand_over("inbox", to=A, page="[ap:R4DHI2]")
+    starter = FakeStarter(B)
+    done = s.hand_over("inbox", starter=starter, carry="Two items wait; B0141 is out.")
+    assert (done.title, done.session, done.page, done.agent, done.pick) == (
+        "Inbox-002", B, "[ap:PG0001]", "quick-ladder-pick", "fake ladder: cold")
+    assert starter.starts == [("inbox", "[ap:PG0001]", "Inbox-002", "quick-ladder-pick", False)]
+    page = starter.pages["[ap:PG0001]"]
+    assert page.startswith("You are **Inbox-002**, Dan's inbox: a standing session. Your page is [ap:PG0001]. "
+                           "Your predecessor: Inbox-001 (page [ap:R4DHI2]).")
+    assert page.endswith("## From your predecessor\n\nTwo items wait; B0141 is out.")
+    assert s.holder("inbox").session == B and done.predecessor.session == A
+    assert [m["session"] for m in backend.sent] == [A]
+    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Inbox-002 holds the inbox. "
+                                                "End your turn.")
+    assert s.holds("inbox", A).refusal == "You are retired: Inbox-002 holds the inbox; end your turn."
+    named = s.hand_over("inbox", starter=FakeStarter(C), agent="quick-named-seat")
+    assert (named.title, named.agent, named.pick) == ("Inbox-003", "quick-named-seat", "named")
+
+
+def test_a_failed_start_changes_nothing_and_tells_no_one():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, page="[ap:K6O3E8]")
+    with pytest.raises(RuntimeError, match="nothing was registered"):
+        s.hand_over("allocator", starter=FakeStarter(B, fail=True))
+    assert s.holder("allocator").session == A and backend.sent == []
+
+
+def test_a_handover_that_lost_a_race_names_the_session_it_started():
+    s, _ = wired()
+    s.hand_over("inbox", to=A)
+    starter = FakeStarter(B)
+    real_start = starter.start
+
+    def raced(*args, **kw):   # the Manager installs another holder while this prepare runs
+        s.hand_over("inbox", to=C, tell=False)
+        return real_start(*args, **kw)
+
+    starter.start = raced
+    with pytest.raises(HandoverConflict, match=f"the session started for it, {B}, holds nothing"):
+        s.hand_over("inbox", starter=starter)
+    assert s.holder("inbox").session == C
+
+
+def test_a_stand_down_ends_the_tenure_tells_the_holder_and_the_role_reads_stopped():
+    s, backend = wired()
+    s.hand_over("allocator", to=A)
+    ended = s.stand_down("allocator")
+    assert (ended.ending, s.holder("allocator")) == ("stood_down", None)
+    assert backend.sent[-1]["message"].startswith("Standing seats writes: You are stood down: nobody holds the "
+                                                  "allocator now.")
+    assert s.health("allocator").state == "stopped" and "stood down" in s.health("allocator").reason
+    with pytest.raises(ValueError, match="nothing to stand down"):
+        s.stand_down("allocator")
+    assert s.hand_over("allocator", to=B).number == 2   # a hand-over restarts a stood-down role
+
+
+def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_names_itself():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, page="[ap:GZEQFC]", now=1_000)
+    s.hand_over("allocator", to=B, page="[ap:K6O3E8]", now=19_080)
+    by_page = s.deliver("[ap:gzeqfc]", "Top-up confirmed.", label="Seat allocator", key="k1")
+    assert by_page.session == B
+    assert by_page.resolved.redirect == ("[ap:gzeqfc] is Allocator-001's page (handed over 05:18 UTC); delivered to "
+                                         "the allocator, Allocator-002.")
+    by_session = s.resolve(A)
+    assert (by_session.role, by_session.holder.session) == ("allocator", B)
+    assert by_session.redirect.startswith(f"{A} is Allocator-001's session (handed over 05:18 UTC)")
+    assert s.resolve("[ap:K6O3E8]").redirect is None             # the holder's own page: no redirection line
+    assert s.resolve("[ap:PROG01]").kind == "program"            # not a role's page: oc_steer relays it
+    assert s.resolve("program:[ap:PROG01]").target == "[ap:PROG01]"
+    assert [m["session"] for m in backend.sent] == [A, B]        # A: only its stand-down line
+
+
+def test_nothing_is_delivered_to_a_retired_holder_even_when_the_role_changes_hands_mid_send():
+    s, backend = wired()
+    s.hand_over("allocator", to=A)
+
+    def handover_now(session, message):
+        if session == A and "Spend check" in message:
+            s.hand_over("allocator", to=B, tell=False)
+
+    backend.on_send = handover_now
+    got = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="race")
+    assert got.session == B and "changed hands during the send: sent again to Allocator-002" in got.detail
+    assert [m["session"] for m in backend.sent] == [A, B]
+    with pytest.raises(Unheld, match="nobody holds the inbox"):
+        s.deliver("role:inbox", "Anyone?", label="Seat allocator")
+
+
+def test_manager_is_the_inbox_while_it_covers_or_starts_else_the_primary():
+    s, _ = wired()
+    s.hand_over("primary", to=C, title="Manager-Session-341")
+    assert (s.resolve("manager").role, s.resolve("manager").holder.title) == ("primary", "Manager-Session-341")
+    s.hand_over("inbox", to=A)
+    assert s.resolve("manager").role == "inbox"                    # starting, within its grace
+    assert s.resolve("manager", inbox_health="overdue").role == "primary"
+    s.stand_down("inbox", tell=False)
+    assert s.resolve("manager").role == "primary"
+
+
+def test_health_reads_starting_then_covering_then_overdue_from_the_role_queue_and_the_backend():
+    s, _ = wired()
+    t0 = 1_000_000.0
+    s.hand_over("inbox", to=A, now=t0)
+    assert s.health("inbox", now=t0 + 60).state == "starting"
+    assert s.health("inbox", now=t0 + 3600).state == "covering"
+    n = role_queue.admit(s.store, "inbox", {"sender": "Conductor -001 of [ap:PROG01]", "state": "new"}, now=t0 + 3600)
+    late = s.health("inbox", now=t0 + 3600 + 21 * 60)
+    assert (late.state, late.reason) == ("overdue", f"item {n} from Conductor -001 of [ap:PROG01] waits for its "
+                                                    "disposition since 14:46 UTC")
+    gone = s.health("inbox", now=t0 + 3600, check_host=True, alive=lambda sid: (False, "its OpenCode session is gone"))
+    assert (gone.state, gone.facts["alive"]) == ("overdue", False)
+    from engine.seats import clock
+    s.hand_over("allocator", to=B, now=t0)
+    clock.record_done(s.store, "allocator", "wake", next_at=t0 + 7200, now=t0 + 4000)
+    assert s.health("allocator", now=t0 + 7200 + 60).state == "covering"
+    assert s.health("allocator", now=t0 + 7200 + 11 * 60).reason == "its wake due 15:46 UTC was missed by 11 minutes"

@@ -39,6 +39,7 @@ from .store import Store
 
 STATES = ("delivered", "pending", "uncertain", "refused")
 WHEN = ("now", "idle")
+SENDS_ENV = "OC_ENGINE_SENDS"   # "off": a Door built without adapters refuses every send (the test suite sets it)
 ENGINE_WHO = {"conversation": "engine", "kind": "script"}   # the send stamp's sender of the engine's own messages
 VOICE = ("sender", "rules", "nnn", "under", "reply", "via", "adds", "reminder", "worker_reminder", "who")
 
@@ -159,7 +160,11 @@ class Door:
         if backend is None:
             raise ValueError(f"{session!r} is not an exact session id (cc-… for Claude, ses_… for OpenCode)")
         if self._adapters is None:
-            self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
+            import os
+            if os.environ.get(SENDS_ENV) == "off":   # never a live session from a test that forgot its fakes
+                self._adapters = {"claude": _Off("claude"), "opencode": _Off("opencode")}
+            else:
+                self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
         return self._adapters[backend]
 
     def _settle(self, act, native: Native, *, retry: bool) -> Receipt:
@@ -232,6 +237,22 @@ def _stamp(message: str, who: dict) -> dict | None:
 
 
 # ---------------------------------------------------------------------------------------------- the two adapters
+
+class _Off:
+    """The adapter of a Door whose live sends are off (``OC_ENGINE_SENDS=off``): every send is refused, unsent."""
+
+    def __init__(self, backend: str):
+        self.backend = backend
+
+    def mint(self) -> str:
+        return str(uuid.uuid4())
+
+    def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        return Native("refused", f"live sends are off ({SENDS_ENV}=off): nothing was sent to {session}")
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        return None
+
 
 class ClaudeAdapter:
     """Claude Code through the host: the Send gate (``oc_steer.claude_gate``), then ``oc_steer.claude_send`` (open or

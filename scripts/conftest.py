@@ -71,6 +71,7 @@ def _private_engine_store(tmp_path, monkeypatch):
     (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise."""
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
+    monkeypatch.setenv("OC_ENGINE_SENDS", "off")   # a Door built without fakes refuses: no test reaches a live session
 
 
 @pytest.fixture(autouse=True)

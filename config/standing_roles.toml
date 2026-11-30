@@ -7,7 +7,9 @@
 #
 # A new standing seat is one more [role.‹name›] entry, its rung list in the ladders page and its row code in
 # oc_stamp.ROWS, plus its template and job pages; code only for a new kind of duty (§11.2).
-# The launch template pages arrive with S-A: until then `template` is declared empty.
+# `template` is the role's launch template page ({number} {page} {predecessor} filled in by a prepared handover); it
+# stays empty until the Conductor places the two pages, and a prepared handover refuses a role without one. `agent`
+# is the seat started when the ladder cannot be read.
 
 [role.inbox]
 title = "Inbox"
@@ -17,6 +19,7 @@ ladder = "inbox_agent"
 row = "MGR_TOOL.inbox"
 target = 0.3
 grace = "30m"
+agent = "quick-grok47sub-high"
 duties = [
   { name = "batch", kind = "batch" },                       # §13.3: the keeper sends the role's batch
   { name = "undisposed", kind = "nudge", after = "20m" },   # an item left new 20 min re-nudges the holder
@@ -30,6 +33,7 @@ ladder = "allocator_agent"
 row = "MGR_TOOL.allocator"
 target = 0.3
 grace = "65m"
+agent = "quick-opus55-max"
 duties = [
   { name = "wake", kind = "wake", every = "50m", text = "Allocator wake due: run one wake." },
 ]
