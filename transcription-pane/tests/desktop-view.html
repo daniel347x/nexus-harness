@@ -598,7 +598,8 @@
     const bar137=()=>rowOf(137).calls[0].node;bar137().click();  // a deliberate Inspect (the fixture never ACKs it)
     fx.mail={epoch:'mail',revision:1,selection:{backend:'claude',callRef:CALL,fileEpoch:t.fileEpoch,toolName:'Bash',identity:{}}};
     await until(()=>w.opcToolInspector.heldCallRef()===CALL,'the inspector holds row 137\'s call');
-    api.setFollow(false,{byScroll:true});fx.shortManagerOpen=true;hd.getElementById('history-reload').click();
+    api.setFollow(false,{byScroll:true});fx.shortManagerOpen=true;
+    await api.browse(api.state.session,api.state.scope,null,{reload:true});
     await until(()=>!fx.shortManagerOpen&&!api.state.loading,'the deliberate short-page reopen');
     const shortRun=mounted(),short=coverage(shortRun);
     check('the short-page reopen leaves the inspector holding the same call, but row 137 is genuinely not resident',
