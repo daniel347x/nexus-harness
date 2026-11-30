@@ -87,7 +87,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone microphone owner: the big button starts pauses and resumes; beside the box are ⏎ for another chunk and 📤 for Finish and send. The held stream is reused while healthy and replaced only when dead; capture is 16 kHz PCM with ordered chunk delivery and Refine. Each recording owns its draft id and detached finish; unapplied or empty chunks prevent automatic Send but still run the final structure pass. Finish and send waits for its own chunks then delegates to the existing Send adapter; cancel affects only that finish. Busy drafts stay frozen and ＋ opens a fresh one. Existing microphone release retries focus and hold-menu rules remain. A bounded page-local diagnostic trace records turn and draft identity chunk outcomes finish choices and the Send adapter's result without audio words or keys; diagnostics() only reads it and never changes dispatch.,
+  //   comment=Phone microphone owner: the big button starts pauses and resumes; beside the box are ⏎ for another chunk and 📤 for Finish and send. The held stream is reused while healthy and replaced only when dead; capture is 16 kHz PCM with ordered chunk delivery and Refine. Each recording owns its draft id and detached finish; unapplied or empty chunks prevent automatic Send but still run the final structure pass. Finish and send waits for its own chunks then delegates to the existing Send adapter; cancel affects only that finish. Busy drafts stay frozen and ＋ opens a fresh one. Existing microphone release retries focus and hold-menu rules remain. A bounded page-local trace records recorded and displayed draft ids selected Manager lifecycle chunk outcome labels finish choices and the Send adapter's disposition without audio words keys or arbitrary error text; diagnostics() only reads it and never changes dispatch.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -106,7 +106,8 @@
     function trace(r, phase, detail = {}) {
       try {
         diagnostics.push({ at: new Date().toISOString(), turn: r?.turn ?? null, draftId: r?.id ?? null,
-          managerId: options.targetId?.() ?? null, phase, ...detail });
+          managerId: options.targetId?.() ?? null, managerLifecycle: options.targetLifecycle?.() ?? null,
+          boxDraftId: draftId(), phase, ...detail });
         if (diagnostics.length > 200) diagnostics.shift();
       } catch (_) { /* Diagnostics never stop a recording or Send. */ }
     }
@@ -446,7 +447,7 @@
         return sendDraft?.(id);
       }).then(result => {
         trace(f.recording, 'automatic Send returned', { outcome: result === 'cancelled' ? 'structure wait cancelled' :
-          result?.reason ? 'Send stopped' : 'returned to receipt owner', ...(result?.reason ? { reason: String(result.reason).slice(0, 300) } : {}) });
+          result?.reason ? 'Send stopped' : 'returned to receipt owner', reasonAvailable: !!result?.reason });
       }).catch(error => {
         trace(f.recording, 'automatic Send threw');
         say('🎙 Finished, but Send failed: ' + (error?.message || error), true);

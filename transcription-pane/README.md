@@ -5673,7 +5673,17 @@ its cancel), its remaining chunks land and refine in its own draft by id (`phone
 pass runs and it sends exactly once; the pill a recording began on is never swept while its words are in flight
 (`drafts.hold`), ✕ Cancel send follows the pill on screen (tap back on a busy pill to cancel that turn), several turns
 may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
-(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`). **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
+(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`).
+
+**Finish-and-send diagnostics:** the last 200 stage events are kept in this page's memory from load: recording and draft
+identity, selected Manager, chunk Refine outcomes, the finish choice, and whether the ordinary Send returned a stop or
+handed delivery to its receipt. No audio, dictated words or provider keys are recorded, and no dispatch behavior changes.
+After a missing automatic Send, before reloading, open **⋯ → Strip diagnostics** (the first tap starts strip recording),
+then **Copy strip diagnostics** and paste the copy for the Manager. It includes the earlier Finish-and-send trace even
+when strip recording was off. Keep the approximate time and **Status messages** too. A completed final structure pass
+alone does not prove Send ran: an unapplied chunk Refine deliberately takes a plain Finish, which still structures the draft.
+
+**🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
 `phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft (a recording is
 none of these: passes run while 🎙 keeps recording) and at least 250 new characters since the last pass (10 passes a
 draft at most, one at a time, never restarted; a draft cleared or replaced by hand counts afresh), one call reviews the

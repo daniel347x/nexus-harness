@@ -6396,6 +6396,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
       deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
       targetId:()=>state.selected,  // passive diagnostic identity only; dictation never chooses or validates a target
+      targetLifecycle:()=>state.target?.lifecycle ?? null,
       began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),
       busyDraft:id=>!!(dictation && dictation.draining(id)) || !!sendGate?.waitingOn(id),
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},

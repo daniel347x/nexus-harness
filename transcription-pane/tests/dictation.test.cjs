@@ -143,7 +143,7 @@ test('Finish diagnostics distinguish an unapplied chunk from the later plain fin
 });
 
 test('Finish diagnostics distinguish a returned Send stop from a receipt-owned return and a thrown adapter', async () => {
-  for (const config of [{sendResult:{reason:'Manager native input is not ready; draft kept'}},{},{sendError:'fixture Send failure'}]) {
+  for (const config of [{sendResult:{reason:'Manager native input is not ready; draft kept'}},{sendResult:'cancelled'},{},{sendError:'fixture Send failure'}]) {
     const r=rig(config);
     await r.tap();r.talk(16000);await r.stop();await r.advance(500);
     assert.equal(r.log.sends.length,1);
@@ -152,8 +152,11 @@ test('Finish diagnostics distinguish a returned Send stop from a receipt-owned r
     assert.ok(events.some(row=>row.phase==='automatic Send entered'));
     const last=events.at(-1);
     assert.equal(last.phase,config.sendError?'automatic Send threw':'automatic Send returned');
-    if (!config.sendError) assert.equal(last.outcome,config.sendResult?'Send stopped':'returned to receipt owner');
-    if (config.sendResult) assert.equal(last.reason,config.sendResult.reason);
+    if (!config.sendError) assert.equal(last.outcome,config.sendResult==='cancelled'?'structure wait cancelled':config.sendResult?'Send stopped':'returned to receipt owner');
+    if (config.sendResult?.reason) {
+      assert.equal(last.reasonAvailable,true);
+      assert.ok(!JSON.stringify(events).includes(config.sendResult.reason),'the trace never copies arbitrary error or message text');
+    }
   }
 });
 
@@ -162,6 +165,16 @@ test('diagnostic identity read failures do not interrupt Finish and send', async
   await r.tap();r.talk(16000);await r.stop();await r.advance(500);
   assert.equal(r.log.sends.length,1);
   assert.equal(r.recorder.state(),'idle');
+});
+
+test('Finish diagnostics are bounded snapshots rather than a growing transcript', async () => {
+  const r=rig();
+  for (let i=0;i<35;i++) { await r.tap();r.talk(16000);await r.stop();await r.advance(500); }
+  const events=r.recorder.diagnostics();
+  assert.equal(events.length,200);
+  assert.ok(events[0].turn>1);
+  events[0].phase='changed outside the recorder';
+  assert.notEqual(r.recorder.diagnostics()[0].phase,events[0].phase);
 });
 
 test('each tap on ⏎ beside the box while recording sends a chunk and keeps recording; the timer on ⏎ starts again; the microphone is opened once', async () => {
