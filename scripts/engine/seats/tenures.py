@@ -13,8 +13,8 @@ index allows at most one open tenure per role, whatever writes.
   compare-and-swap: the handover happens only if tenure ``expect`` (0: none) is still the open one.
 - ``holds(role, session)``: whether a session holds a role now, and the refusal line a retired holder's verbs print.
 
-S-A adds the prepare and tell steps (seat pick, page, start, stand-down line), the stand-down, address resolution and
-the migration of today's registries; S-B the duties, health and recovery.
+``stand_down(role)`` ends a tenure with no successor. The prepare and tell steps are ``handover.py``'s, address
+resolution ``address.py``'s, the migration of today's registries ``migrate.py``'s; S-B adds the duties and recovery.
 """
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def holder(store: Store, roles: Roles, role: str) -> Tenure | None:
 #   id=engine-seats@hand_over,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The commit step of a handover (§14.1 step 2), the only writer of a role's holder: one BEGIN IMMEDIATE transaction closes the open tenure and opens the next with number + 1 (assigned here only; a held role's title is Title-NNN, an adopted or elected role's comes from the caller's reading). expect= is a compare-and-swap; two processes at once serialise and the partial unique index keeps one open tenure per role. S-A adds the prepare (seat pick, page, start) and tell steps.,
+#   comment=The commit step of a handover (§14.1 step 2), the only writer of a role's holder: one BEGIN IMMEDIATE transaction closes the open tenure and opens the next with number + 1 (assigned here only; a held role's title is Title-NNN, an adopted or elected role's comes from the caller's reading). expect= is a compare-and-swap; two processes at once serialise and the partial unique index keeps one open tenure per role. The prepare (seat, page, start) and tell (stand-down line) steps around it are handover.py's.,
 # ]
 def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | None = None, title: str | None = None,
               agent: str | None = None, expect: int | None = None, ending: str = "handover",

@@ -452,3 +452,27 @@ def test_health_reads_starting_then_covering_then_overdue_from_the_role_queue_an
     clock.record_done(s.store, "allocator", "wake", next_at=t0 + 7200, now=t0 + 4000)
     assert s.health("allocator", now=t0 + 7200 + 60).state == "covering"
     assert s.health("allocator", now=t0 + 7200 + 11 * 60).reason == "its wake due 15:46 UTC was missed by 11 minutes"
+
+
+def test_the_handover_race_a_message_to_the_inbox_stays_the_roles_and_the_retired_holders_verbs_change_nothing(
+        monkeypatch, tmp_path):
+    """§12.1 and §18 S-A's race (per D30): an item admitted while the inbox changes hands is in the ROLE's queue; the
+    retiring holder that got its nudge is refused when it acts on it, and the new holder disposes of it once. (The
+    keeper's `undisposed` nudge that tells the new holder is S-B's; past twice that time the batch carries the item
+    as not seen by the inbox, test_engine_batch.)"""
+    import oc_inbox_agent
+    s, _ = wired()
+    monkeypatch.setattr(oc_inbox_agent, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=1_000.0)
+    n = oc_inbox_agent.admit(session=A, sender="Conductor -001 of [ap:PROG01]", sender_kind="conductor",
+                             program="[ap:PROG01]", reply=None, sid=None, verb="writes", under=None, text="Done: R1.",
+                             now=1_000.0, state_dir=tmp_path)
+    s.hand_over("inbox", to=B, now=1_001.0, tell=False)          # the handover commits while the nudge is in flight
+    oc_inbox_agent.arrived(n, now=1_002.0, state_dir=tmp_path)    # it landed on the retiring holder
+    monkeypatch.setenv("OPENCODE_SESSION_ID", A)
+    with pytest.raises(oc_inbox_agent.Retired, match="You are retired: Inbox-002 holds the inbox; end your turn."):
+        oc_inbox_agent.hold(n, "Finished: R1", now=1_010.0, state_dir=tmp_path, band_reader=lambda: ("cold", ""))
+    assert role_queue.read(s.store, "inbox")["items"][str(n)]["state"] == "new"   # nothing changed, still the role's
+    monkeypatch.setenv("OPENCODE_SESSION_ID", B)
+    held = oc_inbox_agent.hold(n, "Finished: R1", now=1_020.0, state_dir=tmp_path, band_reader=lambda: ("cold", ""))
+    assert held["n"] == n and role_queue.waiting(role_queue.read(s.store, "inbox"))[0]["n"] == n
