@@ -969,7 +969,7 @@
     const u26Open=async (events,settled=true)=>{
       if(!dpanel.hidden)de('history-rounds-close').click();
       deskFixture.E1=events;
-      await dapi.browse(dapi.state.inventory[0]);
+      await dapi.browse(dapi.state.inventory[0],null,null,{reload:true});
       await until(()=>!dapi.state.loading&&drow('D40 answer'),'represented fixture words');
       badge.click();await until(()=>!dpanel.hidden&&(!settled||dli('D40')),'represented list row');
       await sleep(30);

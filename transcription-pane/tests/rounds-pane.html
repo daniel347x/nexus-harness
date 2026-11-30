@@ -138,7 +138,7 @@
     check('off on first load, no pane divider; one hidden pop-up list',button('rounds').getAttribute('aria-pressed')==='false'&&!shown(he('rounds-pane'))&&!shown(he('rounds-divider'))&&hd.querySelectorAll('#history-rounds-list').length===1);
     for(const p of ['tool','sidebar'])button(p).click();await frames();
     timings.outline_opens=[];
-    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s);await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
+    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s,null,null,{reload:true});await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
       timings.outline_opens.push({session:s.sessionRef,elapsed_ms:+(performance.now()-begin).toFixed(2),lean_pages:inert.requests.slice(before).filter(u=>u.includes('lean=1')).length});};
     await open();
     let list=he('history-rounds-list'),panel=he('history-rounds'),viewport=he('history-viewport'),pill=he('history-latest-badge');

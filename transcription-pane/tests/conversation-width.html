@@ -229,7 +229,7 @@
     // paused line well below it, then change width and press First before the observer's next frame. The browser's own
     // ResizeObserver must not return to that old line. Keep all preceding waits, assertions and frame scheduling intact.
     page={...page,events:events.map((event,n)=>({...event,seq:n,kind:n===0?'user':event.kind}))};
-    await api.browse(session);await until(()=>state.rows.size===60&&state.rows.get(state.order[0])?.seq===0,'the position-zero window');await frames();
+    await api.browse(session,null,null,{reload:true});await until(()=>state.rows.size===60&&state.rows.get(state.order[0])?.seq===0,'the position-zero window');await frames();
     await pause(35);
     const first=state.rows.get(state.order[0]),loaded=[...state.rows.values()],generation=state.generation;
     const eventReads=()=>inert.requests.filter(url=>url.startsWith('/api/claude/events')).length,readCount=eventReads();

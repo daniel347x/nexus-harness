@@ -118,7 +118,7 @@
     record('nothing selected: the ribbon has its offer, and ＋ and ↳ are still there',!!offer&&/Click here to select/.test(offer.textContent)&&seen(plus)&&seen(arrow));
     await press(plus);await until(()=>opened(newForm),'the box with nothing selected');
     record('nothing selected: ＋ still opens the real box',opened(newForm));
-    await press(plus);await api.browse(kept);await frames();
+    await press(plus);await api.browse(kept,null,null,{reload:true});await frames();
     record('fixture: the conversation is back',state.session?.uuid===newest.uuid);
 
     // Opening moves nothing behind it.
