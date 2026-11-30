@@ -192,19 +192,44 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
         f"its folder, and `curl -s {ADDRESS.format('RPT001')}` gives the same source. Never a summarizing fetch."]
     assert rest.startswith('## Brief\n\nWhat the page is about.\n\n## How this page is written and landed\n\n')
     assert '--keep-under "[ap:RPT001]"' in rest and 'oc.sh view "[ap:PROGAA]"' in rest and '/' + quick not in rest
+    assert ('\n- Read HTML REPORT [ap:JMH50D] first: its section 1 says what this page covers when nobody asked for it '
+            "by name, and its section 2 how you dig in before you write. Words of Dan's in the brief above outrank "
+            'both.\n- Dig in before you write; it may take time. One free look first: oc.sh engage "[ap:PROGAA]". Then '
+            'the standing account, in the background: oc.sh view "[ap:PROGAA]" -v --no-modal --wait 3000. Then your '
+            'questions to the boom, one for each thing the page turns on, side by side in the background: oc.sh view '
+            '"[ap:PROGAA]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:RPT001]". And oc.sh ask to the '
+            "program's Conductor or to the worker who did a piece (--max 540 --when-idle 300). Then the records they "
+            'point to.\n- When it is written: ') in rest
+    assert rest.endswith('## Result: what you read, whom you asked, what you checked yourself, what you inferred.')
     assert (world['repo'].path / quick).is_dir()
     card = ProgramCards().load('PROGAA')
     assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '17:29'}]
 
 
 @pytest.mark.parametrize('change,message', [
-    ({'name': 'x' * 61}, '1 to 60 characters'), ({'brief': ' \n '}, 'the brief is empty'),
+    ({'name': 'x' * 61}, '1 to 60 characters'),
+    ({'brief': ' \n ', 'trigger': 'discretion'}, 'the brief is empty: a report at your discretion names its DECISION'),
+    ({'brief': None, 'trigger': 'request'}, 'the brief is empty'),
 ])
 def test_open_refuses_a_long_name_and_an_empty_brief_before_any_write(world, change, message):
     world['tree'].calls.clear()
     with pytest.raises(H.Refused, match=message):
         opened(world, **change)
     assert not world['tree'].writes()
+
+
+@pytest.mark.parametrize('trigger', ['stop', 'wave'])
+def test_a_programs_own_report_needs_no_brief_and_gets_the_standing_line(world, trigger):
+    standing = (f"None was written. This is the program's own report (trigger: {trigger}): nobody asked for it by "
+                'name. HTML REPORT [ap:JMH50D] section 1 says what it covers, and section 2 how its writer finds what '
+                'matters.')
+    opened(world, trigger=trigger, brief=None)
+    assert note(world, '[ap:RPT001]').split('\n\n', 1)[1].startswith(f'## Brief\n\n{standing}\n\n{H.BRIEFING}\n\n')
+    world['clock']['now'] += 3600
+    opened(world, trigger=trigger, brief=' \n', reuse='[ap:RPT001]', by='cc-second')
+    page = note(world, '[ap:RPT001]')
+    assert page.index(f'## Brief\n\n{standing}\n\n## Brief · ') == page.index('## Brief')
+    assert f'## Brief · 2026-11-28 18:29 · opened by cc-second\n\n{standing}\n\n{H.BRIEFING}\n\n' in page
 
 
 @pytest.mark.parametrize('state', ['sealed', 'archived', 'none'])
@@ -230,6 +255,8 @@ def test_a_home_that_takes_no_write_needs_under_and_its_file_still_finds_its_fol
     if state == 'none':
         assert 'Home →' not in head and 'File → reports/2026/11/RPT001/index.html, in nexus-data' in head
         assert 'oc.sh view' not in page['note'] and folder(world) == world['repo'].path / 'reports/2026/11/RPT001'
+        assert 'Dig in before you write' not in page['note'] and 'oc.sh engage' not in page['note']
+        assert '- Read HTML REPORT [ap:JMH50D] first: its section 1 says' in page['note']
     else:
         assert 'Home → [ap:PROGAA]' in head and lines[-1] == f'⚠️ no card line: [ap:PROGAA] is {state}'
         assert '/artifacts/RPT001' in str(folder(world))
@@ -388,3 +415,12 @@ def test_the_cli_refuses_with_exit_1_and_bad_use_is_2(world, monkeypatch, capsys
     with pytest.raises(SystemExit) as bad:
         H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'x', '--trigger', 'later', '--brief-file', '-'])
     assert bad.value.code == 2
+    capsys.readouterr()
+    monkeypatch.setenv('OC_CARD_BY', 'cc-cli')
+    world['tree'].calls.clear()
+    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'x', '--trigger', 'discretion']) == 1
+    assert capsys.readouterr().err.startswith('❌ the brief is empty: a report at your discretion')
+    assert not world['tree'].writes()
+    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The design', '--trigger', 'stop']) == 0   # no brief
+    assert capsys.readouterr().out.split('\n', 1)[0] == '🖼️ report [ap:RPT001] · The design · being written'
+    assert "## Brief\n\nNone was written. This is the program's own report (trigger: stop)" in note(world, '[ap:RPT001]')

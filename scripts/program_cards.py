@@ -221,9 +221,9 @@ def _report_refusal(reports):
     return ('❌ A done Result names its HTML report, or says why there is none. Nothing was written.\n'
             '   · it has landed, or is being written:   add  --report "[ap:‹ID›]"     '
             f'(newest on this card: {_newest(reports)})\n'
-            '   · none yet: start one, then run this again (about 15 minutes; 🎼 HTML REPORT · taking a request '
+            '   · none yet: start one, then run this again (about half an hour; 🎼 HTML REPORT · taking a request '
             '[ap:GHP6FU] §0):\n'
-            '       oc.sh html open --about "[ap:‹ROOT›]" --name "‹what the page is›" --trigger stop --brief-file -'
+            '       oc.sh html open --about "[ap:‹ROOT›]" --name "‹what the page is›" --trigger stop'
             '     (then the two commands it prints)\n'
             '   · this stop has none:   add  --no-report "‹why, in a line›"     (it is shown on the card)')
 

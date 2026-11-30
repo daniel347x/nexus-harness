@@ -2,7 +2,7 @@
 """oc.sh html: the one door of an HTML report. A report is one Anchor Point with one folder and one address.
 
     oc.sh html open --about "[ap:X]" --name "‹60 characters at most›" --trigger stop|wave|discretion|request
-                    --brief-file ‹file | -› [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
+                    [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                     [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
     oc.sh html land "[ap:‹ID›]" [--name "…"] [--human "[ap:…]" …] [--also "[ap:…]" …]
 
@@ -10,13 +10,15 @@ open finds the home (the program X sits in: live, sealed, archived or none), min
 ‹name›, #prog-html; its own AP-ID is the report's identifier) under the home's root or --under, writes its head, the
 brief and the writer's briefing into it, makes its folder in nexus-data (Exporter.folder_for), puts its line on the
 card as being written, and prints the writer's start command and the land command. --reuse takes an existing report
-up again (a dead writer's, or one to update) and mints nothing.
+up again (a dead writer's, or one to update) and mints nothing. The brief is what only the taker holds: at a stop or
+a wave's end it may be left out, and one standing line takes its place; at discretion and on request it is required.
 
 land checks index.html, commits the folder (Exporter.commit_artifact, under the export's lock), marks the page landed,
 puts the landed line on the card(s) and on each For-the-human page that can still be written (looked at first, never
 tried), checks the address answers, and prints the report's line first. Run again, it repeats nothing already done.
 
-Spec: [ap:7KCEA8] rev 2, page B §1 and §6; the contract is page D §1, locked by DECISION [ap:OHVTJN].
+Spec: [ap:7KCEA8] rev 2, page B §1 and §6, as amended by rev 2.1 [ap:ZE2IP8] §3; the contract is page D §1, locked
+by DECISION [ap:OHVTJN] and amended by DECISION [ap:QXASD1].
 Exit 0 done (warnings included) · 1 refused or a failed check, nothing published · 2 bad use.
 """
 from __future__ import annotations
@@ -49,6 +51,9 @@ AP = re.compile(r'\[ap:([A-Za-z0-9]{6})\]')
 BRIEFING = '## How this page is written and landed'
 FOR_AGENT = ('For an agent: read the file itself; its source carries every diagram. `oc.sh export dir "[ap:{id}]"` '
              'prints its folder, and `curl -s {address}` gives the same source. Never a summarizing fetch.')
+# The brief of a program's own report (a stop, a wave's end) when its taker wrote none (rev 2.1 §3.2).
+NO_BRIEF = ("None was written. This is the program's own report (trigger: {trigger}): nobody asked for it by name. "
+            'HTML REPORT [ap:JMH50D] section 1 says what it covers, and section 2 how its writer finds what matters.')
 
 
 class Refused(Exception):
@@ -209,20 +214,25 @@ def head_block(head: dict, *, ident: str, file_line: str) -> str:
 
 
 def briefing(ident: str, home_core: str | None) -> str:
-    """The writer's fixed briefing (D §1.1), the same every time: with it the note is a fresh writer's whole prompt."""
-    boom = (f'- For a gap the records leave: a question to the boom about the program (oc.sh view "[ap:{home_core}]" -v '
-            f'--no-modal --hint-file - --wait 3000 --keep-under "[ap:{ident}]", in the background), and oc.sh ask to '
-            "the program's Conductor or to the worker who did the piece (--max 540 --when-idle 300).\n"
-            if home_core else '')
+    """The writer's fixed briefing (D §1.1, as rev 2.1 §3.1 amends it), the same every time: with it the note is a
+    fresh writer's whole prompt. The dig-in bullet names the home program, so a page in no program has none."""
+    dig = (f'- Dig in before you write; it may take time. One free look first: oc.sh engage "[ap:{home_core}]". Then '
+           f'the standing account, in the background: oc.sh view "[ap:{home_core}]" -v --no-modal --wait 3000. Then '
+           'your questions to the boom, one for each thing the page turns on, side by side in the background: '
+           f'oc.sh view "[ap:{home_core}]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:{ident}]". And '
+           "oc.sh ask to the program's Conductor or to the worker who did a piece (--max 540 --when-idle 300). Then "
+           'the records they point to.\n'
+           if home_core else '')
     return (f'{BRIEFING}\n\n'
             'You are the writer of this report: a quick worker started on this page, or the taker itself. Either way:\n'
             f'- Write the page as index.html in the folder `oc.sh export dir "[ap:{ident}]"` prints: one self-contained '
             'file, pictures inline. Commit nothing yourself.\n'
             f'- Its head shows its name and [ap:{ident}], as text Dan can copy.\n'
-            '- Read HTML REPORT [ap:JMH50D] before you write.\n'
-            f'{boom}'
+            '- Read HTML REPORT [ap:JMH50D] first: its section 1 says what this page covers when nobody asked for it by '
+            "name, and its section 2 how you dig in before you write. Words of Dan's in the brief above outrank both.\n"
+            f'{dig}'
             f'- When it is written: oc.sh html land "[ap:{ident}]". Its first printed line opens your Result, which you '
-            'write below as ## Result: what you read, what you checked yourself, what you inferred.')
+            'write below as ## Result: what you read, whom you asked, what you checked yourself, what you inferred.')
 
 
 def _split(note: str) -> tuple[str, str]:
@@ -293,7 +303,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60 or an empty brief before any write, warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion or on request, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time) -> list[str]:
@@ -301,10 +311,11 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     name = ' '.join((name or '').split())
     if not name or len(name) > NAME_CHARS:
         raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(name)} given)')
-    if not (brief or '').strip():
-        raise Refused('the brief is empty: say what the page is about, its centrepiece and the records to read')
     if trigger not in TRIGGERS:
         raise Refused(f'--trigger is one of {", ".join(TRIGGERS)}')
+    if not (brief or '').strip() and trigger not in ('stop', 'wave'):
+        raise Refused('the brief is empty: a report at your discretion names its DECISION, and one on request carries '
+                      'his words')
     home = await find_home(wf, about)
     if home['state'] != 'live' and not under:
         raise Refused(f'no report page can sit under its home: {home["why"]}. Add --under "[ap:‹a page that takes a '
@@ -324,7 +335,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
             lines.append(f"⚠️ already open: [ap:{L.ap_of(child['name'])}] · {_name_of(child['name'])} · being "
                          f"written since {since}")
     parent = under or (home['root'] or {}).get('id')
-    words = brief.strip()
+    words = (brief or '').strip() or NO_BRIEF.format(trigger=trigger)
     if reuse:
         if not AP.fullmatch(reused):
             raise Refused('--reuse takes the report\'s [ap:ID]')
@@ -539,7 +550,8 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument('--about', required=True, help='[ap:X]: what the report explains; its program is the home')
     o.add_argument('--name', required=True, help=f'the report\'s name, {NAME_CHARS} characters at most')
     o.add_argument('--trigger', required=True, choices=TRIGGERS)
-    o.add_argument('--brief-file', required=True, help="the taker's brief, a UTF-8 file; '-' = standard input")
+    o.add_argument('--brief-file', help="what only the taker holds, a UTF-8 file; '-' = standard input. Optional at "
+                   'stop and wave (none: one standing line); required at discretion and request')
     o.add_argument('--under', help='[ap:page]: where the report page sits when its home takes no write')
     o.add_argument('--reuse', help='[ap:ID]: take an existing report up again (nothing minted)')
     land = sub.add_parser('land', help='check the page and publish it: page, cards, For-the-human pages, Git')
@@ -555,7 +567,8 @@ async def _run(args) -> list[str]:
     from oc_common import WorkflowyHTTP
     async with WorkflowyHTTP() as wf:
         if args.verb == 'open':
-            brief = sys.stdin.read() if args.brief_file == '-' else Path(args.brief_file).read_text(encoding='utf-8')
+            brief = ('' if args.brief_file is None else sys.stdin.read() if args.brief_file == '-'
+                     else Path(args.brief_file).read_text(encoding='utf-8'))
             return await open_report(wf, about=args.about, name=args.name, trigger=args.trigger, brief=brief,
                                      human=args.human, also=args.also, under=args.under, reuse=args.reuse)
         return await land_report(wf, args.report, name=args.name, human=args.human, also=args.also)
