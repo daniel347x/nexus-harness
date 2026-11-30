@@ -321,8 +321,8 @@
     if (panel?.hover && !panel.sticky) closePanel();
   }
   function leaveHover(related) {
-    if (panel?.sticky || panel?.node.contains(related) || panel?.anchor?.contains(related)) return;
     cancelHover();
+    if (!panel?.hover || panel.sticky || panel.node.contains(related) || panel.anchor?.contains(related)) return;
     if (mount) mount.hoverClose = mount.node.ownerDocument.defaultView.setTimeout(() => {
       if (panel?.hover && !panel.sticky) closePanel();
     }, 120);
