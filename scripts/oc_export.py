@@ -331,6 +331,11 @@ class Exporter:
         units[unit.root_id] = {"kind": unit.kind, "root_id": unit.root_id, "core": unit.core, "folder": unit.folder}
         self.save_state(units=units)
 
+    def forget(self, unit: Unit) -> None:
+        units = self.state().get("units") or {}
+        if units.pop(unit.root_id, None) is not None:
+            self.save_state(units=units)
+
     def cursor(self) -> str | None:
         """The journal position everything before which is committed: the last commit's Journal-Through line, or
         the local position a run that found nothing to commit recorded (whichever is later)."""
@@ -367,7 +372,14 @@ class Exporter:
         started = time.perf_counter()
         out = Outcome(unit=unit.core or unit.root_id[:8])
         try:
-            records = await self.source.records(unit.root_id)
+            try:
+                records = await self.source.records(unit.root_id)
+            except ExportFailed as error:
+                if not gone_error(error):
+                    raise
+                out.skipped = "gone from Workflowy: its files stay"
+                self.forget(unit)
+                return out
             unit.root_id = root_id_of(records, unit.root_id)
             root, nodes = L.build_tree(records, unit.root_id)
             unit.core = L.ap_of(root.name) or unit.core or root.id.replace("-", "")[:8]
@@ -392,11 +404,15 @@ class Exporter:
             chapters = f"{folder}/README.md" in committed and f"{folder}/PROGRAM.md" not in committed
             written, notes = [], []
             removed = self.journaled_removals(folder, deletes, nodes)
+            if not chapters and L.holds_unit(root):
+                chapters, full = True, True  # a program or tagged Dock inside keeps its own folder, never copied
+                if f"{folder}/PROGRAM.md" in committed:
+                    removed.append(f"{folder}/PROGRAM.md")
             if not chapters:
                 data = None
                 if L.visible_bytes(root) < 2 * self.settings.cap:  # far past the cap: no whole-program render
                     body = await self.source.render(root.id)
-                    data = L.with_header(L.header(root.id, unit.core, unit.core, root.created, "live"), body)
+                    data = L.with_header(L.header(root.id, L.ap_of(root.name), unit.core, root.created, "live"), body)
                 if data is not None and len(data) < self.settings.cap:
                     self.put(f"{folder}/PROGRAM.md", data, written)
                 else:
@@ -891,6 +907,12 @@ class Exporter:
         path = self.repo.path / "reports" / f"{day:%Y}" / f"{day:%m}"
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+
+def gone_error(error: Exception) -> bool:
+    """The daemon's answer for a node that is no longer in Workflowy (deleted, or archived and deleted)."""
+    text = str(error).lower()
+    return any(word in text for word in ("not found", "notfound", "did not resolve", "no such node", "does not exist"))
 
 
 def root_id_of(records: list[dict], handle: str) -> str:

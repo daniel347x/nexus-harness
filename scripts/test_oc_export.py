@@ -417,3 +417,87 @@ def test_dir_outside_any_program_is_reports(world):
     src.add(uid(50), "[ap:TODO01] a to-do", parent=uid(0))
     path = run(world["ex"].folder_for(uid(50)))
     assert "/reports/2026/" in str(path)
+
+
+# ----------------------------------------------------------------------------- phase 3: Docks by tag
+
+def tagged_dock(src, dock=uid(60), name="[ap:DOCKAA] 📚 Research Notes Demo docs #wfy-ns #git--nexus"):
+    src.add(uid(0), "Workflowy Root")
+    src.add(dock, name, parent=uid(0), note="the Dock's description", created=T0)
+    src.add(uid(61), "[ap:PAGEAA] The method", parent=dock, note="how it works", created=T0 + 100)
+    return dock
+
+
+def test_the_dock_tag_is_inert_to_the_slice_postfix_grammar():
+    # NEXUS f8_slice_policy.slice_tag_variant_match: 'nexus' and 'none' are not postfix words (expand, suppress,
+    # deprecated; Docks: local, fav), and 'git' is no Dock family, so #git--nexus never makes or hides a Dock.
+    assert not L.is_dock("x #git--nexus") and not L.is_dock("x #git--none")
+    assert L.is_dock("x #wfy-ns #git--nexus") and L.has_tag("x #wfy-ns #git--nexus", "git--nexus")
+
+
+def test_a_tagged_dock_is_kept_under_docks_by_the_same_file_rule(world):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    dock = tagged_dock(src)
+    outcomes = run(ex.now(dock, "the first now"))
+    assert [o.folder for o in outcomes] == ["docks/DOCKAA--research-notes-demo"]
+    files = repo.ls_files("docks")
+    assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md"]            # a book; no card for a Dock
+    assert L.parse_header((repo.path / files[0]).read_text(encoding="utf-8"))["program"] == "DOCKAA"
+    assert ex.units()[dock].kind == "dock"
+
+
+def test_an_untagged_dock_is_never_exported(world):
+    src, ex = world["src"], world["ex"]
+    dock = tagged_dock(src, name="[ap:DOCKBB] 📚 Notes #wfy-ns")
+    assert run(ex.now(dock, "no tag")) == []
+
+
+def test_a_tagged_dock_is_watched_after_its_first_now(world):
+    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
+    dock = tagged_dock(src)
+    write_journal(jdir, [])
+    run(ex.tick())
+    run(ex.now(dock, "the first now"))
+    src.nodes[uid(61)]["note"] = "how it works, revised"
+    t = E.parse_time("2026-11-30T09:00:00Z")
+    write_journal(jdir, [journal_line(uid(61), [uid(0), dock, uid(61)], t="2026-11-30T09:00:00.000Z")])
+    clock["now"] = t + 130
+    outcomes = run(ex.tick())
+    assert [o.unit for o in outcomes] == ["DOCKAA"] and outcomes[0].commits == 1
+    assert "revised" in (repo.path / "docks/DOCKAA--research-notes-demo/PROGRAM.md").read_text(encoding="utf-8")
+
+
+def test_a_program_inside_a_tagged_dock_stays_its_own_folder(world):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    dock = tagged_dock(src)
+    program(src)
+    src.nodes[uid(1)]["parent_id"] = dock                       # the program sits inside the tagged Dock
+    out = run(ex.export_unit(E.Unit("dock", dock), reason="test", journal_through=None, full=True))
+    files = repo.ls_files(out.folder)
+    assert f"{out.folder}/README.md" in files and f"{out.folder}/PROGRAM.md" not in files   # never a book
+    assert not any("EU5RD2" in f or "QC9R2T" in f for f in files)
+    assert run(ex.units_for(uid(3)))[0].kind == "program"       # a write in it belongs to the program
+
+
+def test_a_tagged_dock_inside_a_program_stays_out_of_the_program(world):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    src.add(uid(70), "[ap:SCRTCH] 🧪 scratch #wfy-ns--local #git--nexus", parent=uid(1))
+    src.add(uid(71), "[ap:INSIDE] a page in it", parent=uid(70))
+    out = export(world)
+    files = repo.ls_files(out.folder)
+    assert f"{out.folder}/README.md" in files and not any("SCRTCH" in f or "INSIDE" in f for f in files)
+    assert run(ex.units_for(uid(71)))[0].kind == "dock"
+
+
+def test_a_unit_gone_from_workflowy_is_forgotten_and_keeps_its_files(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    dock = tagged_dock(src)
+    run(ex.now(dock, "the first now"))
+
+    async def gone(handle):
+        raise E.ExportFailed(f"node.export {handle}: Node not found")
+    monkeypatch.setattr(src, "records", gone)
+    out = run(ex.export_unit(E.Unit("dock", dock, "DOCKAA"), reason="journal", journal_through=None))
+    assert out.skipped.startswith("gone from Workflowy") and out.error is None
+    assert dock not in ex.units() and repo.ls_files("docks")

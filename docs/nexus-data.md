@@ -76,6 +76,40 @@ oc.sh export timer --install | --on | --off | --status
   commit carries it. Files over 5 MB are not committed (keep them in the Library and write a pointer).
 - **`status`** also names any folder written to after it moved out of `quick/` (a stored path that went stale).
 
+## Before anything leaves Workflowy: the checkpoint
+
+- **The hook:** the first statement of `oc_freeze.archive_delete`, the one `node.delete` of archived material, runs
+  `oc_export.checkpoint` with the archive's own Workflowy connection. Its three callers are the cut's archive step
+  (`oc_archive_daily.export_pending`), sealed programs (`oc_archive_sealed.commit_staged`) and old Manager Sessions
+  (`oc_carry_forward.archive_block`). **Fail closed:** if the export is set up and the commit fails (the repository
+  missing, its lock held past ten minutes, a render failing), it raises `ArchiveRefused`: nothing is deleted, the
+  verified archive file is kept, the next run tries again. **With the export not set up** (no settings file) it lets
+  the delete through as before.
+- **What it commits:** a program root about to leave is exported in full; an **earlier-record Dock**
+  (`‹program› · earlier record, cut at -NNN`, tied to its program by the cut ledger's `dock` and `root`, else by its
+  name and the `Moved out of [ap:…]` line of its note) has every page in it rendered into its program's folder: a page
+  that had a file is rendered into that same file (found by AP-ID), a page that sat inside another page gets a file of
+  its own; a block of old sessions does both for everything inside. One commit each, made even when nothing changed,
+  with a `leaving` line per page and `Archive: ‹file›`. The folder's README lists those pages under *No longer in
+  Workflowy here* as `archived to ‹file›`, and keeps that mark from then on.
+- **Why a cut needs nothing else:** a move is not an edit. When the cut moves pages out of the program, their files
+  stay where they are; the checkpoint just before the delete is the only moment that matters.
+- **The hand path:** `oc.sh archive_cut … --apply` prints the calls for the archive step; before the `node.delete` it
+  prints `oc.sh export now "‹Dock›" --reason "…"` (exit 1: stop, nothing is deleted; exit 2: not set up, go on). The
+  batch command `oc.sh archive_daily --export-only --apply` runs the checkpoint itself.
+- **Not covered:** a delete typed by hand that skips that line, and a page deleted by hand in Workflowy (the journal
+  does not see it; its file stays).
+
+## Anchor Docks, by a tag
+
+Tag a Dock `#git--nexus` and run `oc.sh export now "[ap:DOCK]" --reason "…"` once: it is kept from then on at
+`docks/‹AP›--‹name›/` (the UUID's first 8 hex when it has no AP-ID), by the same file rule (`PROGRAM.md` while small,
+else `README.md` and a file per record), with no card. The journal watches it like a program, and the nightly sweep
+renders it again. A program inside a tagged Dock, or a tagged Dock inside a program, stays its own folder and is never
+copied into the other (a unit holding one is always chapters). A Dock edited by hand reaches Git after the next cache
+refresh. The tag is inert to the slice grammar: `nexus` and `none` are no postfix words and `git` is no Dock family.
+A unit whose root is gone from Workflowy is dropped from the watch list; its files stay.
+
 ## Commits
 
 One program per commit, a subject a person would write (`RT86BM · Claude host architecture · 3 changed`), the paths,

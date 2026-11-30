@@ -91,6 +91,16 @@ def is_program_root(name: str | None) -> bool:
     return has_tag(name, ROOT_TAG)
 
 
+def is_unit_root(name: str | None) -> bool:
+    """A root the export keeps as its own folder: a program root, or a Dock tagged #git--nexus."""
+    return is_program_root(name) or (is_dock(name) and has_tag(name, DOCK_TAG))
+
+
+def holds_unit(node: "Node") -> bool:
+    """Does anything beneath this node keep its own folder? Then the node is never a book (no copy twice)."""
+    return any(is_unit_root(child.name) or holds_unit(child) for child in node.children)
+
+
 def is_frozen(name: str | None) -> bool:
     return has_tag(name, FROZEN_TAG)
 
@@ -285,8 +295,8 @@ def place(root: Node, unit_folder: str, existing_dirs: dict[str, str] | None = N
                 out.card = child
                 claim(child, child.id)
                 continue
-            if is_program_root(child.name):
-                continue
+            if is_unit_root(child.name):
+                continue  # a program, or a Dock tagged #git--nexus, inside stays its own folder
             if is_dock(child.name):
                 sub = existing_dirs.get(ident(child.id, child.name)) or subfolder_name(child.id, child.name)
                 path = f"{folder}/{sub}"
