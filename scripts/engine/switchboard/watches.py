@@ -453,7 +453,8 @@ def _turn(phase: str | None) -> str | None:
 def _who(stamp) -> dict:
     import oc_stamp
     read = oc_stamp.read_send_stamp(stamp) if stamp else None
-    return {k: read.get(k) for k in ("kind", "sender", "sender_kind")} if read else {}
+    return {"stamp_kind": read.get("kind"), "sender": read.get("sender"), "sender_kind": read.get("sender_kind")} \
+        if read else {}
 
 
 def _quiet(read, *args):

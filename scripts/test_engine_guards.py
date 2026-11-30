@@ -17,7 +17,7 @@ import shutil
 
 import pytest
 
-from engine.store import Store, WriteRefused
+from engine.store import Store, StoreError, WriteRefused
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
@@ -70,6 +70,31 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 continue
             if any(n == m or n.startswith(m + ".") for n in names for m in ("engine.meta", "engine.switchboard")):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
+    return found
+
+
+ALLOWED = {"switchboard": ("engine.store", "engine.door", "engine.seats", "engine.meta", "engine.switchboard")}
+
+
+def engine_imports_beyond(engine: Path, package: str) -> list[str]:
+    """A package's code importing an engine module §9 does not allow it (the Switchboard: the Store, the Door, Seats
+    and Meta; never the keeper, which calls each module's step)."""
+    found = []
+    allowed = ALLOWED[package]
+    for path in python_files(engine / package):
+        here = ["engine", *path.relative_to(engine).parts[:-1]]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = ".".join((here[:len(here) - node.level + 1] if node.level else []) + ([node.module] if node.module
+                                                                                         else []))
+                names = [base] if node.module or not node.level else [f"{base}.{a.name}" for a in node.names]
+            else:
+                continue
+            for n in names:
+                if (n == "engine" or n.startswith("engine.")) and not any(n == a or n.startswith(a + ".") for a in allowed):
+                    found.append(f"{path.relative_to(engine)}:{node.lineno} imports {n}")
     return found
 
 
@@ -145,3 +170,28 @@ def test_no_caller_outside_the_engine_opens_the_store_file(planted):
         "scripts/oc_planted.py names " + STORE_FILE,
         "scripts/oc_planted_too.py opens SQLite where the engine's store lives"]
     assert store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is
+
+
+def test_the_switchboard_writes_only_sb_tables(planted):
+    store = Store.memory()
+    with pytest.raises(WriteRefused, match="module 'sb' may write only sb_\\* tables, not seats_items"):
+        with store.write("sb") as tx:   # the planted violation, at run time
+            tx.execute("CREATE TABLE seats_items(v TEXT)")
+    engine = planted / "scripts" / "engine"
+    assert foreign_writes(engine) == []
+    (engine / "switchboard" / "planted.py").write_text(
+        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('DELETE FROM seats_items')\n",
+        encoding="utf-8")
+    assert foreign_writes(engine) == ["switchboard/planted.py:2 sb code writes as 'seats'"]
+    with pytest.raises(StoreError, match="not an event kind"):   # the journal's closed list (P7)
+        store.event("sb", "seat.wondered")
+    assert foreign_writes(ENGINE) == []   # the repository as it is
+
+
+@pytest.mark.parametrize("line", ["from ..keeper import Keeper", "import engine.keeper", "from engine import keeper"])
+def test_the_switchboard_imports_only_what_section_9_allows(planted, line):
+    engine = planted / "scripts" / "engine"
+    assert engine_imports_beyond(engine, "switchboard") == []
+    (engine / "switchboard" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
+    assert [v.split(" imports ")[0] for v in engine_imports_beyond(engine, "switchboard")] == ["switchboard/planted.py:1"]
+    assert engine_imports_beyond(ENGINE, "switchboard") == []   # the repository as it is

@@ -1553,7 +1553,7 @@ def render_journal(e: dict) -> str | None:
     ev, who = e.get("event"), e.get("program") or e.get("target") or e.get("key")
     cause = CAUSE_WORDS.get(e.get("cause") or "", e.get("cause") or "?")
     if ev == "steer.arrived":
-        sender = " ".join(str(x) for x in (e.get("kind"), e.get("sender_kind")) if x)
+        sender = " ".join(str(x) for x in (e.get("stamp_kind"), e.get("sender_kind")) if x)
         return f"{t} ↘ {who} took new input · {cause}" + (f" ({sender})" if sender else "")
     if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.stalled"):
         return (f"{t} 🔔 {who} rang · {ev} · {' '.join(str(e.get('summary') or '').split())[:140]}"

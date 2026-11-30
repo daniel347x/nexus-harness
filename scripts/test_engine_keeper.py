@@ -41,13 +41,17 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     monkeypatch.setattr(Keeper, "_settle", lambda self, now: seen.append("intents") or real_settle(self, now))
     monkeypatch.setattr(s, "step", lambda *a, **k: seen.append("seats") or real_step(*a, **k))
     monkeypatch.setattr(s, "housekeeping", lambda now: seen.append("housekeeping") or "")
+    from engine.switchboard import Switchboard
+    monkeypatch.setattr(Switchboard, "step", lambda self, now=None, world=None: seen.append("switchboard") or
+                        {"did": [], "errors": []})
+    monkeypatch.setattr(Switchboard, "housekeeping", lambda self, now=None: "")
     k = keeper(s)
     first = k.run_pass(T0)
     beat = k.heartbeat()
-    assert seen == ["intents", "seats", "housekeeping"] and first["pass"] == 1
+    assert seen == ["intents", "switchboard", "seats", "housekeeping"] and first["pass"] == 1   # §5's order
     assert (beat["pass"], beat["started_at"]) == (1, T0) and beat["ended_at"] >= T0
     k.run_pass(T0 + 5)
-    assert seen[-2:] == ["intents", "seats"] and k.heartbeat()["pass"] == 2   # housekeeping is hourly
+    assert seen[-3:] == ["intents", "switchboard", "seats"] and k.heartbeat()["pass"] == 2   # housekeeping is hourly
     monkeypatch.setattr(clock, "nudge", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("queue unreadable")))
     s.hand_over("inbox", to=A, now=T0)
     s.hand_over("allocator", to=B, now=T0)
