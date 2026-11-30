@@ -1090,10 +1090,17 @@
      rsKinds.click();
      check('Recently finished Programs excludes sessions before counting, remembers the choice and leaves Running untouched',
        rsKinds.textContent==='Programs'&&rsBox.querySelectorAll('.rs-ended').length===1&&rsBox.querySelector('.rs-ended').dataset.key==='p:QUICKA'&&
-       rsRows().filter(r=>!r.classList.contains('rs-ended')).length===2&&w.localStorage.getItem('pane_running_recent_programs_only')==='true');
-     rsKinds.click();
-     check('Recently finished All restores workers and persists the opposite choice',rsKinds.textContent==='All'&&rsBox.querySelectorAll('.rs-ended').length===2&&
-       w.localStorage.getItem('pane_running_recent_programs_only')==='false');
+        rsRows().filter(r=>!r.classList.contains('rs-ended')).length===2&&w.localStorage.getItem('pane_running_recent_programs_only')==='programs');
+      rsKinds.click();
+      check('Recently finished Pinned reads the same pin as Programs',rsKinds.textContent==='Pinned'&&rsBox.querySelectorAll('.rs-ended').length===1&&
+        rsBox.querySelector('.rs-ended').dataset.key==='p:QUICKA'&&w.localStorage.getItem('pane_running_recent_programs_only')==='pinned');
+      rsKinds.click();
+      check('Recently finished Favorites keeps an empty filter reachable and never repeats a running favorite',
+        rsKinds.textContent==='Favorites'&&rsBox.querySelectorAll('.rs-ended').length===0&&
+        rsBox.querySelector('.rs-recent-summary').textContent==='· no favorites in 1d'&&rsKinds.checkVisibility());
+      rsKinds.click();
+      check('Recently finished All restores workers and persists the choice',rsKinds.textContent==='All'&&rsBox.querySelectorAll('.rs-ended').length===2&&
+        w.localStorage.getItem('pane_running_recent_programs_only')==='all');
     const rsScrollbar=w.innerWidth-d.documentElement.clientWidth;
     for(const width of [375,390,430]){
       frame.style.width=(width+rsScrollbar)+'px';await sleep(40);

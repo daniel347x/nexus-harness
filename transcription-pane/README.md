@@ -2431,9 +2431,14 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the same show count: with All selected, five newer workers can occupy the default five ahead of an older program.
   Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
   existing finished-gauge matching already handles their `ledger.sessions` trees.
-  **All / Programs**, immediately left of the count and window, toggles this finished list between everything and programs
-  only, remembered in this browser (`pane_running_recent_programs_only`). It filters before the show count, and stays
-  available when no program matches. Running itself always keeps every running entry.
+  One button immediately left of the count and window cycles **Programs → Pinned → Favorites → All → Programs**,
+  on desktop and phone. Programs keeps full and quick programs; Pinned reads the existing 📌 Pin mark and Favorites the
+  existing ★ star, including marked freestanding workers, not just programs. The choice is remembered on this device
+  in the same `pane_running_recent_programs_only` preference (old `true` stays Programs; old `false` or no choice stays All).
+  Marks are read before filtering, then the window and show count apply, so newer unmarked entries cannot hide older
+  matches. An empty filter keeps the section and button available, with a line saying what has no matches; its hover
+  and accessible label name the current filter and the next click. Mark changes and late-loading marks follow the
+  existing repaint. Cycling never clears bulk selections; hidden picks stay counted. Running itself is never filtered.
 
 Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's

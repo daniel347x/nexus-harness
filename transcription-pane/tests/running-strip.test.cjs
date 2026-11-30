@@ -572,23 +572,90 @@ test('Recently finished stays away when nothing finished within three days, or t
   assert.equal(g.summary.textContent, '· nothing running');
 });
 
-test('Recently finished All / Programs filters before the count, remembers both choices and never filters Running', () => {
+test('Recently finished cycles four filters over enriched candidates before the count, remembers each choice and never filters Running', () => {
   const now = 100_000_000, s = now / 1000;
   const recent = live([finished('s:newest', 'fork', 'Newest fork', s - 10), finished('p:OLDER1', 'full', 'Older full', s - 60),
-    finished('s:worker', 'quick-worker', 'Worker', s - 70), finished('p:QUICK1', 'quick', 'Quick program', s - 80)]);
-  const f = fixture({snapshot: SNAP, recent, now, stored: {pane_running_recent_count: '1'}});
+    finished('s:worker', 'quick-worker', 'Worker', s - 70), finished('p:QUICK1', 'quick', 'Quick program', s - 80),
+    finished('s:lift', 'forklift', 'Finished forklift', s - 90)]);
+  const entries = {'p:OLDER1': {pinned: true}, 's:worker': {pinned: true, starred: true},
+    'p:QUICK1': {starred: true}, 's:lift': {starred: true, pinned: true}};
+  const f = fixture({snapshot: SNAP, recent, entries, now, withGauges: true, stored: {pane_running_recent_count: '1'}});
   const toggle = f.list.querySelector('.rs-recent-kinds'), list = f.list.querySelector('.rs-recent-list'), rows = [...f.list.children.slice(0, 3)];
   assert.equal(toggle.textContent, 'All'); assert.equal(list.firstChild.dataset.key, 's:newest');
-  toggle.onclick(); assert.equal(toggle.textContent, 'Programs'); assert.equal(toggle.getAttribute('aria-pressed'), 'true');
-  assert.equal(list.firstChild.dataset.key, 'p:OLDER1'); assert.equal(f.list.querySelector('.rs-recent-summary').textContent, '· 1 of 2 in 1d');
-  assert.deepEqual(f.list.children.slice(0, 3), rows); assert.equal(f.storage.getItem('pane_running_recent_programs_only'), 'true');
-  const again = fixture({snapshot: SNAP, recent, now, stored: Object.fromEntries(f.storage.data)});
-  assert.equal(again.list.querySelector('.rs-recent-kinds').textContent, 'Programs'); assert.equal(again.list.querySelector('.rs-recent-list').firstChild.dataset.key, 'p:OLDER1');
-  toggle.onclick(); assert.equal(toggle.textContent, 'All'); assert.equal(list.firstChild.dataset.key, 's:newest'); assert.equal(f.storage.getItem('pane_running_recent_programs_only'), 'false');
-  const workers = fixture({snapshot: SNAP, recent: live([recent.items[0]]), now, stored: {pane_running_recent_programs_only: 'true'}});
-  assert.equal(workers.list.querySelector('.rs-recent-list').hidden, true);
-  const back = workers.list.querySelector('.rs-recent-kinds'); assert.equal(back.isConnected, true, 'the empty result keeps its toggle');
-  back.onclick(); assert.equal(workers.list.querySelector('.rs-recent-list').hidden, false);
+  for (const [label, next, key, total] of [['Programs', 'Pinned', 'p:OLDER1', 2], ['Pinned', 'Favorites', 'p:OLDER1', 3],
+    ['Favorites', 'All', 's:worker', 3], ['All', 'Programs', 's:newest', 5]]) {
+    toggle.onclick();
+    assert.equal(toggle.textContent, label); assert.equal(toggle.dataset.filter, label.toLowerCase());
+    assert.equal(toggle.getAttribute('aria-pressed'), null, 'a cycling button is not a boolean pressed state');
+    assert.match(toggle.title, new RegExp('Recently finished: ' + label + '; click to show ' + next));
+    assert.equal(toggle.getAttribute('aria-label'), toggle.title);
+    assert.equal(list.firstChild.dataset.key, key);
+    assert.equal(f.list.querySelector('.rs-recent-summary').textContent, '· 1 of ' + total + ' in 1d');
+    assert.equal(f.gauges.syncs.at(-1).ended[0].key, key, 'the gauges receive only the filtered rows');
+    assert.deepEqual(f.list.children.slice(0, 3), rows, 'running rows keep their nodes through every filter');
+    assert.equal(f.storage.getItem('pane_running_recent_programs_only'), label.toLowerCase());
+    const again = fixture({snapshot: SNAP, recent, entries, now, stored: Object.fromEntries(f.storage.data)});
+    assert.equal(again.list.querySelector('.rs-recent-kinds').textContent, label);
+    assert.equal(again.list.querySelector('.rs-recent-list').firstChild.dataset.key, key);
+  }
+  assert.deepEqual([...f.storage.data.keys()].sort(), ['pane_running_recent_count', 'pane_running_recent_programs_only'], 'no extra preference key');
+});
+
+test('Recently finished reads legacy true as Programs and false, missing or unknown as All without rewriting storage', () => {
+  const now = 100_000_000, recent = live([finished('s:worker', 'quick-worker', 'Worker', now / 1000 - 1),
+    finished('p:PROG01', 'quick', 'Program', now / 1000 - 2)]);
+  for (const [saved, label, key] of [['true', 'Programs', 'p:PROG01'], ['false', 'All', 's:worker'],
+    [null, 'All', 's:worker'], ['unknown', 'All', 's:worker']]) {
+    const stored = saved === null ? {} : {pane_running_recent_programs_only: saved}, f = fixture({snapshot: live([]), recent, now, stored});
+    assert.equal(f.list.querySelector('.rs-recent-kinds').textContent, label);
+    assert.equal(f.list.querySelector('.rs-recent-list').firstChild.dataset.key, key);
+    assert.deepEqual(Object.fromEntries(f.storage.data), stored, 'reading does not migrate or add a preference');
+  }
+});
+
+for (const [filter, mark, empty] of [['pinned', 'pinned', 'none pinned'], ['favorites', 'starred', 'no favorites']]) {
+  test('Recently finished ' + filter + ' repaints late and changed marks on the existing timer, including hidden candidates', () => {
+    const now = 100_000_000, s = now / 1000, items = [finished('s:new', 'fork', 'Newer unmarked', s - 1),
+      finished('s:marked', 'quick-worker', 'Older marked', s - 100), finished('p:old', 'full', 'Outside window', s - 2 * 86400)];
+    const f = fixture({snapshot: SNAP, recent: live(items), now, stored: {pane_running_recent_programs_only: filter, pane_running_recent_count: '1'}});
+    const list = f.list.querySelector('.rs-recent-list'), summary = f.list.querySelector('.rs-recent-summary'), button = f.list.querySelector('.rs-recent-kinds');
+    assert.equal(list.hidden, true); assert.equal(summary.textContent, '· ' + empty + ' in 1d'); assert.equal(button.isConnected, true);
+    f.state.entries = {'s:marked': {[mark]: true}, 'p:old': {[mark]: true}};
+    f.advance(1000);
+    assert.equal(list.firstChild.dataset.key, 's:marked', 'marks arriving alone fill the empty filter without a forced paint');
+    assert.equal(summary.textContent, '· 1 in 1d', 'the existing time window still applies');
+    f.state.recent = null; f.state.entries = {'s:new': {[mark]: true}, 's:marked': {[mark]: true}};
+    f.advance(1000);
+    assert.equal(list.firstChild.dataset.key, 's:new', 'held candidates still take fresh marks while the recent read is missing');
+    assert.equal(summary.textContent, '· 1 of 2 in 1d');
+    f.state.entries = {}; f.advance(1000);
+    assert.equal(list.hidden, true); assert.equal(button.isConnected, true); assert.equal(summary.textContent, '· ' + empty + ' in 1d');
+  });
+}
+
+test('an Unstar or Unpin from the existing entry menu drops the finished entry immediately under its filter', async () => {
+  for (const [filter, action, mark] of [['favorites', 'star', 'starred'], ['pinned', 'pin', 'pinned']]) {
+    const key = 's:worker', now = 100_000_000;
+    const f = fixture({snapshot: live([]), recent: live([finished(key, 'quick-worker', 'Worker', now / 1000 - 1)]),
+      entries: {[key]: {[mark]: true, canStar: true, canPin: true}}, now, stored: {pane_running_recent_programs_only: filter}});
+    const list = f.list.querySelector('.rs-recent-list');
+    list.firstChild.querySelector('.rs-menu').onclick({stopPropagation() {}});
+    await menuAction(f, action).onclick();
+    assert.deepEqual(f.state.actions, [[key, action]]); assert.equal(list.hidden, true); assert.equal(list.children.length, 0);
+    assert.equal(f.card.hidden, true); assert.equal(f.list.querySelector('.rs-recent-kinds').isConnected, true);
+  }
+});
+
+test('empty Programs, Pinned and Favorites filters keep one reachable button and can cycle back to All', () => {
+  const now = 100_000_000, f = fixture({snapshot: live([]), recent: live([finished('s:worker', 'quick-worker', 'Worker', now / 1000 - 1)]),
+    now, stored: {pane_running_recent_programs_only: 'true'}});
+  const button = f.list.querySelector('.rs-recent-kinds'), list = f.list.querySelector('.rs-recent-list');
+  for (const [label, empty] of [['Programs', 'no programs'], ['Pinned', 'none pinned'], ['Favorites', 'no favorites']]) {
+    assert.equal(button.textContent, label); assert.equal(button.isConnected, true); assert.equal(f.list.hidden, false); assert.equal(list.hidden, true);
+    assert.equal(f.list.querySelector('.rs-recent-summary').textContent, '· ' + empty + ' in 1d');
+    button.onclick();
+  }
+  assert.equal(button.textContent, 'All'); assert.equal(list.hidden, false); assert.equal(list.firstChild.dataset.key, 's:worker');
 });
 
 test('star and pin indicators reflect current marks on running and finished entries without changing their click behavior', () => {

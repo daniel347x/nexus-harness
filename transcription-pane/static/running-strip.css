@@ -101,7 +101,7 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-recent-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
 .rs-recent-range, .rs-recent-count, .rs-recent-kinds { flex: none; width: auto; height: auto; margin: 0; padding: 0 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; line-height: 1.2; }
 .rs-recent-kinds { cursor: pointer; }
-.rs-recent-kinds[aria-pressed="true"] { color: var(--yellow, #ffd84d); }
+.rs-recent-kinds[data-filter]:not([data-filter="all"]) { color: var(--yellow, #ffd84d); }
 /* Cancel the section border's inset so finished names share the running names' exact left edge. */
 .rs-recent-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin: 0 -1px; }
 .rs-recent-list[hidden] { display: none; }

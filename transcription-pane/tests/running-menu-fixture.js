@@ -106,14 +106,15 @@
       await api.list(); await api.ocList();
       await until(() => api.state.inventoryAt && api.state.oc.status === 'complete', label + ' inventory');
       await api.loadStars(); await api.loadShowcase(); await api.loadProgramCards(); await api.loadSessionNotes(); api.inventory(true);
-      const root = d.getElementById(phone ? 'm-running-strip' : 'running-strip');
+      let root = d.getElementById(phone ? 'm-running-strip' : 'running-strip');
       if (!phone) root.id = 'running-menu-strip';
       const script = d.createElement('script'); script.textContent = assets['running-strip.js']; d.body.append(script);
       let shown = true;
-      const strip = w.opcRunningStrip.mount(d, {rootId: root.id, frame: () => source, enabled: () => true, visible: () => shown, gauges: null, storage: null, touch: phone,
+      const stripOptions = {rootId: root.id, frame: () => source, enabled: () => true, visible: () => shown, gauges: null, storage: null, touch: phone,
         revealPane: pane => fx.reveals.push(pane), openEntry: key => source.contentWindow.opcSidebar.openRunning(key, row => fx.opens.push(row)),
         ...(phone ? {showEntry: key => fx.reveals.push(key),
-          entryAction: (key, action, host) => source.contentWindow.opcSidebar.runningAction(key, action, null, host)} : {})});
+          entryAction: (key, action, host) => source.contentWindow.opcSidebar.runningAction(key, action, null, host)} : {})};
+      let strip = w.opcRunningStrip.mount(d, stripOptions);
       const row = core => root.querySelector('.rs-line[data-key="p:' + core + '"]'), menu = () => root.querySelector('.rs-card');
       const action = name => menu().querySelector('[data-action="' + name + '"]');
       const click = node => { if (!node) throw Error(label + ' missing click target'); node.click(); };
@@ -267,6 +268,126 @@
       check(label + ' Select none keeps the same mode', api.state.select.on && !api.state.select.cores.size && bar().textContent.includes('0 selected'));
       click(bar().querySelector('.select-bar-done')); strip.tick(true);
       check(label + ' Done clears the original selection and removes its hosted UI', !api.state.select.on && !bar() && !root.querySelector('.program-select'));
+
+      // The four finished filters use actual Programs entries and marks, never a fake runningEntry adapter.
+      const endedRow = (n, name, seconds, lineage) => ({...fx.rows[2], uuid: uuid(n), executionId: 'cc-' + uuid(n), sessionRef: 'finished-' + n,
+        title: name, liveState: {primary_turn_open: false, background_tasks: {}, last_activity_at: now - seconds},
+        turnFacts: {status: 'complete', firstAt: now - 3600, lastAt: now - seconds}, lineage});
+      fx.rows.push(endedRow(30, 'Finished full program', 90, {program: 'DONFUL', kind: 'conductor', conductorN: 1, quickProgram: false, title: 'Finished full program'}),
+        endedRow(31, 'Another finished quick program', 100, {program: 'DONTWO', kind: 'conductor', conductorN: 1, quickProgram: true, title: 'Another finished quick program'}));
+      for (let i = 0; i < 7; i++) fx.rows.push({...endedRow(40 + i, 'Newer unmarked worker ' + i, i + 1,
+        {kind: 'seat', quick: true, title: 'Newer unmarked worker ' + i}), role: 'worker', displayRole: 'quick-worker'});
+      fx.rows.push({...endedRow(50, 'Marked finished worker', 120, {kind: 'seat', quick: true, title: 'Marked finished worker'}),
+        role: 'worker', displayRole: 'quick-worker'});
+      await api.list(); api.inventory(true);
+      const finished = source.contentWindow.opcSidebar.recent().items, markedWorker = finished.find(item => item.name === 'Marked finished worker');
+      if (!markedWorker) throw Error(label + ' finished worker is missing from the actual Programs inventory');
+      const workerMark = api.runningEntry(markedWorker.key).markKey;
+      fx.pins[workerMark] = {pinned_at: now};
+      fx.showcase = {'program:DONFUL': {pinned_at: now}, [workerMark]: {pinned_at: now}};
+      await api.loadStars(); await api.loadShowcase(); strip.tick();
+      const recentKeys = () => [...root.querySelectorAll('.rs-recent-list .rs-line')].map(node => node.dataset.key);
+      const runningKeys = () => [...root.querySelector('.rs-list').children].filter(node => node.matches('.rs-line')).map(node => node.dataset.key);
+      const filterButton = () => root.querySelector('.rs-recent-kinds'), summaryR = () => root.querySelector('.rs-recent-summary');
+      const count = value => { const select = root.querySelector('.rs-recent-count'); select.value = String(value); select.dispatchEvent(new w.Event('change')); };
+      const choose = label => { for (let i = 0; i < 4 && filterButton().textContent !== label; i++) click(filterButton()); };
+      const expectKeys = (name, expected) => check(label + ' ' + name, JSON.stringify(recentKeys()) === JSON.stringify(expected));
+      const allKeys = finished.map(item => item.key), programs = finished.filter(item => ['full', 'quick'].includes(item.kind)).map(item => item.key);
+      const pinned = finished.filter(item => api.runningEntry(item.key)?.pinned).map(item => item.key);
+      const favorites = finished.filter(item => api.runningEntry(item.key)?.starred).map(item => item.key);
+      const liveBefore = runningKeys();
+      count(30);
+      for (const [current, next, expected] of [['All', 'Programs', allKeys], ['Programs', 'Pinned', programs],
+        ['Pinned', 'Favorites', pinned], ['Favorites', 'All', favorites]]) {
+        if (current !== 'All') click(filterButton());
+        check(label + ' one button names ' + current + ' and its next filter ' + next,
+          filterButton().textContent === current && filterButton().title.includes('Recently finished: ' + current) &&
+          filterButton().title.includes('to show ' + next) && filterButton().getAttribute('aria-label') === filterButton().title &&
+          !filterButton().hasAttribute('aria-pressed') && root.querySelectorAll('.rs-recent-kinds').length === 1);
+        expectKeys(current + ' lists exactly its matching rows', expected);
+        check(label + ' ' + current + ' does not filter Running', JSON.stringify(runningKeys()) === JSON.stringify(liveBefore));
+      }
+      check(label + ' mark filters include programs and freestanding workers',
+        pinned.includes('p:DONFUL') && pinned.includes(markedWorker.key) && favorites.includes('p:DONEAA') && favorites.includes(markedWorker.key));
+      count(1); choose('All'); expectKeys('All caps at its newest unmarked worker', [allKeys[0]]);
+      choose('Pinned'); expectKeys('Pinned filters before the cap, reaching an older program', [pinned[0]]);
+      check(label + ' the filtered count is honest before the cap', summaryR().textContent === '· 1 of 2 in 1d');
+      choose('Favorites'); expectKeys('Favorites filters before the cap', [favorites[0]]);
+
+      count(30);
+      show('DONEAA'); click(action('star')); await settle();
+      check(label + ' Unstar in the finished menu drops a favorite on its action repaint', !recentKeys().includes('p:DONEAA') && menu().hidden);
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+      check(label + ' a Programs star adds a hidden candidate on an ordinary repaint', recentKeys().includes('p:DONEAA'));
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+      check(label + ' a Programs unstar drops it on an ordinary repaint', !recentKeys().includes('p:DONEAA'));
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+
+      // Selecting through the same hosted bar must keep picks that a filter makes invisible.
+      choose('Programs'); show('DONEAA'); click(action('select')); await settle();
+      click(row('DONTWO').querySelector('.program-select')); strip.tick();
+      choose('Pinned');
+      check(label + ' cycling filters keeps selected programs in the original hidden-selection count',
+        [...api.state.select.cores].sort().join() === 'DONEAA,DONTWO' && bar().querySelector('.select-bar-hidden')?.textContent.includes('2 not shown'));
+      choose('All');
+      check(label + ' returning to All reveals the same selected checkboxes',
+        row('DONEAA').querySelector('.program-select').getAttribute('aria-checked') === 'true' &&
+        row('DONTWO').querySelector('.program-select').getAttribute('aria-checked') === 'true');
+      click(bar().querySelector('.select-bar-done')); strip.tick();
+
+      // A fresh component mount uses the same device preference, including both legacy boolean spellings.
+      const pref = 'pane_running_recent_programs_only';
+      const remount = data => {
+        strip.stop();
+        const replacement = root.cloneNode(true);
+        replacement.querySelector('.rs-selection')?.remove(); replacement.querySelector('.rs-list').replaceChildren();
+        replacement.querySelector('.rs-card').hidden = true; root.replaceWith(replacement); root = replacement;
+        const storage = {getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value)};
+        strip = w.opcRunningStrip.mount(d, {...stripOptions, storage});
+        return data;
+      };
+      for (const [saved, expected] of [['true', 'Programs'], ['false', 'All'], [null, 'All']]) {
+        const data = new Map([['pane_running_recent_count', '30'], ...(saved === null ? [] : [[pref, saved]])]);
+        remount(data);
+        check(label + ' legacy stored ' + (saved ?? 'absent') + ' still means ' + expected,
+          filterButton().textContent === expected && data.get(pref) === (saved ?? undefined));
+        expectKeys('legacy ' + (saved ?? 'absent') + ' keeps the original rows', expected === 'Programs' ? programs : allKeys);
+      }
+      const device = remount(new Map([['pane_running_recent_count', '30']]));
+      for (const [current, next] of [['Programs', 'pinned'], ['Pinned', 'favorites'], ['Favorites', 'all'], ['All', 'programs']]) {
+        click(filterButton());
+        check(label + ' cycling remembers ' + current + ' in the original preference', device.get(pref) === current.toLowerCase());
+        remount(device);
+        check(label + ' a remount restores ' + current, filterButton().textContent === current && filterButton().title.includes('to show ' + next[0].toUpperCase() + next.slice(1)));
+      }
+      check(label + ' filter memory adds no storage table', [...device.keys()].sort().join() === ['pane_running_recent_count', pref].sort().join());
+
+      // Marks can finish arriving after Recently finished is already painted. Only the existing tick runs here.
+      choose('Pinned');
+      const savedShowcase = fx.showcase;
+      fx.showcase = {}; await api.loadShowcase(); strip.tick();
+      check(label + ' an empty Pinned result keeps its reachable filter and honest line',
+        recentKeys().length === 0 && filterButton().checkVisibility() && summaryR().textContent === '· none pinned in 1d');
+      fx.showcase = savedShowcase; await api.loadShowcase(); strip.tick();
+      expectKeys('late pin facts fill an already empty filter without forcing a paint', pinned);
+      choose('Favorites');
+      const savedPins = fx.pins;
+      fx.pins = {}; await api.loadStars(); strip.tick();
+      check(label + ' an empty Favorites result keeps its reachable filter and honest line',
+        recentKeys().length === 0 && filterButton().checkVisibility() && summaryR().textContent === '· no favorites in 1d');
+      fx.pins = savedPins; await api.loadStars(); strip.tick();
+      expectKeys('late star facts fill an already empty filter without forcing a paint', favorites);
+      for (const width of phone ? [375, 390] : [1400]) {
+        frame.style.width = width + 'px'; await sleep(15);
+        for (const state of ['Programs', 'Pinned', 'Favorites', 'All']) {
+          choose(state);
+          filterButton().scrollIntoView({block: 'nearest'}); await sleep(15);
+          const at = filterButton().getBoundingClientRect(), hit = d.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+          check(label + ' ' + state + ' filter is on screen and clickable at ' + width + ' px ' +
+            JSON.stringify({button: at.toJSON(), hit: hit?.className, list: root.querySelector('.rs-list').getBoundingClientRect().toJSON()}),
+            at.left >= 0 && at.right <= w.innerWidth + 1 && at.width > 0 && (!phone || at.height >= 44) && hit === filterButton());
+        }
+      }
       check(label + ' no new transport, confirmation or page error', !fx.paneReads.length && !fx.confirms && !fx.errors.length);
       strip.stop();
     }

@@ -23,6 +23,7 @@
   const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
   const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30]), RECENT_COUNT_DEFAULT = 5;
   const RECENT_PROGRAMS_KEY = 'pane_running_recent_programs_only';
+  const RECENT_FILTERS = Object.freeze([['programs', 'Programs'], ['pinned', 'Pinned'], ['favorites', 'Favorites'], ['all', 'All']]);
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -97,7 +98,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=One Running / Recently finished component on desktop and phone. Every entry has a visible ⋯ into its existing showMenu / fillMenu; the phone hold opens that same menu. Menus sit below their own ⋯, right-aligned within the pane and viewport, with a bounded wrapping title and highlighted hover / keyboard focus. Star, pin and notes use runningAction; program seals, status lines and selection boxes come from Programs' existing controls, and its one selection bar is hosted here with the same bulk actions, Undo, queue progress and Cancel. Native row and menu buttons are siblings. Desktop hover / open and phone details taps stay unchanged outside selection; keyed menus survive repaints. No new route, store, action path or poll.,
+   //   comment=One Running / Recently finished component on desktop and phone. Recently finished cycles Programs → Pinned → Favorites → All in its existing device preference (legacy true / false retained), enriching every candidate with runningEntry before filtering and window / cap selection. Empty filters keep their button; marks arriving or changing repaint on the existing tick; Running and hidden bulk selections stay unchanged. Every entry's existing ⋯ menu sits below its own button within the pane and viewport, with bounded titles and hover / keyboard highlights; the phone hold opens that same menu. Star, pin and notes use runningAction; program seals, status lines and selection use Programs' existing controls and hosted bar, including Undo, queue progress and Cancel. Native row and menu buttons are siblings; keyed menus survive repaints. No new route, store, action path or poll.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -112,8 +113,11 @@
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
-    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentProgramsOnly = false;
-    try { recentProgramsOnly = storage?.getItem(RECENT_PROGRAMS_KEY) === 'true'; } catch (_) { /* display preference only */ }
+    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentFilter = 'all';
+    try {
+      const saved = storage?.getItem(RECENT_PROGRAMS_KEY);
+      recentFilter = saved === 'true' ? 'programs' : RECENT_FILTERS.some(([id]) => id === saved) ? saved : 'all';
+    } catch (_) { /* display preference only */ }
     try { const n = Number(storage?.getItem(RECENT_COUNT_KEY)); if (RECENT_COUNTS.includes(n)) recentCount = n; } catch (_) { /* display preference only */ }
     try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
     const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
@@ -124,7 +128,6 @@
     // Left of the window: how many to show, so a long finished list never drowns the running count.
     const recentCountSelect = element(doc, 'select', undefined, 'rs-recent-count'); recentCountSelect.title = 'How many finished entries to show (remembered)';
     const recentKinds = element(doc, 'button', '', 'rs-recent-kinds'); recentKinds.type = 'button';
-    recentKinds.setAttribute('aria-label', 'Recently finished: programs only');
     recentCountSelect.setAttribute('aria-label', 'Recently finished: how many to show');
     for (const n of RECENT_COUNTS) { const option = element(doc, 'option', 'show ' + n); option.value = String(n); recentCountSelect.append(option); }
     recentCountSelect.value = String(recentCount);
@@ -297,11 +300,14 @@
     // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
     function paintRecent() {
       recentToggle.textContent = (recentOpen ? '▾' : '▸') + ' Recently finished'; recentToggle.setAttribute('aria-expanded', String(recentOpen));
-      recentKinds.textContent = recentProgramsOnly ? 'Programs' : 'All'; recentKinds.setAttribute('aria-pressed', String(recentProgramsOnly));
-      recentKinds.title = (recentProgramsOnly ? 'Showing only finished programs; tap to include sessions' : 'Showing all finished entries; tap for programs only') + ' (remembered)';
+      const filterAt = RECENT_FILTERS.findIndex(([id]) => id === recentFilter), label = RECENT_FILTERS[filterAt][1], nextLabel = RECENT_FILTERS[(filterAt + 1) % RECENT_FILTERS.length][1];
+      recentKinds.textContent = label; recentKinds.dataset.filter = recentFilter;
+      recentKinds.title = 'Recently finished: ' + label + '; ' + (touch ? 'tap' : 'click') + ' to show ' + nextLabel + ' (remembered on this device)';
+      recentKinds.setAttribute('aria-label', recentKinds.title);
       if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
       if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
-      recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
+      const empty = {all: 'none', programs: 'no programs', pinned: 'none pinned', favorites: 'no favorites'}[recentFilter];
+      recentSummary.textContent = '· ' + (!recent.total ? empty : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
       recentMap = new Map(recent.items.map(item => [item.key, item]));
       for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); if (!items.has(key)) gauges?.drop(key); }
       const ordered = recent.items.map(item => { let row = recentRows.get(item.key); if (!row) { row = recentLine(item); recentRows.set(item.key, row); } fillRecent(row, item); return row; });
@@ -309,7 +315,7 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentProgramsOnly, recent, recentAvail]);
+      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -351,14 +357,16 @@
       // The finished entries, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
       const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
-      const candidates = recentProgramsOnly ? recentAll.filter(item => item.kind === 'full' || item.kind === 'quick') : recentAll;
+      // Read the existing marks afresh on every tick, including candidates hidden by the filter or show count.
+      const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
+      const candidates = recentAll.map(enrich).filter(item => recentFilter === 'programs' ? item.kind === 'full' || item.kind === 'quick' :
+        recentFilter === 'pinned' ? item.entry?.pinned : recentFilter === 'favorites' ? item.entry?.starred : true);
       recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
-      const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
       if (api !== selectionApi) { selectionHost.replaceChildren(); selectionApi = api; }
-      snap = {...snap, items: snap.items.map(enrich)}; recent.items = recent.items.map(enrich);
+      snap = {...snap, items: snap.items.map(enrich)};
       selecting = !!api?.runningSelection?.(selectionHost, open ? [...snap.items, ...(recentOpen ? recent.items : [])].map(item => item.key) : [])?.on;
       paint(snap, force);
       for (const [key, row] of [...rows, ...recentRows]) {
@@ -526,8 +534,8 @@
       tick(true);
     };
     recentKinds.onclick = () => {
-      recentProgramsOnly = !recentProgramsOnly;
-      try { storage?.setItem(RECENT_PROGRAMS_KEY, String(recentProgramsOnly)); } catch (_) { /* display preference only */ }
+      recentFilter = RECENT_FILTERS[(RECENT_FILTERS.findIndex(([id]) => id === recentFilter) + 1) % RECENT_FILTERS.length][0];
+      try { storage?.setItem(RECENT_PROGRAMS_KEY, recentFilter); } catch (_) { /* display preference only */ }
       tick(true);
     };
     recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; ' +

@@ -308,11 +308,17 @@
       rect(notePreview).left>=rect(markedRow.querySelector('.rs-name')).left-1&&rect(notePreview).right<=rect(markedRow).right+1);
     const kinds=recent.querySelector('.rs-recent-kinds');kinds.click();
     check('desktop Programs-only keeps the toggle available with no matching finished programs and remembers it',
-      kinds.textContent==='Programs'&&recentList.hidden&&shown(kinds)&&w.localStorage.getItem('pane_running_recent_programs_only')==='true'&&
+      kinds.textContent==='Programs'&&recentList.hidden&&shown(kinds)&&w.localStorage.getItem('pane_running_recent_programs_only')==='programs'&&
       rows().some(r=>r.dataset.key===liveKey));
-    kinds.click();
-    check('desktop All restores the finished worker without changing its existing click destination',
-      !recentList.hidden&&ended()[0].dataset.key==='s:ended-worker'&&w.localStorage.getItem('pane_running_recent_programs_only')==='false');
+     kinds.click();
+     check('desktop Pinned keeps its empty result and the same reachable cycling button',
+       kinds.textContent==='Pinned'&&recentList.hidden&&shown(kinds)&&recent.querySelector('.rs-recent-summary').textContent.includes('none pinned'));
+     kinds.click();
+     check('desktop Favorites includes the starred finished worker and its existing gauge',
+       kinds.textContent==='Favorites'&&!recentList.hidden&&ended()[0].dataset.key==='s:ended-worker'&&gaugeOf(ended()[0]).tagName==='CANVAS');
+     kinds.click();
+     check('desktop All restores the finished worker without changing its existing click destination',
+      kinds.textContent==='All'&&!recentList.hidden&&ended()[0].dataset.key==='s:ended-worker'&&w.localStorage.getItem('pane_running_recent_programs_only')==='all');
     ended()[0].click();check('the desktop marker and note do not replace the existing conversation click',state.opens.at(-1)==='s:ended-worker');
   }catch(error){check('the fixture ran to its end ['+(error&&error.stack||error)+']',false);}
   check('no page error ['+errors.join('; ')+']',!errors.length);
