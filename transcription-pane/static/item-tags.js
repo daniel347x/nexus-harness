@@ -30,12 +30,14 @@
   function remembered() {
     try { const kept = JSON.parse(localStorage.getItem(SELECT_KEY)); return Array.isArray(kept) ? kept.filter(id => typeof id === 'string') : []; } catch (_) { return []; }
   }
+  function recorded() { try { return localStorage.getItem(SELECT_KEY) !== null; } catch (_) { return false; } }
   function remember() {
     try { localStorage.setItem(SELECT_KEY, JSON.stringify([...selection])); } catch (_) { /* a display preference only */ }
   }
   // The kind joins the page's one marks cadence when the ★ list first mounts its bar, so a page that never shows the
-  // list asks nothing; with a chip remembered as lit it joins as this module loads, so the first paint is already the
-  // filtered one. offered: asked for and not an older server; usable: a read has also succeeded (the tags are known).
+  // list asks nothing. A device that has shown the tagged list before (its chip choice is on record, lit or not) asks as
+  // this module loads instead, so the list's first paint already carries the chips and the filter: one pass, not two.
+  // offered: asked for and not an older server; usable: a read has also succeeded (the tags are known).
   function marks() {
     if (!kind && globalThis.opcMarks?.kind) { kind = globalThis.opcMarks.kind(KIND); kind.subscribe(adopt); adopt(); }
     return kind;
@@ -78,7 +80,7 @@
     if (now) {
       let pruned = false;
       for (const id of [...selection]) if (id !== UNTAGGED && !defs.has(id)) { selection.delete(id); pruned = true; }
-      if (pruned) remember();
+      if (pruned || !recorded()) remember();  // the first usable answer puts this device's choice on record (marks, above)
     }
     if (!changed.size && !changedTags.size && !turned && !swung) return;
     // The list first: it reads its reading anchor before it writes, so the bar and the panel are written after it and
@@ -473,5 +475,5 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
 
   globalThis.opcItemTags = Object.freeze({bar, admits, signature, chips, edit, clearFilter, offered, usable,
     tagsOf: key => (usable() ? tagsOf(key) : []).map(tag => ({...tag})), all: () => ordered.map(tag => ({...tag})), COLORS: COLORS.map(([name]) => name)});
-  if (selection.size) marks();
+  if (recorded()) marks();
 })();

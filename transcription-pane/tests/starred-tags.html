@@ -242,8 +242,12 @@
           h.hostEl.querySelector('.opc-stars-items').getBoundingClientRect();
           timings[device + ' · one note change read from the store at ' + N + ' without the tags module'] = {syncMs: null, layoutMs: Math.round((t() - start) * 10) / 10, framesMs: null, rows: h.rows().length};
         });
-        // 1 · the cold mount of everything, no chip lit
+        // 1a · this device's very first tagged mount: the kind is asked at the mount, so the chips arrive in a second pass
         await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, deferOpen: true}, async h => {
+          await measure(h, device + ' · first ever mount of all ' + N + ' on this device (chips in a second pass)', () => h.open(), () => h.rows().length === N && h.hostEl.querySelectorAll('.opc-stars-tags').length === taggedCount);
+        });
+        // 1 · the mount of everything, no chip lit, on a device that has shown the tagged list before (asked at load)
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, prefs: {pane_stars_tags_v1: '[]'}, deferOpen: true}, async h => {
           await measure(h, device + ' · mount all ' + N, () => h.open(), () => h.rows().length === N && h.hostEl.querySelectorAll('.opc-stars-tags').length === taggedCount);
           const all = h.rows().length === N && h.count() === N + ' starred';
           const bar = h.barChips(), okBar = bar.length === TAGS + 2 && bar[1].n === String(untaggedCount);
@@ -326,8 +330,20 @@
         // The lit chip (All) is filled; an unlit one is an outline.
         const fill = id => h.w.getComputedStyle(h.chip(id)).backgroundColor, filled = fill('') !== fill(SWARM) && fill(SWARM) === 'rgba(0, 0, 0, 0)';
         // A page that has not shown the list has asked the kind nothing; the list's mount is what asks.
-        check(ROW.bar, placed && JSON.stringify(said) === JSON.stringify(want) && order && rowChips && none && hues && filled && h.count() === '6 starred' && h.askedAtLoad === 0 && h.asked() >= 1,
-          {placed, said, order, rowChips, none, hues, filled, dotA: dot(a), fills: [fill(''), fill(SWARM)], count: h.count(), askedAtLoad: h.askedAtLoad, asked: h.asked()});
+        // and its first usable answer puts this device's chip choice on record, lit or not.
+        check(ROW.bar, placed && JSON.stringify(said) === JSON.stringify(want) && order && rowChips && none && hues && filled && h.count() === '6 starred' && h.askedAtLoad === 0 && h.asked() >= 1 &&
+          h.pref('pane_stars_tags_v1') === '[]',
+          {placed, said, order, rowChips, none, hues, filled, dotA: dot(a), fills: [fill(''), fill(SWARM)], count: h.count(), askedAtLoad: h.askedAtLoad, asked: h.asked(), record: h.pref('pane_stars_tags_v1')});
+      });
+      // A device with that record asks as the page loads, so the list's first paint already carries the chips: the
+      // rows are built once and not patched again when the tags arrive.
+      await withMount({entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: '[]'}, deferOpen: true}, async h => {
+        let later = 0; h.open();
+        const first = h.rows().filter(li => li.querySelector('.opc-stars-tags')).length;
+        const observer = new h.w.MutationObserver(list => { later += list.length; }); observer.observe(h.hostEl.querySelector('.opc-stars-items'), {childList: true, subtree: true});
+        await sleep(60); observer.disconnect();
+        check(ROW.bar + ' · a device that has shown the tagged list asks at load and paints once', h.askedAtLoad === 1 && first === 3 && later === 0 && h.rows().length === 6,
+          {askedAtLoad: h.askedAtLoad, first, later, rows: h.rows().length});
       });
     });
 

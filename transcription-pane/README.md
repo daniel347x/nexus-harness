@@ -3266,8 +3266,9 @@ program ★ and trimming: a starred item never keeps its program or conversation
   by the sessions frame and `/m`; the ★ list consults it where it is loaded and is exactly as it was without it). They
   are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
   the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except which
-  chips are lit. A page asks the kind only once its ★ list mounts (at load when a chip is remembered as lit, so the
-  first paint is already the filtered one); a page that never shows the list asks nothing. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
+  chips are lit. A page asks the kind only once its ★ list mounts, and a page that never shows the list asks nothing;
+  a device that has shown the tagged list before (its chip choice is on record, lit or not) asks at load instead, so
+  the list's first paint already carries the chips and the filter in one pass. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
   with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
   items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet, **All** puts every
   chip out; the count line then says "N shown". The choice is remembered per device (`pane_stars_tags_v1`); a way in
