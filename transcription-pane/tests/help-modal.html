@@ -521,7 +521,7 @@
       has(cdSec('cd-continue').lead.join(' '),/both are built in/,/What differs is what the new Conductor has to pick up/)&&
       (()=>{const t=cdTables('cd-continue')[0];return !!t&&t.columns.join('|')==='|The Conductor seats its successor|The Manager starts a successor'&&t.rows.length===7&&
         /^`oc_self_resume\.sh "\[ap:ROOT\]"`$/.test(t.rows[1][1])&&/--resume --authority/.test(t.rows[1][2])&&t.rows[2][2]==='The same.';})()&&
-      entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick'&&
+      entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick cd-c-fork'&&
       has(cdEnt('cd-c-self'),/oc_self_resume\.sh/,/authority and Briefs, and nothing more/,/lifts no halt/,/does not prove that nothing was launched/)&&
       has(cdEnt('cd-c-baton'),/handoff:/,/chat_only_notes/,/resume_sentence/,/reads this block first/)&&
       has(cdEnt('cd-c-manager'),/A built-in path, not a workaround/,/oc\.sh launch \\"\[ap:ROOT\]\\" --resume/,/copies nothing/,/has no default model/)&&
@@ -529,6 +529,12 @@
       (()=>{const marks=cdTab.sections.flatMap(s=>s.items.filter(i=>i.mark)),mine=cdSec('cd-continue').items.filter(i=>i.mark);
         return marks.length===1&&mine.length===1&&mine[0].mark==='Not settled'&&has(mine[0].note,/Who starts a quick Conductor's successor/,/It does not say by whom/,/yours to rule/,/does not choose/);})()&&
       /Who launches the successor is not settled/.test(cdEnt('cd-x-quick'))&&/A Conductor that died wrote no baton/.test(JSON.stringify(cdSec('cd-continue'))));
+    check('conductors: a Conductor that works with forks handles each return in a fork of itself, the Conductor at work and not a second Conductor: beneath its Conductor with its own badge and title, steered through the program as before, its tokens the Conductor fork slice beside Conductor; not the Manager\'s fork, and no promise of where forks run',
+      has(cdEnt('cd-c-fork'),/A Conductor that works with forks handles each return in a \[\[Conductor fork\|fork of itself\]\]/,/not a second Conductor/,
+        /`\[ap:PROG\]-NNN ▸ 🍴 Conductor fork · ‹what returned›`/,/oc\.sh steer \\"\[ap:ROOT\]\\"` reaches the Conductor itself/,/Do not steer a fork yourself/,
+        /one account per return/,/\*Conductor fork\* slice, right beside \*Conductor\*/,/Add the two together/,/\[\[fork\]\] or a \[\[forklift\]\]/,/\[ap:KBE3LV\]/)&&
+      !/turned (them|forks) on|for now|only on Claude|default in full/.test(cdEnt('cd-c-fork'))&&
+      !!gloss.glossary.flatMap(g=>g.terms).find(t=>t.term==='Conductor fork'&&/not a second Conductor, and not the Manager's \[\[fork\]\]/.test(t.text)));
     check('conductors: reaching it: a Brief (full programs; named per session, never inherited), a steer and what each opening label means, a follow-up (written under the job, taken once, a new leg even on a done program), and how it asks back (a message with its recommendation, 1,500 characters by the side channel\'s rule, a halt as the last resort); a worker\'s question; the Jobs and inbox entries linked',
       has(cdSec('cd-reach').lead.join(' '),/three ways to tell a Conductor something, and one way it asks back/,/never a new ruling/)&&(cdSec('cd-reach').cards||[]).length===3&&
       entriesOf(cdSec('cd-reach')).map(e=>e.id).join(' ')==='cd-r-brief cd-r-steer cd-r-followup cd-r-asks cd-r-worker'&&
