@@ -3548,11 +3548,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine with operation-local raw batches, whole or budgeted prose and Read Aloud's before cut; frozen witnesses still tolerate live growth but refuse a rewrite, independently of Manager Send authority.,
+    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. Replay diagnostics and BODY_LIMIT stay first; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
-        """Freeze whole/budgeted prose on the history lane, batching eligible witnesses after Read Aloud's cut."""
+        """Freeze whole/budgeted context_prose on _event's facts after diagnostics and Read Aloud's cut."""
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
             return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
@@ -3596,16 +3596,19 @@ class ClaudeFacade:
                     touched.update(c for c in self._row_frames(row) if c in damaged)
                     exclusions.append({'uuid': row['uuid'], 'reason': 'replay diagnostic: ' + str(hit)[:160]})
                     continue
-                if not row['genuine'] or row['status'] != 'stored':
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
-                    continue
                 if row['prose_bytes'] > BODY_LIMIT:
                     exclusions.append({'uuid': row['uuid'], 'reason': 'body-limit'})
                     continue
                 prose = self._prose(row, cache)
-                if not prose or len(prose.encode()) > BODY_LIMIT:
+                if len(prose.encode()) > BODY_LIMIT:
                     continue
-                label = '[USER]' if row['kind'] == 'user' else '[ASSISTANT]'
+                admitted = conversation_rows.context_prose({
+                    'kind': row['kind'], 'isMeta': False, 'text': prose,
+                    'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
+                if admitted is None:
+                    exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
+                    continue
+                label, prose = admitted
                 status = history.add(row['uuid'] or row['origin'], label, prose)
                 if status in ('fits', 'truncated'):
                     sent[row['origin']] = {(len(prose), hashlib.sha256(prose.encode()).hexdigest())}
