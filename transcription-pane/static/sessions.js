@@ -77,7 +77,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Viewer and Programs adapter: injects desktop transport, exact identity resolution and geometry into the shared model and paints its patches. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
+    //   comment=Viewer and Programs adapter: injects desktop transport, exact identity resolution and geometry into the shared model and paints its patches. One conversation-selection owner routes opens and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -141,6 +141,10 @@
         protected:key=>views.has(key) && protectedRow(views.get(key)),
         defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
         warn,callStatus}});
+    const selection=globalThis.opcConversationSelection.createConversationSelection({
+      resolveBinding:(identity,scope)=>pageReader.resolveBinding(identity,scope),
+      present:presentSelection,targetOwner:{choose:chooseTarget,settle:settleTarget},
+      itemReader:globalThis.opcItemStars || null});
     // The one Rounds owner of this viewer (conversation-rounds.js, C6): membership from the model's rows, the outline,
     // read state and totals; this shell supplies only its transport, geometry and repaint.
     const roundsOwner=globalThis.opcConversationRounds?.createConversationRounds({model,descriptor:roundsDescriptor,
@@ -5106,20 +5110,64 @@
       state.scrollIntent=0;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
+    function viewIdOfSession(session,scope,leaf) {
+      return globalThis.opcConversationSelection.viewIdOf(bindingIdentity(session,scope,leaf));
+    }
+    function autoTargets(session,scope) {
+      scope=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      return (!isOpenCode(session) && !archived(session) && parentEditor && !!scope && scope.label==='main' &&
+        session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
+        (isOpenCode(session) && !!session.managerClaim);
+    }
+    function chooseTarget({target}) {
+      if(!isOpenCode(target.session) && ref(target.session.targetRef))useTarget(target.session.targetRef,true);
+    }
+    function settleTarget({target}) {
+      if(!isOpenCode(target.session) && state.session===target.session && !target.session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+    }
     // @beacon[
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top, beneath the newest Manager's family on desktop (inTopSection); browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target, except view-only (readOnly, the ★ list's Show in conversation: state.viewOnly holds that identity through its own reloads, scopes and reconnects until a deliberate ▤ or Manager row click, another conversation or Use as Send / Refine target); History stays read-only and no browsing wakes a process.,
+    //   comment=The desktop open adapter: preserve History conversion and the view-only identity mark, then route the canonical view and shell scope through the one selection owner. Auto-targeting Managers use its synchronous target handoff; read-only opens never do. Same-view reselect attaches the loaded model, while explicit Reload opens anew. No browsing wakes a process.,
     // ]
-    async function browse(session, scope=null, leaf=null, {readOnly=false}={}) {
-      const childGeneration=state.childGeneration;
-      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
-      if(!state.topManager)state.topManager=selectedManager();
+    function browse(session, scope=null, leaf=null, {readOnly=false,intent=null,reload=false}={}) {
       if(archived(session) && session.backend!=='history')session=historySession(session);
       const identity=identityOf(session);
       if(readOnly)state.viewOnly=identity;else if(state.viewOnly && state.viewOnly!==identity)state.viewOnly=null;
       const viewOnly=state.viewOnly===identity;
+      const s=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      const target={...bindingIdentity(session,s,leaf),viewId:viewIdOfSession(session,s,leaf),session,shellScope:s,facts:session};
+      return !viewOnly && autoTargets(session,s) ? selection.chooseManager(target,{intent,reload}) :
+        selection.chooseView(target,{readOnly:viewOnly,intent,reload});
+    }
+    // @beacon[
+    //   id=opc-pane@presentSelection,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=The selection owner's presentation adapter: a resident open enters the existing viewer prefix synchronously; refreshed descriptor facts repaint the ribbon only for the same canonical view.,
+    // ]
+    function presentSelection(p) {
+      if(p.phase==='descriptor') {
+        if(state.session && viewIdOfSession(state.session,state.scope,state.leaf)===p.target.viewId) {
+          state.session.descriptor=p.descriptor;ribbon();
+        }
+      } else if(p.phase==='open') {
+        if(!p.target.session)throw new Error('U23-P6 builds binding-only opens');
+        return presentView(p.target.session,p.target.shellScope,p.target.leaf,{readOnly:p.readOnly,intent:p.intent});
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@presentView,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
+    // ]
+    async function presentView(session,scope,leaf,{readOnly,intent}) {
+      const childGeneration=state.childGeneration;
+      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
+      if(!state.topManager)state.topManager=selectedManager();
+      const viewOnly=state.viewOnly===identityOf(session);
       if(isOpenCode(session) || archived(session)) {
         // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
         if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
@@ -5136,6 +5184,7 @@
       // Opening a different conversation lands on its newest turn, following, whatever the
       // last one was doing; a reload of the same conversation keeps Dan's choice.
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
+      for(const id of selection.snapshot().attached)selection.detach(id);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
@@ -5146,18 +5195,16 @@
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
-      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=!viewOnly && !isOpenCode(session) && !archived(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
-      // Inventory carries session-only authority, so validation starts alongside
-      // the history read, never after a cold replay drain. No text is sent.
-      if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
+      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
       state.leaf=leaf;
       // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
       // an empty or still-loading conversation is still usable as a target.
       const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly}) : null;
       await model.open({binding:viewBinding(),viewId:identityOf(session)});
+      if(!selection.current(intent))return {outcome:'superseded'};
+      selection.attach(viewIdOfSession(session,scope,leaf),model);
       if(managerCheck)await managerCheck;
-      if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+      if(!selection.current(intent))return {outcome:'superseded'};
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
@@ -5378,7 +5425,7 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
+    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and explicitly reloads newest Following through the selection owner instead of attaching the shown view; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
@@ -5392,7 +5439,7 @@
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row);
+          await browse(row,null,null,{reload:true});
           if(departed())return;
           notice('Reconnected: '+sessionName(row)+' · its newest turn');
           return;
@@ -5410,7 +5457,7 @@
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
         model.setFollow(true);state.newCount=0;
         shown=identityOf(row);
-        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
+        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null,null,{reload:true});
         if(departed())return;
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
       } catch(e) {if(!departed())notice('Reconnect failed: '+e.message,true);}
@@ -7043,7 +7090,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Reload explicitly reopens through the selection owner rather than attaching the shown view. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7148,7 +7195,7 @@
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
-      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope);};
+      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
       $('history-target').onclick=()=>useTarget();
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
