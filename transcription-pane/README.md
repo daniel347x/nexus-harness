@@ -6034,6 +6034,14 @@ host over an in-memory kind: the list without the module and on an older server,
   U19's row identity, a way in and no write to the
   item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of the tagged list on
   both hosts (mount, one tag change, positive/NOT chips, one picked row and the text filter), observations only.
+`--suite rounds-tags` uses the real shared rounds painter, tags module, item menus and marks client on desktop and phone
+hosts with their actual styles: cold loading before any Starred mount, never-starred message and reply tagging, the
+saved-backlog explanation, chips, changed-key repaint and reading position, last-good / 404 behavior, desktop hover,
+phone layout and unchanged row hold, Escape, and one panel and kind serving both lists without rounds bulk actions.
+`--suite rounds-tags-scale` is opt-in evidence at 650 rounds / 1,300 visible rows with a 10,000-item tag document:
+without tags, cold delivery and settled painting, warm first paint, unchanged painting and one tag change. These are
+headless Chrome host observations, not latency thresholds or native iPhone / WebKit acceptance. The retained `rounds-list`
+suite uses real frames too, keeping its desktop half after the phone sequence rather than ending at a virtual-time horizon.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and

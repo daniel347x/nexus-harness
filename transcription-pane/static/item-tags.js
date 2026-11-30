@@ -652,8 +652,14 @@
     const intent = ++opening, source = marks();
     if (!usable()) {
       if (!source || source.gone()) { globalThis.opcItemStars?.report?.('Tags are not available: reload after the pane server has restarted'); return false; }
-      // The marks core owns this read and its order fence, including a first read already in flight.
-      return source.refresh().then(() => {
+      // Join the kind's initial read instead of starting a second full-document GET. An initial failure
+      // settles this opener; a later explicit attempt uses the core's ordinary refresh and order fence.
+      const ready = source.status() === 'loading' ? new Promise(resolve => {
+        const off = source.subscribe(() => {
+          if (source.status() !== 'loading') { off(); resolve(); }
+        });
+      }) : source.refresh();
+      return ready.then(() => {
         if (intent !== opening || !anchor?.isConnected || anchor.getClientRects && !anchor.getClientRects().length) return false;
         if (!usable()) { globalThis.opcItemStars?.report?.('Tags could not be read. Try Tags again.'); return false; }
         return openPanel(item, anchor, title, hover);
