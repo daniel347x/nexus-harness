@@ -74,6 +74,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -85,6 +86,7 @@ import time
 
 from . import channels
 from .store import private_dir as store_private_dir, private_file as store_private_file
+from .supervision import newest_activity  # fix θ: the journal's last_activity_at, by the live stamp's own rule
 
 MODES = ('inline', 'group')
 META_KEY = 'sync_mode'          # the next start's mode: written by sync_switch only
@@ -120,7 +122,6 @@ FLUSH_SECONDS = .25             # R2.13: a held record is written at most this l
 FLUSH_STEP = .05                # the loop's flush pass; a record held FLUSH_SECONDS - FLUSH_STEP is due
 FLUSH_BUDGET_MS = 5.0           # one flush step's writing time (clarification 110(2), B6); the rest go in the next step
 FLUSH_FIRST_MS = .5             # one record write's cost assumed until a flush step has measured it
-RECENT_EVENTS = 256             # rederive: the newest events of a generation read for last_activity_at
 BUCKETS_MS = (.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100, 200, 500, 1000, 2000, 5000)
 CALL_BUCKETS_MS = (.01, .02, .05, .1, .2, .5, 1, 2, 3, 5, 7.5, 10, 20, 50)  # one syscall on the Syncer's thread
 COUNT_BUCKETS = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000)  # commits made between a decision and its barrier
@@ -576,47 +577,56 @@ def attach(host):
 #   id=opc@syncer.rederive,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13: a record that may trail memory by volatile keys gets them back from committed events: last_native_cursor from the generation's newest native or unknown frame event, last_activity_at the larger of the stored value and the newest events' time, settled_age_seconds from the live session; only after a group run that did not stop cleanly (Host.reconstruct, records that had a live process) or a rolled-back read under group sync (restore_committed). last_subagent_cursor keeps its stored nullness, exact by its write rule.,
+#   comment=R2.13 and fix θ: a record's volatile keys from what the store committed. last_activity_at is the journal's answer, the session's newest activity-kind event (supervision.newest_activity: its launch, an input, a frame of its own; never host traffic). At every start, either sync mode, every record the start walks (Host.reconstruct: adopted or not) has a stamp later than it lowered to it (an older host's restart, readback, collection or control stamp). A record that may trail (after a group run that did not stop cleanly, records that had a live process; a rolled-back read under group sync, restore_committed) has one before it raised to it, last_native_cursor from the generation's newest native or unknown frame event, settled_age_seconds from the live session. last_subagent_cursor keeps its stored nullness, exact by its write rule.,
 # ]
 def rederive(host, record, session=None):
-    """R2.13 (clarification 91): restore the volatile keys of ``record`` (in place) from what the store committed.
+    """R2.13 (clarification 91) and fix θ (DECISION [ap:NAH43J]): restore the volatile keys of ``record`` (in place)
+    from what the store committed.
 
-    Called by ``Host.reconstruct`` for every record (``session`` None) and by ``NativeSession.restore_committed``
-    after a rolled-back read (with its session). It reads nothing unless the record may trail: at start only when the
-    last group run did not stop cleanly and the record had a live process; in a run only under group sync's record
-    filter. ``last_subagent_cursor`` is not touched: its None/not-None, all its one reader decides on, is written at
-    once, so the stored nullness is exact (a crash comparison judges that key by its nullness)."""
+    Called by ``Host.reconstruct`` for every record a start walks (``session`` None, either sync mode) and by
+    ``NativeSession.restore_committed`` after a rolled-back read (with its session). ``last_activity_at`` is the
+    journal's answer, the time of the session's newest activity-kind event (``supervision.newest_activity``, by the
+    rule ``NativeSession.frame``'s live stamp follows: a frame dates the record by its own event's time, so in steady
+    state the two agree). At start a stamp later than it is lowered to it: an older host wrote it for its own traffic
+    (a restart's readback, a collection, a control). A journal with no activity event leaves the stamp alone. A
+    record that may trail (at start only when the last group run did not stop cleanly and the record had a live
+    process; in a run only under group sync's record filter) also has a stamp before it raised to it, and its
+    ``last_native_cursor`` restored from the generation's newest native or unknown frame event.
+    ``last_subagent_cursor`` is not touched: its None/not-None, all its one reader decides on, is written at once, so
+    the stored nullness is exact (a crash comparison judges that key by its nullness)."""
     store = host.store
     if session is None:
-        if (not _rederive_roots or not record.get('process_witness')
-                or os.path.realpath(host.root) not in _rederive_roots):
-            return False
+        trailing = bool(_rederive_roots and record.get('process_witness')
+                        and os.path.realpath(host.root) in _rederive_roots)
     elif getattr(store, 'record_filter', None) is None:
         return False
+    else:
+        trailing = True
     sid, generation = record.get('native_uuid'), record.get('generation')
-    if not sid or generation is None:
+    if not sid:
         return False
+    trailing = trailing and generation is not None
     db, changed = store.db, False
     try:
+        newest = newest_activity(db, sid)
         row = db.execute("SELECT seq FROM events WHERE sid=? AND generation=? AND kind IN ('native_frame','unknown_frame') "
-                         'ORDER BY seq DESC LIMIT 1', (sid, generation)).fetchone()
-        times = db.execute('SELECT MAX(time) FROM (SELECT time FROM events WHERE sid=? AND generation=? '
-                           'ORDER BY seq DESC LIMIT ?)', (sid, generation, RECENT_EVENTS)).fetchone()
+                         'ORDER BY seq DESC LIMIT 1', (sid, generation)).fetchone() if trailing else None
     except (sqlite3.Error, OSError):
         return False                        # the store cannot be read: the committed record stands
-    stored = record.get('last_native_cursor')
-    try:
-        identity, seq = stored.rsplit(':', 1) if isinstance(stored, str) else (None, '0')
-        stored_seq = int(seq) if identity == store.identity else 0
-    except ValueError:
-        stored_seq = 0
-    if row is not None and row[0] > stored_seq:
-        record['last_native_cursor'] = store.cursor(row[0])
-        changed = True
-    newest = times[0] if times else None
-    if newest is not None and (not isinstance(record.get('last_activity_at'), (int, float))
-                               or newest > record['last_activity_at']):
-        record['last_activity_at'] = newest
+    if trailing:
+        stored = record.get('last_native_cursor')
+        try:
+            identity, seq = stored.rsplit(':', 1) if isinstance(stored, str) else (None, '0')
+            stored_seq = int(seq) if identity == store.identity else 0
+        except ValueError:
+            stored_seq = 0
+        if row is not None and row[0] > stored_seq:
+            record['last_native_cursor'] = store.cursor(row[0])
+            changed = True
+    stamp = record.get('last_activity_at')
+    dated = type(stamp) in (int, float) and math.isfinite(stamp)
+    if newest is not None and (not dated or stamp > newest or (trailing and stamp < newest)):
+        record['last_activity_at'] = newest  # fix θ: lowered at every start, raised only where the record may trail
         changed = True
     if session is not None:
         record['settled_age_seconds'] = (max(0, host.monotonic() - session.settled_since)

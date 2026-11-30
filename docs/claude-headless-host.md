@@ -1139,7 +1139,11 @@ idle exit is not task failure.
 
 Default silence observation threshold **600 seconds**, configurable via host `--silence-threshold`
 before `start`/`serve`. Active turn/initialize/control/native-retry/background silence records
-onset/duration/recovery. **Zero kill, signal, interrupt, close-stdin, abort, resend or relaunch effects**.
+onset/duration/recovery, timed by supervision's own clock (the last chunk read from the process, or input or control
+written to it, since this host attached it). The record's `last_activity_at` dates only the session's own activity:
+its launch, an input, or a frame of its own, never a `control_response`, a readback's task snapshot or other host
+traffic. Every start re-derives it from the journal for each record it walks (`supervision.activity_event`,
+`syncer.rederive`). **Zero kill, signal, interrupt, close-stdin, abort, resend or relaunch effects**.
 One-second observer cadence and control polling cadence are not deadlines.
 
 ## Launch and permission policy

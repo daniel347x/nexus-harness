@@ -222,6 +222,57 @@ def recovery_escalations(store, record, recovery):
     return related
 
 
+ACTIVITY_FRAMES = ('native_frame', 'unknown_frame', 'unsupported_frame', 'malformed_frame')
+"""The journal kinds of a frame the CLI wrote on its stdout (``NativeSession.frame``)."""
+ACTIVITY_KINDS = ('launch_intent', 'stdin_intent', *ACTIVITY_FRAMES)
+"""Every journal kind :func:`activity_event` can call activity: a journal scan's candidates."""
+
+
+# @beacon[
+#   id=opc@supervision.activity_event,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Fix θ: the one rule for what last_activity_at dates, a journal event that is the session's own activity: its launch, an input, or a frame of its own (every native, unknown, unsupported or malformed frame but a control_response, the answer to the host's own request, and the background-task snapshot a host readback provokes). Host traffic never is: an adoption and its catch-up readback, a collection, any control, an incident, stderr. NativeSession.frame's live stamp and newest_activity's journal reading both ask it.,
+# ]
+def activity_event(kind, detail):
+    """Whether one journal event is the session's own activity, what ``last_activity_at`` dates (fix θ, DECISION
+    [ap:NAH43J]): its launch (``launch_intent``), an input (a ``stdin_intent`` of kind ``user``, a recovery's
+    continue included), or a frame it wrote on its own account (:data:`ACTIVITY_FRAMES`). Two frames are excluded: a
+    ``control_response``, which answers the host's own request, and a ``system``/``background_tasks_changed``, the
+    snapshot a host readback provokes (a real task change comes with ``task_*`` frames of its own). Host traffic
+    never is activity: a warm restart's adoption and its catch-up readback, a collection's readback and
+    ``end_session``, any control, an incident, stderr bytes. A host restart or check is not the session doing
+    something. ``detail`` is the event's detail as journaled."""
+    detail = detail if isinstance(detail, dict) else {}
+    if kind == 'launch_intent':
+        return True
+    if kind == 'stdin_intent':
+        return detail.get('intent_kind') == 'user'
+    if kind not in ACTIVITY_FRAMES:
+        return False
+    return not (detail.get('type') == 'control_response'
+                or (detail.get('type') == 'system' and detail.get('subtype') == 'background_tasks_changed'))
+
+
+def newest_activity(db, sid):
+    """The time of the session's newest activity-kind event (:func:`activity_event`), any generation, or None when its
+    journal holds none: its events newest first by the session index, read up to the first one that is activity (so
+    at most the host's own events since then). The journal's answer to ``last_activity_at`` (``syncer.rederive``)."""
+    rows = db.execute('SELECT time, kind, detail FROM events WHERE sid=? ORDER BY seq DESC', (sid,))
+    try:
+        for at, kind, detail in rows:
+            if kind in ACTIVITY_KINDS:
+                try:
+                    value = json.loads(detail) if detail else {}
+                except ValueError:
+                    value = {}
+                if activity_event(kind, value):
+                    return at
+        return None
+    finally:
+        rows.close()
+
+
 def escalation(record, category):
     """Unknown-record and human-owned transport/auth alerts go to Dan; readable tasks keep their owner."""
     unknown = record is None
@@ -296,13 +347,25 @@ class Supervisor:
         self.host.changed.set()
         return body
 
+    # @beacon[
+    #   id=opc@Supervisor.activity,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Supervision's own clock (fix θ): every stdout or stderr chunk read stamps session.seen_at, the clock observe_silence reads, and recovers a standing long_silence onset. It never dates the session's activity: the frames a chunk holds do that themselves (NativeSession.frame, activity_event), so a host readback's answer leaves last_activity_at alone.,
+    # ]
     def activity(self, session):
+        """A chunk was read from the session's process: supervision has seen it (``session.seen_at``, the clock
+        :meth:`observe_silence` reads) and a standing ``long_silence`` onset is recovered. It never dates the session's
+        activity (fix θ): the frames the chunk holds do that themselves (``NativeSession.frame``, by
+        :func:`activity_event`), so the answer to a host readback, read here as any chunk is, leaves
+        ``last_activity_at`` alone."""
         now = self.clock()
+        session.seen_at = now
         onset = session.record.get('silence_onset')
         if onset is not None:
             self.incident(session.record, 'silence_recovered', source_cursor=session.record.get('silence_cursor'),
                           detail={'onset': onset, 'duration_seconds': max(0, now-onset), 'execution_action': 'none'})
-        session.update(last_activity_at=now, silence_onset=None, silence_cursor=None)
+        session.update(silence_onset=None, silence_cursor=None)
 
     def observe_annual_auth(self, session, event, cursor, turn_start):
         """Retain only the SDK assistant error discriminant and its own primary turn witness."""
@@ -929,12 +992,16 @@ class Supervisor:
                 self.session_passed(sid, 'recovery')
 
     def observe_silence(self, session, now):
+        """``long_silence`` for a session with work open and nothing seen for the threshold. The clock is supervision's
+        own, ``session.seen_at`` (fix θ): the last chunk read from the process, or input or control written to it,
+        since this host attached it, so a restart starts it at the attach. Never the record's ``last_activity_at``,
+        which is the session's own activity."""
         record = session.record
         observable = (session.pending or not record.get('initialized') or record.get('native_retry_active')
                       or record.get('background_unsettled') or record.get('setting_control_pending'))
         if (session.process.returncode is None and observable and not session.infrastructure_error
                 and record.get('silence_onset') is None):
-            last = record.get('last_activity_at', now)
+            last = session.seen_at if session.seen_at is not None else now
             if now-last >= self.silence_threshold:
                 incident = self.incident(record, 'long_silence', source_cursor=record.get('last_native_cursor'),
                     detail={'onset': last, 'duration_seconds': now-last, 'execution_action': 'none'})

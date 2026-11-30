@@ -28,7 +28,8 @@ import uuid
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
-from .supervision import Supervisor, clear_stale_native_markers, quota_halt_active, usage_lockout, user_origin
+from .supervision import (Supervisor, activity_event, clear_stale_native_markers, quota_halt_active, usage_lockout,
+                          user_origin)
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
@@ -678,6 +679,10 @@ class NativeSession:
         self.context_stream = None
         self.call_timings = CallTimings(getattr(host, 'root', None), self.sid, self.generation)
         self.settled_since = None  # monotonic, never restored across host/process generations
+        # Fix θ: supervision's own silence clock (the supervisor's clock): the last chunk read from this process or input
+        # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
+        # session's own activity (supervision.activity_event).
+        self.seen_at = None
         self.work_revision = 0
         self.frame_number = 0
         self.collection_in_progress = False
@@ -786,22 +791,24 @@ class NativeSession:
     def admission(self, group):
         """R2 leg 13 (WorkOrder [ap:NXP6NK] §3), a Send's admission under group sync: its live state shares its one
         transaction's commit/abort boundary (clarification 144). Entered just before that transaction, it keeps what the
-        admission may change in memory (the record, the pending set, the settle clock and revisions) and yields the
-        list its writer's input goes on. If the transaction rolls back, all of it is put back exactly as it was (and the
-        row cache reloaded, as :meth:`restore_committed` does), and nothing reaches the writer; once it has committed,
-        the input is queued, even when the commit's own sync hook then fails (a committed input is admitted, and the
-        writer's storage guard withholds it). Inline (``group`` False) it does nothing: today's commits and queuing."""
+        admission may change in memory (the record, the pending set, the settle clock, supervision's seen clock and
+        revisions) and yields the list its writer's input goes on. If the transaction rolls back, all of it is put back
+        exactly as it was (and the row cache reloaded, as :meth:`restore_committed` does), and nothing reaches the
+        writer; once it has committed, the input is queued, even when the commit's own sync hook then fails (a committed
+        input is admitted, and the writer's storage guard withholds it). Inline (``group`` False) it does nothing:
+        today's commits and queuing."""
         if not group:
             yield None
             return
         kept = (copy.deepcopy(self.record), set(self.pending), self.work_revision, self.settled_since,
-                self.context_revision)
+                self.context_revision, self.seen_at)
         seq, queued = self.store.commit_seq, []
         try:
             yield queued
         except BaseException:
             if self.store.commit_seq == seq:    # rolled back: no commit counted since it began
-                record, self.pending, self.work_revision, self.settled_since, self.context_revision = kept
+                (record, self.pending, self.work_revision, self.settled_since, self.context_revision,
+                 self.seen_at) = kept
                 self.record.clear()
                 self.record.update(record)
                 try:
@@ -960,6 +967,7 @@ class NativeSession:
                 self.update()
 
     def start(self):
+        self.seen_at = self.host.supervisor.clock()  # fix θ: supervision's clock starts at the attach (launch or adoption)
         if self.on_channels:
             self.process.start()
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
@@ -1283,13 +1291,26 @@ class NativeSession:
                     # Stay a drain awaited by exited(); release rewinds before this loop reads again.
                     return await self.stdout()
 
+    @staticmethod
+    def dated(kind, detail, raw_ref):
+        """Fix θ: the record change that dates one journaled frame, ``last_activity_at`` set to its arrival (its event
+        row's own time, so the journal's reading, ``supervision.newest_activity``, gives the same value), when the frame
+        is the session's own activity (``supervision.activity_event``); nothing for a host-provoked one."""
+        return {'last_activity_at': raw_ref['arrival_time']} if activity_event(kind, detail) else {}
+
+    # @beacon[
+    #   id=opc@NativeSession.frame,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Journals one stdout frame (unsupported, malformed, native or unknown) with its raw reference and arrival, then projects it; fix θ: a frame that is the session's own activity (supervision.activity_event: not a control_response or a readback's task snapshot) sets last_activity_at to its arrival, the event's own time.,
+    # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
                    'arrival_time': time.time() if arrival_time is None else arrival_time}
         if unsupported:
-            self.event('unsupported_frame', {'reason': 'over 64 MiB parsing limit; raw retained',
-                                             'unterminated': unterminated}, **raw_ref)
-            self.update(protocol_attention=True)
+            detail = {'reason': 'over 64 MiB parsing limit; raw retained', 'unterminated': unterminated}
+            self.event('unsupported_frame', detail, **raw_ref)
+            self.update(protocol_attention=True, **self.dated('unsupported_frame', detail, raw_ref))
             return
         try:
             text = data.decode('utf-8')
@@ -1297,15 +1318,15 @@ class NativeSession:
             if not isinstance(event, dict):
                 raise ValueError('frame must be object')
         except (UnicodeError, ValueError, RecursionError):
-            self.event('malformed_frame', {'unterminated': unterminated}, **raw_ref)
-            self.update(protocol_attention=True)
+            detail = {'unterminated': unterminated}
+            self.event('malformed_frame', detail, **raw_ref)
+            self.update(protocol_attention=True, **self.dated('malformed_frame', detail, raw_ref))
             return
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
-        cursor = self.event(kind, {key: event.get(key) for key in
-            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')},
-            _frame=data, _task_frame=event, **raw_ref)
-        self.update(last_native_cursor=cursor)
+        detail = {key: event.get(key) for key in ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}
+        cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
             self.update(protocol_attention=True)
@@ -2367,7 +2388,10 @@ class NativeSession:
                 rate_info = self.record.get('last_rate_limit_info')
                 if not usage_lockout(rate_info, self.host.supervisor.clock()):
                     rate_info = None
-                self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
+                # An input is the session's own activity (fix θ: its stdin_intent, journaled next, dates it in the
+                # journal) and supervision's clock sees it too.
+                self.seen_at = self.host.supervisor.clock()
+                self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.seen_at,
                             **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
                             last_input_uuid=mid, last_input_at=time.time(),
                             **({'pending_recovery': None} if superseded else {}))
@@ -2432,7 +2456,8 @@ class NativeSession:
         if settlement_readback:
             body['settlement_readback'] = True
         self.record['pending_control_requests'] = [*self.record.get('pending_control_requests', []), rid]
-        self.update(last_activity_at=self.host.supervisor.clock())
+        self.seen_at = self.host.supervisor.clock()  # fix θ: supervision's clock; a control is the host's own traffic
+        self.update()
         self.store.put('controls', self.sid, body, rid)
         body['intent_cursor'] = self.enqueue((json.dumps(payload) + '\n').encode(), 'control', {'request_id': rid})
         self.store.put('controls', self.sid, body, rid)
