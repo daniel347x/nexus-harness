@@ -8,6 +8,10 @@ this module owns what they share, so it is defined once:
 * ``has_genuine_prose`` -- the genuine-prose predicate: user/assistant words (or a body too large
   to send), never a notice, metadata or tool-only row. ``item_keys.stamp_row`` admits rows through
   it, so the ☆ key rule, the rounds rule and the browser's later projection read one predicate.
+* ``context_prose`` -- the one admission rule every Refine context path uses: genuine
+  user/assistant prose through ``has_genuine_prose``, settled (never a still-streaming row) and
+  stored (an unavailable body cannot be sent), as a ``(label, text)`` pair or None. A refused row
+  is skipped and never ends a budget walk; it is never a new refusal.
 * ``semantic_kind`` -- the native kind → semantic kind mapping (``user | assistant | toolCarrier |
   receipt | task | meta | system | shell | unknown``). An unknown native kind is never rejected; it
   reads ``unknown``.
