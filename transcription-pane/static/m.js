@@ -1106,14 +1106,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Programs Read and conversation Show adapt their descriptor into the one selection owner. A viewed open presents synchronously and refreshes missing role facts without gating it; readOnly Shows never select or promote a Manager and preserve Send and drafts. Programs retains its listed-Manager selection and OpenCode promotion here until P11 changes that policy. History always uses its archived key and reader.,
+  //   comment=A Programs Read or conversation Show adapts its descriptor into the one selection owner: a viewed open presents synchronously and refreshes missing role facts without gating it, and every open it hands over is read-only to the composer (target, drafts and Send stay). A listed Manager that is not the selected one opens as a viewed session through managerView's own descriptor, never a selection; the selected one only leaves an open viewer. An unlisted OpenCode Manager's Read › keeps its read-only view and adds its chip, chosen only by Dan. History always uses its archived key and reader.,
   // ]
   function phoneOpenSession(message, {readOnly=false,intent=null}={}) {
-    const s=viewerSession(message); if (!s) return;
+    let s=viewerSession(message); if (!s) return;
     const manager=readOnly ? null : s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
       s.executionId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === s.executionId);
     showPhoneView('chat');
-    if (manager) { if (state.viewing || mid(manager) !== state.selected) void selectManager(mid(manager)); return; }
+    if (manager) {
+      if (mid(manager) === state.selected) { if (state.viewing) void leaveViewer(); return; }
+      s=viewerSession(managerView(manager)); if (!s) return;
+      readOnly=true;
+    }
     const identity=phoneIdentity(s),viewId=globalThis.opcConversationSelection.viewIdOf(identity);
     return selection.chooseView({...identity,viewId,session:s,facts:s,promote:!readOnly},{readOnly:true,intent});
   }
@@ -1140,18 +1144,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (s.backend === 'opencode' && p.target.promote) void promoteOpenCodeViewer(s);
     }
   }
-  // Read › on an OpenCode session the inventory did not list: one GET-only validation decides. A real Manager replaces
-  // the read-only view with the selected target (the user's own tap is the selection); a worker, Conductor or subagent
-  // stays read-only. A changed selection revision or another chip tap cancels the promotion.
+  // Read › on an OpenCode session the inventory did not list: one GET-only validation decides. A genuine Manager
+  // adds its chip to the strip, and the read-only view stays open on that conversation (Dan chooses it by its chip);
+  // a worker, Conductor or subagent stays read-only. A changed selection revision or another chip tap cancels.
   async function promoteOpenCodeViewer(s) {
     const revision=state.selectionRevision;
     const row=await revalidateOpenCodeManager(s.sessionRef,{deliberate:true});
     if (!row || state.viewing !== s || state.selectionRevision !== revision) return;
-    if (!state.managers.some(t=>mid(t) === row.id)) {
-      state.managers=[...state.managers,row].sort(managerOrder);
-    }
-    state.viewing=null;
-    await selectManager(row.id);
+    if (!state.managers.some(t=>mid(t) === row.id)) state.managers=[...state.managers,row].sort(managerOrder);
+    renderList();
   }
   // @beacon[
   //   id=opc-pane@phoneOpenInView,
