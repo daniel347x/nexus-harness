@@ -63,6 +63,7 @@
   // ]
   function adopt() {
     if (!kind) return;
+    const wasFiltering = wasUsable && selection.size > 0;
     const entries = kind.gone() ? {} : kind.entries() || {};
     const nextDefs = new Map(), nextTagged = new Map(), changedTags = new Set(), changed = new Set();
     for (const [key, value] of Object.entries(entries)) {
@@ -92,7 +93,7 @@
     // The list first: it reads its reading anchor before it writes, so the bar and the panel are written after it and
     // no layout is forced twice.
     recount();
-    if (mount) mount.hooks.repaint(swung ? mount.hooks.shown() : [...changed], filtering());
+    if (mount) mount.hooks.repaint(swung ? mount.hooks.shown() : [...changed], filtering() || wasFiltering);
     for (const owner of [...surfaces.values()]) {
       if (!owner.node.isConnected) { owner.dispose(); continue; }
       owner.hooks.changed(changed, turned || swung);
@@ -551,7 +552,7 @@
       ' (chat messages or calls) and ' + views + (views === 1 ? ' saved view. ' : ' saved views. ') +
       'The items, stars, saved views, notes and versions stay as they are.')) return;
     const positive = selection.delete(id), negative = selection.delete('!' + id);
-    if (positive || negative) remember();
+    if (positive || negative) { remember(); mount?.hooks.refilter(); }
     if (panel?.current === id) panel.current = null;
     void marks().remove('tag:' + id);
   }

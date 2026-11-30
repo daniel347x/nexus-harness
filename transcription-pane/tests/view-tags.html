@@ -169,6 +169,12 @@
     await negate(h, retired, phone);
     check(embed + ': NOT wins over an overlapping positive, keeps its count and visibly excluded state',
       keys(h) === [A, D].sort().join() && chip(h, retired).dataset.excluded === 'true' && count(h, retired) === '1');
+    await edit(h, A);
+    panel(h).querySelector('[data-tag="' + retired + '"]').click();
+    await until(() => !card(h, A), 'NOT removes an edited view');
+    check(embed + ': NOT also wins over the open editor exception without closing the editor', !!panel(h));
+    panel(h).querySelector('[data-tag="' + retired + '"]').click();
+    await until(() => card(h, A), 'removing NOT membership restores the view'); await close(h);
     await all(h); await negate(h, retired, phone);
     check(embed + ': NOT alone admits everything except the excluded views', keys(h) === [A, C, D].sort().join());
     chip(h, '-').click(); await frameSettle(h);
@@ -265,8 +271,14 @@
     fx.tags.status = 503; await refresh(h);
     check(embed + ': a failed marks read keeps last-good chips usable', !!card(h, A).querySelector('.opc-stars-tags') && h.w.opcItemTags.usable());
     fx.tags.status = 200; await refresh(h);
+    await all(h); chip(h, views).click(); await frameSettle(h);
+    fx.handle('item-tags', 'POST', {schemaVersion: 1, set: {['tag:' + views]: null}}, new URLSearchParams());
+    await refresh(h);
+    check(embed + ': a definition deleted elsewhere clears its last active filter and restores all saved rows',
+      nodes(h).length === 4 && !chip(h, views) && fx.stores[embed].get('pane_view_tags_v1:' + embed) === '[]');
     check(embed + ': tags never rewrote saved values or opened a trail during catalogue actions',
-      JSON.stringify(fx.saved.entries) === original && fx.renders.length === renderCount && JSON.stringify(fx.tags.entries[A]) === JSON.stringify(known));
+      Object.entries(JSON.parse(original)).every(([key, value]) => JSON.stringify(fx.saved.entries[key]) === JSON.stringify(value)) &&
+      Object.keys(fx.saved.entries).length === 4 && fx.renders.length === renderCount && JSON.stringify(fx.tags.entries[A]) === JSON.stringify(known));
     return h;
   }
   async function scale(n) {
@@ -277,6 +289,8 @@
     viewKeys.forEach((key, i) => { if (i % 5) fx.tags.entries[key] = {tags: [alpha, i % 2 ? beta : views]}; });
     fx.tags.rev++;
     for (const embed of ['desktop', 'phone']) {
+      for (const key of viewKeys) if (fx.tags.entries[key]) fx.tags.entries[key].tags = fx.tags.entries[key].tags.filter(id => id !== extra);
+      fx.tags.rev++;
       const measure = async (h, name, action) => {
         const before = performance.now(); action(); const synchronous = performance.now() - before;
         await frameSettle(h); const settled = performance.now() - before;
@@ -319,6 +333,21 @@
       await refresh(phone);
       check('A change made in the desktop View arrives through the same kind on the phone',
         card(phone, C).querySelector('.opc-stars-tags').textContent.includes('Alpha'));
+      fx.stores.phone.set('pane_view_tags_v1:phone', JSON.stringify([beta, '!' + retired]));
+      const reloaded = await load('phone'); reloaded.hist.openRoots('saved'); await frameSettle(reloaded);
+      check('A page reload restores View positive and NOT choices independently on each device',
+        keys(reloaded) === D && fx.stores.desktop.get('pane_view_tags_v1:desktop') === '[]' &&
+        fx.stores.phone.get('pane_stars_tags_v1') === JSON.stringify([turns]));
+      reloaded.hist.closeRoots();
+      const itemList = reloaded.d.createElement('ul'); reloaded.d.body.append(itemList);
+      const starBar = reloaded.w.opcItemTags.bar(reloaded.d, {items: itemList, shown: () => [ITEM], label: () => 'A turn',
+        refilter() {}, repaint() {}});
+      reloaded.d.body.append(starBar.node); starBar.counted([ITEM]);
+      check('The shared Starred bar keeps view-only definitions visible with zero counts and its original chip preference',
+        starBar.node.querySelector('[data-tag="' + alpha + '"] .opc-tag-n').textContent === '0' &&
+        starBar.node.querySelector('[data-tag="' + turns + '"]').getAttribute('aria-pressed') === 'true' &&
+        fx.stores.phone.get('pane_view_tags_v1:phone') === JSON.stringify([beta, '!' + retired]));
+      starBar.dispose(); starBar.node.remove(); itemList.remove();
       fx.tags.status = 404; await refresh(desktop);
       check('An older server hides only optional tags, not saved views, their notes or the existing actions',
         bar(desktop).hidden && nodes(desktop).length === 4 && nodes(desktop).every(node =>
