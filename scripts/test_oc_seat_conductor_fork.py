@@ -570,7 +570,7 @@ def test_no_account_is_attention_and_a_running_or_unknown_fork_gets_its_re_arm(m
         assert f"wait --fork {FORK} --max 3000" in out
 
 
-def test_the_call_waits_on_its_fork_and_wait_fork_rearms_a_conductor_forks_own_bell(conducting, monkeypatch):
+def test_the_call_waits_on_its_fork_and_wait_fork_rearms_a_conductor_forks_own_bell(conducting, monkeypatch, capsys):
     bells = []
     monkeypatch.setattr(oc_seat, "conductor_fork_wait", lambda fork, *, max_s: bells.append((fork, max_s)) or 0)
     args = SimpleNamespace(fork_self=True, returns=[RET], note=None, max=None, variant=None, allow_high_context=False)
@@ -580,8 +580,10 @@ def test_the_call_waits_on_its_fork_and_wait_fork_rearms_a_conductor_forks_own_b
     monkeypatch.setattr(oc_seat, "conductor_fork_of", lambda sid, claude: True)
     wait = SimpleNamespace(doorbell=None, max=3000, keep_others=False, force=False)
     assert oc_seat._wait_target(wait, FORK, True, None, True) == 0 and bells[-1] == (FORK, 3000)
-    with pytest.raises(SystemExit, match="--doorbell belongs to a Manager fork's bell"):
-        oc_seat._wait_target(SimpleNamespace(**{**vars(wait), "doorbell": "launch"}), FORK, True, None, True)
+    capsys.readouterr()
+    assert oc_seat._wait_target(SimpleNamespace(**{**vars(wait), "doorbell": "launch"}), FORK, True, None, True) == 1
+    refused = capsys.readouterr()                               # R18: refused as before, then its exit line
+    assert "--doorbell belongs to a Manager fork's bell" in refused.err and refused.out == "🍴 fork exit 1\n"
     managers = []
     monkeypatch.setattr(oc_seat, "conductor_fork_of", lambda sid, claude: False)
     monkeypatch.setattr(oc_seat, "fork_wait", lambda fork, **kw: managers.append(fork) or 0)
@@ -664,3 +666,27 @@ def test_the_command_line_routes_fork_self_without_a_manager_notice_and_keeps_fo
     monkeypatch.setattr(oc_seat, "cmd_forks", lambda a: forks.append((a.root, a.live)) or 0)
     cli(monkeypatch, "forks", PROGRAM, "--live")
     assert forks == [(PROGRAM, True)]
+
+
+def test_the_door_and_its_bell_end_on_the_forks_exit_line_so_a_piped_call_still_shows_it(conducting, monkeypatch,
+                                                                                        capsys):
+    """R18 ([ap:S6HN3P]): the last line of `fork --self` and of `wait --fork` on a Conductor fork is `🍴 fork exit N`,
+    N the process's exit code: 0 after the account, 4 for a fork that ended without one, and a refusal's 1 (a
+    SystemExit) or 8 (a SeatError) after its message, which keeps its stream. `tail -1` of a piped call is the outcome."""
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *a, **k: (None, None))
+    monkeypatch.setattr(oc_seat, "_fork_end_lines", lambda fork: ["   the cache line"])
+    monkeypatch.setattr(oc_claude, "wait", waits(oc_backend.EXIT_DONE, ACCOUNT)[0])
+    code, out = cli(monkeypatch, "fork", "--self", "--return", RET)
+    assert code == 0 and "── account ──" in out and out.splitlines()[-2:] == ["   the cache line", "🍴 fork exit 0"]
+    monkeypatch.setattr(oc_claude, "wait", waits(oc_backend.EXIT_ATTENTION)[0])
+    monkeypatch.setattr(oc_seat, "conductor_fork_of", lambda sid, claude: True)
+    code, out = cli(monkeypatch, "wait", "--fork", FORK, "--max", "60")
+    assert code == oc_backend.EXIT_ATTENTION and "needs attention" in out and out.splitlines()[-1] == "🍴 fork exit 4"
+    capsys.readouterr()
+    code, out = cli(monkeypatch, "fork", "--self", "--return", "RET001")                # a refusal: SystemExit
+    assert code == 1 and out.splitlines()[-1] == "🍴 fork exit 1"
+    assert "--return takes the handle of an output that returned" in capsys.readouterr().err
+    conducting["host"].health = {"seat_fork": 1, "manager_fork": 1}                     # a SeatError: an older host
+    code, out = cli(monkeypatch, "fork", "--self", "--return", RET)
+    assert code == oc_backend.EXIT_NO_HOST and out.splitlines()[-1] == "🍴 fork exit 8"
+    assert "predates Conductor forks" in capsys.readouterr().err

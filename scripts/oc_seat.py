@@ -3618,10 +3618,41 @@ def _fork_end_lines(fork: str) -> list[str]:
 
 
 # @beacon[
+#   id=oc-seat@conductor_fork_exit,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=R18 ([ap:S6HN3P]): the very last line of `oc_seat.sh fork --self` and of `oc_seat.sh wait --fork` on a Conductor fork is `🍴 fork exit N`, N the process's real exit code, on every path that ends the call (0, 2, 4, 5, the refusals 1, 6, 7, 8, a crash's 1), so a call piped through tail still shows the fork's outcome. A refusal's SystemExit text and a SeatError keep their stream and wording; the code is returned unchanged.,
+# ]
+def conductor_fork_exit(run: Callable[[], int]) -> int:
+    """Run a Conductor fork's door (`fork --self`) or its bell (`wait --fork` on a Conductor fork) and end the output
+    with one line, `🍴 fork exit N`, N the exit code this process returns ([ap:S6HN3P] R18: a base that pipes the call
+    through `tail` still sees the fork's outcome). A SystemExit's text goes to stderr and gives 1, as Python would; a
+    SeatError is printed by oc_backend.report and gives its own code (5, 6, 7, 8); an unexpected error prints its
+    traceback and gives 1. The code itself is returned unchanged (an Outcome stays an Outcome)."""
+    try:
+        code = run()
+    except oc_backend.SeatError as e:
+        code = oc_backend.report(e)
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            code = e.code or 0
+        else:
+            print(e.code, file=sys.stderr, flush=True)
+            code = 1
+    except Exception:  # noqa: BLE001 — a crash still ends on its exit line, with Python's own traceback and code
+        import traceback
+        traceback.print_exc()
+        sys.stderr.flush()
+        code = 1
+    print(f"🍴 fork exit {int(code)}", flush=True)
+    return code
+
+
+# @beacon[
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic.,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18).,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
@@ -3686,7 +3717,7 @@ def conductor_fork_of(sid: str, claude: bool) -> bool:
 #   id=oc-seat@cmd_fork_self,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note "…"] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2, name locked by R1): refuses every other flag, a non-AP --return and a call with neither --return nor --note, then start_conductor_fork and the call's own wait (conductor_fork_wait): the call is the base's doorbell. Exit 0 · 2 · 4 · 5 · 6 · 8 · 1 Nothing started.,
+#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note "…"] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2, name locked by R1): refuses every other flag, a non-AP --return and a call with neither --return nor --note, then start_conductor_fork and the call's own wait (conductor_fork_wait): the call is the base's doorbell. Exit 0 · 2 · 4 · 5 · 6 · 8 · 1 Nothing started; on the command line its last line is `🍴 fork exit N` (conductor_fork_exit, R18).,
 # ]
 def cmd_fork_self(a) -> int:
     """A Conductor's one background call: its fork, then the fork's account when it ends (exit codes as §9.2's)."""
@@ -5172,10 +5203,12 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
     fork (conductor_fork_of) re-arms its own bell (conductor_fork_wait), never a Manager fork's."""
     if forklift:
         if conductor_fork_of(sid, claude):
-            if getattr(a, "doorbell", None):
-                raise SystemExit("❌ --doorbell belongs to a Manager fork's bell: a Conductor fork's bell rings when it "
-                                 "ends, with its account")
-            return conductor_fork_wait(oc_claude.exact_id(sid) if claude else sid, max_s=a.max)
+            def bell() -> int:
+                if getattr(a, "doorbell", None):
+                    raise SystemExit("❌ --doorbell belongs to a Manager fork's bell: a Conductor fork's bell rings "
+                                     "when it ends, with its account")
+                return conductor_fork_wait(oc_claude.exact_id(sid) if claude else sid, max_s=a.max)
+            return conductor_fork_exit(bell)   # R18: its last line is `🍴 fork exit N`
         return fork_wait(oc_claude.exact_id(sid) if claude else sid, doorbell=a.doorbell, max_s=a.max, caller=caller,
                          keep_others=a.keep_others, force=a.force)
     bell = None
@@ -5852,8 +5885,8 @@ def main() -> int:
         with claude_hints():
             if a.cmd == "quick" and a.fork_self:
                 return oc_doorbell.manager_notice(lambda: a.fn(a), manager=True, target=a.title or "the fork")
-            if a.cmd == "fork" and a.fork_self:
-                return a.fn(a)   # a Conductor's door: raw exit codes, no Manager notice (contract [ap:CCKOJZ] §9.2)
+            if a.cmd == "fork" and a.fork_self:   # a Conductor's door: raw exit codes, no Manager notice (§9.2),
+                return conductor_fork_exit(lambda: a.fn(a))   # and its last line `🍴 fork exit N` (R18)
             if a.cmd in ("quick", "fork", "dispatch", "resume") and not a.no_wait:
                 caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
                 if note:
