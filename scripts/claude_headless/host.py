@@ -985,7 +985,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close is never re-attempted; one that does not end input (revoked, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
+    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -999,18 +999,23 @@ class NativeSession:
         Every failure while it takes an item goes to its one failure handling, the close and an uncertain write's
         evidence included (P1, clarification 146): the record back to the committed one, the session storage-failed and
         the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
-        A close it took is never re-attempted. It stands once its ``stdin_closed`` commit is counted (the store's commit
-        witness; adoption likewise keeps a close only if ``stdin_closed`` is journaled). Before that it is resolved as
-        its revocation is, with no close fields, and on channels its end request is dropped (an end_session it queued is
-        withheld by the storage guard in this same pass, never written), so the next admitted close sends the only one.
-        A close revoked while storage has failed leaves the failed state standing and sets the release target instead.
+        A close it took is never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
+        journaled once its input has ended: on pipes just after the stdin close in the close branch, on channels just
+        after the write of its ``end_session`` control, which is the EOF there (H1), so a close journaled as ended has
+        always ended input, as adoption reads it (closing only if ``stdin_closed`` is journaled). It stands once that
+        ``stdin_closed`` commit is counted (the store's commit witness). Before that it is resolved as its revocation
+        is, with no close fields, and on channels its end request is dropped, so the next admitted close sends the only
+        end_session: a failure in the close branch, an end_session the storage guard withholds (found before its write
+        or at the barrier's release), or any failure before its ``stdin_closed`` counted. A close revoked while storage
+        has failed leaves the failed state standing and sets the release target instead.
 
-        A close that does not end input (revoked with storage working or while storage has failed, or failed before its
-        ``stdin_closed`` commit counted) returns the session to the readiness its facts warrant by adoption's rule,
-        :func:`adoption.restored_state` with the storage error set aside (clarification 147): its state at once, or the
-        release target. A launch-blocked session (its route unconfirmed) stays blocked; a session whose facts warrant
-        ready gets today's record update, the same call, fields and order."""
-        if getattr(self, 'on_channels', False):
+        A close that does not end input (revoked with storage working or while storage has failed, its end_session
+        withheld, or failed before its ``stdin_closed`` commit counted) returns the session to the readiness its facts
+        warrant by adoption's rule, :func:`adoption.restored_state` with the storage error set aside (clarification
+        147): its state at once, or the release target. A launch-blocked session (its route unconfirmed) stays blocked;
+        a session whose facts warrant ready gets today's record update, the same call, fields and order."""
+        channel = getattr(self, 'on_channels', False)
+        if channel:
             try:
                 await self.process.connect()
             except OSError as error:
@@ -1019,6 +1024,20 @@ class NativeSession:
 
         def readiness():  # 147: what a close that did not end input returns to, by adoption's rule once released
             return adoption.restored_state({**self.record, 'infrastructure_error': None}, False)
+
+        def unended():  # P1, H1: a close not journaled as ended under a storage failure, never re-attempted (147)
+            self.record.update(state_before_infrastructure_error=readiness(), **revoked)
+            if channel:
+                self.process.end_request = None  # its end_session, if queued, is withheld: never written
+
+        def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
+            self.event('stdin_closed')
+            if self.record.get('close_reason') == 'collected':
+                age = (max(0, self.host.monotonic() - self.close_settled_since)
+                    if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
+                proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
+                self.update(collection_proof=proof, collected_settled_age_seconds=age)
+                self.event('process_collected', proof)
         while True:
             self.writer_busy = False
             item = await self.writes.get()
@@ -1026,6 +1045,9 @@ class NativeSession:
                 return
             self.writer_busy = True
             ending = None  # P1: a close's commit count just before its stdin_closed, the witness that it stands
+            end = getattr(self.process, 'end_request', None) if channel else None
+            closes = item == 'close_input' or (end is not None and item[2] == 'control'  # H1: on channels, its EOF
+                                              and item[3].get('request_id') == end.get('request_id'))
             try:
                 if item == 'close_input':
                     blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
@@ -1037,14 +1059,9 @@ class NativeSession:
                             self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
                         continue
                     self.process.end_input()
-                    ending = self.store.commit_seq
-                    self.event('stdin_closed')
-                    if self.record.get('close_reason') == 'collected':
-                        age = (max(0, self.host.monotonic() - self.close_settled_since)
-                            if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
-                        proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
-                        self.update(collection_proof=proof, collected_settled_age_seconds=age)
-                        self.event('process_collected', proof)
+                    if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
+                        ending = self.store.commit_seq
+                        closed()
                     continue
                 data, cursor, kind, detail = item
                 retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
@@ -1054,6 +1071,8 @@ class NativeSession:
                 if self.infrastructure_error:
                     if kind == 'user':
                         self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                    elif closes:
+                        unended()  # H1: the close's end_session is never written, so its input has not ended
                     continue  # no input with false durable acceptance
                 try:
                     if kind == 'control':
@@ -1099,6 +1118,8 @@ class NativeSession:
                     if outcome == 'withheld':
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                        elif closes:
+                            unended()  # H1: held back at its write, as one found before the wait
                         continue  # no input with false durable acceptance, as above
                     if isinstance(outcome, BaseException):
                         raise outcome  # the release's write failed as this one would have: stdin_uncertain below
@@ -1115,6 +1136,9 @@ class NativeSession:
                             pending = dict(self.record.get('pending_native_requests') or {})
                             pending.pop(detail['request_id'], None)
                             self.update(pending_native_requests=pending)
+                    if closes:  # H1: the close's end_session is written, so its input has ended: its evidence now
+                        ending = self.store.commit_seq
+                        closed()
                 except (BrokenPipeError, ConnectionResetError):
                     self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                     if kind == 'user':
@@ -1126,12 +1150,11 @@ class NativeSession:
                 ended = ending is not None and self.store.commit_seq > ending  # read before this handling's own writes
                 self.restore_committed()
                 self.failed_storage(error)
-                if item == 'close_input' and not ended:
+                if closes and not ended:
                     # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
-                    # restore it; the release returns the session to the readiness its facts warrant (147).
-                    self.record.update(state_before_infrastructure_error=readiness(), **revoked)
-                    if getattr(self, 'on_channels', False):
-                        self.process.end_request = None  # an end_session it queued meets the storage guard next
+                    # restore it; the release returns the session to the readiness its facts warrant (147). An
+                    # end_session of it still queued meets the storage guard, never written.
+                    unended()
 
     # @beacon[
     #   id=opc@NativeSession.stdout,

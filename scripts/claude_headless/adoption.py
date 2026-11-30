@@ -216,7 +216,10 @@ def build(host, record, alive):
     starts as the constructor sets it. Nothing here touches the native process. A reused PID names someone
     else's process, so a dead generation is attached with none. A live generation's inputs its dead writer never
     journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`). A dead one's pending
-    inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way."""
+    inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way.
+    A close stays only if its ``stdin_closed`` is journaled (on channels, written once its end_session was: H1); one
+    that is not is restored to the readiness its facts warrant, the release target of a storage failure that
+    interrupted it included, and never reissued."""
     from .host import NativeSession
     from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
@@ -242,6 +245,10 @@ def build(host, record, alive):
                 values['observation_transition'] = None
                 if not closing:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
+                    if record.get('state_before_infrastructure_error') == 'input_closing':
+                        # H1: a storage failure's release target is no close that never ended input either (147)
+                        values['state_before_infrastructure_error'] = restored_state(
+                            {**record, 'infrastructure_error': None}, False)
             if 'reconstruction_error' in record:
                 values['reconstruction_error'] = None
             host.sessions[sid] = session
