@@ -6,6 +6,8 @@ What a caller learns:
   disk (``OC_ENGINE_DIR`` names another folder, for tests and tools). Never under ``/mnt/``: working SQLite files and
   their locks stay on the WSL disk (``docs/session-history.md``); backups reach the Manager Library.
 - ``Store.memory()``: the same store in memory, for tests.
+- ``store.close()`` (or ``with Store.open() as store:``) closes the file; a store dropped without it closes as its last
+  reference goes, so a one-line ``Seats.open().holder(…)`` leaves nothing open.
 - ``store.schema(name, steps)``: bring one module's tables up to date, additively. ``name`` is the module
   (``seats``) or one part of it (``seats.tenures``); each name keeps its own version, so parts built side by side never
   share a counter. A step is one SQL statement or a sequence of them, applied once, in order, and never edited after
@@ -41,6 +43,7 @@ import re
 import sqlite3
 import time
 from typing import Any, Iterator, Sequence
+import weakref
 
 MODULES = ("engine", "seats", "meta", "sb")   # each writes only tables named "<module>_…" ("sb" is the Switchboard)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
@@ -113,6 +116,18 @@ def default_path() -> Path:
     return Path(state) / "opencode-companion" / "engine" / FILE_NAME
 
 
+def _authorizer(store: weakref.ref):
+    """The connection's authorizer: the store's prefix rule, reached through a weak reference. The store's own bound
+    method would tie the store and its connection in a cycle, so a store dropped without ``close()``
+    (``Seats.open().holder(…)``) would live on, its file, -wal and -shm open, until some later full garbage collection;
+    held weakly, the store goes as its last reference does, and closes its connection then (``Store.__del__``). A
+    statement prepared after that is refused."""
+    def authorize(action, arg1, arg2, db_name, source):
+        owner = store()
+        return sqlite3.SQLITE_DENY if owner is None else owner._authorize(action, arg1, arg2, db_name, source)
+    return authorize
+
+
 def _module_of(name: str) -> str:
     m = _NAME.match(name or "")
     if not m or m["module"] not in MODULES:
@@ -128,7 +143,7 @@ def _dump(value: Any) -> str:
 #   id=engine@Store,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy.,
+#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); close() (or dropping the store: its authorizer holds it weakly) closes the file at once; schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts."""
@@ -141,7 +156,7 @@ class Store:
         self._denied: str | None = None
         self._tx: Tx | None = None
         self._versions: dict[str, int] = {}
-        self.db.set_authorizer(self._authorize)
+        self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
         self._mode = _READ_ONLY
@@ -177,6 +192,16 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    def __del__(self) -> None:
+        # A store dropped without close() (Seats.open().holder(…)) closes its file now, as a file object does. Its
+        # connection alone never would before a full garbage collection (CPython's sqlite3 keeps each connection in a
+        # cycle with its own statement cache), so a long-lived process or a long test run would hold every such store's
+        # file, -wal and -shm open until then.
+        try:
+            self.db.close()
+        except Exception:  # noqa: BLE001 — another thread's connection, or none: the collector closes it, as before
+            pass
 
     def __enter__(self) -> "Store":
         return self

@@ -1332,3 +1332,27 @@ def test_relay_send_hands_the_adds_to_oc_steer_only_below_a_dan_rules_line(tmp_p
     (dan, relay), (writes, _) = seen
     assert "--rules" in dan and Path(dan[dan.index("--adds-file") + 1]).read_text(encoding="utf-8") == "my reading"
     assert relay["dan"] is True and "--adds-file" not in writes and "--asks" in writes
+
+
+# ------------------------------------------------------------------------------------ a test's own store
+
+_EARLIER_STORE: list = []
+
+
+def test_the_inbox_seats_a_test_opens_are_on_its_own_store(tmp_path):
+    """(1 of 2) The inbox keeps its Seats one per store path for the life of a process (seats()); conftest gives each
+    test its own store, so the Seats on it are the test's own too, and the next test finds them closed."""
+    from test_engine_store import _open_under
+    s = inbox.seats()
+    assert s is inbox.seats() and s.store.path == (tmp_path / "engine" / "engine.sqlite3").resolve()
+    assert _open_under(tmp_path.resolve())
+    _EARLIER_STORE.append(tmp_path.resolve())
+
+
+def test_the_inbox_seats_of_an_earlier_test_were_closed_when_it_ended():
+    """(2 of 2) Kept, every test's store would stay open (the file, -wal and -shm) to the end of the run: a long run
+    passes descriptor 1023, select() refuses a socket numbered above it, and the payload proxy's tests fail and hang."""
+    from test_engine_store import _open_under
+    if not _EARLIER_STORE:
+        pytest.skip("runs after its pair, test_the_inbox_seats_a_test_opens_are_on_its_own_store")
+    assert _open_under(_EARLIER_STORE[-1]) == []

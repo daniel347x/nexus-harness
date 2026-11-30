@@ -68,10 +68,21 @@ def _private_standing_agent_state(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _private_engine_store(tmp_path, monkeypatch):
     """No test may open the live engine store or read another declarations file: Store.open() finds its folder here
-    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise."""
+    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise.
+
+    The store is the test's own, so the inbox's Seats on it (oc_inbox_agent.seats(), kept one per store path for the
+    life of a process) are too: they are closed when the test ends. Kept, every such test would leave its store open
+    (three descriptors: the file, -wal and -shm) to the end of the run; a long run passes descriptor 1023, and select()
+    refuses a socket numbered above it (the payload proxy's tests then fail, spin and hang)."""
+    import oc_inbox_agent
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")   # a Door built without fakes refuses: no test reaches a live session
+    opened: dict = {}
+    monkeypatch.setattr(oc_inbox_agent, "_SEATS", opened)
+    yield
+    for seats in opened.values():
+        seats.store.close()
 
 
 @pytest.fixture(autouse=True)

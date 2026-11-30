@@ -229,3 +229,42 @@ def test_sqlite_errors_of_the_modules_own_tables_reach_the_caller_unchanged():
         with store.write("seats") as tx:
             tx.execute("INSERT INTO seats_t(v) VALUES ('a')")
     assert not store.db.in_transaction
+
+
+def _open_under(folder: Path) -> list[str]:
+    """This process's descriptors open on files under ``folder``."""
+    held = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue   # closed between the listing and the read
+        if target.startswith(f"{folder}/"):
+            held.append(target)
+    return held
+
+
+def test_a_store_dropped_without_close_lets_go_of_its_file_at_once(tmp_path):
+    """A store a caller drops without close() (``Seats.open().holder(…)``, as the scripts and the host do) closes its
+    file, -wal and -shm as its last reference goes, never only at a later full garbage collection: a long-lived process
+    or a long test run may hold a thousand descriptors before one comes, and select() refuses any above 1023."""
+    import gc
+    from engine.seats import Seats
+    folder = (tmp_path / "engine").resolve()   # conftest's OC_ENGINE_DIR: Seats.open() opens the store here
+    collecting = gc.isenabled()
+    gc.disable()   # what is closed here is closed by the drop itself, not by a collection
+    try:
+        store = Store.open(folder / "dropped.sqlite3")
+        store.read("SELECT 1")
+        assert len(_open_under(folder)) == 3   # the file, -wal and -shm
+        del store
+        assert _open_under(folder) == []
+        assert Seats.open().holder("primary") is None   # the one-line form: a store opened, read and dropped
+        assert _open_under(folder) == []
+        with Store.open(folder / "closed.sqlite3") as kept:
+            kept.read("SELECT 1")
+            assert _open_under(folder)
+        assert _open_under(folder) == []
+    finally:
+        if collecting:
+            gc.enable()
