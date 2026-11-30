@@ -146,3 +146,18 @@ def test_rounds_tags_and_retained_rounds_oracles_use_real_frames(tmp_path, suite
     assert not any('--virtual-time-budget' in arg for arg in command)
     assert (suite in runner.SUITES) is (suite != 'rounds-tags-scale')
     assert outcome == 0 and results[0]['passed'] is True
+
+
+@pytest.mark.parametrize('suite,fixture,budget', [
+    ('view-tags', 'view-tags.html', 90000),
+    ('view-tags-scale-3000', 'view-tags.html?scale=3000', 240000),
+])
+def test_view_tags_use_real_frames_and_keep_scale_opt_in(tmp_path, suite, fixture, budget):
+    outcome, call, results = run_fixture(tmp_path, suite)
+    command = call.args[0]
+    assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
+    assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/{fixture}'
+    assert command[-2:] == [suite, str(budget)]
+    assert (suite in runner.SUITES) is (suite == 'view-tags')
+    assert not any('--virtual-time-budget' in arg for arg in command)
+    assert outcome == 0 and results[0]['passed'] is True

@@ -1444,18 +1444,20 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   **Item favorites** (`item-favorites`, over the one `ItemStars` store the `/api/item-stars` alias uses) are a kind on
   the same client: capture, restore-only Star again, unstar and the item note. A list read pairs the entries with the
   revision under both store locks; a malformed index is 502, not an empty list. **Item tags** (`item-tags`,
-  `marks.ItemTagsKind`: `app-marks/item-tags.json`, lock `item-tags.json.lock`) are the ★ list's colour-coded tags, one
-  more single-document kind with two key forms in its one document: `tag:<id>` → `{name, color, created}` (the id
+  `marks.ItemTagsKind`: `app-marks/item-tags.json`, lock `item-tags.json.lock`) share one colour-tag vocabulary across
+  chat items and saved views. Three key forms in that same single document: `tag:<id>` → `{name, color, created}` (the id
   opaque and permanent, `[a-z0-9]{4,24}`, so a rename or recolour is one entry; `name` at most 40 printable characters
   on one line; `color` one of red, orange, amber, green, teal, cyan, blue, purple, pink, gray) and `item:<item key>` →
-  `{tags:[<id>…]}` (no tag-count cap), keyed by the reader's permanent item key and never a copy of the item. Commands
+  `{tags:[<id>…]}` (no tag-count cap), keyed by the reader's permanent item key; `view:<root key>` uses the marks layer's
+  existing view grammar for that same assignment shape. Neither is a copy of the entity. Commands
   are partial and merge into the entry a fresh locked read yields, so two devices keep each other's changes: a tag takes
-  `{name}` and/or `{color}`; an item `{add:[ids]}` and/or `{remove:[ids]}`, or `{tags:[ids]}` to set its list whole
+  `{name}` and/or `{color}`; an item or view `{add:[ids]}` and/or `{remove:[ids]}`, or `{tags:[ids]}` to set its list whole
   (an explicit whole-list restore). The tagging panel's bulk Undo uses inverse partial commands for the intended tag
   on the operation's attempted keys, preserving unrelated device edits. An item left with no tag has no entry; `null` removes an entry, and
-  removing a tag takes its id off every item in that same publication. An id no tag defines is ignored by readers, so
+  removing a tag takes its id off known item and view assignments in that same publication. An id no tag defines is ignored by readers, so
   a stale page cannot fail on another device's delete. The kind never reads or writes the item index, a star, a note
-  or a saved copy. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
+  saved copy or saved-view note/version. No migration of existing tag or item entries is needed, and an older chat-only
+  page's partial writes retain view assignments on the updated server. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
   change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
   unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
   `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
@@ -3292,11 +3294,11 @@ program ★ and trimming: a starred item never keeps its program or conversation
   took its place, while an entry you unstar here stays dimmed in the list and keeps its place). The saved copy, never the
   conversation, is what is spoken; a tool call and a partly saved copy are skipped.
 - **🏷 Tags.** Colour-coded tags group the list without deleting anything (`static/item-tags.js`, `opcItemTags`, loaded
-  by the sessions frame and `/m`; the ★ list consults it where it is loaded and is exactly as it was without it). They
+  by the sessions frame, `/m` and View; each list consults it where loaded and is exactly as it was without it). They
   are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
-  the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except the
+  the ten-second cadence, keyed by the list's own item keys or a saved view's existing `view:<root key>`; nothing about a tag is kept in the browser except the
   positive and NOT filter chips. Picked entry keys are transient, never stored. A page asks the kind when either its rounds or ★ list mounts, or Tags is opened directly;
-  a device that has shown the tagged list before (its chip choice is on record, lit or not) asks at load instead, so
+  a device that has shown the tagged ★ list before (its chip choice is on record, lit or not) asks at load instead, so
   the list's first paint already carries the chips and the filter in one pass. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
   with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
   items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet. **NOT always wins:**
@@ -3330,7 +3332,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
   **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
   **Undo** that restores the intended tag's membership with inverse partial commands, preserving other tags even when another device added them meanwhile; in Select mode these same commands use picked keys) and **Delete tag** (asked once, naming how many entries it comes
-  off; the entries, their stars and notes stay). Read Aloud walks the list as the chips leave it. Tags stay with an
+  off, counting chat items and saved views separately; entries, stars, notes and versions stay). Definitions are shared:
+  rename and recolour apply in all three surfaces. Each catalogue still counts only its own pool. Zero-count tags
+  stay visible and usable in the same alphabetical order, including lit and NOT choices; there is no hidden second
+  vocabulary. Read Aloud walks the ★ list as its chips leave it. Tags stay with an
   item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
   copy. **Rounds tagging:** every settled message or reply row with a stamped item key offers **⋯ → 🏷 Tags**, starred
   or not, on desktop and phone. Its coloured chips reopen that same panel, and desktop dwell opens the same hover card.
@@ -4708,8 +4713,26 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
    the newest trail; equal text is a note no-op, not whole-write permission. An old, unreloaded deliberate Save again with
    those identical ambiguous bytes may therefore not recapture its trail, including on equality. Its successful reply
    does not prove that trail update: the server cannot infer intent. A missing entry still accepts whole creation/Undo.
-   Removing a saved view or Recent root, and combined item
-   unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
+  Removing a saved view or Recent root, and combined item
+  unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
+- **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor, partial bulk commands and hover card used by
+  ★ Starred and Rounds, not another metadata channel. Each saved card's new **⋯ → 🏷 Tags**, or its coloured chips,
+  tags that view immediately on desktop and phone; tagging never opens it or changes its frozen trail, note, versions
+  or ★. The bar's positive chips OR together; right-click a chip on desktop, or press and hold one on the phone,
+  then **− NOT** excludes any view carrying it, even while its editor is open. **Untagged** is another positive
+  alternative; **All** clears positive and NOT choices. Counts follow this saved list's text filter, before tag filtering.
+  Views and turns share definitions: create, rename, recolour and delete here affect the same vocabulary elsewhere,
+  and zero-count definitions remain visible in name order. The delete confirmation counts both kinds separately.
+  **☑ Select** picks saved cards for the existing shown/picked bulk path and inverse Undo; unrelated tags survive
+  concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. Desktop dwell
+  opens the same preview: leaving or scrolling dismisses it until used, after which Close or Escape closes it alone.
+  On the phone use ⋯ or chips; card holds gain no new behavior. View's positive / NOT choices are remembered in
+  `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
+  Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
+  `view-saved.json`, and survive Unstar, Undo, Save again and note/version edits. An unfiltered tag arrival patches
+  only matching chips; an unchanged saved-card projection keeps its existing nodes and notes. No per-row request,
+  new poll or saved-value migration. **Activation:** the Manager's guarded pane-server restart, then reload desktop
+  and `/m` (View is a frame in each); a reload alone cannot teach the old server the accepted `view:` form.
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
   shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
@@ -6056,6 +6079,13 @@ phone layout and unchanged row hold, Escape, and one panel and kind serving both
 without tags, cold delivery and settled painting, warm first paint, unchanged painting and one tag change. These are
 headless Chrome host observations, not latency thresholds or native iPhone / WebKit acceptance. The retained `rounds-list`
 suite uses real frames too, keeping its desktop half after the phone sequence rather than ending at a virtual-time horizon.
+`--suite view-tags` loads the actual View page as both device frames over inert marks transport: saved-key partial
+commands, shared definitions and zero-count chips, OR / NOT and phone holds, catalogue-local preferences across reloads,
+chips and menus that never open a view, picked bulk tagging and concurrent partial Undo, Unstar / Undo, unchanged
+card and note nodes, desktop hover, phone geometry, external definition deletion, last-good and 404 behavior.
+`--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
+with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
+preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and

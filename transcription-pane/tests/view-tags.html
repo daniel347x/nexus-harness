@@ -267,6 +267,16 @@
     const kept = nodes(h);
     h.hist.paint(); await frameSettle(h);
     check(embed + ': an unchanged saved-list paint keeps its existing card nodes', nodes(h).every((node, i) => node === kept[i]));
+    card(h, A).querySelector('[data-act="note"]').click(); await frameSettle(h);
+    const area = card(h, A).querySelector('textarea');
+    area.value = 'Unsaved exact note words'; area.dispatchEvent(new h.w.Event('input')); area.focus(); area.setSelectionRange(8, 13);
+    fx.handle('item-tags', 'POST', {schemaVersion: 1, set: {[A]: {add: [extra]}}}, new URLSearchParams());
+    await refresh(h);
+    check(embed + ': tag arrival during a note edit keeps the exact textarea, focus, caret and unsaved words',
+      card(h, A).querySelector('textarea') === area && h.d.activeElement === area && area.value === 'Unsaved exact note words' &&
+      area.selectionStart === 8 && area.selectionEnd === 13 && JSON.stringify(fx.saved.entries[A]) === JSON.stringify(JSON.parse(original)[A]));
+    card(h, A).querySelector('[data-act="cancel"]').click(); await frameSettle(h);
+    fx.handle('item-tags', 'POST', {schemaVersion: 1, set: {[A]: {remove: [extra]}}}, new URLSearchParams()); await refresh(h);
     const known = copy(fx.tags.entries[A]);
     fx.tags.status = 503; await refresh(h);
     check(embed + ': a failed marks read keeps last-good chips usable', !!card(h, A).querySelector('.opc-stars-tags') && h.w.opcItemTags.usable());
