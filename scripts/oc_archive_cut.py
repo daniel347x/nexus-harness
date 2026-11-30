@@ -1013,7 +1013,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention.,
+#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention. SIGTERM/SIGHUP interrupt the cut only while it runs: the caller's handlers come back on return.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1035,8 +1035,9 @@ def main(argv=None):
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt(f"signal {signum}")  # asyncio cancels the cut, which records its confirmed moves
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, interrupted)
+    # Restored on return: an in-process caller (tests, the daily) must not inherit a handler that turns
+    # its own later SIGTERM into a KeyboardInterrupt.
+    previous = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
         if args.apply:
             # oc.sh runs in WSL. Serialize cuts, waiting rather than overlapping writes.
@@ -1048,6 +1049,9 @@ def main(argv=None):
     except (ValueError, RuntimeError, KeyError, OSError) as error:
         print(f"archive_cut: {error}", file=sys.stderr)
         return 1
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
 if __name__ == "__main__":

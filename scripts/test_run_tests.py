@@ -182,12 +182,18 @@ def test_setup_installs_requirements_only_in_the_dedicated_venv(sandbox, monkeyp
         monkeypatch.setenv("OC_PY", str(creator))
     result = invoke(sandbox, "--setup")
     assert result.returncode == 0
-    assert calls(sandbox) == [
+    # Built in a temporary folder beside the target, then renamed into place (never half-built in place).
+    venv = sandbox["dedicated"].parent.parent
+    made = calls(sandbox)
+    build = Path(made[0]["args"][-1])
+    assert build.parent == venv.parent and build.name.startswith("test-venv.build.")
+    assert made == [
         {"python": str(creator) if explicit else str(sandbox["system"]),
-         "args": ["-m", "venv", "--system-site-packages",
-                  str(sandbox["dedicated"].parent.parent)]},
-        {"python": str(sandbox["dedicated"]),
+         "args": ["-m", "venv", "--system-site-packages", str(build)]},
+        {"python": str(build / "bin" / "python"),
          "args": ["-m", "pip", "install", "-r",
                   str(sandbox["launcher"].with_name("requirements-test.txt"))]},
     ]
+    assert sandbox["dedicated"].exists() and not build.exists()
+    assert sorted(p.name for p in venv.parent.iterdir()) == ["test-venv"]
     assert not sandbox["nexus"].exists()
