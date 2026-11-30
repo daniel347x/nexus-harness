@@ -7,6 +7,7 @@ walks only the unsettled cards and what the agenda names.
 """
 import asyncio
 import json
+import shutil
 import sqlite3
 import uuid
 
@@ -37,8 +38,6 @@ def test_derive_names_only_what_the_clock_or_a_start_owes():
     assert d('observer_recoveries', {'publication_enabled': False, 'publication': {'status': 'pending'}}) == {}
     assert d('observer_recoveries', {'publication': {'status': 'confirmed'}, 'conductor_notices': {
         'P': {'status': 'due', 'next_attempt_at': 40}, 'Q': {'status': 'sent'}}}) == {'notice': 40.0}
-    assert d('watch_coverage', {'session': 'cc-w', 'phase': 'armed'}) == {'watch': 0.0}
-    assert d('watch_coverage', {'session': 'cc-w', 'phase': 'closed'}) == d('watch_coverage', {'health': 'ok'}) == {}
 
 
 def test_start_settled_is_the_record_half_of_finished_at_start(tmp_path):
@@ -54,9 +53,8 @@ def test_start_settled_is_the_record_half_of_finished_at_start(tmp_path):
     host = host_at(tmp_path)
     try:
         record = ended(host)
-        assert host.finished_at_start(record, set(), set())
-        assert not host.finished_at_start(record, {record['native_uuid']}, set())  # an open recovery or input
-        assert not host.finished_at_start(record, set(), {(record['execution_id'], 1)})  # an armed watch
+        assert host.finished_at_start(record, set())
+        assert not host.finished_at_start(record, {record['native_uuid']})  # an open recovery or input
     finally:
         close(host)
 
@@ -82,25 +80,25 @@ def test_the_agenda_is_kept_at_the_write_point_repaired_by_rowid_and_rebuilt_whe
         # Dropped while running: the journal write still commits, and the next due() rebuilds from the journal.
         host.store.db.execute('DROP TABLE agenda')
         host.store.db.commit()
-        watch = {'session': 'cc-w', 'phase': 'armed', 'conversation': 'cc-w', 'generation': 1}
-        host.store.put('watch_coverage', '', watch, 'watch:cc-w')
-        assert host.store.get('watch_coverage', '', 'watch:cc-w') == watch
-        assert ('watch', '', 'watch:cc-w', 0.0) in host.agenda.due(10.0)
+        late = {'execution_id': 'cc-' + sid, 'recovery_id': 'r2', 'status': 'scheduled'}
+        host.store.put('recoveries', sid, late, 'r2')
+        assert host.store.get('recoveries', sid, 'r2') == late
+        assert ('recovery', sid, 'r2', 0.0) in host.agenda.due(10.0)
         incremental = entries(host)
         host.agenda.rebuild()
-        assert entries(host) == incremental == [('quota_episode', '', 'e1', 5.0), ('watch', '', 'watch:cc-w', 0.0)]
+        assert entries(host) == incremental == [('quota_episode', '', 'e1', 5.0), ('recovery', sid, 'r2', 0.0)]
         # A row the agenda names but that is gone owes nothing: the pass that meets it cancels its entry.
         host.store.db.execute("DELETE FROM quota_checks WHERE rid='e1'")
         host.store.db.commit()
         host.supervisor.quota_wake.tick(10.0)
-        assert entries(host) == [('watch', '', 'watch:cc-w', 0.0)]
+        assert entries(host) == [('recovery', sid, 'r2', 0.0)]
         close(host)
         db = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
         db.execute('DROP TABLE agenda')
         db.commit()
         db.close()
         host = host_at(tmp_path)  # a dropped table is rebuilt at the next start
-        assert entries(host) == [('watch', '', 'watch:cc-w', 0.0)]
+        assert entries(host) == [('recovery', sid, 'r2', 0.0)]
         assert asyncio.run(host.dispatch({'method': 'health', 'params': {}}))['agenda'] == 1
     finally:
         close(host)
@@ -112,22 +110,25 @@ def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(t
         settled = [ended(host)['native_uuid'] for _ in range(4)]  # finished: settled cards, never read by a start
         unproved = ended(host, owner='unknown', state='ownership_unknown')
         named = ended(host)
-        host.store.put('watch_coverage', '', {'session': 'cc-p', 'phase': 'armed', 'conversation': named['execution_id'],
-                                              'generation': 1}, 'watch:cc-p')
+        shutil.rmtree(host.root / named['native_uuid'])  # its session directory goes: nothing can resume it
+        host.store.put('recoveries', named['native_uuid'],
+                       {'recovery_id': 'r1', 'status': 'scheduled', 'execution_id': named['execution_id']}, 'r1')
         assert host.catalog.serving()
         assert sorted(host.cards_where("state='ownership_unknown'")) == [unproved['native_uuid']]
         close(host)
         host = host_at(tmp_path)
         startup = host.load_health()['startup']
-        # Walked: the unsettled card and the record the armed watch names; the four settled cards are never read.
+        # Walked: the unsettled card and the record the agenda's open recovery names; the four settled cards are never
+        # read. The walk cancels the recovery (its session directory is gone), so nothing is owed after it.
         assert (startup['walk'], startup['reconstructed'], startup['finished_skipped']) == ('index', 2, 0), startup
         assert host.store.get('sessions', unproved['native_uuid'])['owner'] == 'gone'  # walked: proved gone
+        assert host.store.get('recoveries', named['native_uuid'], 'r1')['status'] == 'cancelled'
         host.store.older_writer = True  # an older writer's start is never by index
         assert host.walk_at_start(host.unsettled_at_start()) is None
         host.store.older_writer = False
         close(host)
         # The third start: the second rewrote both walked records, one with no card change; its card followed the
-        # record's rowid ([ap:BQKQDF] 95 (ii)), so the Catalog serves at once and nothing is owed (the watch closed).
+        # record's rowid ([ap:BQKQDF] 95 (ii)), so the Catalog serves at once and nothing is owed (the recovery gone).
         host = host_at(tmp_path)
         startup = host.load_health()['startup']
         assert host.catalog.serving() and host.catalog.unverified() == []

@@ -1,12 +1,10 @@
 """Line E · the readers that copied every record or every observation, converted to cards, exact gets and live sessions
-(leg 1's §9.2): ``WatchCoordination.read_directory``, ``QuotaWake.current_manager``, ``ObservationLedger.inventory``'s
+(leg 1's §9.2): ``QuotaWake.current_manager``, ``ObservationLedger.inventory``'s
 ownership chains, ``pending_wake_observations`` and ``switch_inventory``. Each answers as the record cache did, and
 while the Catalog serves it reads neither the record cache nor the whole observations table.
 """
-import asyncio
 import base64
 import json
-import sys
 import types
 import uuid
 
@@ -61,22 +59,6 @@ def test_current_manager_chooses_among_the_managers_alone_as_the_cache_did(host,
     assert host.catalog.serving()
     no_cache(host, monkeypatch)
     assert wake.current_manager() == expected and expected['first_launched_at'] == 95
-
-
-def test_read_directory_hands_read_conversations_the_managers_alone(host, monkeypatch):
-    managers = {r['native_uuid'] for r in managers_and_workers(host)}
-    seen = {}
-    fake = types.SimpleNamespace(
-        read_pages=lambda: asyncio.sleep(0, result=(1, [])),
-        read_conversations=lambda records: seen.setdefault('records', records) and ({}, {'claude': True}, []),
-        assemble=lambda newest, pages, convs, ok, extra, notes=None, inbox=None: {'conversations': convs})
-    monkeypatch.setitem(sys.modules, 'oc_managers', fake)
-    monkeypatch.setattr('claude_headless.watch_coordination.read_inbox', lambda: None)
-    host.launch_builder = None  # read_directory refuses a stand-in host; the records it hands over are under test
-    no_cache(host, monkeypatch)
-    asyncio.run(host.supervisor.watch.read_directory())
-    assert {r['native_uuid'] for r in seen['records']} == managers
-    assert all(r['role'] == 'Manager' for r in seen['records'])
 
 
 def test_an_ownership_chain_is_read_by_key_as_the_cache_map_answered(host, monkeypatch):

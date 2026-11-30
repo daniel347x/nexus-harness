@@ -102,7 +102,7 @@ def test_core_verbs_never_leave_the_core(tmp_path):
     start_host(root, sock)
     try:
         handed = health(sock)['reader']['handed_off']
-        for method, params in [('health', {}), ('watch_status', {}), ('account_status', {}),
+        for method, params in [('health', {}), ('sync_switch', {}), ('account_status', {}),
                                ('observer_inventory', {}), ('observations', {}), ('observer_switch_inventory', {}),
                                ('tool_snapshot', {}), ('control_receipt', {}), ('context_status', {}),
                                ('get_context_usage', {}), ('observer_recoveries', {}), ('no-such-verb', {})]:

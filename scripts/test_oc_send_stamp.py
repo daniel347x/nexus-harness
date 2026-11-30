@@ -13,7 +13,7 @@ import oc_seat
 import oc_stamp
 import oc_steer
 import oc_strands
-from claude_headless import conductor_notice, quota_wake, watch_coordination
+from claude_headless import conductor_notice, quota_wake
 from claude_headless.host import validate_stamp
 
 STAMP = {"v": 1, "kind": "steer", "sender": "cc-x", "sender_kind": "manager"}
@@ -61,12 +61,11 @@ def test_the_host_validates_a_stamp_by_shape_and_never_refuses():
 
 def test_host_senders_stamp_their_own_kind():
     assert conductor_notice.RESTART_STAMP["kind"] == "restart"
-    assert watch_coordination.NOTICE_STAMP["kind"] == "notice"
     assert quota_wake.notice_kind({"kind": "account_switch"}) == "restart"
     assert quota_wake.notice_kind({"kind": "observer_recovery"}) == "restart"
     assert quota_wake.notice_kind({"kind": "quota_halt"}) == "quota"
-    for stamp in (conductor_notice.RESTART_STAMP, watch_coordination.NOTICE_STAMP):
-        assert oc_stamp.read_send_stamp(stamp)["warnings"] == [] and validate_stamp(stamp) == stamp
+    stamp = conductor_notice.RESTART_STAMP
+    assert oc_stamp.read_send_stamp(stamp)["warnings"] == [] and validate_stamp(stamp) == stamp
 
 
 def test_oc_prompt_and_oc_pack_send_carry_metadata_only_with_a_stamp(monkeypatch):

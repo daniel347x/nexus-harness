@@ -8,9 +8,9 @@ the same work at 100,000 as at 1,000 (``test_claude_cost_reads.check``: within 1
 events and wall time: the store's connection does not exist yet to count steps on).
 
 The journal tables, per 5,459 records (read-only census of the live store, 2026-11-28 07:10 EST): ``recoveries`` 7
-rows, ``quota_checks`` 63, ``watch_coverage`` 3, ``observer_recoveries`` 59; and, for line E's passes and start
-(asked at [ap:BQKQDF] item 87, counted at 5,478 records at 09:25 EST and scaled to the same 5,459): ``observations``
-11,356, ``controls`` 10,481, ``receipts`` 3,852, ``watch_notices`` 123. Every row here is in a terminal state
+rows, ``quota_checks`` 63, ``observer_recoveries`` 59; and, for line E's passes and start (asked at [ap:BQKQDF]
+item 87, counted at 5,478 records at 09:25 EST and scaled to the same 5,459): ``observations`` 11,356,
+``controls`` 10,481, ``receipts`` 3,852. Every row here is in a terminal state
 (completed, sent, closed, confirmed, success, raced_completion or stopped; the live store also holds armed
 observations, about 39%, kept terminal here so a pass still acts on none), so a pass reads it and acts on nothing;
 bodies are a few hundred bytes (live ``observer_recoveries`` rows average 2 MB and receipts 31 KB: SQLite's steps
@@ -39,8 +39,8 @@ from claude_headless.store import Store
 
 SIZES = tuple(int(size) for size in os.environ.get('CLAUDE_COST_PASS_SIZES', '1000,100000').split(','))
 CENSUS = 5459                                   # the live store's records when its journal tables were counted
-JOURNAL = {'recoveries': 7, 'quota_checks': 63, 'watch_coverage': 3, 'observer_recoveries': 59,
-           'observations': 11356, 'controls': 10481, 'receipts': 3852, 'watch_notices': 123}
+JOURNAL = {'recoveries': 7, 'quota_checks': 63, 'observer_recoveries': 59,
+           'observations': 11356, 'controls': 10481, 'receipts': 3852}
 CONTROLS = (('initialize', 3968), ('mcp_status', 2370), ('get_settings', 1761), ('get_context_usage', 1507),
             ('end_session', 889))  # the live mix of control subtypes (all success)
 NOW = 1_800_000_000.0
@@ -81,13 +81,6 @@ def journal_rows(table, index, sid, rng, cursor=None):
                           'queued': False, 'results': [{'subtype': 'success', 'cursor': cursor}], 'lifecycle': [],
                           'intent_cursor': cursor, 'settlement_cursor': cursor, 'queued_at': stamp,
                           'detail': 'x' * 200}
-    if table == 'watch_notices':
-        key = uuid.UUID(int=rng.getrandbits(128)).hex
-        return key, '', {'notice_id': key, 'revision': index + 1, 'recipient': eid, 'attempt': 0,
-                         'message_uuid': str(uuid.UUID(int=rng.getrandbits(128), version=4)),
-                         'status': 'sent' if rng.random() < 108 / 115 else 'superseded', 'created_at': stamp,
-                         'generation': 1, 'attempted': stamp, 'submitted': 'watch coverage notice',
-                         'receipt': {'status': 'completed'}}
     if table == 'recoveries':
         rid = 'rec-' + uuid.UUID(int=rng.getrandbits(128)).hex[:12]
         return rid, sid, {'execution_id': 'cc-' + sid, 'recovery_id': rid, 'status': 'completed', 'reason': 'crash',
@@ -96,9 +89,6 @@ def journal_rows(table, index, sid, rng, cursor=None):
         key = f'episode-{index}'
         return key, '', {'episode_id': key, 'status': 'sent', 'due_at': stamp, 'kind': 'quota', 'detected_at': stamp,
                          'detail': 'x' * 600}
-    if table == 'watch_coverage':
-        key = f'watch:cc-{sid}'
-        return key, '', {'session': 'cc-' + sid, 'phase': 'closed', 'updated_at': stamp}
     key = f'operation-{index}'
     return key, '', {'operation_id': key, 'publication_enabled': True, 'publication': {'status': 'confirmed'},
                      'conductor_notices': {}, 'started_at': stamp, 'detail': 'x' * 600}

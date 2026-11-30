@@ -67,7 +67,7 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         unsettled = host.unsettled_at_start()
         for name, sid in sids.items():
             record = host.store.get('sessions', sid)
-            assert host.finished_at_start(record, *unsettled), name
+            assert host.finished_at_start(record, unsettled), name
             host.reconstruct(record)  # today's whole walk, once more
         assert snapshot(host.store) == before  # nothing written: no event, incident, recovery, receipt or record change
         texts = {sid: text for sid, text in host.store.db.execute('SELECT sid, record FROM sessions')}
@@ -93,13 +93,6 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
     host = host_at(tmp_path)
     try:
         finished = finished_shapes(host)
-        watched = ended(host, initialized=True, pid=DEAD['pid'], process_witness=DEAD)['native_uuid']
-        host.store.put('watch_coverage', 'inbox', {'session': 'inbox', 'conversation': 'cc-' + watched,
-                                                   'generation': 1, 'phase': 'armed'}, 'watch:inbox')
-        old_watch = ended(host)['native_uuid']
-        host.store.put('watch_coverage', 'old', {'session': 'old', 'conversation': 'cc-' + old_watch,
-                                                 'generation': 1, 'phase': 'closed'}, 'watch:old')
-        finished['closed_watch'] = old_watch
         open_recovery = ended(host)['native_uuid']
         host.store.put('recoveries', open_recovery, {'recovery_id': 'r9', 'status': 'scheduled'}, 'r9')
         open_input = ended(host)['native_uuid']
@@ -121,7 +114,7 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
         }
         walked = {name: record['native_uuid'] for name, record in walked.items()}
         # Line E ([ap:BQKQDF] 90(1)): a receipt outside its record's pending list gates no input, so it owes no walk.
-        walked.update(watched=watched, open_recovery=open_recovery)
+        walked.update(open_recovery=open_recovery)
         finished['open_input'] = open_input
         close(host)
         calls = []
@@ -155,7 +148,7 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
         close(host)
 
 
-def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_starts(tmp_path):
+def test_an_older_writer_walks_every_record_and_a_strange_record_still_starts(tmp_path):
     host = host_at(tmp_path)
     try:
         sids = finished_shapes(host)
@@ -163,11 +156,9 @@ def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_
         record = host.store.get('sessions', strange)
         record['generation'] = [1]  # unhashable: the rule cannot judge it, reconstruction marks it
         host.store.put('sessions', strange, record)
-        # Line E: the start reads no receipt (90(1)); an armed watch row damaged in place is a fact it reads and cannot.
-        host.store.put('watch_coverage', '', {'session': 'w', 'phase': 'armed', 'conversation': 'cc-none',
-                                              'generation': 1}, 'bad')
-        host.agenda.due(0)  # a tick: the agenda remembers the row, so the damage below is not re-derived at start
-        host.store.db.execute("UPDATE watch_coverage SET body='not json' WHERE rid='bad'")
+        # A writer that maintained no stream-end cache (an older host): the next start distrusts it and walks every
+        # record; the strange record is judged there and marked, and the host still starts.
+        host.store.db.execute("DELETE FROM meta WHERE key='stream_ends_through'")
         host.store.db.commit()
         close(host)
         host = host_at(tmp_path)
@@ -175,8 +166,6 @@ def test_an_unreadable_store_fact_walks_every_record_and_a_strange_record_still_
         assert host.startup['finished_skipped'] == 0
         assert host.startup['reconstructed'] == len(sids) + 1
         assert host.store.get('sessions', strange)['reconstruction_error'] == 'TypeError'
-        host.store.db.execute("DELETE FROM watch_coverage WHERE rid='bad'")
-        host.store.db.commit()
         close(host)
         host = host_at(tmp_path)
         assert host.startup['finished_skipped'] == 0  # by index: the settled cards are not even read

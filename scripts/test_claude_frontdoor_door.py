@@ -79,9 +79,9 @@ def test_the_door_accepts_beside_the_core_and_health_names_it(tmp_path):
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(10)
                 conn.connect(str(sock))
-                conn.sendall(framed({'method': 'watch_status', 'params': {}}))
+                conn.sendall(framed({'method': 'account_status', 'params': {}}))
                 one = json.loads(read_reply(conn))
-                conn.sendall(framed({'method': 'watch_status', 'params': {}}))
+                conn.sendall(framed({'method': 'account_status', 'params': {}}))
                 return one, json.loads(read_reply(conn))
         one, two = _by_door(sock, twice, 'to_core')
         assert one['ok'] and two['ok'] and one['result'].keys() == two['result'].keys()
@@ -100,7 +100,7 @@ def test_the_door_accepts_beside_the_core_and_health_names_it(tmp_path):
                     return json.loads(read_reply(conn))
             return send
         assert _by_door(sock, late({'method': 'replay', 'params': {'limit': 1}}), 'to_reader')['ok']
-        assert _by_door(sock, late({'method': 'watch_status', 'params': {}}), 'to_core')['ok']
+        assert _by_door(sock, late({'method': 'account_status', 'params': {}}), 'to_core')['ok']
         assert _door(sock)['late'] == 0 and _door(sock)['held'] == 0
 
         # Trailing bytes behind a Reader verb: the door's own refusal, nothing forwarded, then end-of-file.

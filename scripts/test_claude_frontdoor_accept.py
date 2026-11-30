@@ -41,15 +41,15 @@ def test_each_connection_is_taken_in_the_accept_pass_and_section_6_holds(tmp_pat
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(10)
             conn.connect(str(sock))
-            conn.sendall(framed({'method': 'watch_status', 'params': {}}))
+            conn.sendall(framed({'method': 'account_status', 'params': {}}))
             one = json.loads(read_reply(conn))
-            conn.sendall(framed({'method': 'watch_status', 'params': {}}))
+            conn.sendall(framed({'method': 'account_status', 'params': {}}))
             two = json.loads(read_reply(conn))
             assert one['ok'] and two['ok'] and one['result'].keys() == two['result'].keys()
 
         # A packet sent late, after the accept: today's path reads it, for a Reader verb and a core verb alike.
         later = _accepted(sock)['read_later']
-        for packet in ({'method': 'replay', 'params': {'limit': 1}}, {'method': 'watch_status', 'params': {}}):
+        for packet in ({'method': 'replay', 'params': {'limit': 1}}, {'method': 'account_status', 'params': {}}):
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(10)
                 conn.connect(str(sock))
