@@ -11,6 +11,7 @@ const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
 const settings = fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8');
+const contextService = fs.readFileSync(path.join(staticDir, 'context-service.js'), 'utf8');
 const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
 
 function storage(saved = {}) {
@@ -29,7 +30,7 @@ function boot(saved = {}) {
   const store = storage(saved);
   const context = { btoa, localStorage: store };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud-headings.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud-headings.vm.js' });
   const read = JSON.parse(vm.runInContext(`JSON.stringify({
     readAloudSystem: READ_ALOUD_DEFAULT_SYSTEM_PROMPT,
     readAloudContext: READ_ALOUD_DEFAULT_CONTEXT_PREAMBLE,

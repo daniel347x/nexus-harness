@@ -387,6 +387,7 @@
     // storage inert (the store outlives a reload of the frame), the Tokens frame given its src but never navigated.
     {
       const base=new URL('../static/',location.href),read=async name=>await (await fetch(new URL(name,base))).text();
+      const contextService = await read('context-service.js');
       const [html,app,defaults,refineCore,refineSettings,refineView,reader]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','conversation-reader.js'].map(read));
       const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x});
       window.dock={store:new Map(),srcs:[],shown:0,requests:[]};
@@ -400,7 +401,7 @@
         (()=>{const f=document.getElementById('tokens-frame');let src=null;const get=f.getAttribute.bind(f),set=f.setAttribute.bind(f);
           f.getAttribute=n=>n==='src'?src:get(n);f.setAttribute=(n,v)=>{if(n!=='src')return set(n,v);src=String(v);dock.srcs.push(src);f.contentWindow.opcTokensView={shown:()=>dock.shown++};};})();`;
       const markup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(refineView)}<\/script><script>${safe(reader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,tokensDock,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+        .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(reader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,tokensDock,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
       const frame=document.createElement('iframe');frame.style.cssText='display:block;border:0;width:1400px;height:1000px';frame.title='The actual desktop page';document.body.append(frame);
       let w,dd;const el=id=>dd.getElementById(id);
       const load=async(mode='claude')=>{frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(60);w=frame.contentWindow;dd=w.document;if(mode==='claude'&&!dd.body.classList.contains('claude-mode')){w.fixture.api.setBackend('claude');await sleep(40);}};

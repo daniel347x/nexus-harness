@@ -8,6 +8,7 @@
   const until=async(fn,name='fixture')=>{for(let i=0;i<600;i++){if(fn())return;await sleep(10);}throw Error(name+' did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js'].map(read));
     const uuid='33333333-3333-4333-8333-333333333333',worker='44444444-4444-4444-8444-444444444444';
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-a',sessionRef:'session-a',
@@ -48,7 +49,7 @@
       };`;
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const page=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineSettings,refineView,seenLatest,
+      .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,
         conversationReader,app+'\nparent.thinkingFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     const frame=document.getElementById('phone');let w,d,api;
     const el=id=>d.getElementById('m-'+id),chat=()=>api.state.viewing?.chat||api.state.chat,settled=()=>chat()?.loaded&&!chat().busy&&!chat().paging;

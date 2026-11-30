@@ -15,7 +15,7 @@
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'om'};await until(()=>window.deviceApplied==='om','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const files=['m.html','m.css','drafts.css','status-toast.css','older-manager.css','note-editor.css','reply.css',
-      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','edit-records.js','drafts.js',
       'note-editor.js','reply.js','conversation-reader.js','m.js'];

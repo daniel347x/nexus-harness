@@ -20,7 +20,7 @@
     const Q=new URLSearchParams(location.search),base=new URL('../static/',location.href);
     const read=async name=>(await fetch(new URL(name,base))).text();
     const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
-      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','conversation-reader.js',Q.get('app')||'m.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');

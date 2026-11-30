@@ -12,7 +12,7 @@ const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const settle = async (n = 40) => { for (let i = 0; i < n; i++) await new Promise(setImmediate); };
-const SOURCES = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'structure-pass.js', 'note-editor.js', 'reply.js'].map(read).join('\n;\n');
+const SOURCES = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'note-editor.js', 'reply.js'].map(read).join('\n;\n');
 
 // ---- a fake page: enough DOM for the reply view (box-structure.test.cjs's shape)
 function node(tag, owner) {

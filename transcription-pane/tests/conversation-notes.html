@@ -95,6 +95,7 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, draftsJs, replyJs, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'drafts.js', 'reply.js', 'reply.css'].map(read));
     // ================================================================ the phone (/m): Manager A (noted rows), Manager B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -141,7 +142,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,editRecords,noteEditor,replyJs,marksJs,itemStars,draftsJs,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,replyJs,marksJs,itemStars,draftsJs,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -454,7 +455,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),vp=de('history-viewport');
@@ -614,7 +615,7 @@
     // fixture has not had; the test page stands in for it, with the real Edit Note engine, loaded after the viewer's own
     // checks (their rows were built without a reply view, as a frame with no editor page builds them).
     check('desktop: with no reply view in the page around the frame, no row carries an ↩',!dd.querySelector('.event-reply'));
-    for(const src of [defaults,core,refineSettings,editRecords,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
+    for(const src of [defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,replyJs]){const s=document.createElement('script');s.textContent=src;document.head.append(s);}
     document.head.insertAdjacentHTML('beforeend','<style>'+noteCSS+replyCSS+'</style>');
     const DR=globalThis.opcReply;
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));

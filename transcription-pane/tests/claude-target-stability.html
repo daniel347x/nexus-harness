@@ -9,6 +9,7 @@
     const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+    const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, model, sessionSource, viewer, css]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation.js', 'sessions.js', 'sessions.html', 'sessions.css'].map(read));
     const sessions=model+'\n'+sessionSource;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -33,7 +34,7 @@
       // This is fixture startup scheduling, never a product timeout or a replacement target owner.
       'if(frameElement.id === "editor-b")setTimeout(()=>initializeTargetState(),2200);else initializeTargetState();';
     const ownerHTML=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(owner)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(owner)}<\/script></body>`);
     for(const id of ['editor-a','editor-b']){const frame=document.getElementById(id),ready=new Promise(r=>frame.onload=r);frame.srcdoc=ownerHTML;await ready;}
     const a=document.getElementById('editor-a').contentWindow,b=document.getElementById('editor-b').contentWindow;
     const apiA=a.fixture.api,apiB=b.fixture.api;a.document.getElementById('transcript').value='dictation in this pane 😀';b.document.getElementById('transcript').value='other pane dictation';

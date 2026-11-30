@@ -17,7 +17,7 @@
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js',
-      'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
+      'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
     const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','conversation-reader.js','conversation.js','note-editor.css','glare.css',...shared];
     const files=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)])));
     const rgb=value=>(value.match(/[\d.]+/g)||[]).map(Number);

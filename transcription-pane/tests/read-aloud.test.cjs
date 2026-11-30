@@ -12,6 +12,7 @@ const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
 const settings = fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8');
+const contextService = fs.readFileSync(path.join(staticDir, 'context-service.js'), 'utf8');
 const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
 const SEPARATOR = '\n\n---\n\n';
 
@@ -29,7 +30,7 @@ function boot(saved = {}) {
   const store = storage(saved);
   const context = { btoa, localStorage: store };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   const parts = vm.runInContext('({system: READ_ALOUD_DEFAULT_SYSTEM_PROMPT, context: READ_ALOUD_DEFAULT_CONTEXT_PREAMBLE,'
     + ' message: READ_ALOUD_DEFAULT_MESSAGE_PREAMBLE, finalfence: READ_ALOUD_DEFAULT_FINAL_FENCE})', context);
   return { api: context.opcReadAloud, store, context, parts };
@@ -269,7 +270,7 @@ function bootPage(saved = {}) {
   const context = { btoa, localStorage: store, fetch: page.fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder,
     AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   return { api: context.opcReadAloud, store, page };
 }
 
@@ -426,7 +427,7 @@ test('the rewrite job sends the Read Aloud thinking level to the provider and sa
   const context = { btoa, fetch, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout,
     localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or', refine_openrouter_model: 'anthropic/claude-opus-5.5', refine_think_level: 'low' }) };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   await context.opcReadAloud.rewrite({ backend: 'claude', conversation: 'c1', message: 'm1', text: 'Hello there.', contextNote: 'none' }).promise;
   const provider = calls.find(c => c.url.startsWith('https://openrouter.ai/'));
   assert.deepEqual(plain(provider.body.reasoning), { effort: 'max' });          // not Refine's 'low'
@@ -444,7 +445,7 @@ function settingsPage(views) {
   };
   const context = { btoa, localStorage: store, fetch, URLSearchParams, setTimeout, clearTimeout };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   return { api: context.opcReadAloud, page, calls, store };
 }
 
@@ -575,7 +576,7 @@ function skipRig({ seconds = [30, 30, 30], header = seconds, chars = null, held 
   };
   const context = { btoa, localStorage: storage(), fetch, Blob, URL, setTimeout, clearTimeout, setInterval, clearInterval };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   const statuses = [], failures = [], audio = new Audio();
   const view = { audio, rate: 1.35, highlight() {}, paint() {}, status: t => statuses.push(t), ready: t => statuses.push(t), fail: e => failures.push(e) };
   const item = { id: 'item-1', chunks: seconds.map((s, i) => ({ text: 'Part ' + i + '.', chars: chars ? chars[i] : 450,
@@ -872,7 +873,7 @@ function bootWith(fetch, page = null, overrides = {}, saved = {}) {
   const context = { btoa, fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder, AbortController, URLSearchParams, setInterval, clearInterval,
     setTimeout, clearTimeout, localStorage: storage({ refine_provider: 'openrouter', refine_openrouter_api_key: 'k-or', ...saved }), ...overrides };
   vm.createContext(context);
-  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
+  vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
   return { api: context.opcReadAloud, page, store: context.localStorage };
 }
 async function until(cond) { for (let i = 0; i < 400 && !cond(); i++) await settle(); assert.ok(cond(), 'condition never held'); }
@@ -1975,7 +1976,7 @@ function documentRig(options = {}) {
     setInterval(fn, ms) { const id = ++interval; intervals.set(id, { fn, ms }); return id; }, clearInterval(id) { intervals.delete(id); },
     URL: { createObjectURL(blob) { const url = 'blob:fixture-' + (++serial); urls.set(url, blob); return url; }, revokeObjectURL(url) { revoked.push(url); } },
     ...(options.globals || {}) };
-  vm.createContext(context); vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + docSource + '\n' + readAloud, context);
+  vm.createContext(context); vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + docSource + '\n' + readAloud, context);
   api = context.opcReadAloud;
   const tick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 250) timer.fn(); await settle(); };
   const countdownTick = async () => { for (const [id, timer] of [...intervals]) if (intervals.has(id) && timer.ms === 1000) timer.fn(); await settle(); };

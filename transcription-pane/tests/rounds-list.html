@@ -421,6 +421,7 @@
       if(!r.ok)throw Error('Rounds loader response: '+r.status);
       window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
     };
+    const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marksJs, itemStars, editRecords, noteEditor, noteCSS, handleLinks, glareCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'handle-links.js', 'glare.css'].map(read));
     // ================================================================ the phone (/m)
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -463,7 +464,7 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest'),sheet=el('rounds'),list=el('rounds-list');
     const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -792,7 +793,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');

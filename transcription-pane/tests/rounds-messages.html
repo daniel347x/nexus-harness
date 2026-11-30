@@ -16,7 +16,7 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','conversation-reader.js','conversation.js','vendor/marked.umd.js','vendor/purify.min.js',
-      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','tool-reading.js','seen-latest.js','marks.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','tool-reading.js','seen-latest.js','marks.js',
       'item-stars.js','edit-records.js','note-editor.js','note-editor.css','vendor/highlight.min.js','diff-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
     const files=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)])));
@@ -99,7 +99,7 @@
         window.fetch=async(...a)=>new Response(JSON.stringify(await fixture.transport(...a)),{headers:{'Content-Type':'application/json'}});
         window.opcReply=parent.opcReply;`;
       const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
-        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
+        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
       const script=device==='phone'?files['conversation-reader.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;');
       const markup=files[device==='phone'?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+files[device==='phone'?'m.css':'sessions.css']+files['note-editor.css']+'</style></head>')

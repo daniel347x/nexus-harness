@@ -11,6 +11,7 @@
   try {
     const base = new URL('../static/', location.href);
     const read = async name => (await fetch(new URL(name, base))).text();
+    const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, marked, purify, markdown] = await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const reading = await read('tool-reading.js'), [highlighter, diffView] = await Promise.all(['vendor/highlight.min.js', 'diff-view.js'].map(read));
     const shared = await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js', base))).text();
@@ -40,7 +41,7 @@
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const markup = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.targetAPI={state,setBackend,handleTargetMessage,send,refine}; send = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(markdown)}<\/script><script>${safe(reading)}<\/script><script>${safe(highlighter)}<\/script><script>${safe(diffView)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.targetAPI={state,setBackend,handleTargetMessage,send,refine}; send = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(markdown)}<\/script><script>${safe(reading)}<\/script><script>${safe(highlighter)}<\/script><script>${safe(diffView)}<\/script><script>${safe(inspector)}<\/script></body>`);
     frame.srcdoc = markup;
     await new Promise(resolve => { frame.onload = resolve; }); await sleep(100);
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id);

@@ -23,7 +23,7 @@
       window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
     };
     const reader=await read('conversation-reader.js');
-    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
+    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
     const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation]=await Promise.all([...names,'conversation.js'].map(read));

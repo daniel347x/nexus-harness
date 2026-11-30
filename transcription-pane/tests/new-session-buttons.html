@@ -16,6 +16,7 @@
     const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+    const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, draftsJS, editRecords, historyHTML, model, viewer, historyCSS, order, marksJs, itemStars, marked, purify, markdown]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', 'marks.js', 'item-stars.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -68,7 +69,7 @@
     const notify="postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*')";
     if(!app.includes(notify))throw new Error('notifySessions changed: update this fixture');
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineSettings,refineView,ocJournal,draftsJS,editRecords,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineSettings + '\n' + contextService,refineView,ocJournal,draftsJS,editRecords,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState,adoptLaunchedManager};wire();initializeTargetState();'])+'</body>');
     const viewerMarkup=owner=>historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+historyCSS+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock(owner),shared,preview,marked,purify,markdown,marksJs,itemStars,order,conversationReader,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');

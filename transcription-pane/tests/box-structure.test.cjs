@@ -108,7 +108,7 @@ function page({ ops = HEADING, hold = false } = {}) {
   ctx.window = { document, localStorage, innerHeight: 800, innerWidth: 1200, addEventListener() {}, removeEventListener() {} };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'structure-pass.js', 'note-editor.js', 'reply.js'].map(read).join('\n;\n'), ctx);
+  vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'note-editor.js', 'reply.js'].map(read).join('\n;\n'), ctx);
   const structureClock = { now: () => c.t, timers: c };
   ctx.opcNoteEditor.configure({ structureClock, notify() {} });
   ctx.opcReply.configure({ structureClock, prefix: 'test_replies_v1:',
