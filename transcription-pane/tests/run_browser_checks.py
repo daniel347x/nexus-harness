@@ -51,6 +51,8 @@ SUITES += ('starred-hide-witness',)
 # The ★ list's tags (item-tags.js over the item-tags marks kind) on a real Starred host of each device: the tag bar, a
 # row's chips, the item's and the manage panel, the filter, tag-all-shown and Undo.
 SUITES += ('starred-tags',)
+SUITES += ('rounds-tags',)
+MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 SUITES += ('running-menu',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
@@ -63,6 +65,7 @@ SUITES += ('running-menu',)
 NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running', 'phone-storage', 'phone-storage-baseline', 'phone-journal')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line', 'refine-edited') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
+CDP_SUITES += ('rounds-tags', 'rounds-list')
 CDP_SUITES += ('u25-p55-piece-check',)
 CDP_SUITES += ('phone-glare',)
 # Item-stars needs real frames for native note visibility and phone keyboard focus delivery; its assertions and waits stay unchanged.
@@ -86,6 +89,10 @@ CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
 CDP_OBSERVER_MS['rounds-pane'] = 90000
+# The rounds fixtures traverse both hosts and native popovers. Real frames retain the desktop
+# half after the phone sequence; the old virtual-time horizon could end between their asset reads.
+CDP_OBSERVER_MS['rounds-list'] = 90000
+CDP_OBSERVER_MS['rounds-tags'] = 90000
 # U08 chain focus boots several actual editor documents and holds reads; the budget is collection room, not a product timeout.
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.
