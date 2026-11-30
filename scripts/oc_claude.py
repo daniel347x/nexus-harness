@@ -1015,9 +1015,9 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one exact quota and credential admission and the existing cap (a Conductor fork, labels fork_source conductor, left out of the cap; its self-fork needs the host's conductor_fork health, else exit 8); on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one exact quota and credential admission and the existing cap (a Conductor fork, labels fork_source conductor, left out of the cap; its self-fork needs the host's conductor_fork health, else exit 8); a callable first message is composed once after the start lock, from what the precheck read inside it; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
-def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
+def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
           owning_conductor: str | None = None, context_target: float | None = None, labels: dict | None = None,
           execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
@@ -1039,9 +1039,11 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     --self, on a host whose health has `conductor_fork`, else exit 8); never logged or printed. `precheck`
     (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
     where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
-    leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
-    confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
-    this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
+    leaves nothing launched. `prompt` may be a callable: it is called once, after the start lock, so that a first
+    message can say what the precheck read inside it (a Conductor fork's beside line). Only `fork_self_binding` also
+    waits for native startup completion and may finish one confirmed-undelivered own-turn refusal once within the same
+    ready budget; definite unsent failures release this exact fork's live-count slot. An accepted or uncertain Send
+    never takes that path.
     A capable host captures one account before quota admission and consumes it at launch. ``login``
     is parent (the default), default, or an enrolled label on a Manager self-fork only; its selection
     never changes the default or the account of any fresh launch made from inside the fork.
@@ -1052,7 +1054,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     cap where the quota guard applies it and, with `socket_guard` (the caller ran its socket guard on `socket`),
     socket_idle; the host judges them under its launch lock, so two racing launches admit one, and its refusal is
     shown in the guard's own words and exit code (launch_refusal)."""
-    labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
+    labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd,
+                              prompt="composed after the start lock" if callable(prompt) else prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
     eid = new_execution_id() if execution_id is None else execution_id
@@ -1119,6 +1122,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                                     "never relaunch the same id.", EXIT_UNKNOWN) from None
             else:
                 raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
+    if callable(prompt):
+        prompt = prompt()
     if on_id:
         on_id(eid, record)
     else:

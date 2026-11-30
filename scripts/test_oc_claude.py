@@ -414,6 +414,29 @@ def test_start_runs_the_precheck_inside_the_start_lock_before_the_quota_guard(tm
     assert order == ["lock", "precheck", "unlock"] and "launch" not in host.methods()
 
 
+def test_start_composes_a_callable_first_message_once_after_the_start_lock(tmp_path, monkeypatch):
+    """A first message that depends on what the precheck read inside the start lock (a Conductor fork's beside line)
+    is passed as a callable and composed once, after the lock: the text sent is the text it returns."""
+    order, read = [], []
+
+    @contextmanager
+    def lock(host, budget=120.0):
+        order.append("lock")
+        try:
+            yield
+        finally:
+            order.append("unlock")
+    monkeypatch.setattr(oc_claude, "start_lock", lock)
+    host = FakeHost(tmp_path)
+
+    def compose():
+        order.append("compose")
+        return f"composed from {read[0]}"
+    start(host, tmp_path, out=lambda _: None, precheck=lambda h: (order.append("precheck"), read.append("the lock")),
+          prompt=compose)
+    assert order == ["lock", "precheck", "unlock", "compose"] and host.sent == ["composed from the lock"]
+
+
 def test_start_with_a_preallocated_id_lets_the_first_message_name_it(tmp_path):
     host = FakeHost(tmp_path)
     eid = oc_claude.new_execution_id()

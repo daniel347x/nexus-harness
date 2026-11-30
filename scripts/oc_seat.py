@@ -3124,14 +3124,23 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
     return live
 
 
-def fork_precheck(me: str, call: str, *, cap: int | None) -> Callable:
+def fork_precheck(me: str, call: str, *, cap: int | None, beside: list | None = None) -> Callable:
     """The self-fork's admission check, run by oc_claude.start inside the seat start lock (so no burst passes it
     together): one read (fork_rows) for the base's live forks, at most `cap` of them (the Manager's door:
     MAX_LIVE_MANAGER_FORKS; None for a Conductor's, whose one-at-a-time is doctrine, §14), and one fork per call (the
-    proved call's tool id as a fork_call label). Raises SystemExit, Nothing started."""
+    proved call's tool id as a fork_call label). `beside` (a Conductor's door) is filled from the same read with the
+    base's live Conductor forks, so two calls seconds apart cannot both miss each other; listing them never refuses.
+    Raises SystemExit, Nothing started."""
     def precheck(h) -> None:
         """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
         rows = fork_rows(h)
+        if beside is not None:   # §6: the door only tells the base and the new fork
+            try:
+                beside[:] = [r for r in live_manager_forks(h, me, rows)
+                             if (r.get("labels") or {}).get("fork_source") == "conductor"]
+            except oc_backend.SeatError as e:
+                print(f"⚠️  this Conductor's live forks could not be listed ({str(e).splitlines()[0][:160]}); "
+                      "forking anyway", flush=True)
         if cap is not None:
             live = live_manager_forks(h, me, rows)
             if len(live) >= cap:
@@ -3465,7 +3474,7 @@ class ConductorFork(NamedTuple):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, oc_claude.start with fork_self_binding). An OpenCode Conductor's call is wired to oc_manager_fork.start_conductor and still dark: refused while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refused in plain words, Nothing started: no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
+#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, which also reads the beside list there, oc_claude.start with fork_self_binding and the first message composed after the lock). An OpenCode Conductor's call is wired to oc_manager_fork.start_conductor and still dark: refused while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refused in plain words, Nothing started: no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -3543,12 +3552,7 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
         raise conductor_fork_refusal(f"the root note of {program} could not be read for its policy.profile "
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
-    try:   # §6: one fork at a time is doctrine; the door only tells the base and the new fork
-        beside = [r for r in live_manager_forks(host, me) if (r.get("labels") or {}).get("fork_source") == "conductor"]
-    except oc_backend.SeatError as e:
-        beside = []
-        print(f"⚠️  this Conductor's live forks could not be listed ({str(e).splitlines()[0][:160]}); forking anyway",
-              flush=True)
+    beside: list[dict] = []   # filled inside the start lock (fork_precheck), read by the first message and announce
     target = record.get("context_target")
     if not isinstance(target, (int, float)):   # R6: the base's Conductor target, 0.70 for Claude Opus
         window = ctx.get("window_tokens") if ctx.get("ok") else None
@@ -3561,9 +3565,10 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
               "returns": " ".join(returns), "variant": choice["effort"], "model_ref": choice["model_ref"]}
     labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
                                                           default="CONDUCTOR.fork")))
-    prompt = conductor_fork_prompt(sid=eid, base=me, n=n, program=program, returns=returns, note=note, quick=quick,
-                                   beside=[f"{r.get('execution_id')} is handling {_fork_returns(r)} since "
-                                           f"{_fork_since(r)}" for r in beside])
+    def prompt() -> str:   # composed by oc_claude.start after its lock, from the in-lock beside list
+        return conductor_fork_prompt(sid=eid, base=me, n=n, program=program, returns=returns, note=note, quick=quick,
+                                     beside=[f"{r.get('execution_id')} is handling {_fork_returns(r)} since "
+                                             f"{_fork_since(r)}" for r in beside])
     started = []
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -3580,7 +3585,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
                                   role="worker", cwd=record["cwd"], socket=None, program=program,
                                   context_target=target, labels=labels, execution_id=eid, on_id=announce,
                                   fork_from=me, fork_self_binding=binding, host=host,
-                                  precheck=fork_precheck(me, call, cap=None), stamp=send_stamp_for("launch", leg=1))
+                                  precheck=fork_precheck(me, call, cap=None, beside=beside),
+                                  stamp=send_stamp_for("launch", leg=1))
     except (SystemExit, oc_backend.SeatError) as e:
         if not started:
             exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code

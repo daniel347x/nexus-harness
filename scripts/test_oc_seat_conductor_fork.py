@@ -141,6 +141,8 @@ def conducting(tmp_path, monkeypatch):
 
     def start(**kw):
         kw["precheck"](kw["host"])
+        if callable(kw["prompt"]):          # oc_claude.start composes a callable first message after its lock
+            kw["prompt"] = kw["prompt"]()
         state["started"].append(kw)
         kw["on_id"](kw["execution_id"], {})
         return {"message_uuid": "abcdef0123", "acknowledged": True}
@@ -353,6 +355,27 @@ def test_a_live_fork_of_this_base_prints_the_beside_line_and_tells_the_new_fork(
     assert conducting["started"][-1]["prompt"].endswith(
         f"\nBeside you: cc-beside is handling {RET2}, [ap:RET003] since {since}; cc-noted is handling a note since "
         f"{since}. Read ConductorState again just before each edit.")
+
+
+def test_a_fork_registered_while_this_call_waits_for_the_start_lock_is_still_named_beside(conducting, monkeypatch,
+                                                                                          capsys):
+    """Two fork --self calls seconds apart (two Bash calls in one message): the list of live forks is read inside the
+    start lock, where the other call's fork is already registered, so the base's print and the new fork's first
+    message both name it. Read before the lock, both calls missed each other (R17, [ap:I8J26I])."""
+    sibling = {"execution_id": "cc-sibling", "forked_from": CON, "owner": "host", "state": "ready",
+               "native_session_state": "running", "last_input_uuid": "m", "first_launched_at": NOW - 2,
+               "labels": {"fork_source": "conductor", "returns": RET2, "fork_call": "toolu_other"}}
+    waiting = oc_claude.start
+
+    def racing(**kw):
+        conducting["host"].rows = [sibling]     # the other call's fork registers while this call waits for the lock
+        return waiting(**kw)
+    monkeypatch.setattr(oc_claude, "start", racing)
+    fork(conducting, RET)
+    since = time.strftime("%H:%MZ", time.gmtime(NOW - 2))
+    assert f"⚠️ beside: cc-sibling on {RET2}, since {since}\n" in capsys.readouterr().out
+    assert conducting["started"][-1]["prompt"].endswith(
+        f"\nBeside you: cc-sibling is handling {RET2} since {since}. Read ConductorState again just before each edit.")
 
 
 def test_past_the_room_the_conductor_is_told_to_hand_off_unless_it_insists(conducting, capsys):
