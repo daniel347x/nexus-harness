@@ -27,7 +27,7 @@ function element(tag = 'BUTTON') {
       preventDefault() { this.defaultPrevented = true; }, ...event }; for (const fn of handlers[type] || []) fn(e); return e; } };
 }
 
-function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' } = {}) {
+function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', sendResult, sendError, targetError = false } = {}) {
   let clock = 1000;
   const timers = [], log = { notes: [], delivers: [], fetches: [], tracks: [], contexts: [], nodes: [], awake: 0, released: 0, sends: [], gum: 0, inFlight: 0, maxInFlight: 0,
     pending: [], finished: [] };
@@ -88,7 +88,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
     deliver: (text, id, doubted) => { log.delivers.push({ text, id, doubted, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
       return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
-    send: id => { log.sends.push({ id, at: clock }); },
+    send: id => { log.sends.push({ id, at: clock }); if (sendError) throw new Error(sendError); return sendResult; },
+    targetId: () => { if (targetError) throw new Error('diagnostic target unavailable'); return 'manager-fixture'; },
     pending: (id, on) => log.pending.push([id, on]), finished: id => log.finished.push(id),
     awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
     busyDraft: id => !!(r.busy && r.busy(id)),
@@ -126,6 +127,42 @@ function header(bytes) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return { rate: v.getUint32(24, true), bits: v.getUint16(34, true), size: v.getUint32(40, true) };
 }
+
+test('Finish diagnostics distinguish an unapplied chunk from the later plain final pass without changing dispatch', async () => {
+  const r = rig({ outcome: 'discarded' });
+  await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+  assert.equal(r.log.sends.length,0);
+  assert.deepEqual(r.log.finished,['d1']);
+  const events=r.recorder.diagnostics();
+  assert.equal(events.find(row=>row.phase==='chunk Refine returned').outcome,'discarded');
+  assert.deepEqual([...events.find(row=>row.phase==='chunks drained').outcomes],['discarded']);
+  assert.equal(events.at(-1).phase,'plain Finish entered');
+  assert.equal(events.at(-1).sendStopped,true);
+  assert.ok(events.every(row=>row.draftId==='d1'&&row.managerId==='manager-fixture'&&typeof row.at==='string'));
+  assert.doesNotMatch(JSON.stringify(events),/words 1|audio\/wav|api_key/);
+});
+
+test('Finish diagnostics distinguish a returned Send stop from a receipt-owned return and a thrown adapter', async () => {
+  for (const config of [{sendResult:{reason:'Manager native input is not ready; draft kept'}},{},{sendError:'fixture Send failure'}]) {
+    const r=rig(config);
+    await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+    assert.equal(r.log.sends.length,1);
+    assert.equal(r.log.finished.length,0,'a Send outcome never starts a second plain finish');
+    const events=r.recorder.diagnostics();
+    assert.ok(events.some(row=>row.phase==='automatic Send entered'));
+    const last=events.at(-1);
+    assert.equal(last.phase,config.sendError?'automatic Send threw':'automatic Send returned');
+    if (!config.sendError) assert.equal(last.outcome,config.sendResult?'Send stopped':'returned to receipt owner');
+    if (config.sendResult) assert.equal(last.reason,config.sendResult.reason);
+  }
+});
+
+test('diagnostic identity read failures do not interrupt Finish and send', async () => {
+  const r=rig({targetError:true});
+  await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+  assert.equal(r.log.sends.length,1);
+  assert.equal(r.recorder.state(),'idle');
+});
 
 test('each tap on ⏎ beside the box while recording sends a chunk and keeps recording; the timer on ⏎ starts again; the microphone is opened once', async () => {
   const r = rig();

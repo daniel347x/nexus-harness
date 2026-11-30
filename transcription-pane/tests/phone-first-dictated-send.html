@@ -26,6 +26,7 @@
       const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
         getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{f.copied=text}}});
       const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
       Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
       class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
@@ -44,7 +45,9 @@
         if(String(url).startsWith('https://openrouter.ai/')){
           const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');
           f.refines.push({structure});await wait(80);
-          const text=structure?'[{"op":"heading","find":"A complete dictated message for this Manager.","replace":"## Dictated message\\\\nA complete dictated message for this Manager."}]':'A complete dictated message for this Manager.';
+          if(!structure&&f.failRefine){f.failRefine=false;return new Response(JSON.stringify({error:{message:'Injected Refine refusal'}}),{status:400});}
+          const passage=f.faultControl?'a complete dictated message for this manager um':'A complete dictated message for this Manager.';
+          const text=structure?JSON.stringify([{op:'heading',find:passage,replace:'## Dictated message\\n'+passage}]):'A complete dictated message for this Manager.';
           return json({choices:[{finish_reason:'stop',message:{content:text}}]});
         }
         if(u.pathname==='/api/dictation'){f.chunks++;await wait(80);return json({text:'a complete dictated message for this manager um',seconds:1});}
@@ -57,8 +60,8 @@
           events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
         if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({receipt:null,controlReceipt:null}));
         if(u.pathname==='/api/claude/send'){
-          const body=JSON.parse(options.body);f.sends.push(body);
-          return json(env({...row,receipt:{execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
+          const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
+          return json(env({...recipient,receipt:{execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
             original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged'}}));
         }
         if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
@@ -90,7 +93,7 @@
       check(label+' sends exactly once to its selected Manager',f.sends.length===count+1&&f.sends.at(-1).executionId===row.executionId);
       check(label+' sends the structured draft',f.sends.at(-1).submitted==='## Dictated message\\nA complete dictated message for this Manager.'.replace('\\n','\n'));
       check(label+' runs one final pass',f.refines.filter(call=>call.structure).length===passes+1);
-      check(label+' keeps the recording on its captured draft until delivery',!api.drafts().get(id)||!api.drafts().get(id).text.trim());
+      check(label+' journals the captured draft identity',[...api.state.journals.values()].some(operation=>operation.witness?.draftId===id));
     };
     await choose(older);await dictate('Before the switch',older);
     f.managers=[current,older];await api.loadManagers();await sleep(100);
@@ -101,6 +104,22 @@
     await dictate('First message after the bar switch',current);
     await dictate('Second message on the new Manager',current);
     await choose(older);await dictate('First message after a direct chip switch',older);
+    // A deliberately failed chunk Refine reproduces the visible ending, not Dan's unknown triggering cause.
+    f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length;
+    el('mic').click();await until(()=>el('mic').dataset.state==='recording','fault control recording');
+    const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
+    el('mic').click();await until(()=>el('mic').dataset.state==='paused','fault control pause');el('mic-pause').click();
+    await until(()=>f.refines.filter(row=>row.structure).length>passes&&box.value.includes('## Dictated message'),'fault control final pass');
+    check('Injected chunk Refine refusal ends idle with a structured draft and no Send POST',
+      f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
+    el('strip-log').click();el('strip-log').click();await until(()=>f.copied,'diagnostic copy');
+    const trace=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1]);
+    const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
+    check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
+      lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
+      !lastTurn.some(row=>row.phase==='automatic Send entered'));
+    check('The trace includes target and draft identity but no dictated words or provider key',
+      lastTurn.every(row=>row.draftId&&row.managerId===older.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
     check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,

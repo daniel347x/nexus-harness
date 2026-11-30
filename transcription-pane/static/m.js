@@ -6139,7 +6139,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       startStripLog();
       return notice('Strip diagnostics are recording. Use the strip, then ⋯ → Copy strip diagnostics and paste it into the Manager chat.');
     }
-    const text=stripLog.text();
+    const text=stripLog.text()+'\n\nFinish and send diagnostics (this page; no audio or draft text):\n'+JSON.stringify(dictation?.diagnostics?.() || [],null,2);
     $('strip-log-text').value=text; $('strip-log-box').hidden=false;
     try { await navigator.clipboard.writeText(text); notice('Copied '+text.split('\n').length+' lines of strip diagnostics: paste them into the Manager chat.'); }
     catch (e) { $('strip-log-box').open=true; notice('Copy failed ('+e.message+'): the log is under Strip diagnostics below the setup; select it there and copy.',true); }
@@ -6395,6 +6395,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
       deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
+      targetId:()=>state.selected,  // passive diagnostic identity only; dictation never chooses or validates a target
       began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),
       busyDraft:id=>!!(dictation && dictation.draining(id)) || !!sendGate?.waitingOn(id),
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},

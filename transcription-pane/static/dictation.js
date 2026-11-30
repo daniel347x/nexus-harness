@@ -87,7 +87,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it), with the words ElevenLabs doubted in it (deliver's third argument, the reply's doubted list, or null; its status note counts them). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend(id) turns THAT recording's finish into a plain Finish (nothing sent; the chunks still land; without an id, the oldest waiting finish). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). Each finished recording owns its drain (its draft id, its queue share, its cancel) and completes it on its own when none of its chunks is on its way any more, so several turns may finish at once and each sends exactly once; a tap on 🎙 while the SHOWN draft's turn is still finishing (its own drain, or its gate wait: options.busyDraft) refuses with a status word — the busy pill stays frozen, ＋ opens a fresh pill — and the big button shows the state (idle · starting · recording red ⏸ with a count of this recording's chunks on their way · paused ▶ · finishing … (a tap starts the next turn's recording while the old turn drains) · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The held microphone is released on a hidden page, another text box's focus or IDLE_MS (an hour) idle. A dead stream (its track muted or ended: another app such as Wispr's keyboard took the microphone; or DEAD_MS of EXACT digital zeros, never a low level) is replaced, at once while recording (reconnect: a new getUserMedia into the same capture node, the recording carries on, Dan is told) and inside the next tap otherwise; a healthy one is never re-taken (iOS mutes or ends a live track on a second request); dead again before any sound, or refused, the recording stops deaf ("🎙 isn't hearing you: tap 🎙 to reconnect", the big button marked until the next tap). A chunk whose words come back empty says so in the status line, its recording kept on the pane server. The screen is held awake while recording (options.awake). No press takes the draft's focus.,
+  //   comment=Phone microphone owner: the big button starts pauses and resumes; beside the box are ⏎ for another chunk and 📤 for Finish and send. The held stream is reused while healthy and replaced only when dead; capture is 16 kHz PCM with ordered chunk delivery and Refine. Each recording owns its draft id and detached finish; unapplied or empty chunks prevent automatic Send but still run the final structure pass. Finish and send waits for its own chunks then delegates to the existing Send adapter; cancel affects only that finish. Busy drafts stay frozen and ＋ opens a fresh one. Existing microphone release retries focus and hold-menu rules remain. A bounded page-local diagnostic trace records turn and draft identity chunk outcomes finish choices and the Send adapter's result without audio words or keys; diagnostics() only reads it and never changes dispatch.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -100,7 +100,16 @@
     const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
     const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
     const worklet = options.workletUrl || '/dictation-worklet.js', limit = options.maxSeconds || 1200;
-    let state = 'idle', mic = null, rec = null, seq = 0, pumping = false;
+    let state = 'idle', mic = null, rec = null, seq = 0, pumping = false, turn = 0;
+    const diagnostics = [];
+    // Passive evidence only: no text/audio/key capture, storage, IO, timers or effect on dispatch.
+    function trace(r, phase, detail = {}) {
+      try {
+        diagnostics.push({ at: new Date().toISOString(), turn: r?.turn ?? null, draftId: r?.id ?? null,
+          managerId: options.targetId?.() ?? null, phase, ...detail });
+        if (diagnostics.length > 200) diagnostics.shift();
+      } catch (_) { /* Diagnostics never stop a recording or Send. */ }
+    }
     const finishes = [];  // each finished recording's drain: {send, recording}, completed on its own (Leg 18)
     let deafened = false;  // the last recording stopped deaf: the big button says so until the next tap (the status line moves on)
     let liftedAt = -Infinity, menuPressed = false;  // the hold's lift, and a press of the menu's own since it opened
@@ -264,8 +273,9 @@
         return;
       }
       deafened = false; state = 'starting'; paint();
-      const r = { id: target, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      const r = { id: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
       rec = r;
+      trace(r, 'recording started');
       try { options.began?.(r.id); } catch (_) {}  // m.js: the draft this recording targets is not empty for a sweep
       let m = mic, retook = null;
       try {
@@ -346,6 +356,7 @@
             { retry: response.status >= 500 || response.status === 429 });
         }
         item.text = String(reply?.text || '').trim(); item.state = 'ready'; item.saved = reply?.saved || null;
+        trace(item.recording, 'chunk transcribed', { chunk: item.seq, words: words(item.text) });
         item.doubted = Array.isArray(reply?.doubted) ? reply.doubted : null;  // the words ElevenLabs doubted, for Refine
         item.timing = { back: (now() - item.sentAt) / 1000, provider: reply?.seconds };
         paint(); void pump();
@@ -370,6 +381,7 @@
       try {
         while (queue.length && queue[0].state === 'ready') {
           const item = queue[0]; item.state = 'delivering'; paint();
+          trace(item.recording, 'chunk Refine entered', { chunk: item.seq });
           let outcome = 'empty';
           if (item.text) {
             try { outcome = await deliver(item.text, item.id, item.doubted); }
@@ -383,6 +395,7 @@
               ': nothing was added. Its recording is kept on the pane server' + (item.saved ? ' as ' + item.saved : '') + '.', true);
           }
           item.recording.outcomes.push(outcome);
+          trace(item.recording, 'chunk Refine returned', { chunk: item.seq, outcome });
           queue.shift(); paint();
         }
       } finally { pumping = false; }
@@ -413,9 +426,11 @@
       }
     }
     function complete(f) {
+      trace(f.recording, 'chunks drained', { sendRequested: !!f.send, outcomes: [...f.recording.outcomes] });
       try { options.ended?.(f.recording.id); } catch (_) {}  // m.js: its pill may be empty again for a sweep
       const id = f.recording.id, outcomes = f.recording.outcomes, bad = outcomes.findIndex(o => o !== 'applied' && o !== 'empty');
       const unsent = (text, error, stopped) => {
+        trace(f.recording, 'plain Finish entered', { sendStopped: !!stopped });
         if (text) say(text, error);
         if (stopped) try { options.pending?.(id, false); } catch (_) {}  // a Finish and send that will not send
         try { options.finished?.(id); } catch (_) {}  // the final structure pass (m.js), nothing sent
@@ -426,7 +441,14 @@
       // The chunks-phase pending carries on into the Send's own wait (the final pass) without a gap: its ✕ never
       // flickers and its guard never restarts. A press that finds this finish already spent is taken by that wait
       // (the gate's cancel falls through when cancelSend reports false).
-      void Promise.resolve().then(() => sendDraft?.(id)).catch(error => {
+      void Promise.resolve().then(() => {
+        trace(f.recording, 'automatic Send entered');
+        return sendDraft?.(id);
+      }).then(result => {
+        trace(f.recording, 'automatic Send returned', { outcome: result === 'cancelled' ? 'structure wait cancelled' :
+          result?.reason ? 'Send stopped' : 'returned to receipt owner', ...(result?.reason ? { reason: String(result.reason).slice(0, 300) } : {}) });
+      }).catch(error => {
+        trace(f.recording, 'automatic Send threw');
         say('🎙 Finished, but Send failed: ' + (error?.message || error), true);
         try { options.pending?.(id, false); } catch (_) {}
       });
@@ -435,6 +457,7 @@
     async function finish(send, why) {
       const r = rec;
       if (!r || r.finishing) return;
+      trace(r, 'finish requested', { sendRequested: !!send, reason: why || 'unspecified' });
       r.finishing = true; setMenu(false);
       await cut();  // the last chunk, as the others
       rec = null;
@@ -457,6 +480,7 @@
       const f = id == null ? finishes.find(x => x.send) : finishes.find(x => x.send && x.recording.id === id);
       if (!f) return false;
       f.send = false; paint();
+      trace(f.recording, 'automatic Send cancelled');
       say('🎙 Send cancelled: nothing will be sent; the chunks still coming in land as usual.', false);
       try { options.pending?.(f.recording.id, false); } catch (_) {}
       return true;
@@ -545,6 +569,7 @@
     });
     paint();
     return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, sending: () => finishes.some(f => f.send),
+      diagnostics: () => diagnostics.map(row => ({ ...row, ...(row.outcomes ? { outcomes: [...row.outcomes] } : {}) })),
       draining: id => finishes.some(f => f.recording.id === id),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
