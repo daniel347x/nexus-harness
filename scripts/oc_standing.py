@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""oc.sh standing ensure: recover Dan's inbox and allocator after a reboot, a missed wake or a wall."""
+"""oc.sh standing: the standing seats (spec [ap:D0GOY0]): who holds each role, handovers, and recovery.
+
+    oc.sh standing holder ROLE [--json]          who holds the role now (number, session, page, since)
+    oc.sh standing hand-over ROLE [--to SESSION] [--page P] [--agent quick-…] [--carry FILE] [--dry-run]
+                                                 end the tenure and open the next: the ladder's seat, a page from the
+                                                 role's launch template, the start, the predecessor's stand-down line
+    oc.sh standing stop ROLE                     stand the role down (no successor; programs reach the primary)
+    oc.sh standing health [ROLE] [--json]        one reading per role: covering · starting · overdue · stopped
+    oc.sh standing migrate [--apply] [--inbox-state F] [--allocator-state F] [--titles F] [--coverage F]
+                                                 today's registries into the store, numbered as their pages are titled
+    oc.sh standing ensure [--dry-run]            recover the inbox and allocator after a reboot, a missed wake, a wall
+"""
 from __future__ import annotations
 
 import argparse
@@ -14,9 +25,8 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-DOCKS = {"inbox_agent": "5d596123", "allocator_agent": "[ap:5HJ140]"}
 NAMES = {"inbox_agent": "Inbox", "allocator_agent": "Allocator"}
-PAGE_SLOT = "{{new session page}}"
+ROLE_OF = {"inbox_agent": "inbox", "allocator_agent": "allocator"}   # ensure's names → the declared roles
 AP = r"\[ap:[A-Za-z0-9]+\]"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
@@ -123,92 +133,6 @@ def plan(role: str, status: dict, *, family: str | None, band: str | None, boot_
             "family": family, "band": band, "status": state, "action": action, "reason": reason}
 
 
-def successor_prompt(note: str, name: str, old_page: str, next_title: str) -> tuple[str, str]:
-    """Take the launch prompt, not the mutable state above it. Keep the predecessor's current allocator mode."""
-    m = re.search(rf"^You are \*\*({name}-\d+)\*\*, (Dan's [^:\n]+): .*?(?= Your page is )", note, re.M)
-    if not m:
-        raise ValueError(f"{old_page}: no {name} launch prompt found")
-    old_title, role = m.groups()
-    state, prompt = note[:m.start()], note[m.end():].lstrip()
-    prompt, count = re.subn(rf"^Your page is (?:{AP}|{UUID})(?=[;.])", f"Your page is {PAGE_SLOT}", prompt, count=1)
-    if not count:
-        raise ValueError(f"{old_page}: launch prompt has no session page field")
-    prompt = f"You are **{next_title}**, {role}: a standing session, alone in this job. {prompt}"
-    previous = f"Your predecessor is {old_title} (page {old_page})."
-    if name == "Allocator":
-        previous = previous[:-1] + ": its handoff is the state block at the top of its page; read it and its last " \
-                                   "three wake records, then run your first wake."
-    prompt, count = re.subn(
-        rf"\bYour predecessor is {name}-\d+ \(page (?:{AP}|{UUID})\)(?:: [^.\n]+)?\.|You have no predecessor[^.\n]*\.",
-        previous, prompt, count=1)
-    if not count:
-        first, sep, rest = prompt.partition("\n")
-        prompt = f"{first} {previous}{sep}{rest}"
-
-    if name == "Allocator":
-        mode = re.search(r"^\s*-\s+\*\*mode:\*\*\s*(live|dry(?: run)?)\b", state, re.M | re.I)
-        old_mode = re.search(r"You are in \*\*(live|dry(?: run)?)\*\* mode", prompt, re.I)
-        if mode and (not old_mode or mode[1].casefold().split()[0] != old_mode[1].casefold().split()[0]):
-            mode_name = "live" if mode[1].casefold() == "live" else "dry run"
-            instruction = f"You are in **{mode_name}** mode per your predecessor's state; only Dan's word relayed " \
-                          "by the Manager changes the mode."
-            if old_mode:
-                # Match the authority sentence through "changes the mode", not any periods in an authority citation.
-                prompt, replaced = re.subn(r"You are in \*\*(?:live|dry(?: run)?)\*\* mode[^\n]*?changes the mode\.",
-                                            instruction, prompt, count=1, flags=re.I)
-                if not replaced:
-                    prompt = prompt[:old_mode.start()] + instruction + " " + prompt[old_mode.end():].lstrip(". ")
-            else:
-                prompt = f"{prompt.rstrip()}\n\n{instruction}"
-    return old_title, prompt.strip()
-
-
-async def successor_spec(wf, item: dict, next_title: str) -> tuple[str, str]:
-    """Read the actual predecessor prompt and number past both the registry and the pages already in the Dock."""
-    from oc_common import note_json
-
-    role, old_page = item["role"], item["page"]
-    if not old_page:
-        raise ValueError("no predecessor page is registered")
-    name = NAMES[role]
-    _, note = await wf.read_note(old_page)
-    old_title, _ = successor_prompt(note, name, old_page, next_title)
-    raw = await wf.call("anchor", "dock.peek", {"dock_handle": DOCKS[role], "detail": "full",
-                                              "include_completed": True})
-    peek = note_json(raw) or {}
-    if not peek.get("success") or not isinstance(peek.get("rows"), list):
-        raise RuntimeError(f"could not read the {name} Dock ({one_line(raw)})")
-    pattern = rf"^(?:{AP}\s+)?{name}-(\d+)(?:\s|$)"
-    numbers = [int(m[1]) for row in peek["rows"] if (m := re.match(pattern, row.get("name") or ""))]
-    number = max([int(next_title.rsplit("-", 1)[-1]), int(old_title.rsplit("-", 1)[-1]) + 1,
-                  *(n + 1 for n in numbers)])
-    title = f"{name}-{number:03d}"
-    return title, successor_prompt(note, name, old_page, title)[1]
-
-
-async def create_successor(wf, item: dict, prompt: str) -> None:
-    """Create once, fill the new page's own handle by exact edit, and only then make it ready to launch."""
-    from oc_common import find_yaml_key, note_json
-
-    raw = await wf.call("anchor", "point.capture", {"parent_handle": DOCKS[item["role"]],
-                                                   "name": item["next_title"], "content": prompt, "ap_id": "auto"})
-    result = note_json(raw) or {}
-    if not result.get("success"):
-        raise RuntimeError(f"page creation not acknowledged ({one_line(raw)})")
-    ap_id = find_yaml_key(result, "ap_id")
-    page = f"[ap:{ap_id}]" if isinstance(ap_id, str) and re.fullmatch(r"[A-Za-z0-9]{4,8}", ap_id) else ap_id
-    if not isinstance(page, str) or not re.fullmatch(AP, page):
-        page = find_yaml_key(result, "uuid") or find_yaml_key(result, "node_id")
-    if not isinstance(page, str) or not re.fullmatch(rf"{AP}|{UUID}", page):
-        raise RuntimeError(f"could not confirm the new page's handle ({one_line(raw)})")
-    item["next_page"] = page
-    raw = await wf.call("node", "edit", {"node_handle": page, "note_search": f"Your page is {PAGE_SLOT}",
-                                        "note_replace": f"Your page is {page}", "diff": "none"})
-    edit = note_json(raw) or {}
-    if not edit.get("success") or edit.get("edits_applied") != 1:
-        raise RuntimeError(f"the self reference on {page} was not written ({one_line(raw)})")
-
-
 def command(argv: list[str], *, text: str | None = None, selected: bool = False) -> None:
     """Use the existing CLI paths; keep their multi-line receipts off the two-line ensure output."""
     env = {**os.environ, "OC_SEAT_POSTURE": "off"} if selected else None
@@ -300,7 +224,6 @@ def ensure(dry_run: bool) -> list[dict]:
     import oc_allocator_agent
     import oc_inbox_agent
     import oc_seat_posture as posture
-    from oc_common import WorkflowyHTTP
 
     reading = (None, None, "posture check off") if posture.disabled() else posture.read_bands()
     bands = reading[0] or {}
@@ -333,24 +256,20 @@ def ensure(dry_run: bool) -> list[dict]:
             if item["action"] == "wake" and not dry_run:
                 wake(item)
                 item["outcome"] = "woken"
-            elif item["action"] == "successor":
+            elif item["action"] == "successor":   # Seats' prepared handover: page from the template, start, tell
                 if ladder_read is None and bands:
                     ladder_read = posture.read_ladders()
                 pick = posture.standing_seat(role, module.AGENT, reading=reading, ladder_read=ladder_read)
                 item.update(next_agent=pick.agent, pick=pick.detail)
-
-                async def prepare():
-                    async with WorkflowyHTTP() as wf:
-                        item["next_title"], prompt = await successor_spec(wf, item, module.next_title(state, item["session"]))
-                        if not dry_run:
-                            await create_successor(wf, item, prompt)
-
-                asyncio.run(prepare())
+                from engine.seats import Seats
+                from engine.seats.handover import next_number
+                seat_role, s = ROLE_OF[role], Seats.open()
+                holder = s.holder(seat_role)
+                item["next_title"] = f"{NAMES[role]}-{next_number(s.store, seat_role):03d}"
                 if not dry_run:
-                    command([role, "start", "--page", item["next_page"], "--title", item["next_title"],
-                             "--successor-of", item["session"], "--agent", item["next_agent"]], selected=True)
-                    item["outcome"] = "started"
-                    command([role, "stop", "--session", item["session"]])
+                    done = s.hand_over(seat_role, agent=pick.agent, expect=holder.number if holder else 0,
+                                       ending="recovered")
+                    item.update(next_title=done.title, next_page=done.page, outcome="started")
         except Exception as exc:  # noqa: BLE001 — a problem with one role must not strand the other
             item["error"] = one_line(exc)
             if item["outcome"] != "started":
@@ -377,20 +296,174 @@ def line(item: dict) -> str:
     return " ".join(f"{item['title']}: {effect} · {meter} · {item['reason']}{warning}{error}".split())
 
 
+def _hhmm(ts) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ts else "?"
+
+
+def tenure_line(tenure) -> str:
+    bits = [tenure.title, tenure.session]
+    if tenure.page:
+        bits.append(f"page {tenure.page}")
+    bits.append(f"since {_hhmm(tenure.started_at)}")
+    return " · ".join(bits)
+
+
+async def read_titles(docks: list[str]) -> dict[str, str]:
+    """Each page in the role Docks → its title (one Dock peek per role, completed rows included): the numbers the
+    migration gives the registered sessions."""
+    from oc_common import WorkflowyHTTP, note_json
+    titles: dict[str, str] = {}
+    async with WorkflowyHTTP() as wf:
+        for dock in docks:
+            raw = await wf.call("anchor", "dock.peek", {"dock_handle": dock, "detail": "full",
+                                                      "include_completed": True})
+            peek = note_json(raw) or {}
+            if not peek.get("success") or not isinstance(peek.get("rows"), list):
+                raise RuntimeError(f"could not read the Dock {dock} ({one_line(raw)})")
+            for row in peek["rows"]:
+                name = row.get("name") or ""
+                m = re.match(r"^\s*(\[ap:[A-Za-z0-9]+\])\s+(.*)$", name)
+                if m:
+                    titles[f"[ap:{m.group(1)[4:-1].upper()}]"] = m.group(2)
+    return titles
+
+
+def migrate(args) -> int:
+    import oc_allocator_agent
+    import oc_inbox_agent
+    from engine.seats import load as load_roles, migrate as moving
+    from engine.store import Store
+    inbox_path = Path(args.inbox_state or oc_inbox_agent.STATE_DIR / "state.json")
+    allocator_path = Path(args.allocator_state or oc_allocator_agent.STATE_DIR / "state.json")
+    states = [json.loads(path.read_text(encoding="utf-8")) if path.exists() else {} for path in (inbox_path,
+                                                                                                allocator_path)]
+    if args.titles:
+        titles = json.loads(Path(args.titles).read_text(encoding="utf-8"))
+    else:
+        roles = load_roles()
+        titles = asyncio.run(read_titles([roles.role(r).dock for r in ("inbox", "allocator")]))
+    coverage = json.loads(Path(args.coverage).read_text(encoding="utf-8")) if args.coverage else None
+    plan = moving.plan(states[0], states[1], titles, coverage=coverage)
+    if args.json:
+        print(json.dumps({"tenures": plan.tenures, "duties": plan.duties, "problems": plan.problems,
+                          "notes": plan.notes, "next": plan.next_numbers(),
+                          "queue": {k: (len(v) if isinstance(v, dict) else v) for k, v in (plan.queue or {}).items()}},
+                         ensure_ascii=False, indent=1, default=str))
+    else:
+        for row in plan.tenures:
+            print(f"{row['role']:9} {row['title']}  (registry {row['legacy_title'] or '-'})  {row['session']}  "
+                  f"{row['page'] or '-'}  {'open' if row['ended_at'] is None else row['ending']}")
+        queue = plan.queue or {}
+        print(f"inbox queue: {len(queue.get('items') or {})} items, {len(queue.get('batches') or {})} batches, "
+              f"next 📥{queue.get('next_item')}, next B{int(queue.get('next_batch') or 1):04d}, window "
+              f"{'due ' + _hhmm((queue.get('window') or {}).get('due_at')) if queue.get('window') else 'none'}")
+        for row in plan.duties:
+            print(f"duty {row['role']}:{row['duty']} due {_hhmm(row['due_at'])}")
+        for line_ in plan.notes:
+            print(line_)
+        for problem in plan.problems:
+            print(f"⚠️  {problem}")
+    if not args.apply:
+        print("Plan only: nothing written (--apply writes it, once).")
+        return 2 if plan.problems else 0
+    with Store.open() as store:
+        for said in moving.apply(store, plan):
+            print(f"✅ {said}")
+    if allocator_path.exists():   # fully moved: the registry is history (the inbox's file keeps its watches until S-C)
+        allocator_path.rename(allocator_path.with_name(allocator_path.name + ".migrated"))
+        print(f"renamed {allocator_path} → {allocator_path.name}.migrated")
+    return 0
+
+
 # @beacon[
 #   id=oc-standing@main,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing ensure: takes one posture reading and the inbox and allocator statuses; leaves healthy or stood-down sessions alone, wakes overdue survivors or starts a ladder-picked successor on a new page with the old launch prompt. Reboot readiness waits for OpenCode, the Claude host and a Workflowy tab. Dry run reads only; text is one line per role or JSON.,
+#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), migrate (the registries into the store, numbered as their pages are titled; --apply once) and ensure (wakes overdue survivors or hands a gone holder over through Seats; reboot readiness waits for OpenCode, the Claude host and a Workflowy tab).,
 # ]
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="oc.sh standing", description=__doc__)
+    parser = argparse.ArgumentParser(prog="oc.sh standing", description=__doc__.split("\n\n")[0])
     verbs = parser.add_subparsers(dest="verb", required=True)
     repair = verbs.add_parser("ensure", help="wake surviving standing sessions or start successors")
     repair.add_argument("--dry-run", action="store_true", help="show the same plan without writing or sending")
     repair.add_argument("--json", action="store_true", help="emit the plan and outcomes as JSON")
     repair.add_argument("--wait-ready", action="store_true", help="at boot, give the services and Workflowy tab time")
+    held = verbs.add_parser("holder", help="who holds the role now")
+    held.add_argument("role")
+    held.add_argument("--json", action="store_true")
+    hand = verbs.add_parser("hand-over", help="end the role's tenure and open the next")
+    hand.add_argument("role")
+    hand.add_argument("--to", help="adopt this exact session (cc-… or ses_…) instead of starting one")
+    hand.add_argument("--page", help="the new holder's page (default: a new page from the role's template)")
+    hand.add_argument("--agent", help="the seat to start (default: the role's ladder)")
+    hand.add_argument("--carry", help="a short note for the successor, under 'From your predecessor' (a file)")
+    hand.add_argument("--title", help="an adopted role's tenure title (e.g. Manager-Session-342)")
+    hand.add_argument("--dry-run", action="store_true", help="say what would happen; change nothing")
+    stops = verbs.add_parser("stop", help="stand the role down (no successor)")
+    stops.add_argument("role")
+    healths = verbs.add_parser("health", help="one reading per role")
+    healths.add_argument("role", nargs="?")
+    healths.add_argument("--json", action="store_true")
+    healths.add_argument("--no-host", action="store_true", help="skip the holders' liveness reads")
+    moves = verbs.add_parser("migrate", help="today's registries into the engine's store (plan; --apply writes)")
+    moves.add_argument("--apply", action="store_true")
+    moves.add_argument("--inbox-state", help="the inbox's state.json (default: the live one)")
+    moves.add_argument("--allocator-state", help="the allocator's state.json (default: the live one)")
+    moves.add_argument("--titles", help="a JSON {page: title} instead of reading the role Docks")
+    moves.add_argument("--coverage", help="a JSON of the host's coverage state (next_wake_at, last_check_at)")
+    moves.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.verb == "migrate":
+        return migrate(args)
+    if args.verb != "ensure":
+        from engine.seats import HandoverConflict, Seats, Unheld
+        from engine.seats.roles import UnknownRole
+        try:
+            s = Seats.open()
+            if args.verb == "holder":
+                tenure = s.holder(args.role)
+                if args.json:
+                    print(json.dumps(tenure.__dict__ if tenure else None, ensure_ascii=False, indent=1))
+                else:
+                    print(f"{args.role}: " + (tenure_line(tenure) if tenure else "nobody holds it"))
+                return 0 if tenure else 5
+            if args.verb == "health":
+                names = [args.role] if args.role else list(s.roles.roles)
+                readings = {n: s.health(n, check_host=not args.no_host) for n in names}
+                if args.json:
+                    print(json.dumps({n: {"state": r.state, "reason": r.reason, "facts": r.facts,
+                                          "holder": r.holder.__dict__ if r.holder else None}
+                                      for n, r in readings.items()}, ensure_ascii=False, indent=1, default=str))
+                else:
+                    for n, r in readings.items():
+                        print(f"{n}: {r.state} · {r.reason}")
+                return 0
+            if args.verb == "stop":
+                ended = s.stand_down(args.role)
+                print(f"{args.role}: {ended.title} stood down; nobody holds it now")
+                return 0
+            current = s.holder(args.role)
+            if args.dry_run:
+                from engine.seats.handover import next_number
+                nxt = f"{s.roles.role(args.role).title}-{next_number(s.store, args.role):03d}" \
+                    if s.roles.role(args.role).how == "held" else args.title
+                print(f"{args.role}: would hand over from {current.title if current else 'nobody'} to "
+                      f"{args.to or nxt} ({'adopted' if args.to else 'started from the ladder and the template'})")
+                return 0
+            carry = Path(args.carry).read_text(encoding="utf-8") if args.carry else None
+            done = s.hand_over(args.role, to=args.to, page=args.page, agent=args.agent, carry=carry, title=args.title,
+                               expect=current.number if current else 0,
+                               ending="adopted" if s.roles.role(args.role).how != "held" else "handover")
+            print(f"{args.role}: {tenure_line(done.tenure)}"
+                  + (f" · seat {done.agent} ({done.pick})" if done.pick else ""))
+            if done.predecessor:
+                told = getattr(done.told, "state", done.told)
+                print(f"   {done.predecessor.title} retired; told: {told}")
+            return 0
+        except (UnknownRole, Unheld, HandoverConflict, ValueError, RuntimeError) as exc:
+            print(f"oc.sh standing {args.verb}: {exc}", file=sys.stderr)
+            return 2
     pending = wait_ready() if args.wait_ready else None
     if pending:
         items = [{"role": role, "title": title, "action": "wait", "outcome": "pending",

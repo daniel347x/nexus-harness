@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""oc.sh allocator_agent: who covers as Dan's allocator agent (Allocator-001, -002, …), and its heartbeat.
+"""oc.sh allocator_agent: who covers as Dan's allocator agent (Allocator-059, …), and its wake: one release's shims onto
+the standing seats core (scripts/engine/seats, spec [ap:D0GOY0]), where the allocator is a ROLE held by one session at
+a time, numbered by the role and changed only by a handover.
 
     oc.sh allocator_agent status [--json]           covering · starting · overdue · stopped (exit 0 · 3 · 4 · 5)
-    oc.sh allocator_agent beat --session ID --page "[ap:P]" --next 50m     after every completed wake
-    oc.sh allocator_agent start --page "[ap:P]" [--agent quick-…] [--successor-of ID] [--title Allocator-NNN]
-    oc.sh allocator_agent stop --session ID         a stand-down, recorded; it never stops a process
+    oc.sh allocator_agent beat --session ID --next 50m      the holder's completed wake and its next one
+    oc.sh allocator_agent start [--page "[ap:P]"] [--agent quick-…] [--successor-of ID]   oc.sh standing hand-over
+    oc.sh allocator_agent stop --session ID         oc.sh standing stop allocator (the holder only)
 
-Never two allocators: `start` refuses while another covers or is starting, unless --successor-of names it.
-`start` picks from the allocator's seat ladder unless an agent is named. `status` also asks the session's backend
-whether it is still alive; a missing session reads overdue. `oc.sh standing ensure` recovers coverage. State lives in
-~/.local/state/opencode-companion/allocator-agent/state.json. Design: [ap:S85WIA] §2–§3, contract [ap:R6D10A].
+Never two allocators: `start` refuses while another covers or is starting, unless --successor-of names it. A retired
+holder's `beat` is refused (`You are retired: Allocator-059 holds the allocator; end your turn.`); a beat from a
+session that never held the role adopts nothing. The registry state file is read once, by `oc.sh standing migrate`.
 """
 from __future__ import annotations
 
@@ -17,22 +18,21 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 STATE_DIR = (Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
-             / "opencode-companion" / "allocator-agent")
-COVER_WITHIN = 65 * 60      # a completed wake within 65 minutes covers
-OVERDUE_AFTER = 10 * 60     # the next wake missed by more than ten minutes is overdue
-STARTING_GRACE = 65 * 60    # a started session has this long to complete its first wake
+             / "opencode-companion" / "allocator-agent")   # the registry before the engine: read by migrate only
 EXIT = {"covering": 0, "starting": 3, "overdue": 4, "stopped": 5}
 AGENT = "quick-opus55-max"
 ROW = "MGR_TOOL.allocator"
 TARGET = "0.3"
-OC_SH = Path(__file__).resolve().parent / "oc.sh"
+ROLE = "allocator"
+WAKE = "wake"   # the allocator role's wake duty (config/standing_roles.toml)
 
 
 def iso(ts) -> str | None:
@@ -51,6 +51,7 @@ def duration(text: str) -> float:
 
 
 def load(state_dir: Path | None = None) -> dict:
+    """The pre-engine registry file (``current``, ``sessions``), read by ``oc.sh standing migrate``; never written."""
     state_dir = STATE_DIR if state_dir is None else state_dir
     try:
         data = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
@@ -59,65 +60,27 @@ def load(state_dir: Path | None = None) -> dict:
         return {}
 
 
-def save(state: dict, state_dir: Path | None = None) -> None:
-    state_dir = STATE_DIR if state_dir is None else state_dir
-    state_dir.mkdir(parents=True, exist_ok=True)
-    tmp = state_dir / "state.json.tmp"
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, state_dir / "state.json")
-
-
-def host_alive(session: str) -> tuple[bool | None, str]:
-    """(alive, why) from the Claude host or OpenCode; (None, why) when the backend cannot be read."""
-    from oc_standing import read_session
-
-    seen = read_session(session)
-    return seen.alive, seen.reason
+def seats():
+    from engine.seats import Seats
+    return Seats.open()
 
 
 # @beacon[
 #   id=oc-allocator-agent@status,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Who covers now: covering (recent wake), starting (no wake yet, within 65 minutes), overdue (missed wake or missing live session) or stopped (stood down or never registered); exit 0 · 3 · 4 · 5. Reports the agent, start and stand-down stamps, and whether Claude Code or OpenCode still has the session, also when the wake was already overdue. No backend call with check_host=False.,
+#   comment=One release's shim onto Seats' health of the allocator role: covering, starting (a new tenure within its 65-minute grace), overdue (its reported next wake missed by ten minutes, or a holder its backend says is gone) or stopped; exit 0 · 3 · 4 · 5, in the shape oc.sh managers and the App read. No backend call with check_host=False.,
 # ]
-def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True,
-           alive=None) -> dict:
-    """The current allocator's status, from the heartbeat and (optionally) the host's session record."""
-    now = time.time() if now is None else now
-    state = load() if state is None else state
-    current = state.get("current")
-    record = (state.get("sessions") or {}).get(current) if current else None
-    out = {"status": "stopped", "session": current, "page": None, "title": None, "agent": None,
-           "started_at": None, "stopped_at": None, "last_wake_at": None, "next_wake_at": None, "wakes": 0,
-           "host": None, "alive": None, "reason": "no allocator has registered"}
-    if not record:
-        return out
-    out.update({key: record.get(key) for key in ("page", "title", "agent", "started_at", "stopped_at",
-                                                "last_wake_at", "next_wake_at")}, wakes=record.get("wakes", 0))
-    if record.get("stopped_at") is not None:
-        out.update(status="stopped", reason=f"stood down {iso(record['stopped_at'])}")
-        return out
-    last, nxt = record.get("last_wake_at"), record.get("next_wake_at")
-    if last is None:
-        started = record.get("started_at") or 0
-        if now - started <= STARTING_GRACE:
-            out.update(status="starting", reason=f"started {iso(started)}; no completed wake yet")
-        else:
-            out.update(status="overdue", reason=f"started {iso(started)} and never completed a wake")
-    elif nxt is not None and now > nxt + OVERDUE_AFTER:
-        out.update(status="overdue", reason=f"its next wake ({iso(nxt)}) was missed by "
-                                            f"{(now - nxt) / 60:.0f} minutes")
-    elif now - last > max(COVER_WITHIN, (nxt or last) - last + OVERDUE_AFTER):
-        out.update(status="overdue", reason=f"no completed wake since {iso(last)}")
-    else:
-        out.update(status="covering", reason=f"last wake {iso(last)}; next {iso(nxt)}")
-    if check_host:
-        live, why = (alive or host_alive)(current)
-        out.update(host=why, alive=live)
-        if live is False and out["status"] != "overdue":
-            out.update(status="overdue", reason=f"{why}: its timer is gone; run oc.sh standing ensure")
-    return out
+def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None) -> dict:
+    """The allocator role's one reading (``state`` is ignored: the registry is the store's)."""
+    reading = seats().health(ROLE, now=now, check_host=check_host, alive=alive)
+    holder, facts = reading.holder, reading.facts
+    return {"status": reading.state if reading.state in EXIT else "stopped",
+            "session": holder.session if holder else None, "page": holder.page if holder else None,
+            "title": holder.title if holder else None, "agent": holder.agent if holder else None,
+            "started_at": holder.started_at if holder else None, "stopped_at": None,
+            "last_wake_at": facts.get("last_done_at"), "next_wake_at": facts.get("next_due_at"), "wakes": 0,
+            "host": facts.get("host"), "alive": facts.get("alive"), "reason": reading.reason}
 
 
 def line(report: dict) -> str:
@@ -132,105 +95,77 @@ def line(report: dict) -> str:
     return " · ".join(bits)
 
 
+class Retired(ValueError):
+    """A retired holder's verb (§14.3): its refusal line, and nothing changed."""
+
+
 # @beacon[
 #   id=oc-allocator-agent@beat,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Registers one completed wake (session, page, next wake): the first beat with nobody covering adopts the session as the current allocator, so a hand-launched Allocator-001 turns covering; a beat from another session while one covers is recorded but never takes coverage.,
+#   comment=One release's shim: the holder's completed wake and when the next is due, recorded on the role's wake duty (seats_duties; S-B's oc.sh standing done allocator wake --next replaces it). It adopts no one; a retired holder is refused.,
 # ]
-def beat(session: str, page: str, next_s: float, *, now: float | None = None,
+def beat(session: str, page: str | None = None, next_s: float = 3000.0, *, now: float | None = None,
          state_dir: Path | None = None) -> tuple[dict, str | None]:
-    """Record the wake; return (status, warning)."""
+    """Record the holder's wake → (status, warning)."""
+    from engine.seats import clock
     now = time.time() if now is None else now
-    state = load(state_dir)
-    sessions = state.setdefault("sessions", {})
-    record = sessions.setdefault(session, {"started_at": now, "title": None, "successor_of": None})
-    record.update(page=page, last_wake_at=now, next_wake_at=now + next_s, wakes=int(record.get("wakes", 0)) + 1)
-    record.pop("stopped_at", None)
-    warning = None
-    current = state.get("current")
-    if current != session:
-        covering = status(now=now, state=state, check_host=False)["status"] in ("covering", "starting")
-        if current and covering:
-            warning = (f"{current} is the current allocator; this beat is recorded but coverage stays with it. "
-                       "Two allocators must never run: if you are not its successor, stop and tell the Manager.")
-        else:
-            state["current"] = session
-    save(state, state_dir)
-    return status(now=now, state=state, check_host=False), warning
+    s = seats()
+    hold = s.holds(ROLE, session)
+    if hold.tenure is not None and not hold.ok:
+        raise Retired(hold.refusal)
+    if not hold.ok:
+        return status(now=now, check_host=False), (
+            f"{session} does not hold the allocator ({hold.current.title if hold.current else 'nobody'} does): nothing "
+            f"adopts a session but a handover. To make it the allocator: oc.sh standing hand-over allocator --to "
+            f"{session}")
+    clock.record_done(s.store, ROLE, WAKE, next_at=now + next_s, now=now)
+    return status(now=now, check_host=False), None
 
 
 # @beacon[
 #   id=oc-allocator-agent@stop,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Records one session's stand-down (the handoff's last act, or the Manager's); it never signals or ends a process. Stopping the current allocator makes status read stopped; a predecessor's stop leaves its successor covering.,
+#   comment=One release's shim for oc.sh standing stop allocator: stands the holder down (Seats.stand_down, told through the Door); it never signals or ends a process. A session that does not hold the allocator is refused.,
 # ]
 def stop(session: str, *, now: float | None = None, state_dir: Path | None = None) -> dict:
-    now = time.time() if now is None else now
-    state = load(state_dir)
-    record = (state.get("sessions") or {}).get(session)
-    if record is None:
-        raise ValueError(f"{session} is not a registered allocator session")
-    record["stopped_at"] = now
-    save(state, state_dir)
-    return status(now=now, state=state, check_host=False)
-
-
-def next_title(state: dict, successor_of: str | None) -> str:
-    """One past the highest Allocator-NNN title or the count of registered sessions, whichever is larger
-    (beat adopts a hand-launched Allocator-001 with no title); a successor is at least Allocator-002."""
-    sessions = list((state.get("sessions") or {}).values())
-    numbers = [int(m.group(1)) for r in sessions for m in [re.match(r"Allocator-(\d+)", str(r.get("title") or ""))]
-               if m]
-    return f"Allocator-{max(numbers + [len(sessions), 1 if successor_of else 0]) + 1:03d}"
-
-
-def launch(page: str, title: str, agent: str, *, posture_check: bool = True) -> str:
-    """Launch on the allocator's own row, on either backend. Only an overridden seat needs the quick-seat warning."""
-    command = ["bash", str(OC_SH), "seat", "quick", "--agent", agent, "--socket", page, "--row", ROW,
-               "--title", title, "--target", TARGET, "--no-wait"]
-    env = None if posture_check else {**os.environ, "OC_SEAT_POSTURE": "off"}
-    done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False, env=env)
-    sys.stdout.write(done.stdout)
-    sys.stderr.write(done.stderr)
-    found = re.search(r"QUICK WORKER (cc-[0-9a-f-]{36}|ses_[0-9A-Za-z]+)", done.stdout)
-    if done.returncode != 0 or not found:
-        raise RuntimeError(f"the seat launch failed (exit {done.returncode}); nothing was registered")
-    return found.group(1)
+    holder = seats().holder(ROLE)
+    if holder is None or holder.session != session:
+        raise ValueError(f"{session} does not hold the allocator ({holder.title if holder else 'nobody'} does): "
+                         "nothing to stop")
+    seats().stand_down(ROLE, now=now)
+    return status(now=now, check_host=False)
 
 
 # @beacon[
 #   id=oc-allocator-agent@start,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Launches the next allocator on its session page, using its standing ladder unless an agent is named (fallback quick-opus55-max). Registers the chosen agent and session as starting on row MGR_TOOL.allocator, target 0.3. Covering or starting requires an exact predecessor; a successor uses the same pick.,
+#   comment=One release's shim for oc.sh standing hand-over allocator (Seats.hand_over: the allocator ladder's seat unless an agent is named, a page from the allocator's launch template unless --page names one, the start, the stand-down line to the predecessor). Never two allocators: a covering or starting holder is handed over only with --successor-of naming it.,
 # ]
-def start(page: str, *, successor_of: str | None = None, title: str | None = None, agent: str | None = None,
-          now: float | None = None, state_dir: Path | None = None, launcher=None, check_host: bool = True,
-          alive=None) -> dict:
+def start(page: str | None = None, *, successor_of: str | None = None, title: str | None = None,
+          agent: str | None = None, now: float | None = None, state_dir: Path | None = None, launcher=None,
+          check_host: bool = True, alive=None) -> dict:
     now = time.time() if now is None else now
-    state = load(state_dir)
-    current = status(now=now, state=state, check_host=check_host, alive=alive)
-    if successor_of and successor_of != current["session"]:
+    s = seats()
+    current = status(now=now, check_host=check_host, alive=alive)
+    holder = s.holder(ROLE)
+    if successor_of and (holder is None or successor_of != holder.session):
         raise ValueError(f"--successor-of {successor_of}: the current allocator is {current['session'] or 'none'}")
     if current["status"] in ("covering", "starting") and successor_of != current["session"]:
         raise ValueError(f"{current['session']} is {current['status']}: never two allocators. Hand over with "
                          f"--successor-of {current['session']}, or stop it first.")
-    title = title or next_title(state, successor_of)
-    explicit = agent is not None
-    if not explicit:
-        from oc_seat_posture import standing_seat
-
-        pick = standing_seat("allocator_agent", AGENT)
-        agent = pick.agent
-        print(f"🎛️ allocator agent: {agent} · {pick.detail}", flush=True)
-    session = launcher(page, title, agent) if launcher else launch(page, title, agent, posture_check=explicit)
-    state.setdefault("sessions", {})[session] = {"page": page, "title": title, "started_at": now, "agent": agent,
-                                                 "successor_of": successor_of, "wakes": 0}
-    state["current"] = session
-    save(state, state_dir)
-    return status(now=now, state=state, check_host=False)
+    if title:
+        raise ValueError(f"--title {title}: the allocator's titles come from its one number")
+    starter = None
+    if launcher:
+        from oc_inbox_agent import _Launcher
+        starter = _Launcher(lambda pg, ttl, ag, target: launcher(pg, ttl, ag), page)
+    done = s.hand_over(ROLE, page=page, agent=agent, expect=holder.number if holder else 0, now=now, starter=starter)
+    if done.pick and done.pick != "named":
+        print(f"🎛️ allocator agent: {done.agent} · {done.pick}", flush=True)
+    return status(now=now, check_host=False)
 
 
 def main(argv=None) -> int:
@@ -241,12 +176,11 @@ def main(argv=None) -> int:
     shown.add_argument("--no-host", action="store_true", help="skip the session's liveness check")
     beats = verbs.add_parser("beat", help="register one completed wake")
     beats.add_argument("--session", required=True)
-    beats.add_argument("--page", required=True)
+    beats.add_argument("--page", help="(ignored: the page is the tenure's)")
     beats.add_argument("--next", required=True, help="time to the next wake: 50m, 15m, 1h")
     starts = verbs.add_parser("start", help="launch the next allocator on its session page")
-    starts.add_argument("--page", required=True, help="the new session page (its note holds the launch prompt)")
+    starts.add_argument("--page", help="an existing session page (default: a new one from the allocator's template)")
     starts.add_argument("--successor-of", help="the covering allocator handing over")
-    starts.add_argument("--title", help="default Allocator-NNN, the next number")
     starts.add_argument("--agent", help="override the allocator ladder with a named quick agent")
     stops = verbs.add_parser("stop", help="record a stand-down (never ends a process)")
     stops.add_argument("--session", required=True)
@@ -257,7 +191,7 @@ def main(argv=None) -> int:
             print(json.dumps({**report, **{k: iso(report[k]) for k in (
                 "started_at", "stopped_at", "last_wake_at", "next_wake_at")}}, indent=1)
                   if args.json else "Allocator: " + line(report))
-            return EXIT[report["status"]]
+            return EXIT.get(report["status"], 5)
         if args.verb == "beat":
             report, warning = beat(args.session, args.page, duration(args.next))
             if warning:
@@ -265,12 +199,15 @@ def main(argv=None) -> int:
             print("Allocator: " + line(report))
             return 0
         if args.verb == "start":
-            report = start(args.page, successor_of=args.successor_of, title=args.title, agent=args.agent)
+            report = start(args.page, successor_of=args.successor_of, agent=args.agent)
             print("Allocator: " + line(report))
             return 0
         report = stop(args.session)
         print(f"Allocator: {args.session} stood down · now {line(report)}")
         return 0
+    except Retired as refused:
+        print(str(refused))
+        return 6
     except (ValueError, RuntimeError) as exc:
         print(f"oc.sh allocator_agent {args.verb}: {exc}", file=sys.stderr)
         return 2

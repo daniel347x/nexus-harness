@@ -414,10 +414,52 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
     else:
         caller = caller_identity(env, runtime=rt, convs=convs, ok=ok, read=read)
     state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more, inbox=inbox)
+    try:   # the reading is reconciled into the primary's tenure (§11.3): batches reach it when Workflowy cannot be read
+        await asyncio.to_thread(adopt_primary, reading=(newest, convs))
+    except Exception as e:  # noqa: BLE001 — never fails the directory
+        notes.append(f"the primary's tenure was not reconciled ({str(e)[:120]})")
     coverage = await asyncio.to_thread(read_coverage)
     state["watch"].update(watch_health(state, coverage))
     state["allocator"] = await asyncio.to_thread(read_allocator)
     return state
+
+
+def standing_roles() -> dict[str, str]:
+    """The declared standing roles (config/standing_roles.toml) → {name: held · adopted · elected}."""
+    from engine.seats import load
+    return {name: role.how for name, role in load().roles.items()}
+
+
+# @beacon[
+#   id=oc-managers@adopt_primary,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The primary role adopted, not appointed (spec D0GOY0 §11.3): the newest Manager-Session-NNN Dock and the conversation that carries its number, read as today, reconciled into a tenure (a hand_over("primary") titled Manager-Session-NNN, written only when the reading changes) so a send needs no Workflowy read; unreadable: the last adopted tenure answers. → the primary's tenure, or None.,
+# ]
+def adopt_primary(seats=None, *, reading=None):
+    """Reconcile the primary's tenure with a reading → its tenure (the last adopted one when nothing could be read).
+    ``reading``: (newest, conversations) already read by the caller (manager_state); else both are read now."""
+    from engine.seats import Seats
+    seats = seats or Seats.open()
+    try:
+        if reading is None:
+            newest, _ = asyncio.run(asyncio.wait_for(read_pages(), READ_TIMEOUT_S))
+            convs = read_conversations()[0]
+        else:
+            newest, convs = reading
+    except Exception:  # noqa: BLE001 — Workflowy unreadable: the adopted tenure stands (B0125's case)
+        return seats.holder("primary")
+    if not newest:
+        return seats.holder("primary")
+    number = f"{newest[0]:03d}"
+    found = conversations_for(convs or {}, number)
+    holder = seats.holder("primary")
+    if not found:
+        return holder
+    title, session = f"Manager-Session-{number}", found[0]["id"]
+    if holder is not None and (holder.session, holder.title) == (session, title):
+        return holder
+    return seats.hand_over("primary", to=session, title=title, ending="adopted", tell=False).tenure
 
 
 def read_allocator():
@@ -664,8 +706,9 @@ def current_target(state: dict, *, manager: bool = False, primary: bool = False,
                 "why": f"no current Manager can be reached now ({why}): "
                        f"{UNREACHED_MANAGER if manager else UNREACHED}"}
 
+    from engine.seats.address import manager_role
     agent = state.get("inbox_agent") or {}
-    if (agent.get("status") in ("covering", "starting") and agent.get("session")
+    if (manager_role(agent.get("status")) == "inbox" and agent.get("session")
             and (allocator or not (manager or primary))):
         return {"id": INBOX_ID, "kind": "inbox", "conversation": inbox_conversation(agent), "why": "",
                 "warnings": warnings, "how": inbox_how(agent), "inbox": _inbox_entry(agent)}

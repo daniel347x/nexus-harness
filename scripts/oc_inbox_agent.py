@@ -3,11 +3,15 @@
 messages to the Manager, settles bookkeeping itself and batches everything else to the primary.
 
     oc.sh inbox_agent status [--json] [--no-host]     covering · starting · overdue · stopped (exit 0 · 3 · 4 · 5)
-    oc.sh inbox_agent start --page "[ap:P]" [--model grok|kimi|gpt | --agent quick-…] [--successor-of ID]
-                                                       [--title Inbox-NNN] [--target 0.3]
-    oc.sh inbox_agent stop --session ID                a stand-down, recorded; it never stops a process
-    oc.sh inbox_agent beat [--session ID] [--page P]   one completed wake (adopts a hand-launched inbox)
-  The inbox's own verbs (run from its session; each one counts as a wake):
+    oc.sh inbox_agent start [--page "[ap:P]"] [--model grok|kimi|gpt | --agent quick-…] [--successor-of ID]
+                                                       one release's shim for `oc.sh standing hand-over inbox`
+    oc.sh inbox_agent stop --session ID                the shim for `oc.sh standing stop inbox` (the holder only)
+    oc.sh inbox_agent beat [--session ID]              whether this session holds the inbox (it adopts no one:
+                                                       `oc.sh standing hand-over inbox --to SESSION` does)
+  Who holds the inbox, its number and its queue (items, batches, the 📥N and B-number counters, the batch window)
+  are the role's, in the engine's store (scripts/engine/seats, spec [ap:D0GOY0]); only a handover changes the holder,
+  and a retired holder's verbs below are refused (`You are retired: Inbox-037 holds the inbox; end your turn.`).
+  The inbox's own verbs (run from its session):
     oc.sh inbox_agent hold N --text "…" [--recommends "…"] [--urgent] [--every 30m]
     oc.sh inbox_agent done N [--note "…"]              item N settled with no reply and no batch
     oc.sh inbox_agent reply N (--text "…" | --file F)  its own bookkeeping answer to item N's sender
@@ -17,13 +21,12 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
                                                        oc.sh timer 50m --watch --inbox, [ap:Z08PJ3])
     oc.sh inbox_agent rule N (--text "…" | --file F)   its own ruling on a halt the halt bar clearly answers:
                                                        `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission)
-    oc.sh inbox_agent tick [--now] [--max S]           (background) at the batch's due time: send it to the primary
-                                                       once its turn is closed, read the reply, fan the answers out
-    oc.sh inbox_agent collect BATCH [--max S]          (background) the same, for a batch already sent
+    oc.sh inbox_agent tick [--now]                     a by-hand pass of the role's batch duty (the keeper runs it every
+                                                       pass): compose at the window's due time (--now: at once), send it
+                                                       to the primary once its turn is closed, read the reply, fan out
     oc.sh inbox_agent bell [--max S]                   (background) its one doorbell: a `seat wait` per watched program;
                                                         a stop rides the next batch unless settled as a repeat;
                                                         it ends, waking the inbox, only for a HALT (the halt bar)
-                                                        or a held ring with no tick running
   Doorbells (the Manager's launches register themselves while it covers; by hand too):
     oc.sh inbox_agent watch (SESSION | "[ap:PROG]") [--program "[ap:PROG]"] [--by WHO]
     oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--json]
@@ -35,16 +38,19 @@ While it covers (or is starting), a program's `oc.sh steer --manager` (bare or n
 and the allocator's notices reach it instead of the primary; each message arrives tagged 📥N. Every item needs a disposition
 (hold, done, reply) within 20 minutes, and a due batch must go out within 10 minutes of its time, or the inbox reads
 overdue and messages fall back to the primary as before. The primary answers a batch in its own chat, one line per
-item (`B0007.2 → [ap:PROG]: …`, `B0007.3 (noted)`, `B0007 (hold)`); the tick reads that reply from the primary's
-conversation and sends each line, verbatim, under the primary's own label with "via Inbox-NNN" (oc_steer.voice,
-`relay`). A reply with no such line is asked about once, never guessed. While it covers, the programs the Manager
+item (`B0007.2 → [ap:PROG]: …`, `B0007.3 → allocator: …`, `B0007.4 (noted)`, `B0007 (hold)`); the batch duty
+(engine.seats.batch) reads that reply from the primary's conversation and sends each line, verbatim, under the
+primary's own label with "via Inbox-NNN": a standing role's to its holder now, a program's through oc_steer. A reply
+with no such line is asked about once, never guessed. While it covers, the programs the Manager
 launches are watched by its bell instead of the Manager's own doorbells. It logs each ring and holds it unless it is
 a repeat finish with no new information and the primary already answered the earlier ring. A fork's doorbell
 waiting for its quick program's end claims that stop (claim): the bell records it as `claimed` (never batched), the
 doorbell takes it (`delivering`) and prints it with the fork's report, and the stop is settled done only on a
 Manager-side receipt, that call's own notice in the Manager's conversation (settle_claims, oc_call_receipt); a
-claimant gone first, or a notice that cannot reach the Manager, leaves the stop to the batch. State and history live under
-~/.local/state/opencode-companion/inbox-agent/ (state.json, log.jsonl). Design: [ap:4URETJ]; build [ap:257TAC].
+claimant gone first, or a notice that cannot reach the Manager, leaves the stop to the batch. The queue lives in the
+engine's store; the watches, the bell's registration and the day's published logs stay in
+~/.local/state/opencode-companion/inbox-agent/state.json until the Switchboard's watch table takes them (S-C), and
+the history in log.jsonl. Design: [ap:4URETJ]; build [ap:257TAC]; the standing seats core [ap:D0GOY0].
 """
 from __future__ import annotations
 
@@ -71,7 +77,6 @@ STARTING_GRACE = 30 * 60    # a started session has this long to settle its firs
 OVERDUE_AFTER = 10 * 60     # a due batch not sent (or a sent one not being collected) this long after its time
 HANDLE_WITHIN = 20 * 60     # every delivered item gets a disposition within this long
 EVERY, HOT_EVERY = 15 * 60, 60 * 60   # the batch window: 15 minutes, an hour while Claude reads hot
-TICK_MAX = 3000             # seconds after the due time a tick waits for the primary's turn and its reply
 KEEP_DAYS = 7               # settled items and finished batches leave state.json after this (the log keeps them)
 EXIT = {"covering": 0, "starting": 3, "overdue": 4, "stopped": 5}
 MODELS = {"grok": "quick-grok47sub-high", "kimi": "quick-kimi31-max", "gpt": "quick-sol61-xhigh"}
@@ -85,12 +90,12 @@ CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a fork's doorb
 FOR_CALL = (CLAIMED, DELIVERING)   # outside OPEN, so no batch (and no older inbox code) ever takes one
 RECEIPTS = 2                # a bell's capability: it holds claimed stops and settles them on the stop's own text (2)
 RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long after its call ended rides the batch
-ARROW = r"(?:→|->|⟶|=>)"
-REPLY_LINE = re.compile(
-    rf"^[\s>*•`-]*(?P<batch>B\d{{4,}})(?:\.(?P<item>\d+))?[*`]*\s*(?:"
-    rf"{ARROW}\s*(?P<target>\[ap:[A-Za-z0-9]+\])\s*"
-    r"(?:\((?P<auth>rules,? under \[ap:[A-Za-z0-9]+\]|[Dd]an rules|[Aa]dds)\))?"
-    r"\s*:\s*(?P<text>\S.*?)|\((?P<settle>noted|no reply|done|hold)\))[\s`*]*$")
+ROLE = "inbox"                     # the standing role this agent holds (config/standing_roles.toml)
+FILE_KEYS = ("watches", "published", "bells")   # what state.json still keeps (the watches until S-C moves them)
+QUEUE_KEYS = ("items", "batches", "next_item", "next_batch", "findings", "window")   # the role's queue, in the store
+
+from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
+from engine.seats.batch import reply_target as route_of  # noqa: E402,F401 — the item's reply address
 
 
 def iso(ts) -> str | None:
@@ -113,7 +118,20 @@ def _dir(state_dir) -> Path:
     return STATE_DIR if state_dir is None else Path(state_dir)
 
 
-def load(state_dir=None) -> dict:
+_SEATS: dict = {}
+
+
+def seats():
+    """Seats on the engine's store (one per store path in this process: the bell reads every lap)."""
+    from engine.seats import Seats
+    from engine.store import default_path
+    key = str(default_path())
+    if key not in _SEATS:
+        _SEATS[key] = Seats.open()
+    return _SEATS[key]
+
+
+def _file(state_dir=None) -> dict:
     try:
         data = json.loads((_dir(state_dir) / "state.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
@@ -129,17 +147,61 @@ def save(state: dict, state_dir=None) -> None:
     os.replace(tmp, d / "state.json")
 
 
+def _identity(s) -> tuple[str | None, dict]:
+    """The inbox role's holder now and every tenure keyed by its session, read from the store (never written here):
+    {session: {title, page, started_at, stopped_at, agent, successor_of, number}}."""
+    from engine.seats import tenures
+    tenures.ensure(s.store)
+    rows = s.store.read("SELECT * FROM seats_tenures WHERE role=? ORDER BY number", (ROLE,))
+    sessions = {r["session"]: {"title": r["title"], "page": r["page"], "started_at": r["started_at"],
+                               "stopped_at": r["ended_at"], "agent": r["agent"], "number": r["number"],
+                               "successor_of": r["successor_of"]} for r in rows}
+    holder = next((r for r in rows if r["ended_at"] is None), None)
+    return (holder["session"] if holder else None), sessions
+
+
+def _compose(file: dict, doc: dict, s) -> dict:
+    current, sessions = _identity(s)
+    for sid, bell_entry in (file.get("bells") or {}).items():
+        sessions.setdefault(sid, {})["bell"] = bell_entry
+    state = {k: file[k] for k in FILE_KEYS if k in file and k != "bells"}
+    state.update({k: doc[k] for k in QUEUE_KEYS})
+    state.update(current=current, sessions=sessions)
+    return state
+
+
+def load(state_dir=None) -> dict:
+    """The inbox's state as its verbs read it: the role's queue from the store, the watches and the bell from
+    state.json, and (derived, read-only) the holder now (`current`) and every tenure by session (`sessions`)."""
+    from engine.seats import queue
+    s = seats()
+    return _compose(_file(state_dir), queue.read(s.store, ROLE), s)
+
+
 @contextlib.contextmanager
 def transaction(state_dir=None):
-    """One read-modify-write of state.json under an exclusive lock (oc_steer, the inbox's verbs and its tick all write
-    it); saved on a clean exit only."""
+    """One read-modify-write under an exclusive lock: the role's queue in one store transaction, state.json's watches,
+    bell registrations and published logs under its file lock (always taken first); saved on a clean exit only.
+    `current` and `sessions` are derived from the store's tenures: a write to them is never kept (only a handover
+    changes who holds the inbox), except each session's `bell`, the bell process's registration."""
+    from engine.seats import queue
     d = _dir(state_dir)
     d.mkdir(parents=True, exist_ok=True)
+    s = seats()
     with open(d / "lock", "a+", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
-        state = load(d)
-        yield state
-        save(state, d)
+        file = _file(d)
+        with queue.edit(s.store, ROLE) as doc:
+            state = _compose(file, doc, s)
+            yield state
+            for k in QUEUE_KEYS:
+                doc[k] = state.get(k) if k != "window" else (state.get("window") or None)
+            for k in FILE_KEYS:
+                if k != "bells" and k in state:
+                    file[k] = state[k]
+            file["bells"] = {sid: rec["bell"] for sid, rec in (state.get("sessions") or {}).items()
+                             if isinstance(rec, dict) and rec.get("bell")}
+            save(file, d)
 
 
 def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
@@ -224,97 +286,50 @@ def _claim_alive(claim: dict | None) -> bool | None:
 
 
 def open_items(state: dict, session: str | None = None) -> list[dict]:
-    items = [i for i in (state.get("items") or {}).values() if i.get("state") in OPEN]
-    if session:
-        items = [i for i in items if i.get("session") == session]
-    return sorted(items, key=lambda i: i["n"])
+    """The role's open items (``session`` is ignored: the queue is the role's, never a session's)."""
+    from engine.seats import queue
+    return queue.open_items(state)
 
 
 def waiting(state: dict, session: str | None = None) -> list[dict]:
-    """Held and urgent items not yet in a batch that is out with the primary: what the next batch carries (a stop
-    claimed by a fork's doorbell is neither until settle_claims returns it)."""
-    out_now = {n for b in (state.get("batches") or {}).values() if b.get("state") == "sent" for n in b.get("items", [])}
-    return [i for i in open_items(state, session) if i["state"] in ("held", "urgent") and i["n"] not in out_now]
+    """Held and urgent items not in a batch out with the primary: what the next batch carries (a stop claimed by a
+    fork's doorbell is neither until settle_claims returns it). ``session`` is ignored."""
+    from engine.seats import queue
+    return queue.waiting(state)
 
 
 def due_at(state: dict, session: str | None = None) -> float | None:
-    """When the next batch goes out: at once for an urgent item, else when the window opened plus its cadence."""
-    items = waiting(state, session)
-    if not items:
-        return None
-    if any(i["state"] == "urgent" for i in items):
-        return min(i.get("held_at") or i["at"] for i in items if i["state"] == "urgent")
-    window = state.get("window") or {}
-    opened = window.get("opened_at") or min(i.get("held_at") or i["at"] for i in items)
-    return opened + float(window.get("every") or EVERY)
+    """When the next batch goes out: at once for an urgent item, else the window's stored due time."""
+    from engine.seats import queue
+    return queue.due(state)
 
 
 # @beacon[
 #   id=oc-inbox-agent@status,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Who covers the programs' messages now: covering, starting (first 30 minutes), overdue (late item, batch without its timer, or missing session) or stopped; exit 0 · 3 · 4 · 5. Routes to the inbox while covering or starting. Reports the start and stand-down stamps, program watches, bell and session liveness, including for overdue sessions. No backend read with check_host=False.,
+#   comment=One release's shim onto Seats' health of the inbox role (engine.seats.health): covering · starting (a new tenure within its 30-minute grace) · overdue (an item left new past 20 minutes, a due batch not out, or a holder its backend says is gone) · stopped; exit 0 · 3 · 4 · 5; plus the watches and the bell from state.json. Routes to the inbox while covering or starting. No backend read with check_host=False.,
 # ]
 def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None,
            timer_alive=None) -> dict:
-    """The current inbox agent's status, from its state (and optionally its session's liveness)."""
+    """The inbox role's one reading, in the shape `oc.sh managers`, the App and the host read."""
     now = time.time() if now is None else now
     state = load() if state is None else state
-    current = state.get("current")
-    record = (state.get("sessions") or {}).get(current) if current else None
-    out = {"status": "stopped", "session": current, "page": None, "title": None, "agent": None,
-           "started_at": None, "stopped_at": None, "last_wake_at": None, "next_wake_at": None,
-           "wakes": 0, "host": None, "alive": None,
-           "reason": "no inbox agent has registered", "open": 0, "unhandled": 0, "due_at": None, "out": None,
-           "watching": 0, "bell": None}
-    if not record:
-        return out
-    mine = [w for w in (state.get("watches") or {}).values()
-            if w.get("session") == current and w.get("state") in WATCHED]
-    rung = (timer_alive or _timer_alive)(record.get("bell")) if record.get("bell") else False
+    reading = seats().health(ROLE, now=now, check_host=check_host, alive=alive)
+    holder, facts = reading.holder, reading.facts
+    current = holder.session if holder else None
+    out = {"status": reading.state if reading.state in EXIT else "stopped", "session": current,
+           "page": holder.page if holder else None, "title": holder.title if holder else None,
+           "agent": holder.agent if holder else None, "started_at": holder.started_at if holder else None,
+           "stopped_at": None, "last_wake_at": None, "next_wake_at": facts.get("due_at"), "wakes": 0,
+           "host": facts.get("host"), "alive": facts.get("alive"), "reason": reading.reason,
+           "open": facts.get("open", 0), "unhandled": facts.get("unhandled", 0), "due_at": facts.get("due_at"),
+           "out": facts.get("out"), "watching": 0, "bell": None}
+    mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
+    entry = ((state.get("sessions") or {}).get(current) or {}).get("bell") if current else None
+    rung = (timer_alive or _timer_alive)(entry) if entry else False
     out.update(watching=len(mine), bell=("live" if rung else "unknown" if rung is None else "down")
-               if mine or record.get("bell") else None)
-    items = open_items(state, current)
-    late = [i for i in items if i["state"] == "new" and now - i["at"] > HANDLE_WITHIN]
-    due = due_at(state, current)
-    sent = [b for b in (state.get("batches") or {}).values() if b.get("session") == current and b.get("state") == "sent"]
-    out.update(page=record.get("page"), title=record.get("title"), agent=record.get("agent"),
-               started_at=record.get("started_at"), stopped_at=record.get("stopped_at"),
-               wakes=record.get("wakes", 0), last_wake_at=record.get("last_wake_at"), due_at=due,
-               next_wake_at=due, open=len([i for i in items if i["state"] != "new"]),
-               unhandled=len([i for i in items if i["state"] == "new"]),
-               out=sent[0]["id"] if sent else None)
-    if record.get("stopped_at") is not None:
-        out.update(status="stopped", reason=f"stood down {iso(record['stopped_at'])}")
-        return out
-    ticking = (timer_alive or _timer_alive)(record.get("timer"))
-    if late:
-        first = late[0]
-        out.update(status="overdue", reason=f"item {first['n']} from {first.get('sender') or '?'} waits for its "
-                                            f"disposition since {hhmm(first['at'])} UTC")
-    elif sent and ticking is False and now - (sent[0].get("sent_at") or now) > OVERDUE_AFTER:
-        out.update(status="overdue", reason=f"batch {sent[0]['id']} went to the primary at "
-                                            f"{hhmm(sent[0].get('sent_at') or now)} UTC and nothing collects its reply")
-    elif due is not None and now > due + OVERDUE_AFTER and ticking is False:
-        out.update(status="overdue", reason=f"a batch due {hhmm(due)} UTC has not gone out (no tick runs)")
-    elif record.get("last_wake_at") is None:
-        started = record.get("started_at") or 0
-        if now - started <= STARTING_GRACE:
-            out.update(status="starting", reason=f"started {iso(started)}; nothing settled yet")
-        else:
-            out.update(status="overdue", reason=f"started {iso(started)} and never settled an item or beat")
-    else:
-        bits = [f"last wake {iso(record['last_wake_at'])}"]
-        if due is not None:
-            bits.append(f"{out['open']} waiting, batch due {hhmm(due)} UTC")
-        if sent:
-            bits.append(f"batch {sent[0]['id']} out with the primary")
-        out.update(status="covering", reason="; ".join(bits))
-    if check_host:
-        live, why = (alive or host_alive)(current)
-        out.update(host=why, alive=live)
-        if live is False and out["status"] != "overdue":
-            out.update(status="overdue", reason=f"{why}: run oc.sh standing ensure")
+               if mine or entry else None)
     return out
 
 
@@ -345,148 +360,118 @@ def target(*, state: dict | None = None, check_host: bool = True, now: float | N
             "backend": "claude" if str(report["session"]).startswith("cc-") else "opencode"}
 
 
-# ----------------------------------------------------------------------------- lifecycle
+# ----------------------------------------------------------------------------- lifecycle: one release's shims onto Seats
 
-def _wake(state: dict, session: str, now: float, page: str | None = None) -> dict:
-    """Count one completed wake of `session` (a disposition, a tick, or `beat`); the first one with nobody covering
-    adopts it as the current inbox. → the session's record."""
-    sessions = state.setdefault("sessions", {})
-    if session not in sessions:   # a hand-launched inbox: it takes the next Inbox-NNN, so its label parses
-        sessions[session] = {"started_at": now, "title": next_title(state, None), "successor_of": None, "agent": None}
-    record = sessions[session]
-    if page:
-        record["page"] = page
-    record.update(last_wake_at=now, wakes=int(record.get("wakes", 0)) + 1)
-    record.pop("stopped_at", None)
-    current = state.get("current")
-    if current != session:
-        covering = status(now=now, state=state, check_host=False)["status"] in ("covering", "starting")
-        if not (current and covering):
-            state["current"] = session
-    return record
+class Retired(ValueError):
+    """A retired holder's verb (§14.3): it prints the refusal line and changes nothing."""
+
+
+def _guard(session: str | None = None) -> None:
+    """Refuse a retired inbox holder's verb, by the session id its runtime sets (else the one it names). A session
+    that never held the inbox (the Manager by hand, a script) is not refused; nothing adopts it either."""
+    own = os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("CC_CONTEXT_EXECUTION_ID") or session
+    if not own or not str(own).startswith(("cc-", "ses_")):
+        return
+    hold = seats().holds(ROLE, own)
+    if hold.tenure is not None and not hold.ok:
+        raise Retired(hold.refusal)
 
 
 # @beacon[
 #   id=oc-inbox-agent@beat,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Registers one completed wake of the inbox (every disposition and tick also counts as one): the first wake with nobody covering adopts the session as the current inbox, so a hand-launched Inbox-001 turns covering; a wake from another session while one covers is recorded but never takes coverage.,
+#   comment=One release's shim: whether this session holds the inbox. It adopts no one (only a handover changes the holder: a hand-launched inbox is adopted by oc.sh standing hand-over inbox --to SESSION); a retired holder is refused.,
 # ]
 def beat(session: str, page: str | None = None, *, now: float | None = None, state_dir=None) -> tuple[dict, str | None]:
-    now = time.time() if now is None else now
-    with transaction(state_dir) as state:
-        current = state.get("current")
-        _wake(state, session, now, page)
-        warning = None
-        if state.get("current") != session:
-            warning = (f"{current} is the current inbox agent; this wake is recorded but coverage stays with it. Two "
-                       "inbox agents must never run: if you are not its successor, stop and tell the Manager.")
-        report = status(now=now, state=state, check_host=False)
-    return report, warning
+    _guard(session)
+    report = status(now=now, check_host=False)
+    if report.get("session") == session:
+        return report, None
+    return report, (f"{session} does not hold the inbox ({report.get('title') or 'nobody'} does): nothing adopts a "
+                    f"session but a handover. To make it the inbox: oc.sh standing hand-over inbox --to {session}")
 
 
 # @beacon[
 #   id=oc-inbox-agent@stop,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Records one inbox session's stand-down (the handoff's last act, or the Manager's); it never signals or ends a process. Stopping the current inbox makes status read stopped, and programs' messages fall back to the Manager on duty at once.,
+#   comment=One release's shim for oc.sh standing stop inbox: stands the holder down (Seats.stand_down, told through the Door); it never signals or ends a process. Programs' messages then reach the primary. A session that does not hold the inbox is refused.,
 # ]
 def stop(session: str, *, now: float | None = None, state_dir=None) -> dict:
     now = time.time() if now is None else now
-    with transaction(state_dir) as state:
-        record = (state.get("sessions") or {}).get(session)
-        if record is None:
-            raise ValueError(f"{session} is not a registered inbox session")
-        record["stopped_at"] = now
-        report = status(now=now, state=state, check_host=False)
+    holder = seats().holder(ROLE)
+    if holder is None or holder.session != session:
+        raise ValueError(f"{session} does not hold the inbox ({holder.title if holder else 'nobody'} does): "
+                         "nothing to stop")
+    seats().stand_down(ROLE, now=now)
     log_event("stop", state_dir=state_dir, now=now, session=session)
-    return report
+    return status(now=now, check_host=False)
 
 
-def next_title(state: dict, successor_of: str | None) -> str:
-    sessions = list((state.get("sessions") or {}).values())
-    numbers = [int(m.group(1)) for r in sessions for m in [re.match(r"Inbox-(\d+)", str(r.get("title") or ""))] if m]
-    return f"Inbox-{max(numbers + [len(sessions), 1 if successor_of else 0]) + 1:03d}"
-
-
-def launch(page: str, title: str, agent: str, target_fraction: str = TARGET, *, posture_check: bool = True) -> str:
-    """One quick seat on the inbox's own row and session page (its note holds the launch prompt) → its id."""
-    command = ["bash", str(OC_SH), "seat", "quick", "--agent", agent, "--socket", page, "--row", ROW,
-               "--title", title, "--target", str(target_fraction), "--no-wait"]
-    env = None if posture_check else {**os.environ, "OC_SEAT_POSTURE": "off"}
-    done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False, env=env)
-    sys.stdout.write(done.stdout)
-    sys.stderr.write(done.stderr)
-    found = re.search(r"QUICK WORKER (cc-[0-9a-f-]{36}|ses_[0-9A-Za-z]+)", done.stdout)
-    if done.returncode != 0 or not found:
-        raise RuntimeError(f"the seat launch failed (exit {done.returncode}); nothing was registered")
-    return found.group(1)
-
-
-def agent_for(model: str | None, agent: str | None) -> tuple[str, str | None]:
-    """--model (grok · kimi · gpt) or --agent → (the quick agent, a warning). An unknown model name warns and keeps
-    the default; --agent is passed through as given (the seat launch checks it)."""
+def agent_for(model: str | None, agent: str | None) -> tuple[str | None, str | None]:
+    """--model (grok · kimi · gpt) or --agent → (the quick agent, a warning); (None, None): the role's ladder picks.
+    An unknown model name warns and leaves the pick to the ladder."""
     if agent:
         return agent, None
     if not model:
-        return AGENT, None
+        return None, None
     key = model.strip().lower()
     key = {"grok47": "grok", "kimi31": "kimi", "kimi31-max": "kimi", "sol": "gpt", "sol61": "gpt",
            "sol61-xhigh": "gpt"}.get(key, key)
     if key in MODELS:
         return MODELS[key], None
-    return AGENT, f"--model {model!r} is not grok, kimi or gpt: starting {AGENT} (pass --agent for any other seat)"
+    return None, f"--model {model!r} is not grok, kimi or gpt: the inbox ladder picks (pass --agent for any other seat)"
+
+
+class _Launcher:
+    """A test's launcher(page, title, agent, target) as handover's Starter: the page given, the seat it starts."""
+
+    def __init__(self, launcher, page):
+        from engine.seats.handover import RealStarter
+        self.launcher, self.given, self.real = launcher, page, RealStarter()
+
+    def pick(self, role):
+        return self.real.pick(role)
+
+    def template(self, role):
+        return self.real.template(role)
+
+    def page(self, role, title, text):
+        return self.real.page(role, title, text)
+
+    def start(self, role, page, title, agent, *, explicit):
+        return self.launcher(page, title, agent, str(role.target))
 
 
 # @beacon[
 #   id=oc-inbox-agent@start,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Launches the next inbox agent on its session page from its standing ladder unless an agent or model is named (fallback quick-grok47sub-high). Registers it as starting on row MGR_TOOL.inbox, target 0.3. Covering or starting requires an exact predecessor; its open items, watches and any sent batch without a collector move to the successor.,
+#   comment=One release's shim for oc.sh standing hand-over inbox (Seats.hand_over: the role's ladder seat, a page from the inbox's launch template unless --page names one, the start, then the stand-down line to the predecessor). Never two inbox agents: a covering or starting holder is handed over only with --successor-of naming it. The number and title are the role's; the queue and watches need no moving (they are the role's).,
 # ]
-def start(page: str, *, successor_of: str | None = None, title: str | None = None, agent: str | None = None,
-          target_fraction: str = TARGET, now: float | None = None, state_dir=None, launcher=None,
-          check_host: bool = True, alive=None) -> dict:
+def start(page: str | None = None, *, successor_of: str | None = None, title: str | None = None,
+          agent: str | None = None, target_fraction: str = TARGET, now: float | None = None, state_dir=None,
+          launcher=None, check_host: bool = True, alive=None) -> dict:
     now = time.time() if now is None else now
-    state = load(state_dir)
-    current = status(now=now, state=state, check_host=check_host, alive=alive)
-    if successor_of and successor_of != current["session"]:
+    s = seats()
+    current = status(now=now, check_host=check_host, alive=alive)
+    holder = s.holder(ROLE)
+    if successor_of and (holder is None or successor_of != holder.session):
         raise ValueError(f"--successor-of {successor_of}: the current inbox agent is {current['session'] or 'none'}")
     if current["status"] in ("covering", "starting") and successor_of != current["session"]:
         raise ValueError(f"{current['session']} is {current['status']}: never two inbox agents. Hand over with "
                          f"--successor-of {current['session']}, or stop it first.")
-    title = title or next_title(state, successor_of)
-    explicit = agent is not None
-    if not explicit:
-        from oc_seat_posture import standing_seat
-
-        pick = standing_seat("inbox_agent", AGENT)
-        agent = pick.agent
-        print(f"🎛️ inbox agent: {agent} · {pick.detail}", flush=True)
-    session = (launcher(page, title, agent, target_fraction) if launcher
-               else launch(page, title, agent, target_fraction, posture_check=explicit))
-    with transaction(state_dir) as state:
-        state.setdefault("sessions", {})[session] = {"page": page, "title": title, "started_at": now, "agent": agent,
-                                                     "successor_of": successor_of, "wakes": 0}
-        if successor_of:
-            # the open items and the watches move to the successor: it settles them, its batches carry them, and
-            # its bell rings for them
-            for item in (state.get("items") or {}).values():
-                if item.get("session") == successor_of and item.get("state") in OPEN + FOR_CALL:
-                    item["session"] = session
-            for w in (state.get("watches") or {}).values():
-                if w.get("session") == successor_of and w.get("state") in WATCHED:
-                    w.update(session=session, waiter=None)
-            predecessor = state["sessions"].get(successor_of) or {}
-            if _timer_alive(predecessor.get("timer")) is False:
-                for batch in (state.get("batches") or {}).values():
-                    if batch.get("session") == successor_of and batch.get("state") == "sent":
-                        batch["session"] = session
-        state["current"] = session
-        report = status(now=now, state=state, check_host=False)
-    log_event("start", state_dir=state_dir, now=now, session=session, title=title, page=page, agent=agent,
-              successor_of=successor_of)
-    return report
+    if title:
+        raise ValueError(f"--title {title}: the inbox's titles come from its one number (the next one is assigned "
+                         "by the handover)")
+    done = s.hand_over(ROLE, page=page, agent=agent, expect=holder.number if holder else 0, now=now,
+                       starter=_Launcher(launcher, page) if launcher else None)
+    if done.pick and done.pick != "named":
+        print(f"🎛️ inbox agent: {done.agent} · {done.pick}", flush=True)
+    log_event("start", state_dir=state_dir, now=now, session=done.session, title=done.title, page=done.page,
+              agent=done.agent, successor_of=successor_of)
+    return status(now=now, check_host=False)
 
 
 # ----------------------------------------------------------------------------- items: what came in
@@ -570,6 +555,8 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
     summary = " ".join(str(summary or "").split())
     if not summary:
         raise ValueError("--text: one or two lines saying what the item asks")
+    if wake:
+        _guard(session)
     probe = load(state_dir)
     opening = not waiting(probe) and not urgent and every is None
     band, why = (band_reader or claude_band)() if opening else (None, "")
@@ -577,21 +564,19 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
         item = _item(state, n)
         if item["state"] not in ("new", "held", "urgent"):
             raise ValueError(f"item {n} is already {item['state']}")
-        owner = session or item.get("session") or state.get("current")
-        if wake:
-            _wake(state, owner, now)
         if not waiting(state) and not urgent:
-            state["window"] = {"opened_at": now, "every": every or window_every(band),
+            cadence = every or window_every(band)
+            state["window"] = {"opened_at": now, "every": cadence, "due_at": now + cadence,
                                "why": f"--every {int((every or 0) // 60)}m" if every else why}
         elif every and not urgent:
-            state.setdefault("window", {"opened_at": now})["every"] = every
+            window = state.get("window") or {"opened_at": now}
+            state["window"] = {**window, "every": every, "due_at": float(window.get("opened_at") or now) + every}
         item.update(state="urgent" if urgent else "held", summary=summary, recommends=recommends, held_at=now)
         due = due_at(state)
-        record = (state.get("sessions") or {}).get(owner) or {}
-        ticking = _timer_alive(record.get("timer"))
+        window = state.get("window")
     log_event("urgent" if urgent else "held", state_dir=state_dir, now=now, n=n, summary=summary,
               recommends=recommends, due=due)
-    return {"n": n, "due": due, "urgent": urgent, "ticking": bool(ticking), "window": (load(state_dir).get("window"))}
+    return {"n": n, "due": due, "urgent": urgent, "ticking": True, "window": window}
 
 
 # @beacon[
@@ -607,10 +592,11 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
     key, text = " ".join(str(key or "").split()), " ".join(str(text or "").split())
     if not key or not text:
         raise ValueError("a finding needs its KEY and --text")
+    _guard(session)
     state = load(state_dir)
-    owner = _session_of(state, session)
+    owner = state.get("current") or session
     if not owner:
-        raise ValueError("no inbox agent is registered")
+        raise ValueError("nobody holds the inbox")
     seen = (state.get("findings") or {}).get(key)
     if seen and not again:
         return {"key": key, "held": False, "seen": seen}
@@ -685,9 +671,9 @@ def pending_relay(receipt: str, text: str, *, program: str | None = None, recomm
 def done(n: int, note: str | None = None, *, session: str | None = None, now: float | None = None,
          state_dir=None) -> dict:
     now = time.time() if now is None else now
+    _guard(session)
     with transaction(state_dir) as state:
         item = _item(state, n)
-        _wake(state, session or item.get("session") or state.get("current"), now)
         item.update(state="done", note=note, settled_at=now)
     log_event("done", state_dir=state_dir, now=now, n=n, note=note)
     return item
@@ -711,6 +697,7 @@ def route_of(item: dict) -> tuple[str | None, str | None]:
 def reply(n: int, text: str, *, rules: bool = False, session: str | None = None, now: float | None = None,
           state_dir=None, send=None) -> int:
     now = time.time() if now is None else now
+    _guard(session)
     state = load(state_dir)
     item = _item(state, n)
     program, sid = route_of(item)
@@ -719,12 +706,12 @@ def reply(n: int, text: str, *, rules: bool = False, session: str | None = None,
                          "route): settle it with done, or hold it for the batch")
     import oc_steer
     verb = ["--rules", "--under", oc_steer.INBOX_PERMISSION] if rules else ["--asks"]
-    argv = [program] + verb + ["--record", "--file", str(_tmp(state_dir, "rule" if rules else "reply", text))] \
+    target = ["--manager", program] if program in seats().roles.roles else [program]   # a role: its holder now
+    argv = target + verb + ["--record", "--file", str(_tmp(state_dir, "rule" if rules else "reply", text))] \
         + (["--sid", sid] if sid else [])
     rc, out = (send or steer)(argv)
     with transaction(state_dir) as state:
         item = _item(state, n)
-        _wake(state, session or item.get("session") or state.get("current"), now)
         if rc == 0:
             item.update(state="ruled" if rules else "answered", note=text, settled_at=now)
     log_event("ruled" if rules else "replied", state_dir=state_dir, now=now, n=n, to=program, sid=sid, text=text,
@@ -760,120 +747,7 @@ def record_handle(output: str) -> str | None:
     return m.group(1) if m else None
 
 
-# ----------------------------------------------------------------------------- batches
-
-def next_batch_id(state: dict) -> str:
-    n = int(state.get("next_batch") or 1)
-    state["next_batch"] = n + 1
-    return f"B{n:04d}"
-
-
-# @beacon[
-#   id=oc-inbox-agent@compose_batch,
-#   slice_labels=opc-allocator-agent,
-#   kind=ast,
-#   comment=Compose the primary's batch: each item's sender, route, summary and recommendation. Show optional repeat-stop details and the clean finish's (noted) hint only in room left under the existing send cap, never at the expense of a batch item or the reply format.,
-# ]
-def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False) -> str:
-    """Compose the required batch first so finish annotations cannot make it too long to send."""
-    head = (f"{'⚡ Urgent' if urgent else '📦 Batch'} {batch_id} · {len(items)} item{'' if len(items) == 1 else 's'} · "
-            f"{title} · {hhmm(now)} UTC")
-    lines = [head, ""]
-    details, hints = [], []
-    for k, item in enumerate(items, 1):
-        who = item.get("sender") or "?"
-        target = item.get("program") or route_of(item)[0]
-        where = f" · {target}" if target and target not in who else ""
-        again = f" · asked {item['asked']}× before" if item.get("asked") else ""
-        rec = f" Recommends: {item['recommends']}" if item.get("recommends") else ""
-        if item.get("sender_kind") == "doorbell":
-            if detail := item.get("stop_detail"):
-                details.append((len(lines), detail))
-            if item.get("clean_finish"):
-                hints.append((len(lines), " · `(noted)` if no reply is needed; a reply wakes the Conductor."))
-        lines.append(f"{batch_id}.{k} · {who}{where} · {TOKEN}{item['n']} {hhmm(item['at'])}{again} · "
-                     f"{item.get('summary') or ''}{rec}")
-    lines += ["", f"Reply in your own chat, one line per item: `{batch_id}.N → [ap:TARGET]: your words` (use the program "
-                  "root or standing agent's current page; after the "
-                  "handle, `(rules, under [ap:X])` for your ruling under that delegation, `(Dan rules)` for Dan's "
-                  "own: his words, quoted, and at most one plain sentence of what they decide; anything you add goes "
-                  "on a second line for the item with `(adds)`, sent in the same message as yours), "
-                  f"`{batch_id}.N (noted)` to settle it with no message, `{batch_id} (hold)` to keep them all. "
-                  "I send only those lines, each under your own label; I ignore the rest."]
-    if details or hints:
-        from oc_steer import INBOX_CAP
-
-        spare = INBOX_CAP - sum(map(len, lines)) - len(lines) + 1  # include the newline separators
-        for index, extra in details + hints:
-            if len(extra) <= spare:
-                lines[index] += extra
-                spare -= len(extra)
-    return "\n".join(lines)
-
-
-# @beacon[
-#   id=oc-inbox-agent@parse_reply,
-#   slice_labels=opc-allocator-agent,
-#   kind=ast,
-#   comment=The guard on the primary's batch reply: only lines that echo this batch's id in the format count (`B0007.N → [ap:PROG] [(rules, under [ap:X]) | (Dan rules) | (adds)]: text`, `B0007.N (noted)`, `B0007 (hold)`), each on its own line; every other line of the reply is ignored, and a line naming an item the batch does not have is reported, never sent. An (adds) line joins the (Dan rules) line of its item and target as the primary's own reading; with none it is the primary's own message.,
-# ]
-def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[str]]:
-    """→ (the batch's answer lines, the ignored lines that looked like answers but did not fit). An `(adds)` line is
-    the primary's own reading of Dan's ruling: it rides the `(Dan rules)` line of the same item and target as its
-    `adds` (sent below his words in one message, oc_steer --adds-file), and with no such line it is sent as the
-    primary's own words."""
-    lines, odd = [], []
-    for raw in (text or "").splitlines():
-        m = REPLY_LINE.match(raw)
-        if not m:
-            if re.search(rf"\b{re.escape(batch_id)}\b", raw) and re.search(ARROW, raw):
-                odd.append(raw.strip())
-            continue
-        if m.group("batch") != batch_id:
-            continue
-        item = int(m.group("item")) if m.group("item") else None
-        if item is not None and not 1 <= item <= size:
-            odd.append(raw.strip())
-            continue
-        if m.group("settle"):
-            if item is None and m.group("settle") != "hold":
-                odd.append(raw.strip())
-                continue
-            lines.append({"item": item, "settle": "hold" if m.group("settle") == "hold" else "noted"})
-            continue
-        auth = (m.group("auth") or "").lower()
-        kind = "dan" if auth == "dan rules" else "adds" if auth == "adds" else "rules" if auth else "writes"
-        under = re.search(r"\[ap:[A-Za-z0-9]+\]", m.group("auth")).group(0) if kind == "rules" else None
-        lines.append({"item": item, "target": m.group("target"), "kind": kind, "under": under,
-                      "text": m.group("text").strip()})
-    rulings = {(line["item"], ap_core(line["target"])): line for line in lines if line.get("kind") == "dan"}
-    kept = []
-    for line in lines:
-        if line.get("kind") != "adds":
-            kept.append(line)
-        elif (ruling := rulings.get((line["item"], ap_core(line["target"])))) is not None:
-            ruling["adds"] = f"{ruling['adds']}\n\n{line['text']}" if ruling.get("adds") else line["text"]
-        else:
-            kept.append({**line, "kind": "writes"})
-    return kept, odd
-
-
-def ap_core(handle) -> str | None:
-    m = re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(handle or ""))
-    return m.group(1).upper() if m else None
-
-
-def send_to_primary(text: str, *, urgent: bool, max_s: float, state_dir=None) -> dict:
-    """The batch (or a follow-up) to the current primary itself, as this inbox's own words: when its turn is closed
-    (--queue: never into Dan's turn) unless urgent → {rc, conversation, message_id, number, record, output}."""
-    got: dict = {}
-    argv = ["--manager", "primary", "--asks", "--record", "--file", str(_tmp(state_dir, "batch", text))]
-    if not urgent:
-        argv += ["--queue", "--max", str(int(max(60, max_s)))]
-    rc, out = steer(argv, on_delivered=got.update)
-    return {"rc": rc, "conversation": got.get("conversation"), "message_id": got.get("message_id"),
-            "number": got.get("target"), "record": record_handle(out), "output": out}
-
+# ----------------------------------------------------------------------------- batches: the role's batch duty
 
 def wait_reply(conversation: str, message_id: str, *, deadline: float) -> tuple[str, str]:
     """The primary's reply to one message, read from its own conversation (oc_ask's answer window: the turn it
@@ -899,94 +773,6 @@ def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str
     return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under})
 
 
-# @beacon[
-#   id=oc-inbox-agent@settle,
-#   slice_labels=opc-allocator-agent,
-#   kind=ast,
-#   comment=Fans out the primary's lines through steer by program, explicit worker route or standing agent page; a Dan rules line carries its (adds) lines below his words in the same message. Logs delivery diagnostics on failed relays. Noted settles an item without sending; unanswered items ride the next batch.,
-# ]
-def settle(batch_id: str, lines: list[dict], *, relay=None, now: float | None = None, state_dir=None) -> dict:
-    now = time.time() if now is None else now
-    state = load(state_dir)
-    batch = (state.get("batches") or {})[batch_id]
-    numbers = batch["items"]
-    items = {n: (state.get("items") or {}).get(str(n)) or {} for n in numbers}
-    via = (state.get("sessions") or {}).get(batch["session"], {}).get("title") or "Inbox"
-    hold_all = any(line.get("settle") == "hold" and line.get("item") is None for line in lines)
-    sent, failed, noted, answered = [], [], [], set()
-    done_keys = set((batch.get("relays") or {}).keys())
-    for line in lines:
-        if line.get("settle"):
-            if line["item"] is not None and line["settle"] == "noted":
-                noted.append(numbers[line["item"] - 1])
-            continue
-        n = numbers[line["item"] - 1] if line["item"] else None
-        item = items.get(n) or {}
-        adds = {"adds": line["adds"]} if line.get("adds") else {}
-        sent_text = line["text"] + (f"\n\n{adds['adds']}" if adds else "")
-        key = f"{line['item'] or 0}:{hashlib.sha1(sent_text.encode('utf-8')).hexdigest()[:12]}"
-        if key in done_keys:
-            if n:
-                answered.add(n)
-            continue
-        program, sid = route_of(item) if item else (None, None)
-        sid = sid if program and ap_core(program) == ap_core(line["target"]) else None
-        rc, out = (relay or relay_send)(target=line["target"], sid=sid, text=line["text"], kind=line["kind"],
-                                       under=line.get("under"), number=batch["number"], via=via, state_dir=state_dir,
-                                       **adds)
-        entry = {"item": n, "target": line["target"], "sid": sid, "kind": line["kind"], "under": line.get("under"),
-                 "text": line["text"], **adds, "rc": rc, "at": now, "record": record_handle(out)}
-        if rc != 0:
-            entry["output"] = out[-1500:].strip()
-        log_event("relayed", state_dir=state_dir, now=now, batch=batch_id, **entry)
-        with transaction(state_dir) as st:
-            st["batches"][batch_id].setdefault("relays", {})[key] = entry
-        if rc == 0:
-            sent.append(entry)
-            if n:
-                answered.add(n)
-        else:
-            failed.append(entry)
-    with transaction(state_dir) as st:
-        b = st["batches"][batch_id]
-        left = []
-        for n in numbers:
-            item = (st.get("items") or {}).get(str(n))
-            if not item or item.get("state") not in OPEN:
-                continue
-            if n in answered:
-                item.update(state="relayed", batch=batch_id, settled_at=now)
-            elif n in noted:
-                item.update(state="noted", batch=batch_id, settled_at=now)
-            else:
-                item["asked"] = int(item.get("asked") or 0) + (0 if hold_all else 1)
-                left.append(n)
-        b.update(state="answered", answered_at=now, left=left)
-        if left and not st.get("window"):
-            st["window"] = {"opened_at": now, "every": EVERY, "why": f"carried over from {batch_id}"}
-    for n in noted:
-        log_event("noted", state_dir=state_dir, now=now, batch=batch_id, n=n)
-    return {"sent": sent, "failed": failed, "noted": noted, "left": left, "hold": hold_all}
-
-
-def _register_timer(session: str, kind: str, due: float | None, batch: str | None, state_dir=None) -> None:
-    try:
-        from claude_headless.host import witness
-        seen = witness(os.getpid())
-    except Exception:  # noqa: BLE001
-        seen = None
-    with transaction(state_dir) as state:
-        record = state.setdefault("sessions", {}).setdefault(session, {"started_at": time.time()})
-        record["timer"] = {"pid": os.getpid(), "witness": seen, "kind": kind, "due": due, "batch": batch}
-
-
-def _clear_timer(session: str, state_dir=None) -> None:
-    with transaction(state_dir) as state:
-        record = (state.get("sessions") or {}).get(session)
-        if record and (record.get("timer") or {}).get("pid") == os.getpid():
-            record["timer"] = None
-
-
 def _session_of(state: dict, session: str | None) -> str | None:
     if session:
         return session
@@ -1000,153 +786,23 @@ def _session_of(state: dict, session: str | None) -> str | None:
 #   id=oc-inbox-agent@tick,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The batch timer, run in the inbox's own background shell: registers itself, sleeps to the batch's due time, composes one batch of everything waiting, sends it to the current primary once the primary's turn is closed (urgent: at once), then collects and fans out the reply (collect). Nothing waiting sends nothing. A primary still mid-turn at --max keeps the items for the next tick (exit 2).,
+#   comment=A by-hand pass of the inbox role's batch duty (engine.seats.batch.advance, the keeper's step every pass): steps until it waits: compose at the window's stored due time (--now: at once, urgent), send to the primary through the Door once its turn is closed, read the reply once, relay each line once. No background process and nothing to arm: the keeper advances it every five seconds.,
 # ]
-def tick(*, now_flag: bool = False, max_s: float = TICK_MAX, session: str | None = None, state_dir=None,
-         sleep=time.sleep, clock=time.time, sender=None, waiter=None, relay=None, publisher=None, out=print) -> int:
-    state = load(state_dir)
-    session = _session_of(state, session)
-    if not session:
-        out("No inbox agent is registered: nothing to tick.")
-        return 2
-    due = clock() if now_flag else due_at(state, session)
-    _register_timer(session, "tick", due, None, state_dir)
-    try:
-        if due is not None and due > clock():
-            out(f"⏳ batch due {hhmm(due)} UTC: sleeping {int(due - clock())} s")
-            sleep(max(0.0, due - clock()))
-        with contextlib.suppress(Exception):   # a fork-claimed stop that cannot reach the Manager rides this batch
-            settle_claims(state_dir=state_dir, now=clock())
-        with transaction(state_dir) as st:
-            st.setdefault("sessions", {}).setdefault(session, {})
-            items = waiting(st, session)
-            if not items:
-                _wake(st, session, clock())
-                batch = None
-            else:
-                now = clock()
-                urgent = now_flag or any(i["state"] == "urgent" for i in items)
-                batch_id = next_batch_id(st)
-                title = st["sessions"][session].get("title") or "Inbox"
-                text = compose_batch(batch_id, items, title=title, now=now, urgent=urgent)
-                batch = {"id": batch_id, "session": session, "items": [i["n"] for i in items], "created_at": now,
-                         "urgent": urgent, "text": text, "state": "composed"}
-                st.setdefault("batches", {})[batch_id] = batch
-                st["window"] = None
-                _wake(st, session, now)
-        if batch is None:
-            out("Nothing waits: no batch sent.")
-            return 0
-        got = (sender or send_to_primary)(batch["text"], urgent=batch["urgent"], max_s=max_s, state_dir=state_dir)
-        if got["rc"] != 0 or not got.get("message_id"):
-            with transaction(state_dir) as st:
-                st["batches"][batch["id"]]["state"] = "unsent"
-                st["window"] = st.get("window") or {"opened_at": clock(), "every": EVERY,
-                                                    "why": f"{batch['id']} not sent"}
-            log_event("unsent", state_dir=state_dir, batch=batch["id"], rc=got["rc"], output=got["output"][-1500:])
-            out(f"⏳ {batch['id']} not sent (exit {got['rc']}): the primary stayed mid-turn or could not be reached. "
-                f"Its items wait; arm the tick again in the background.\n{got['output'][-800:]}")
-            return 2
-        with transaction(state_dir) as st:
-            b = st["batches"][batch["id"]]
-            b.update(state="sent", sent_at=clock(), conversation=got["conversation"], message_id=got["message_id"],
-                     number=got.get("number"), record=got.get("record"))
-        log_event("batched", state_dir=state_dir, batch=batch["id"], items=batch["items"], urgent=batch["urgent"],
-                  to=f"Manager-Session-{got.get('number')}", conversation=got["conversation"],
-                  message_id=got["message_id"], record=got.get("record"), text=batch["text"])
-        out(f"📦 {batch['id']} sent to Manager-Session-{got.get('number')} ({len(batch['items'])} item(s)"
-            f"{', urgent' if batch['urgent'] else ''}); waiting for its reply")
-        return collect(batch["id"], max_s=max_s, state_dir=state_dir, clock=clock, sender=sender, waiter=waiter,
-                       relay=relay, publisher=publisher, out=out, registered=True)
-    finally:
-        _clear_timer(session, state_dir)
-
-
-# @beacon[
-#   id=oc-inbox-agent@collect,
-#   slice_labels=opc-allocator-agent,
-#   kind=ast,
-#   comment=Reads the primary's reply to a sent batch from the primary's own conversation and fans it out (settle). A reply with no line for this batch is asked about once, in one short message, and never guessed; a second reply without one keeps the items for the next batch (exit 4). No reply yet at --max: exit 2, collect again.,
-# ]
-def collect(batch_id: str, *, max_s: float = TICK_MAX, state_dir=None, clock=time.time, sender=None, waiter=None,
-            relay=None, publisher=None, out=print, registered: bool = False) -> int:
-    state = load(state_dir)
-    batch = (state.get("batches") or {}).get(batch_id)
-    if not batch:
-        raise ValueError(f"no batch {batch_id}")
-    if batch.get("state") != "sent":
-        out(f"{batch_id} is {batch.get('state')}: nothing to collect.")
-        return 0
-    if not registered:
-        _register_timer(batch["session"], "collect", None, batch_id, state_dir)
-    try:
-        deadline = time.monotonic() + max_s
-        verdict, text = (waiter or wait_reply)(batch["conversation"], batch["message_id"], deadline=deadline)
-        if verdict != "answered":
-            out(f"⏳ {batch_id}: {verdict}: {text}. Collect it again in the background: "
-                f"oc.sh inbox_agent collect {batch_id}")
-            return 2 if verdict == "not yet" else 4
-        lines, odd = parse_reply(text, batch_id, len(batch["items"]))
-        log_event("answered", state_dir=state_dir, batch=batch_id, lines=len(lines), ignored=odd, text=text)
-        if not lines and not batch.get("asked_again"):
-            follow = (f"{TOKEN} {batch_id}: your reply had no answer line for it. Answer each item on its own line: "
-                      f"`{batch_id}.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the "
-                      f"handle for a ruling), `{batch_id}.N (noted)`, or `{batch_id} (hold)`.")
-            got = (sender or send_to_primary)(follow, urgent=False, max_s=max_s, state_dir=state_dir)
-            with transaction(state_dir) as st:
-                st["batches"][batch_id]["asked_again"] = {"at": clock(), "message_id": got.get("message_id"),
-                                                          "rc": got["rc"]}
-            log_event("asked-again", state_dir=state_dir, batch=batch_id, rc=got["rc"],
-                      message_id=got.get("message_id"))
-            if got["rc"] == 0 and got.get("message_id"):
-                verdict, text = (waiter or wait_reply)(got["conversation"] or batch["conversation"],
-                                                       got["message_id"], deadline=time.monotonic() + max_s)
-                if verdict == "answered":
-                    lines, odd = parse_reply(text, batch_id, len(batch["items"]))
-                    log_event("answered", state_dir=state_dir, batch=batch_id, lines=len(lines), ignored=odd,
-                              text=text, again=True)
-        if not lines:
-            with transaction(state_dir) as st:
-                st["batches"][batch_id].update(state="unanswered", answered_at=clock())
-                for n in st["batches"][batch_id]["items"]:
-                    item = (st.get("items") or {}).get(str(n))
-                    if item and item.get("state") in OPEN:
-                        item["asked"] = int(item.get("asked") or 0) + 1
-                if not st.get("window"):
-                    st["window"] = {"opened_at": clock(), "every": EVERY, "why": f"{batch_id} unanswered"}
-            log_event("unanswered", state_dir=state_dir, batch=batch_id)
-            out(f"⚠️ {batch_id}: the primary's reply had no answer line for it, asked once: its items wait for the "
-                "next batch. Nothing was guessed or sent.")
-            return 4
-        result = settle(batch_id, lines, relay=relay, state_dir=state_dir, now=clock())
-        out(f"✅ {batch_id} answered: {len(result['sent'])} sent, {len(result['noted'])} noted, "
-            f"{len(result['failed'])} failed, {len(result['left'])} still open"
-            + (" (held by the primary)" if result["hold"] else ""))
-        for entry in result["sent"]:
-            out(f"   ➜ {entry['target']}{' (' + entry['sid'] + ')' if entry['sid'] else ''} · {entry['kind']}"
-                f"{' under ' + entry['under'] if entry['under'] else ''}{' + adds' if entry.get('adds') else ''}"
-                f" · {entry['text'][:100]}"
-                + (f" · {entry['record']}" if entry["record"] else ""))
-        for entry in result["failed"]:
-            out(f"   ❌ {entry['target']} (exit {entry['rc']}): {entry['output'][-300:]}")
-        for raw in odd:
-            out(f"   ⚠️ ignored (not an answer line for {batch_id}): {raw[:160]}")
-        if result["left"]:
-            out(f"   {len(result['left'])} item(s) still open ({', '.join(TOKEN + str(n) for n in result['left'])}): "
-                "they ride the next batch; arm the tick again in the background (oc.sh inbox_agent tick)")
-        else:
-            later = [i["n"] for i in waiting(load(state_dir), batch["session"])]   # held while this batch was out
-            if later:
-                out(f"   {len(later)} item(s) held since ({', '.join(TOKEN + str(n) for n in later)}) ride the next "
-                    "batch: arm the tick again in the background (oc.sh inbox_agent tick)")
-        try:
-            (publisher or publish)(state_dir=state_dir)
-        except Exception as exc:  # noqa: BLE001 - the Workflowy copy of the log is best effort
-            out(f"   (the day's log was not published to Workflowy: {str(exc)[:120]})")
-        return 4 if result["failed"] else 0
-    finally:
-        if not registered:
-            _clear_timer(batch["session"], state_dir)
+def tick(*, now_flag: bool = False, steps: int = 8, out=print, **world) -> int:
+    """Run the batch duty's steps by hand until one does nothing (at most ``steps``) → 0. ``world``: advance's
+    injectable readers and senders (primary, reader, relay, log, publisher), for tests."""
+    from engine.seats import batch
+    s = seats()
+    did = 0
+    for i in range(max(1, steps)):
+        said = batch.advance(s, ROLE, force=now_flag and i == 0, **world)
+        if not said:
+            break
+        did += 1
+        out(f"📦 {said}")
+    if not did:
+        out("Nothing waits or is due: no batch step to take.")
+    return 0
 
 
 # ----------------------------------------------------------------------------- doorbells: the programs' stops
@@ -1187,7 +843,8 @@ def _ap(handle) -> str | None:
 
 def _sent(state: dict) -> set:
     """The item numbers out with the primary in a sent batch."""
-    return {n for b in (state.get("batches") or {}).values() if b.get("state") == "sent" for n in b.get("items", [])}
+    from engine.seats import queue
+    return queue.sent_items(state)
 
 
 def _ever_out(state: dict, n: int) -> bool:
@@ -1321,7 +978,7 @@ def watching(target: str, *, state: dict | None = None) -> dict | None:
     if status(state=state, check_host=False)["status"] not in ("covering", "starting"):
         return None
     w = _find_watch(state, target)
-    return w if w and w.get("state") == "open" and w.get("session") == state.get("current") else None
+    return w if w and w.get("state") == "open" and state.get("current") else None
 
 
 def watch_report(state: dict | None = None, *, alive=None) -> dict:
@@ -1660,7 +1317,7 @@ def _release_bell(session: str, state_dir=None) -> None:
         if record and (record.get("bell") or {}).get("pid") == os.getpid():
             record["bell"] = None
         for w in (state.get("watches") or {}).values():
-            if w.get("session") == session and (w.get("waiter") or {}).get("bell") == os.getpid():
+            if (w.get("waiter") or {}).get("bell") == os.getpid():
                 w["waiter"] = None
 
 
@@ -1825,7 +1482,7 @@ def claim(handle: str, *, fork: str, call: dict | None = None, program: str | No
             "call": call}
     with transaction(state_dir) as state:
         w = _find_watch(state, handle) or (_find_watch(state, program) if program else None)
-        if w is None or w.get("state") not in WATCHED or w.get("session") != report["session"]:
+        if w is None or w.get("state") not in WATCHED:
             return {"claimed": False, "why": "the inbox keeps no watch on it", "title": report.get("title")}
         previous = w.get("claim")
         w["claim"] = mine
@@ -1906,9 +1563,6 @@ def _to_batch(state: dict, item: dict, now: float, why: str) -> None:
     stood down, its summary naming the fork's receipt and why the doorbell did not bring it."""
     gone = item.pop("claim", None) or item.get("delivery") or {}
     item.update(state="held", returned_at=now, returned_why=why, held_at=item.get("held_at") or now)
-    record = (state.get("sessions") or {}).get(item.get("session")) or {}
-    if state.get("current") and (record.get("stopped_at") or not record):
-        item["session"] = state["current"]
     if gone.get("receipt"):
         item["summary"] = (f"{item.get('summary') or ''} · its fork's receipt {gone['receipt']} ({why})").strip(" ·")
 
@@ -1929,8 +1583,7 @@ def release(key: str, *, pid: int | None = None, now: float | None = None, state
         if (item.get("claim") or {}).get("pid") == pid and item.get("state") == CLAIMED:
             _to_batch(state, item, now, "its doorbell let go of it")
             held = item["n"]
-        session = item.get("session") or w.get("session") or state.get("current")
-        ticking = _timer_alive(((state.get("sessions") or {}).get(session) or {}).get("timer"))
+        ticking = True   # the keeper advances the role's batch duty every pass
     if released or held:
         log_event("unclaim", state_dir=state_dir, now=now, key=key, item=held)
     return {"released": released, "item": held, "ticking": ticking}
@@ -2074,13 +1727,13 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
         while True:
             state = load(state_dir)
             record = (state.get("sessions") or {}).get(session) or {}
-            mine = [w for w in (state.get("watches") or {}).values()
-                    if w.get("session") == session and w.get("state") in WATCHED]
-            if record.get("stopped_at") or (state.get("current") != session and not mine):
-                out(f"🔕 {record.get('title') or session} stood down"
-                    + (f"; {state.get('current')} holds the watches now" if state.get("current") != session else "")
+            if state.get("current") != session:   # the watches are the role's: only its holder's bell keeps them
+                now_title = ((state.get("sessions") or {}).get(state.get("current")) or {}).get("title")
+                out(f"🔕 {record.get('title') or session} does not hold the inbox"
+                    + (f"; {now_title or state.get('current')} holds the watches now" if state.get("current") else "")
                     + ": no bell re-armed.")
                 return 0
+            mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
             now = clock()
             waited = {w["key"] for w in mine if w["state"] == "open"}
             for key in [k for k in children if k not in waited]:
@@ -2154,7 +1807,6 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
             if rung or back:
                 after = load(state_dir)
                 due = due_at(after, session)
-                tick_live = ticking(((after.get("sessions") or {}).get(session) or {}).get("timer"))
                 halts = [(n, facts) for n, facts, _ in rung if facts["kind"] in NEEDS_LOOK]
                 claims = {i["n"]: (i.get("claim") or {}).get("fork")
                           for i in (after.get("items") or {}).values() if i.get("state") == CLAIMED}
@@ -2168,15 +1820,12 @@ def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=
                     why = (((after.get("items") or {}).get(str(n)) or {}).get("returned_why") or "its doorbell ended")
                     out(f"🔔 {TOKEN}{n}: a fork doorbell's claimed stop returns to the batch ({why})"
                         + (f" · due {hhmm(due)} UTC" if due else ""))
-                no_tick = bool(waiting(after, session)) and tick_live is not True
-                if halts or no_tick:
+                if halts:
                     for n, facts in halts:
                         out(f"   {TOKEN}{n} is a HALT: apply the halt bar ([ap:Z08PJ3]). Clearly answered: "
                             f"`bash {OC_SH} inbox_agent rule {n} --text \"…\"`. A critical program's: "
                             f"`bash {OC_SH} inbox_agent hold {n} --urgent --text \"…\"`. Otherwise leave it held: it "
                             "rides the batch.")
-                    if no_tick:
-                        out(f"No tick runs: arm one in the background: bash {OC_SH} inbox_agent tick")
                     out(f"Re-arm the bell in the background: bash {OC_SH} inbox_agent bell")
                     return 0
             if max_s and clock() - t0 >= max_s:
@@ -2199,8 +1848,7 @@ def bell_nudge(state: dict | None = None, *, alive=None) -> str | None:
     record = (state.get("sessions") or {}).get(current) or {}
     if not current or record.get("stopped_at"):
         return None
-    mine = [w for w in (state.get("watches") or {}).values()
-            if w.get("session") == current and w.get("state") in WATCHED]
+    mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
     if not mine or (alive or _timer_alive)(record.get("bell")) is not False:
         return None
     return (f"🔔 {len(mine)} program watch{'es' if len(mine) > 1 else ''} and no bell running: arm it in the "
@@ -2372,13 +2020,8 @@ def prune(state: dict, now: float) -> None:
 def _print_hold(result: dict) -> None:
     due = result["due"]
     when = "now" if result["urgent"] else f"{hhmm(due)} UTC" if due else "?"
-    print(f"{TOKEN}{result['n']} {'straight to the primary' if result['urgent'] else 'held'}: the batch goes out {when}.")
-    if result["urgent"]:
-        print("Run now, in the background: bash " + str(OC_SH) + " inbox_agent tick --now")
-    elif not result["ticking"]:
-        print("No tick runs: arm one in the background now: bash " + str(OC_SH) + " inbox_agent tick")
-    else:
-        print("A tick is already armed: nothing to arm.")
+    print(f"{TOKEN}{result['n']} {'straight to the primary' if result['urgent'] else 'held'}: the batch goes out {when}"
+          " (the engine's keeper sends it; nothing to arm).")
 
 
 def _nudge() -> None:
@@ -2432,18 +2075,15 @@ def main(argv=None) -> int:
     shown = verbs.add_parser("status", help="who covers: covering · starting · overdue · stopped (exit 0·3·4·5)")
     shown.add_argument("--json", action="store_true")
     shown.add_argument("--no-host", action="store_true", help="skip the session's liveness check")
-    starts = verbs.add_parser("start", help="launch the next inbox agent on its session page")
-    starts.add_argument("--page", required=True, help="the new session page (its note holds the launch prompt)")
+    starts = verbs.add_parser("start", help="hand the inbox over to a new holder (oc.sh standing hand-over inbox)")
+    starts.add_argument("--page", help="an existing session page (default: a new page from the inbox's template)")
     starts.add_argument("--model", help="override the inbox ladder with grok · kimi · gpt")
     starts.add_argument("--agent", help="override the inbox ladder and --model with a named quick agent")
     starts.add_argument("--successor-of", help="the covering inbox agent handing over")
-    starts.add_argument("--title", help="default Inbox-NNN, the next number")
-    starts.add_argument("--target", default=TARGET, help="context target, a fraction of the window (default 0.3)")
-    stops = verbs.add_parser("stop", help="record a stand-down (never ends a process)")
+    stops = verbs.add_parser("stop", help="stand the inbox down (oc.sh standing stop inbox; never ends a process)")
     stops.add_argument("--session", required=True)
-    beats = verbs.add_parser("beat", help="register one completed wake")
+    beats = verbs.add_parser("beat", help="whether this session holds the inbox (it adopts no one)")
     beats.add_argument("--session")
-    beats.add_argument("--page")
     holds = verbs.add_parser("hold", help="item N into the next batch to the primary")
     holds.add_argument("n", type=int)
     holds.add_argument("--text", required=True, help="one or two lines: what it asks, for the primary")
@@ -2472,15 +2112,10 @@ def main(argv=None) -> int:
         body.add_argument("--text")
         body.add_argument("--file")
         replies.add_argument("--session")
-    ticks = verbs.add_parser("tick", help="(background) at the due time: send the batch, collect, fan out")
-    ticks.add_argument("--now", action="store_true", help="send what waits now, as urgent")
-    ticks.add_argument("--max", type=float, default=TICK_MAX, help="seconds for the primary's turn and its reply")
-    ticks.add_argument("--session")
-    collects = verbs.add_parser("collect", help="(background) the primary's reply to a sent batch, fanned out")
-    collects.add_argument("batch")
-    collects.add_argument("--max", type=float, default=TICK_MAX)
+    ticks = verbs.add_parser("tick", help="a by-hand pass of the batch duty (the keeper runs it every pass)")
+    ticks.add_argument("--now", action="store_true", help="compose what waits now, as urgent")
     bells = verbs.add_parser("bell", help="(background) the inbox's one doorbell: a seat wait per watched program; "
-                                          "ends only for a HALT or a held ring with no tick running")
+                                          "ends only for a HALT")
     bells.add_argument("--max", type=float, default=0, help="seconds before it ends with nothing rung (0: never)")
     bells.add_argument("--session")
     watches_p = verbs.add_parser("watch", help="register one program or session with the inbox's bell (while it "
@@ -2506,15 +2141,14 @@ def main(argv=None) -> int:
                     "started_at", "stopped_at", "last_wake_at", "next_wake_at", "due_at")}}, indent=1, ensure_ascii=False))
             else:
                 print("Inbox: " + line(report))
-            return EXIT[report["status"]]
+            return EXIT.get(report["status"], 5)
         if args.verb == "start":
             agent = args.agent
             if args.model is not None:
                 agent, warning = agent_for(args.model, agent)
                 if warning:
                     print(f"⚠️  {warning}", file=sys.stderr)
-            report = start(args.page, successor_of=args.successor_of, title=args.title, agent=agent,
-                           target_fraction=args.target)
+            report = start(args.page, successor_of=args.successor_of, agent=agent)
             print("Inbox: " + line(report))
             return 0
         if args.verb == "stop":
@@ -2525,7 +2159,7 @@ def main(argv=None) -> int:
             session = _session_of(load(), args.session)
             if not session:
                 raise ValueError("--session: which inbox session is beating")
-            report, warning = beat(session, args.page)
+            report, warning = beat(session)
             if warning:
                 print(f"⚠️  {warning}", file=sys.stderr)
             print("Inbox: " + line(report))
@@ -2569,11 +2203,7 @@ def main(argv=None) -> int:
         if args.verb == "tick":
             with transaction() as state:
                 prune(state, time.time())
-            rc = tick(now_flag=args.now, max_s=args.max, session=args.session)
-            _nudge()
-            return rc
-        if args.verb == "collect":
-            rc = collect(args.batch, max_s=args.max)
+            rc = tick(now_flag=args.now)
             _nudge()
             return rc
         if args.verb == "bell":
@@ -2624,6 +2254,9 @@ def main(argv=None) -> int:
             print(f"  {TOKEN}{item['n']} {item['state']} · fork {who} · "
                   f"{' '.join(str(item.get('summary') or '').split())[:120]}")
         return 0
+    except Retired as refused:   # §14.3: a retired holder's verb changes nothing
+        print(str(refused))
+        return 6
     except (ValueError, RuntimeError) as exc:
         print(f"oc.sh inbox_agent {args.verb}: {exc}", file=sys.stderr)
         return 2

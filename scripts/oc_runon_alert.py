@@ -82,10 +82,12 @@ def notify_manager(text: str, client=None) -> dict:
     # The Managers only (inventory by role, any age), through this same 15-second adapter; never every record.
     from oc_claude_view import asked_rows
     records = asked_rows(call, "role", ["Manager"])
-    if not records:
-        raise RuntimeError("No registered Claude Manager is available; the alert remains in Workflowy")
-    manager = max(records, key=lambda record: (record.get("last_input_at") or record.get("first_launched_at") or 0,
-                                              record.get("first_launched_at") or 0, record["native_uuid"]))
+    from claude_headless.quota_wake import primary_session
+    primary = primary_session()   # the primary role's holder (Seats, spec D0GOY0 §12.4): one election, not a second
+    manager = next((r for r in records or [] if primary and primary in (r.get("execution_id"), r.get("native_uuid"))),
+                   None)
+    if manager is None:
+        raise RuntimeError("The primary is not a registered Claude Manager now; the alert remains in Workflowy")
     eid, mid = manager["execution_id"], str(uuid.uuid4())
     # One Send only. On an ambiguous reply ask for that UUID's receipt, never resend.
     try:

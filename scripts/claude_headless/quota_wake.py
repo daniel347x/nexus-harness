@@ -71,6 +71,16 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   kind=ast,
 #   comment=Durable observer, restart and login expiry notices. Restart retains its exact Manager submission; expiry claims one outcome per failed login grant and uses the existing Manager on duty or inbox route without reissuing an uncertain notice.,
 # ]
+def primary_session():
+    """The primary role's holder's session (engine.seats, holder("primary")), or None when it cannot be read."""
+    try:
+        from engine.seats import Seats
+        holder = Seats.open().holder('primary')
+    except Exception:  # noqa: BLE001 — an unreadable store elects no one
+        return None
+    return holder.session if holder else None
+
+
 class QuotaWake:
     def __init__(self, host, clock):
         self.host, self.store, self.clock = host, host.store, clock
@@ -219,21 +229,22 @@ class QuotaWake:
                 and episode.get('due_at') is not None and self.clock() >= episode['due_at'])
 
     def current_manager(self):
-        # Chosen among the Managers alone, each read by its key off the cards' role index (Host.records_where), never
-        # every record (a stand-in host: the record cache): a stored winner is answered as a fresh copy, a live one as
-        # its own record.
+        # The primary role's holder now (the standing seats core, spec D0GOY0 §12.4: one election, Seats'), as its
+        # Manager record, read by its key off the cards' role index (Host.records_where), never every record (a stand-in
+        # host: the record cache): a stored record is answered as a fresh copy, a live one as its own record. None when
+        # no primary is adopted or it is not one of this host's Managers.
+        primary = primary_session()
+        if primary is None:
+            return None
         records_where = getattr(self.host, 'records_where', None)
         stored = ({r['native_uuid']: (r, None) for r in records_where("role='Manager'").values()}
                   if records_where is not None else
                   {r['native_uuid']: (r, text) for _, r, text in self.store.cached_sessions() if r.get('role') == 'Manager'})
         records = {sid: r for sid, (r, _) in stored.items()}
         records.update({sid: s.record for sid, s in self.host.sessions.items() if s.record.get('role') == 'Manager'})
-        def recency(r):
-            return (r.get('last_input_at') or r.get('first_launched_at') or 0,
-                    r.get('first_launched_at') or 0, r['native_uuid'])
-        if not records:
+        best = next((r for r in records.values() if primary in (r.get('execution_id'), r.get('native_uuid'))), None)
+        if best is None:
             return None
-        best = max(records.values(), key=recency)
         entry = stored.get(best['native_uuid'])
         return self.store.fresh(*entry) if entry is not None and entry[0] is best else best
 

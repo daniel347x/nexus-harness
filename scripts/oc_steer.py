@@ -207,13 +207,14 @@ OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Cond
 WRITES = "writes"
 ALLOCATOR_SENDER = "Seat allocator"
 TRIPWIRE_SENDER = "Sentinel tripwire"   # oc_tripwire's trip message: to the current primary itself, never batched
+STANDING_SENDER = "Standing seats"      # the engine's own messages (a stand-down line, a duty's wake): scripts/engine
 TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P73OJ] is quoted in it whole)
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
 ARCHIVE_CAP = 200_000       # the daily archive's notice names every held program whole (Dan's ruling [ap:32YZXP])
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
-                  r"|Sentinel tripwire|Inbox-\d{3,}")
+                  r"|Sentinel tripwire|Standing seats|Inbox-\d{3,}")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?, not Dan"
@@ -386,6 +387,8 @@ def steer_stamp(message: str, who: dict | None) -> dict:
         sender, sender_kind = "allocator", "allocator"
     elif m and m.group("sender") == TRIPWIRE_SENDER:
         sender, sender_kind = "tripwire", "script"
+    elif m and m.group("sender") == STANDING_SENDER:
+        sender, sender_kind = "engine", "script"
     else:
         try:
             sender, sender_kind = oc_stamp.sender_of(who if who is not None else identify())
@@ -987,7 +990,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             print(f"  {line}")
     else:
         route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
-                 "  [standing agent page]" if getattr(args, "standing_page", False) else "  [explicit --sid]")
+                 "  [explicit --sid]")
         print(f"  program: {args.program}  ({short}){route}")
     if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
                                                   != oc_backend.ap_core(args.program)):
@@ -1258,25 +1261,52 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
     return txt
 
 
-# @beacon[
-#   id=oc_steer@standing_session_for_page,
-#   slice_labels=opc-basic,opc-allocator-agent,
-#   kind=ast,
-#   comment=Resolve the named page against the current inbox and allocator registrations on disk. A predecessor's page never silently selects a successor; the regular steer still resolves the session on its own backend.,
-# ]
-def standing_session_for_page(page: str) -> str | None:
-    """Read exact page bindings, not titles, coverage health or a program registry."""
-    import oc_allocator_agent
-    import oc_inbox_agent
+def standing_role(handle: str | None):
+    """A standing role's page or session (any tenure, current or ended) → Seats' resolution of it (the role and its
+    holder now, with the redirection line when the tenure has ended); None for anything else (a program, a worker)."""
+    if not handle:
+        return None
+    from engine.seats import Seats
+    resolved = Seats.open().resolve(handle)
+    return resolved if resolved.kind == "role" else None
 
-    for load in (oc_allocator_agent.load, oc_inbox_agent.load):
-        state = load()
-        sid = state.get("current")
-        record = (state.get("sessions") or {}).get(sid) or {}
-        registered = record.get("page")
-        if sid and registered and record.get("stopped_at") is None and registered.casefold() == page.casefold():
-            return sid
-    return None
+
+# @beacon[
+#   id=oc_steer@run_standing,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=A steer to a standing role (its page or session of any tenure, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, with one redirection line when an ended tenure's page or session was named. Dry run: the preview only.,
+# ]
+async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str | None, *, who: dict | None,
+                       allocator: bool = False, relay: dict | None = None) -> int:
+    """Deliver to a standing role's holder through Seats (seats.deliver), labelled as the caller's own words."""
+    from engine.seats import Seats, Unheld
+    role, holder = resolved.role, resolved.holder
+    print("=" * 96)
+    print(f"STEER → the {role} ({holder.title + ', ' + holder.session if holder else 'nobody holds it'})"
+          f"   from {ALLOCATOR_SENDER if allocator else (who or {}).get('label') or 'the caller'}")
+    if resolved.redirect:
+        print(resolved.redirect)
+    if holder is None:
+        print(f"REFUSED: nobody holds the {role} now. Nothing sent.")
+        return 1
+    v = voice(who, bool(args.rules), nnn, getattr(args, "under", None), allocator=allocator, relay=relay)
+    label = {"sender": v["sender"], "under": v["under"], "reply": v["reply"], "via": v.get("via"),
+             "rules": bool(args.rules), "nnn": nnn, "adds": getattr(args, "adds", None), "who": who or {}}
+    if args.dry_run:
+        print(compose(text, bool(args.rules), nnn, sender=v["sender"], under=v["under"], reply=v["reply"],
+                      via=v.get("via"), adds=getattr(args, "adds", None)))
+        print("DRY RUN: nothing sent.")
+        return 0
+    try:
+        got = Seats.open().deliver(resolved.address, text, label=label, sender=v["sender"] or f"Dan via {nnn}",
+                                   kind=v["kind"])
+    except Unheld as refused:
+        print(f"REFUSED: {refused} Nothing sent.")
+        return 1
+    print(f"{'✅' if got.state in ('delivered', 'pending') else '⚠️'} {got.state}: {got.resolved.holder.title} "
+          f"({got.session}) · {got.receipt.detail}" + (f" · {got.detail}" if got.detail else ""))
+    return 0 if got.state in ("delivered", "pending") else 1
 
 
 # @beacon[
@@ -1343,18 +1373,15 @@ async def run(args: argparse.Namespace) -> int:
             print(f"⚠️ --session {args.session} ignored: {who['label']} is not a Manager, so the message is labelled "
                   "as yours")
 
-    standing_sid = standing_session_for_page(args.program) if args.program and not args.sid else None
-    if standing_sid:
-        args.standing_page = True
-        args.socket = args.socket or args.program
-        args.force = True   # standing seats expect input while idle; use the same wake path as standing ensure
-        args.no_reminder = True
+    standing = standing_role(args.sid or args.program)   # a standing role's page or session: its holder NOW
+    if standing is not None:
+        return await run_standing(args, standing, text, nnn, who=who, allocator=allocator, relay=relay)
     oc_error = None
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
-    session, root_name, short, row = await resolve_conductor(args.program, args.sid or standing_sid, sessions, oc_error)
+    session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
     stamp = (nnn, source) if nnn and source else None
     if session.get("backend") == "claude":
         if (session.get("record") or {}).get("role") == "Manager":
@@ -1430,6 +1457,14 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         sender, note = oc_managers.sender_identity(state, nnn, source)
         if args.rules and not under and (warning := unquoted_rules_warning(text)):
             print(warning)
+    role = str(handle or "").strip().lower()
+    if role not in ("inbox", "primary") and oc_managers.standing_roles().get(role) == "held":
+        if non and args.rules and not getattr(args, "relay", None):
+            return refused(f"{caller_label} never rules the {role}, so send it as a message (--asks): rulings come "
+                           "from Dan, through a Manager")
+        from engine.seats import Seats
+        return await run_standing(args, Seats.open().resolve(f"role:{role}"), text, sender, who=who,
+                                  allocator=allocator, relay=getattr(args, "relay", None))
     if current or primary or inbox:
         duty = (oc_managers.inbox_target(state) if inbox else
                 oc_managers.current_target(state, manager=not non, primary=primary, allocator=allocator))
@@ -1565,13 +1600,10 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
                        f"most {cap:,}: put the detail in a node and pass its handle")
     if note:
         print(note)
-    if allocator:
-        sender_kind, program, reply_route = "allocator", None, None
-        registered = state.get("allocator") or {}
-        page = oc_backend.ap_core(registered.get("page"))
-        sid = registered.get("session")
-        if page and sid and sid == who.get("conversation") and registered.get("status") != "stopped":
-            reply_route = f'oc.sh steer "[ap:{page}]"'
+    reply_line = None
+    if allocator:   # answered to the ROLE, resolved to its holder when the answer is relayed (§12.2)
+        sender_kind, program, reply_route = "allocator", None, "role:allocator"
+        reply_line = "oc.sh steer --manager allocator"
     elif non:
         sender_kind, program, reply_route = kind, who.get("program"), who.get("reply")
     else:
@@ -1584,7 +1616,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
                                  reply=reply_route, sid=None, verb=verb, under=under, text=text)
     body = oc_inbox_agent.tagged(n, text)
     if allocator:
-        message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_route)
+        message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_line)
         kind_line = f"{ALLOCATOR_SENDER} {WRITES}"
     elif non:
         message = compose_manager(body, False, None, label=label, reply=reply_route)
@@ -1721,7 +1753,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
             print(f"  {line}")
     else:
         route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
-                 "  [standing agent page]" if getattr(args, "standing_page", False) else "  [explicit --sid]")
+                 "  [explicit --sid]")
         print(f"  program: {args.program}  ({short}){route}")
     if is_worker:
         parent_sid = session.get("parentID") or ""
