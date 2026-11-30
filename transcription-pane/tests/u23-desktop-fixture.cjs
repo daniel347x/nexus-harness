@@ -115,6 +115,10 @@ function makeDOM() {
     matches(selector) {
       return selector.split(',').some(raw => {
         const part = raw.trim();
+        // The real turnAt producer finds its mounted conversation article.
+        if (part === '#history-events article.history-event')
+          return this.tag === 'article' && this.classList.contains('history-event') &&
+            !!this.parentNode?.closest('#history-events');
         if (part.startsWith('.')) return this.classList.contains(part.slice(1));
         if (part.startsWith('#')) return this.id === part.slice(1);
         if (part.startsWith('[')) {

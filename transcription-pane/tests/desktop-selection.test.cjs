@@ -237,6 +237,63 @@ test('U23-P6 · an old native child opens its own exact identity without a paren
     request.path === '/api/claude/subagents'), false);
 });
 
+test('U23-P6 · a real History turn opens its archived copy exactly without a descriptor key', async t => {
+  const f = await fixture(t, {source:'history', rows:531});
+  const event = f.data.events.find(event => event.seq === 11);
+  const source = f.model.lookupRow(event.uuid);
+  assert.ok(source, 'The archived source row is mounted before View captures its turn');
+  // Capture the actual producer, not turnFor's hand-built History descriptor.
+  const turn = copy(f.api.turnAt(f.api.state.rows.get(source.key).node));
+  assert.ok(turn, 'The real desktop turnAt producer captured the archived row');
+  const descriptor = turn.session.descriptor;
+  assert.equal(descriptor.backend, 'claude');
+  assert.equal(descriptor.identity, 'history:' + f.sample.sessionKey);
+  assert.equal(Object.hasOwn(descriptor, 'key'), false);
+  assert.equal(turn.seq, event.seq);
+  assert.equal(turn.uuid, event.uuid);
+
+  await f.api.browse(copy(f.peer.descriptor), null, null, {readOnly:true});
+  f.api.state.inventory = [];
+  f.inventory('unavailable');
+  const storage = H.makeStorage({pane_draft_v1:'  Full unsent History Show words 雪  ',
+    pane_originals_v1:'The full original stays with the selected Manager.'});
+  f.doc.defaultView.localStorage = storage;
+  const before = storage.snapshot(), start = f.requests.length, messages = f.messages.length;
+  const opened = await f.api.showTurn(turn);
+  const reads = f.requests.slice(start);
+  t.diagnostic(JSON.stringify({descriptor, opened, notice:f.el('sessions-notice').textContent,
+    requests:reads.map(({path, method, query, status}) => ({path, method, query, status}))}));
+  assert.deepEqual(reads.filter(request => request.path === '/api/conversation/binding')
+    .map(({method, query}) => ({method, projection:query.projection,
+      sessionKey:query.sessionKey, scope:query.scope})),
+  [{method:'GET', projection:'history', sessionKey:f.sample.sessionKey, scope:'main'}],
+  'T17: the producer identity requires one exact History binding read, with no descriptor key');
+  assert.equal(opened, true, 'The archived copy opens even when the sidebar is unavailable');
+  assert.equal(f.api.state.session.backend, 'history');
+  assert.equal(f.api.state.session.key, f.sample.sessionKey);
+  assert.equal(f.api.identityOf(f.api.state.session), descriptor.identity);
+  assert.equal(f.api.state.viewOnly, descriptor.identity);
+  const binding = f.model.snapshot().binding;
+  assert.equal(binding.projection, 'history');
+  assert.equal(binding.sessionKey, f.sample.sessionKey);
+  assert.equal(binding.sessionRef, f.data.descriptor.sessionRef);
+  assert.equal(binding.scopeRef, f.data.descriptor.scopes[0].scopeRef);
+  const landed = f.model.lookupRow(turn.uuid);
+  assert.ok(landed, 'The exact archived row is resident after Show');
+  assert.equal(landed.seq, turn.seq);
+  assert.equal(landed.event.text, event.text);
+  assert.deepEqual([...f.api.state.rows].filter(([, row]) =>
+    row.node.classList.contains('reveal-flash')).map(([key]) => key), [landed.key],
+  'Only the captured archived row is flashed');
+  assert.ok(reads.some(request => request.path === '/api/history/events' &&
+    request.query.key === f.sample.sessionKey));
+  assert.equal(reads.some(request => ['/api/history/sessions', '/api/claude/sessions',
+    '/api/claude/subagents', '/api/claude/events', '/api/opencode/events'].includes(request.path)), false,
+  'History Show reads neither an inventory nor a live copy');
+  noTargetSince(f, messages);
+  assert.deepEqual(storage.snapshot().entries, before.entries);
+});
+
 test('U23-P6 · an older stamped Show cannot take a newer desktop press', async t => {
   const f = await fixture(t, {source:'host-replay', rows:220});
   const oldStamp = f.now();
