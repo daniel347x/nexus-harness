@@ -1,7 +1,8 @@
 """oc_session sub and close, offline. `sub --watch` (the SUB_KINDS row) starts the watch in the same writes: the topic,
-the page captured with its kind tag (#mgr-watch), the one line pointing at the job's page. `close` turns the page 🟢 → 🔚
-and takes the watch's tag off, so the watch stops running there. There is no halt watch any more: the inbox agent takes
-the programs' messages. Workflowy is a recording fake."""
+the page captured with its kind tag (#mgr-watch), the one line pointing at the job's page, and `watch_tenure` opening the
+watch's tenure in the engine's Seats on the calling conversation, so the keeper wakes it. `close` turns the page 🟢 → 🔚
+and takes the watch's tag off, ending that tenure, so the watch stops running there. There is no halt watch any more: the
+inbox agent takes the programs' messages. Workflowy is a recording fake."""
 import asyncio
 import io
 import json
@@ -16,9 +17,9 @@ import oc_session
 @pytest.fixture(autouse=True)
 def watch_hooks(monkeypatch):
     calls = []
-    async def publish(action, session, page):
-        calls.append((action, session, page))
-    monkeypatch.setattr(oc_session, 'publish_watch', publish)
+    async def tenure(action, sid, page):
+        calls.append((action, sid, page))
+    monkeypatch.setattr(oc_session, 'watch_tenure', tenure)
     return calls
 
 
@@ -68,10 +69,11 @@ def test_closing_any_other_page_touches_no_tag(monkeypatch):
     assert code == 0 and [(f, v) for f, v, _ in calls] == [("node", "update_emoji")] and "mgr-watch" not in out
 
 
-def test_closing_the_watch_removes_its_tag_and_only_its_tag(monkeypatch):
+def test_closing_the_watch_removes_its_tag_and_only_its_tag(monkeypatch, watch_hooks):
     code, out, calls = close(monkeypatch, "🟢 Sub-session 261-a · Residue + Board — watch #mgr-watch")
     assert code == 0 and calls[1][2] == {"node_handle": "u-261a", "tags": ["mgr-watch"]}
     assert "#mgr-watch removed: the watch no longer runs here." in out and "programs ask" not in out
+    assert watch_hooks == [("close", "261-a", "u-261a")]        # the watch's tenure ends with its page
     code, out, calls = close(monkeypatch, "🟢 Sub-session 261-a · x #mgr-watch #mgr-inbox")
     assert [(f, v) for f, v, _ in calls] == [("node", "update_emoji"), ("tag", "remove")]
     assert calls[1][2]["tags"] == ["mgr-watch"]
@@ -167,7 +169,7 @@ def test_the_watch_is_one_flag_its_page_tagged_mgr_watch_and_one_line_pointing_a
     assert "Inbox:" not in page["content"] and "inbox    :" not in out
     assert "watch    : #mgr-watch on the page" in out
     assert out.count(WATCH_LINE) == 1 and out.rstrip().endswith(WATCH_LINE)
-    assert watch_hooks == [('starting', '261-b', '9a9e0000-0000-4000-8000-000000000261')]
+    assert watch_hooks == [('open', '261-b', '9a9e0000-0000-4000-8000-000000000261')]
     code, out, calls = sub(monkeypatch, kind="watch", dry_run=True)
     assert calls == [] and f"the page tagged #mgr-watch, and print: {WATCH_LINE}" in out
 

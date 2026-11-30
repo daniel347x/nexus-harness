@@ -212,8 +212,10 @@ def test_main_json_and_an_unknown_current_manager(monkeypatch):
     with redirect_stdout(out):
         assert oc_managers.main(["--session", "260-a"]) == 1
     text = out.getvalue()
-    assert text.startswith("Current Manager: UNKNOWN") and "Workflowy UNKNOWN (daemon unreachable)" in text
+    assert text.startswith("⚠️  Engine: the engine's keeper has never run on this store")   # the keeper's line first
+    assert "Current Manager: UNKNOWN" in text and "Workflowy UNKNOWN (daemon unreachable)" in text
     assert "260 ⛔ UNKNOWN" not in text   # no current Manager: no sessions to list
+    assert j["standing"]["keeper"] is None and "inbox" in j["standing"]["roles"]   # Seats' one reading rides the JSON
 
 
 def test_manager_state_reads_the_caller_by_its_runtime(monkeypatch):
@@ -462,14 +464,29 @@ def test_a_sub_session_open_or_closed_of_any_primary_steers_the_current_primary(
 WATCHES = [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch", "uuid": "u-260b"}]
 
 
-def test_selected_page_is_not_coverage_and_bridge_projection_checks_freshness():
+def test_watch_coverage_comes_from_seats_and_is_unknown_when_not_read():
+    """Seats' one reading of the watch role is the coverage (§16): covering while its check-in is not late and the
+    keeper runs; unknown when it was not read. A selected page alone is never coverage."""
     s = duty_state(PAGES + WATCHES)
     assert not s['watch']['covering'] and s['watch']['health'] == 'unknown'
-    coverage = {'selected': '260-b', 'observed_at': 1000, 'health': 'covering', 'covering': True, 'revision': 7}
-    assert oc_managers.watch_health(s, coverage, 1001)['covering']
-    assert not oc_managers.watch_health(s, coverage, 1121)['covering']
-    assert not oc_managers.watch_health(s, {**coverage, 'selected': '258-a'}, 1001)['covering']
     assert 'Coverage: unknown' in oc_managers.render(s)
+    covering = {'roles': {'watch': {'state': 'covering', 'reason': 'Inbox-001 since 07:00 UTC',
+                                    'title': 'Inbox-001',
+                                    'facts': {'last_done_at': 1000, 'next_due_at': 4000}}},
+                'coverage': {'revision': 7}}
+    got = oc_managers.watch_coverage(covering)
+    assert got['covering'] and got['owner'] == 'watch' and got['health'] == 'covering'
+    assert (got['revision'], got['last_check_at'], got['next_wake_at']) == (7, 1000, 4000)
+    late = {**covering, 'roles': {'watch': {**covering['roles']['watch'], 'state': 'overdue',
+                                            'reason': 'its check-in due 10:00 UTC was missed by 12 minutes'}}}
+    got = oc_managers.watch_coverage(late)
+    assert not got['covering'] and got['owner'] == 'primary' and got['health'] == 'overdue'
+    assert 'missed' in got['reason']
+    for unread in (None, {}, {'error': 'the engine store could not be read (boom)'},
+                   {'roles': {'inbox': {'state': 'covering', 'reason': 'x'}}}):
+        got = oc_managers.watch_coverage(unread)
+        assert (got['health'], got['covering'], got['owner']) == ('unknown', False, 'primary'), unread
+    assert 'coverage not read' in oc_managers.watch_coverage(None)['reason']
 
 
 def test_the_watch_tag_is_read_off_the_page_name_and_never_takes_the_programs_messages():
@@ -638,18 +655,17 @@ def test_the_inbox_agent_runs_the_watch_only_while_no_page_is_open():
     assert oc_managers.current_target(s, primary=True)["id"] == "260"                 # notices: the primary only
 
 
-def test_the_inbox_watch_shows_on_the_watch_line_and_its_coverage_is_the_hosts():
+def test_the_inbox_watch_shows_on_the_watch_line_and_its_coverage_comes_from_seats():
     s = inbox_state()
     assert s["watch"]["id"] == "inbox" and not s["watch"]["covering"]
     text = oc_managers.render(s)
     assert ("\nWatch: the inbox agent Inbox-001, as no sub-session carries #mgr-watch · ses_inbox1 (OpenCode) · "
             "covering\n") in text
-    coverage = {"selected": "inbox", "observed_at": 1000, "health": "covering", "covering": True, "revision": 3,
-                "inbox_watch": True}
-    assert oc_managers.watch_health(s, coverage, 1001)["covering"]
-    assert not oc_managers.watch_health(s, {**coverage, "selected": "260-b"}, 1001)["covering"]
-    old = oc_managers.watch_health(s, {"selected": None, "observed_at": 1000, "health": "stopped",
-                                       "covering": False}, 1001)                 # a host from before this change
-    assert not old["covering"] and "predates the inbox agent's coverage" in old["reason"]
+    held = {"roles": {"watch": {"state": "covering", "reason": "Inbox-001 since 07:00 UTC", "title": "Inbox-001",
+                                "facts": {"last_done_at": 1000, "next_due_at": 4000}}},
+            "coverage": {"revision": 3, "acknowledged_by": None}}
+    got = oc_managers.watch_coverage(held)
+    assert got["covering"] and got["health"] == "covering" and got["holder"] == "Inbox-001"
+    assert (got["revision"], got["last_check_at"], got["next_wake_at"]) == (3, 1000, 4000)
     assert oc_managers.public(s)["watch"]["kind"] == "inbox"
     assert "kind" not in oc_managers.public(duty_state(PAGES + WATCHES))["watch"]     # a page's JSON as before

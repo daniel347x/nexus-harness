@@ -1348,6 +1348,22 @@ def test_an_inbox_successor_takes_over_claimed_and_delivering_stops_and_prune_ke
     assert [i["n"] for i in inbox.waiting(inbox.load(tmp_path))] == [n]
 
 
+def test_prune_is_the_role_queues_own_rule_and_keeps_a_sending_item_and_any_batch_still_out(tmp_path):
+    """The queue's half is engine.seats.queue.prune: KEEP (sending, claimed, delivering) and OUT (composed, sent,
+    replied) stay; a settled item and a settled batch leave state.json."""
+    old = T0 - 30 * 86400
+    state = inbox.load(tmp_path)
+    state["items"] = {"1": {"n": 1, "state": "sending", "at": old, "settled_at": old, "summary": "in flight"},
+                      "2": {"n": 2, "state": "done", "at": old, "settled_at": old, "summary": "settled"},
+                      "3": {"n": 3, "state": "new", "at": old, "summary": "still owed"}}
+    state["batches"] = {b: {"id": b, "state": s, "created_at": old}
+                        for b, s in (("B0001", "composed"), ("B0002", "sent"), ("B0003", "replied"),
+                                     ("B0004", "settled"))}
+    inbox.prune(state, T0 + 86400)
+    assert sorted(state["items"]) == ["1", "3"]              # sending is never settled; new is still owed
+    assert sorted(state["batches"]) == ["B0001", "B0002", "B0003"]   # every batch still out with the primary
+
+
 def test_a_program_moving_on_supersedes_a_claimed_stop_the_claimant_keeps_waiting(tmp_path):
     n = claimed_stop(tmp_path)["n"]
     w = inbox.load(tmp_path)["watches"][COND]

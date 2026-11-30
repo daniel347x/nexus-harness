@@ -1,48 +1,15 @@
-"""Standing recovery from fake status, bands, Workflowy and launcher receipts; nothing goes to a live agent."""
+"""Standing recovery through Seats and a fake liveness read, and the standing verbs' shapes; nothing goes to a live
+agent. The store says who holds each role, `recover.step` is the one pass `ensure` runs, and Workflowy is untouched."""
 import json
 import time
 from types import SimpleNamespace
 
 import pytest
 
-import oc_allocator_agent as allocator
-import oc_common
-import oc_inbox_agent as inbox
-import oc_seat_posture as posture
 import oc_standing as standing
 
 INBOX_ID = "ses_inbox0001"
 ALLOCATOR_ID = "cc-00000000-0000-0000-0000-000000000005"
-
-
-@pytest.mark.parametrize("state,alive,stood_down,band,boot_at,can_resume,action", [
-    ("covering", True, None, "cold", 10, False, "leave"),
-    ("covering", True, None, "hot", 10, False, "leave"),
-    ("starting", True, None, "cold", 10, False, "leave"),
-    ("overdue", True, None, "hot", 10, False, "wake"),
-    ("stopped", True, None, "cold", 10, False, "wake"),
-    ("overdue", False, None, "cold", 10, True, "wake"),
-    ("covering", True, None, "cold", 50, False, "wake"),
-    ("covering", True, None, "wall", 10, False, "successor"),
-    ("overdue", False, None, None, 10, False, "successor"),
-    ("stopped", False, 23, "wall", 50, False, "leave"),
-    ("covering", None, None, None, 10, False, "leave"),
-    ("overdue", None, None, None, 10, False, "wake"),
-])
-def test_recovery_plan(state, alive, stood_down, band, boot_at, can_resume, action):
-    status = {"status": state, "session": INBOX_ID, "title": "Inbox-001", "page": "[ap:P4IUX5]",
-              "alive": alive, "started_at": 20, "last_wake_at": 30, "stopped_at": stood_down, "reason": "status detail"}
-    item = standing.plan("inbox_agent", status, family="grok", band=band, boot_at=boot_at, can_resume=can_resume)
-    assert item["action"] == action
-    if stood_down:
-        assert "deliberately stood down" in item["reason"]
-    if alive is None:
-        assert "liveness unknown" in item["reason"]
-
-
-def test_never_registered_is_not_a_successor():
-    assert standing.plan("inbox_agent", {"status": "stopped", "reason": "never registered"},
-                         family=None, band=None, boot_at=None)["action"] == "leave"
 
 
 def test_the_launch_prompt_is_filled_from_the_role_template():
@@ -94,28 +61,22 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
 
 
 @pytest.fixture
-def recovery(monkeypatch, tmp_path):
-    """Seats' tenures for both roles (the store is who holds them), a boot after both started, and fakes."""
+def recovery(monkeypatch):
+    """Seats' tenures for both held roles (the store is who holds them), the inbox alive, the allocator proved gone,
+    and a starter that records the handover's page and seat start (never a live seat)."""
     from engine.seats import handover, Seats
 
     now = time.time()
     s = Seats.open()
     s.hand_over("inbox", to=INBOX_ID, page="[ap:P4IUX5]", now=now - 7200)
     s.hand_over("allocator", to=ALLOCATOR_ID, page="[ap:9RVJM0]", now=now - 7200)
-    monkeypatch.setattr(allocator, "STATE_DIR", tmp_path / "allocator")
-    monkeypatch.setattr(inbox, "STATE_DIR", tmp_path / "inbox")
-    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
-    monkeypatch.setattr(standing, "boot_time", lambda: now - 3600)   # both conversations predate this boot
-    monkeypatch.setattr(standing, "read_session", lambda sid, **_k: standing.SessionReading(
-        True, "alive", model="anthropic/claude-opus-5-5" if sid == ALLOCATOR_ID else None))
     calls = []
 
-    def bands():
-        return {"claude": "wall", "chatgpt": "cold", "grok": "on line"}, "14:19 UTC", None
-
-    monkeypatch.setattr(posture, "read_bands", bands)
-    monkeypatch.setattr(posture, "read_ladders", lambda: ({"allocator_agent": {
-        "preferred": ["opus55-max", "fable52-max"], "last_resort": ["sol62-high"]}}, posture.LADDERS_PAGE))
+    def read_session(sid, **_k):
+        if sid == ALLOCATOR_ID:
+            return standing.SessionReading(False, "its Claude session is gone")
+        return standing.SessionReading(True, "alive")
+    monkeypatch.setattr(standing, "read_session", read_session)
 
     class Starter:
         """A prepared handover's world: the template, its page and the seat start, recorded (never a live seat)."""
@@ -136,77 +97,91 @@ def recovery(monkeypatch, tmp_path):
             return "ses_successor0002"
 
     monkeypatch.setattr(handover, "RealStarter", Starter)
-    monkeypatch.setattr(standing, "wake", lambda item: calls.append(("wake", item["session"])))
     return calls
 
 
-def test_dry_run_is_read_only_and_reports_both_actions_as_json(recovery, capsys):
+def test_dry_run_is_read_only_and_says_what_recovery_would_do(recovery, capsys):
+    from engine.seats import Seats
+
+    assert standing.main(["ensure", "--dry-run"]) == 0
+    text = capsys.readouterr().out
+    assert "inbox: Inbox-001 left alone: alive" in text
+    assert "allocator: Allocator-001 its Claude session is gone; would hand it over (recovered)" in text
+    assert recovery == []                     # nothing written or started
+    assert Seats.open().holder("allocator").session == ALLOCATOR_ID
+
+
+def test_ensure_json_reports_the_one_recovery_pass_as_strings(recovery, capsys):
     assert standing.main(["ensure", "--dry-run", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    woke, successor = output["agents"]
-    assert output["dry_run"] and woke["action"] == "wake" and successor["action"] == "successor"
-    assert successor["family"] == "claude" and successor["next_title"] == "Allocator-002"
-    assert successor["next_agent"] == "quick-sol62-high" and "fable52-max (claude wall)" in successor["pick"]
-    assert recovery == []                     # nothing woken, written or started
+    assert output["dry_run"] is True and isinstance(output["recovery"], list)
+    assert any(isinstance(line, str) and "allocator" in line and "would hand it over" in line
+               for line in output["recovery"])
 
 
-def test_apply_wakes_the_inbox_and_hands_the_allocator_over_through_seats(recovery, capsys):
+def test_apply_hands_a_proved_dead_allocator_over_and_leaves_the_living_inbox(recovery, capsys):
     from engine.seats import Seats
 
     assert standing.main(["ensure"]) == 0
-    first, second = capsys.readouterr().out.splitlines()
-    assert "Inbox-001: woke" in first and "Allocator-001: started Allocator-002 [ap:NEW77]" in second
-    assert recovery[0] == ("wake", INBOX_ID)
+    text = capsys.readouterr().out
+    assert "allocator: Allocator-001 its Claude session is gone; recovered: Allocator-002 on quick-sol62-high" in text
+    assert not any(entry[0] == "wake" for entry in recovery)   # no timer-style wake: the keeper wakes holders
     page_call = next(entry for entry in recovery if entry[0] == "page")
     assert page_call[1] == "Allocator-002" and "You are **Allocator-002**" in page_call[2]
-    assert ("start", "allocator", "[ap:NEW77]", "Allocator-002", "quick-sol62-high", True) in recovery
+    assert ("start", "allocator", "[ap:NEW77]", "Allocator-002", "quick-sol62-high", False) in recovery
     holder = Seats.open().holder("allocator")
     assert (holder.title, holder.session) == ("Allocator-002", "ses_successor0002")
+    assert Seats.open().holder("inbox").session == INBOX_ID
 
 
-def test_a_failed_start_leaves_the_old_holder_in_place(recovery, monkeypatch):
+def test_a_failed_start_leaves_the_old_holder_in_place_and_fails_the_pass(recovery, monkeypatch, capsys):
     from engine.seats import handover, Seats
 
     def start(self, role, page, title, agent, *, explicit):
         raise RuntimeError("send failed")
     monkeypatch.setattr(handover.RealStarter, "start", start)
-    _, successor = standing.ensure(dry_run=False)
-    assert successor["outcome"] == "error" and successor["error"] == "send failed"
+    assert standing.main(["ensure"]) == 2     # a failed successor start is reported as a failed pass
+    text = capsys.readouterr().out
+    assert "allocator: Allocator-001 its Claude session is gone; the successor's start failed, told the primary" in text
     assert Seats.open().holder("allocator").session == ALLOCATOR_ID   # nothing was stood down or replaced
 
 
-@pytest.mark.parametrize("role,target", [
-    ("inbox_agent", ["--manager", "inbox"]),
-    ("allocator_agent", ["[ap:PAGE01]", "--sid", ALLOCATOR_ID, "--socket", "[ap:PAGE01]", "--force", "--no-reminder"]),
-])
-def test_wake_uses_the_documented_steer_from_a_boot_terminal(monkeypatch, role, target):
-    import oc_managers
-    import oc_seat
+STATUS_KEYS = ("status", "state", "reason", "session", "page", "title", "agent", "started_at", "last_wake_at",
+               "next_wake_at", "due_at", "open", "unhandled", "out", "host", "alive", "facts", "holder")
 
-    async def newest():
-        return 308
 
-    monkeypatch.setattr(oc_managers, "caller_identity", lambda: {})
-    monkeypatch.setattr(oc_common, "newest_manager_session", newest)
-    seen = []
+def test_health_json_is_the_status_shape_every_role_reading_shares(recovery, capsys):
+    assert standing.main(["health", "--json", "--no-host"]) == 0
+    readings = json.loads(capsys.readouterr().out)
+    assert set(readings) == {"inbox", "allocator", "primary", "watch"}
+    for name, reading in readings.items():
+        assert set(STATUS_KEYS) <= set(reading), name
+        assert reading["status"] == reading["state"], name
+    inbox = readings["inbox"]
+    assert (inbox["status"], inbox["session"], inbox["title"]) == ("covering", INBOX_ID, "Inbox-001")
+    assert inbox["holder"]["session"] == INBOX_ID and isinstance(inbox["facts"], dict)
+    assert readings["primary"]["status"] == "unknown"     # adopted, never read yet
 
-    def wait_mcp(*, max_s):
-        seen.append(max_s)
-        raise SystemExit("cold connection")
 
-    monkeypatch.setattr(oc_seat, "wait_quick_mcp", wait_mcp)
+def test_done_names_its_duty_and_next_due_from_the_holders_own_session(recovery, monkeypatch, capsys):
+    monkeypatch.setattr(standing, "caller_session", lambda: ALLOCATOR_ID)
+    assert standing.main(["done", "allocator", "wake", "--next", "15m"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("allocator: wake done; next due ")
+    from engine.seats import Seats, clock
+    assert clock.duty(Seats.open().store, "allocator", "wake")["due_at"]
 
-    def command(argv, *, text):
-        assert argv == ["steer", *target, "--session", "308", "--asks", "--file", "-"]
-        assert text.startswith("Standing agent recovery:") and "re-arm" in text.lower()
 
-    monkeypatch.setattr(standing, "command", command)
-    item = {"role": role, "page": "[ap:PAGE01]", "session": INBOX_ID if role == "inbox_agent" else ALLOCATOR_ID}
-    standing.wake(item)
-    if role == "inbox_agent":
-        assert seen == [30] and "cold connection" in item["warning"]
-    else:
-        assert not seen and "warning" not in item
+def test_a_batch_duty_is_never_reported_done_by_a_holder(recovery, monkeypatch, capsys):
+    monkeypatch.setattr(standing, "caller_session", lambda: INBOX_ID)
+    assert standing.main(["done", "inbox", "batch"]) == 2
+    assert "nobody reports it done" in capsys.readouterr().err
+
+
+def test_ack_from_any_but_the_primary_is_refused(recovery, monkeypatch, capsys):
+    monkeypatch.setattr(standing, "caller_session", lambda: INBOX_ID)
+    assert standing.main(["ack", "1"]) == 6
+    assert "only the primary acknowledges coverage (nobody holds it); nothing changed" in capsys.readouterr().out
 
 
 def test_boot_wait_retries_until_the_tab_answers_or_the_short_budget_expires():

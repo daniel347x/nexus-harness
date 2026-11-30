@@ -340,3 +340,8 @@ def test_halt_pauses_the_nexus_data_export_timer(tmp_path):
                 if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == 'UNIT' for t in n.targets))
     assert unit in tw.DEFAULT_TIMERS['system']
     assert unit in make_cfg(tmp_path).timers_system
+
+
+def test_a_halt_also_freezes_the_engine_keeper_and_a_default_config_lists_it(tmp_path):
+    assert 'oc-engine' in tw.DEFAULT_TIMERS['system']
+    assert 'oc-engine' in make_cfg(tmp_path).timers_system
