@@ -192,8 +192,10 @@ def test_the_label_and_the_stamp_are_the_one_composers():
     door.send(OPENCODE, '"Go ahead."', key="b", label=relay)
     sent = opencode.admitted["opencode-msg-1"]
     assert sent["message"] == 'Dan rules: "Go ahead." (relayed by Manager-Session-341 via Inbox-037)'
+    # the inbox's relay is stamped by its tail (`via Inbox-037`), whichever process sends it (the keeper has no
+    # session of its own): sender the relaying inbox's title, sender_kind inbox (oc_steer.steer_stamp, spec §15.2)
     assert (sent["stamp"]["kind"], sent["stamp"]["sender"], sent["stamp"]["sender_kind"]) == (
-        "relay", "ses_inbox", "inbox")
+        "relay", "Inbox-037", "inbox")
 
     door.send(OPENCODE, "Check-in due.", key="c", label="Inbox-037")
     assert opencode.admitted["opencode-msg-2"]["stamp"]["sender_kind"] == "script"   # the engine speaks as a script
