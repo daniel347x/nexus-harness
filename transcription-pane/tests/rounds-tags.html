@@ -431,15 +431,18 @@
 
     // ================================================================ a never-starred row's ⋯, its panel, and only item-tags writes
     await scenario(ROW.panel, async () => {
-      await withMount({tags: tagDoc()}, async h => {
+      // Keep the scrollbar present: this one-key oracle is not a global preview-width change.
+      await withMount({height: 360, tags: tagDoc()}, async h => {
         await h.settled(4);
         const li = h.rowOf(row.reply3), node = li;
         const opened = await h.openTagsFrom(li);
         const title = opened ? h.panel().querySelector('.opc-tags-panel-title').textContent : '';
         const before = opened ? h.picks() : [];
         const watcher = h.watchRows();
+        const widthBefore = h.list.clientWidth;
         h.pick(TAG.bug).click(); await h.settledWrites(1);
         const add = h.F.tagPosts[0], changedAdd = watcher.stop();
+        const widthAfter = h.list.clientWidth;
         const optimistic = h.chipNames(h.rowOf(row.reply3)).includes('Bug') && h.rowOf(row.reply3) === node && h.panelOpen();
         h.pick(TAG.bug).click(); await h.settledWrites(2);
         const remove = h.F.tagPosts[1];
@@ -455,10 +458,10 @@
         const only = writes.every(r => r.path === '/api/marks/item-tags');
         check(ROW.panel, opened && title.indexOf('🏷 Tags') === 0 && before.length === 3 && before.every(p => !p.on) &&
           JSON.stringify(add) === JSON.stringify({schemaVersion: 1, set: {[ITEM(6)]: {add: [TAG.bug]}}}) &&
-          optimistic && changedAdd.length === 1 && changedAdd[0] === row.reply3 &&
+           optimistic && widthBefore === widthAfter && changedAdd.length === 1 && changedAdd[0] === row.reply3 &&
           JSON.stringify(remove) === JSON.stringify({schemaVersion: 1, set: {[ITEM(6)]: {remove: [TAG.bug]}}}) && off && created && only &&
           h.F.starWrites.length === 0 && !h.api.isStarred(ITEM(6)),
-          {opened, title, before, add, remove, createId: id, created, changedAdd, only, writes: writes.map(r => r.method + ' ' + r.path), starWrites: h.F.starWrites.length});
+           {opened, title, before, add, remove, createId: id, created, changedAdd, widthBefore, widthAfter, only, writes: writes.map(r => r.method + ' ' + r.path), starWrites: h.F.starWrites.length});
       });
     });
 
