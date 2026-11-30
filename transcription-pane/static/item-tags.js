@@ -556,6 +556,7 @@
     node.addEventListener('toggle', event => {
       if (event.newState !== 'open' && !node.matches(':popover-open')) {
         win?.visualViewport?.removeEventListener('resize', place); win.removeEventListener('keydown', escape, true); cancelHover(); leaveItem();
+        panel.owner = panel.anchor = null;
       }
     });
     const escape = event => {
@@ -653,7 +654,7 @@
       if (!source || source.gone()) { globalThis.opcItemStars?.report?.('Tags are not available: reload after the pane server has restarted'); return false; }
       // The marks core owns this read and its order fence, including a first read already in flight.
       return source.refresh().then(() => {
-        if (intent !== opening || !anchor?.isConnected) return false;
+        if (intent !== opening || !anchor?.isConnected || anchor.getClientRects && !anchor.getClientRects().length) return false;
         if (!usable()) { globalThis.opcItemStars?.report?.('Tags could not be read. Try Tags again.'); return false; }
         return openPanel(item, anchor, title, hover);
       });
