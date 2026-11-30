@@ -248,19 +248,26 @@ function fakePage({ duration = 3, phone = false } = {}) {
   class Audio {
     constructor() { this.src = ''; this.readyState = 1; this.duration = duration; this.currentTime = 0; this.paused = true; this.ended = false;
       this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
-    play() { this.paused = false; this.ended = false; this.onplay?.(); return Promise.resolve(); }
+    play() { (this.plays ||= []).push({ src: this.src, at: this.currentTime });
+      if (this.playError) { const error = this.playError; this.playError = null; return Promise.reject(error); }
+      this.paused = false; this.ended = false; this.onplay?.(); return Promise.resolve(); }
     pause() { this.paused = true; this.onpause?.(); }
     removeAttribute() { this.src = ''; }
     load() {}
     addEventListener() {}
     removeEventListener() {}
   }
-  const win = { Audio, getSelection: () => '', prompt: () => null };
+  const winListeners = {};
+  const win = { Audio, getSelection: () => '', prompt: () => null,
+    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter(f => f !== fn); },
+    fire(type) { for (const fn of winListeners[type] || []) fn(); } };
   const body = new Node('body');
   const listeners = {};
   const doc = { defaultView: win, body, hidden: false, createElement: tag => new Node(tag),
     getElementById: id => phone && id === 'm-mic' ? {} : null,
-    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); }, removeEventListener() {},
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(f => f !== fn); },
     fire(type) { for (const fn of listeners[type] || []) fn(); } };
   const item = { id: 'item-1', text: 'Hello there.', sourceHash: 'x', chunks: [{ text: 'Hello there.', chars: 12, seconds: 3, cached: true }] };
   const fetch = async (url) => {
@@ -286,6 +293,63 @@ function bootPage(saved = {}, options = {}) {
 }
 
 async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+test('continuity: the actual sheet recovers on foreground and pageshow without overriding native Pause or Stop', async () => {
+  const actions = {};
+  const f = bootPage({}, { navigator: { audioSession: { type: 'auto' }, mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } });
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c', message: 'foreground', text: 'Exact words.' });
+    await settle();
+    const audio = view.audio, source = audio.src;
+    audio.currentTime = 1.25; f.page.doc.hidden = true; f.page.doc.fire('visibilitychange'); audio.pause();
+    const plays = audio.plays.length;
+    f.page.doc.hidden = false; f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.src, source); assert.equal(audio.currentTime, 1.25);
+    assert.equal(audio.plays.length, plays + 1); assert.equal(audio.paused, false);
+    actions.pause();
+    f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.paused, true); assert.equal(audio.plays.length, plays + 1);
+    actions.play(); await settle(); assert.equal(audio.paused, false);
+    actions.stop(); await settle();
+    assert.equal(f.api.current, null);
+    assert.ok(Object.values(actions).every(value => value === null), 'closing releases only this sheet’s registered actions');
+    const stopped = audio.plays.length;
+    f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.plays.length, stopped);
+  } finally { f.api.close(); }
+});
+
+test('continuity: native Pause while a saved reading is loading prevents its first automatic play', async () => {
+  const actions = {}, f = bootPage({}, { navigator: { mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } });
+  let release;
+  const fetch = f.context.fetch;
+  f.context.fetch = (url, init) => String(url).startsWith('/api/read-aloud/item?')
+    ? new Promise(resolve => { release = () => resolve(fetch(url, init)); }) : fetch(url, init);
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c', message: 'held', text: 'Exact words.' });
+    actions.pause(); release(); await settle();
+    assert.ok(view.player); assert.equal(view.audio.paused, true); assert.equal(view.player.playing, false);
+    actions.play(); await settle(); assert.equal(view.audio.paused, false);
+  } finally { f.api.close(); }
+});
+
+for (const heldCue of [false, true]) test('continuity: foreground return releases an interrupted optional lead-in' + (heldCue ? ' whose fetch is still pending' : ' that already started'), async () => {
+  const rig = documentRig({ holdCue: heldCue, saved: { pane_read_aloud_lead_ins_v1: 'on' }, seconds: 30 });
+  const spec = { ...NATIVE, text: 'Exact body words.', part: 'text' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => heldCue ? rig.cueWaits.length === 1 && view.player : rig.urls.get(view.audio.src)?.role === 'cue');
+    rig.page.doc.hidden = true; rig.page.doc.fire('visibilitychange'); view.audio.pause();
+    rig.page.doc.hidden = false; rig.page.doc.fire('visibilitychange'); await settle();
+    await until(() => rig.urls.get(view.audio.src)?.role === 'reading' && view.player.playing);
+    const source = view.audio.src;
+    if (heldCue) { rig.cueWaits[0].release(); await settle(); }
+    assert.equal(view.audio.src, source); assert.equal(rig.page.audios.length, 1);
+    assert.equal(view.item.text, '## Saved topic\n\nExact saved words.');
+    assert.equal(rig.posts.length, 0);
+  } finally { rig.close(); await settle(); }
+});
 
 test('speaker route defaults before unlock and every body play, with one live choice in player and phone settings', async () => {
   const calls = [], session = { get type() { return this.value; }, set type(v) { this.value = v; calls.push(v); } };
@@ -1024,6 +1088,55 @@ function bootWith(fetch, page = null, overrides = {}, saved = {}) {
 }
 async function until(cond) { for (let i = 0; i < 400 && !cond(); i++) await settle(); assert.ok(cond(), 'condition never held'); }
 const SPEC = { backend: 'claude', conversation: 'c1', message: 'm1', text: LONG, contextNote: 'none' };
+
+function suspendedProducer() {
+  let clock = 1000, serial = 0;
+  const intervals = new Map(), visibility = new Set(), p = pipeline(), release = p.hold(1);
+  const doc = { hidden: false,
+    addEventListener(type, fn) { if (type === 'visibilitychange') visibility.add(fn); },
+    removeEventListener(type, fn) { if (type === 'visibilitychange') visibility.delete(fn); } };
+  class ClockDate extends Date { static now() { return clock; } }
+  const f = bootWith(p.fetch, null, { Date: ClockDate, DOMException,
+    setInterval(fn, ms) { const id = ++serial; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); } });
+  const job = f.api.rewrite({ ...SPEC, doc });
+  return { p, job, release,
+    visibility(on) { doc.hidden = !on; for (const fn of visibility) fn(); },
+    elapsed(ms) { clock += ms; for (const timer of [...intervals.values()]) if (timer.ms === 500) timer.fn(); },
+    listeners: () => visibility.size };
+}
+
+test('continuity producer: a suspended page does not spend a pass deadline and lose its remaining blocks', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  assert.equal(r.p.posts.length, 1);
+  r.visibility(false); r.elapsed(10 * 60 * 1000); r.visibility(true);
+  r.release();
+  const reply = await r.job.promise;
+  assert.equal(reply.item.complete, true);
+  assert.equal(r.p.posts.length, r.p.calls.length, 'every pass is saved exactly once');
+  assert.equal(r.p.posts[1].segment, 1, 'continuation keeps the same producer rather than restarting segment zero');
+  assert.equal(r.listeners(), 0);
+});
+
+test('continuity producer: the visible-time limit still stops a stuck pass', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  r.elapsed(181000); r.release();
+  await assert.rejects(r.job.promise, /time limit/);
+  assert.equal(r.p.posts.length, 1);
+  assert.equal(r.listeners(), 0);
+});
+
+test('continuity producer: explicit Cancel while hidden still aborts instead of resuming the job', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  r.visibility(false); r.elapsed(600000); r.job.controller.abort(); r.visibility(true); r.release();
+  await assert.rejects(r.job.promise, /Cancelled/);
+  assert.equal(r.job.controller.signal.aborted, true);
+  assert.equal(r.p.posts.length, 1);
+  assert.equal(r.listeners(), 0);
+});
 
 test('pass seams keep one active heading hierarchy without repeating or deleting prose', () => {
   const { api } = boot();
