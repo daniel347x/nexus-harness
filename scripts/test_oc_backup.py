@@ -47,6 +47,7 @@ def outside_the_syncback_window(monkeypatch):
 def env(tmp_path):
     home, root, state = tmp_path / "home", tmp_path / "backup", tmp_path / "state"
     write(home / ".config/opencode-companion/claude-accounts.json", '{"accounts": ["a"]}')
+    write(home / ".config/opencode-companion/subscriptions.json", '{"schemaVersion": 1, "accounts": []}')
     write(home / ".config/opencode/opencode.json", '{"model": "x"}')
     write(home / ".claude.json", '{"projects": {}}')
     write(home / ".claude/settings.json", '{"cleanupPeriodDays": 3650}')
@@ -301,11 +302,12 @@ def test_shrink_guard_latches_keeps_everything_until_ack(env):
     assert entry["outcome"] == "ok" and entry["thinning"]["removed"]
 
 
-def test_a_missing_required_source_raises_the_alarm(env):
+@pytest.mark.parametrize("source", [".config/opencode", ".config/opencode-companion/subscriptions.json"])
+def test_a_missing_required_source_raises_the_alarm(env, source):
     run(env, "daily", 0)
-    os.rename(env.home / ".config/opencode", env.tmp / "opencode-aside")
+    os.rename(env.home / source, env.tmp / "source-aside")
     entry = run(env, "15m", 15, expect=ob.EXIT_ALARM)
-    assert any(a["kind"] == "missing" and a["source"] == ".config/opencode" for a in entry["alarms"])
+    assert any(a["kind"] == "missing" and a["source"] == source for a in entry["alarms"])
 
 
 def test_shrink_rules_ignore_small_byte_drops_and_catch_an_emptied_source():
