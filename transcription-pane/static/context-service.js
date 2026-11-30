@@ -239,7 +239,70 @@
 
     async function readSessionNoteHistory() { throw new Error('U31 P7 not built'); }
 
-    async function validateSnapshot() { throw new Error('U31 P5 not built'); }
+    // @beacon[
+    //   id=opc-conversation@validateSnapshot,
+    //   slice_labels=opc-conversation,opc-pane,
+    //   kind=ast,
+    //   comment=Validate each context slice by its existing source witness: Claude host reads the append-tolerant frozen pin with U11's fields and stale errors, native Claude keeps its exact twelve-field match, and OpenCode and note identities compare without a read. No whole-text hash, completeness or availability gate, timer or stored context.,
+    // ]
+    async function validateSnapshot(slice, selected, { signal } = {}) {
+      const witness = { ...slice?.sourceWitness }, target = captured(selected);
+      if (witness.kind === 'claude-host') {
+        if (!['leafRef', 'fileEpoch', 'contextIdentity'].every(key =>
+          typeof witness[key] === 'string' && witness[key])) {
+          throw new Error('Claude frozen context pin missing; text kept');
+        }
+        const query = new URLSearchParams({
+          targetRef: target.targetRef, leafRef: witness.leafRef, fileEpoch: witness.fileEpoch,
+        });
+        let data;
+        try {
+          data = await claude('/api/claude/events?' + query, { signal, pin: true });
+        } catch (error) {
+          if (['changed-context', 'stale-generation', 'stale-epoch', 'stale'].includes(error?.code)) {
+            Object.assign(error, { stale: true });
+          }
+          throw error;
+        }
+        const info = data?.targetInfo;
+        if (!info || typeof info !== 'object') throw new Error('Claude frozen context witness missing; text kept');
+        if (!['source', 'executionId', 'generation', 'uuid', 'role'].every(key => info[key] === target[key]) ||
+            info.scope !== (target.scope || 'main') ||
+            !['leafRef', 'fileEpoch', 'contextIdentity'].every(key => info[key] === witness[key])) {
+          throw Object.assign(new Error('Claude frozen context changed; text kept'), { stale: true });
+        }
+        return true;
+      }
+      if (witness.kind === 'claude-native') {
+        const query = new URLSearchParams({ targetRef: target.targetRef });
+        const data = await claude('/api/claude/events?' + query, { signal, pin: true });
+        const info = data?.targetInfo;
+        if (!['targetRef', 'storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch',
+          'uuid', 'leafUuid', 'scope', 'source', 'executionId', 'generation'].every(key => info?.[key] === target[key])) {
+          throw new Error('Claude source/path/epoch changed; original retained');
+        }
+        return true;
+      }
+      if (witness.kind === 'opencode-manager') {
+        if (!root.opcOpenCodeManager.same(witness.target, target)) {
+          throw Object.assign(new Error('OpenCode Manager witness changed; original retained'), { stale: true });
+        }
+        return true;
+      }
+      if (witness.kind === 'opencode-session') {
+        if (witness.sessionId !== (target?.sessionId ?? target?.id)) {
+          throw new Error('OpenCode context target changed; original retained');
+        }
+        return true;
+      }
+      if (witness.kind === 'item' || witness.kind === 'session') {
+        const key = witness.kind === 'item' ? 'itemKey' : 'sessionKey';
+        if (witness[key] !== target?.[key]) throw new Error('note context target changed; text kept');
+        return true;
+      }
+      if (witness.kind === 'none') return true;
+      throw new Error('unknown context source');
+    }
 
     return Object.freeze({ readConversation, readAroundTurn, readSessionNoteHistory, validateSnapshot });
   }
