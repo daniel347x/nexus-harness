@@ -11,7 +11,7 @@
   }, null, 2); };
   try {
     const names = ['sessions.html', 'index.html', 'm.html', 'style.css', 'm.css', 'running-strip.css', 'running-strip.js',
-      'sessions.css', 'conversation-row.js', 'conversation-reader.js', 'conversation.js', 'conversation-rounds.js',
+      'sessions.css', 'conversation-row.js', 'conversation-reader.js', 'conversation.js', 'conversation-selection.js', 'conversation-rounds.js',
       'conversation-presenter.js', 'conversation-presenter.css', 'sessions.js', 'marks.js', 'manager-order.js', '../tests/marks-legacy-shim.js'];
     const assets = Object.fromEntries(await Promise.all(names.map(async name => [name, await read(name)])));
     for (const phone of [false, true]) {
@@ -86,7 +86,7 @@
         .replace('</body>', () => [mock, assets['../tests/marks-legacy-shim.js'] + '\nwindow.fetch=legacyMarks(window.fetch);\n' +
           'window.fetch=(inner=>async(url,options={})=>{fixture.outer.push([String(url),options.method||"GET",options.body?JSON.parse(options.body):null]);return inner(url,options);})(window.fetch);',
           assets['manager-order.js'], assets['marks.js'], assets['conversation-row.js'], assets['conversation-reader.js'], assets['conversation.js'],
-          assets['conversation-rounds.js'], assets['conversation-presenter.js'],
+          assets['conversation-selection.js'], assets['conversation-rounds.js'], assets['conversation-presenter.js'],
           'document.currentScript.conversationDependencies={observe:history=>fixture.history=history};\n' + assets['sessions.js']
         ].map(source => '<script>' + safe(source) + '</script>').join('') + '</body>');
       const frame = document.getElementById('running-page'); frame.style.width = phone ? '390px' : '1400px'; frame.style.height = phone ? '844px' : '1000px';
