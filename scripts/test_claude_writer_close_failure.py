@@ -19,7 +19,10 @@ adoption; every budget is the fixture's own."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import json
+from pathlib import Path
+import signal
 import sqlite3
+import sys
 import uuid
 
 import pytest
@@ -27,7 +30,9 @@ import pytest
 from claude_headless import adoption, syncer
 from claude_headless.client import HostReplyLost
 from claude_headless.host import witness
-from test_claude_adoption import Scratch, caught_up, host_frames, host_store_record, rows_of, serving, write_record
+import test_claude_adoption
+from test_claude_adoption import (Scratch, caught_up, host_frames, host_store_record, rows_of, serving, users,
+                                  write_record)
 from test_claude_callback_rollback import writes_naming
 from test_claude_headless_host import until
 from test_claude_storage import _fed_session, _line, _read
@@ -633,3 +638,73 @@ def test_a_storage_failed_close_never_journaled_as_ended_is_released_to_its_read
                 await until(lambda: session.record.get('owner') == 'gone')
                 assert len(ended_at(row)) == 1 and len(rows_of(host, sid, 'stdin_closed')) == 1
         asyncio.run(scenario())
+
+
+CROSSING = 'Fixture: the crossing Send'  # the scratch host is killed at this Send's write, before it reaches the FIFO
+
+
+def test_a_close_never_journaled_as_ended_then_a_send_killed_before_its_write_adopt_by_both_rules(
+        tmp_path, sync_mode, monkeypatch):
+    """H1 and item 108 at one adoption (small release 5). A Send can never be queued behind a close's end_session (a
+    Send is admitted only while the session is ready, and a close only once no Send is pending), so the two meet in
+    sequence within one generation, on real scratch host processes. The first close's end_session is withheld by a
+    storage failure just after the close queued it (H1: not journaled as ended, resolved, released to ready, its end
+    control left pending: H2). A Send is then acknowledged, and the host is killed at its write (item 108). The next
+    host adopts the generation by both rules in its one batch: the session ready, with no stdin_closed and no close
+    fields; the Send uncertain (the generation's first unwritten input) and never sent; the old end_session abandoned
+    as uncertain and never reissued. Once release_input dispositions the Send, a later close ends input with exactly
+    one end_session. On fix zeta's branch alone the withheld close is journaled as ended and its release returns
+    input_closing, which refuses the Send; on fix eta's alone the Send stays accepted."""
+    monkeypatch.setattr(test_claude_adoption, 'HERE', Path(__file__).resolve())  # the scratch host runs crossing_host
+    with Scratch(tmp_path, kill_on=CROSSING) as scratch:
+        client = scratch.start()
+        row = scratch.launch()
+        sid, ids = row['native_uuid'], {'execution_id': row['execution_id'], 'generation': 1}
+        client.call('close_input', **ids)
+        scratch.wait(lambda: scratch.state(row)['state'] == 'infrastructure_error')  # its end_session withheld
+        client.call('clear_infrastructure_error', execution_id=row['execution_id'], disposition=RELEASE)
+        scratch.wait(lambda: scratch.state(row)['state'] == 'ready')  # released to its readiness, not input_closing
+        assert scratch.state(row)['close_reason'] is None and not scratch.state(row).get('infrastructure_error')
+        mid = str(uuid.uuid4())
+        receipt = client.call('send', **ids, mid=mid, submitted=CROSSING, original=CROSSING)
+        assert (receipt['message_uuid'], receipt['status'], receipt['durable']) == (mid, 'accepted', True)
+        assert scratch.host.wait(timeout=20) == -signal.SIGKILL  # at the Send's write: nothing reached the FIFO
+        scratch.kill_on = None
+
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[sid]
+                assert host.store.get('receipts', sid, mid)['status'] == 'uncertain'  # item 108, in the same batch
+                assert session.record['state'] == 'ready' and session.record['close_reason'] is None  # H1: not closing
+                await caught_up(host, session)
+                end, = [control for control in host.store.records('controls', sid) if control.get('subtype') == 'end_session']
+                assert end['state'] == 'uncertain' and end['request_id'] not in session.record['pending_control_requests']
+                assert not ended_at(row) and not [frame for frame in users(row) if frame.get('uuid') == mid]
+                assert not rows_of(host, sid, 'stdin_closed') and mid in session.pending
+                host.supervisor.release_input(sid, RELEASE, message_uuids=[mid])
+                assert mid not in session.pending
+                session.close_input()
+                await until(lambda: session.record.get('owner') == 'gone')
+                assert len(ended_at(row)) == 1 and len(rows_of(host, sid, 'stdin_closed')) == 1
+                assert not [frame for frame in users(row) if frame.get('uuid') == mid]  # never sent
+        asyncio.run(scenario())
+
+
+def crossing_host(root, sock):
+    """The crossing test's scratch host process: test_claude_adoption's own, whose first end_session is withheld once,
+    by a storage failure just after the close queued it (as a read's failure would)."""
+    from claude_headless.host import NativeSession
+    real, done = NativeSession.control, []
+
+    def control(self, subtype, *args, **kwargs):
+        body = real(self, subtype, *args, **kwargs)
+        if subtype == 'end_session' and not done:
+            done.append(body['request_id'])
+            self.failed_storage(sqlite3.OperationalError('Fixture: storage fails before the end_session is written.'))
+        return body
+    NativeSession.control = control
+    test_claude_adoption.host_main(root, sock)
+
+
+if __name__ == '__main__' and sys.argv[1] == '--host':
+    crossing_host(Path(sys.argv[2]), Path(sys.argv[3]))  # as Scratch.start runs a host: --host ROOT SOCKET
