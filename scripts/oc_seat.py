@@ -4855,15 +4855,15 @@ def closing_message(target: str) -> None:
 #   id=oc-seat@inbox_claim_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fork's doorbell wait for its quick program's end while the inbox agent watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the inbox's record until its bell writes the stop claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; the bell settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop, waking the inbox to arm its tick when none runs; at --max with no inbox covering that watch any more, print the Conductor's re-arm instead. A refused claim returns None: the caller rings now.,
+#   comment=A fork's doorbell wait for its quick program's end while the engine watches that program: claim the watch's stop with this call's own identity (oc_inbox_agent.claim), look at the watch until the keeper rings the stop and it is written claimed, and, while this Manager is still the current primary, take it (begin_delivery) and print one wake: the fork's report above, the stop, the Conductor's whole closing message and result line. Its outcome's after hook marks the report printed once flushed; settle_claims settles the stop only on this call's Manager-side receipt, never a batch too. A newer claim or Manager handover is 9. At --max, no longer the primary, or any exit before taking it, release the claim so the batch carries the stop (the keeper sends it; nothing to wake); at --max with the engine's keeper no longer watching it, print the Conductor's re-arm instead. A refused claim returns None: the caller rings now.,
 # ]
 def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, call: dict, handed=None,
                      primary: Callable[[], tuple[bool | None, str]] | None = None,
                      clock: Callable = time.monotonic, sleep: Callable | None = None) -> int | None:
-    """Wait for the program's stop through the inbox's own watch (its handover-following bell is the one detector), so
-    the stop reaches the Manager once: by this call, settled on its receipt, or (gone, released, no receipt) by the
-    batch. `call` is this call's own identity (oc_call_receipt.own_call); `primary`() → (still the current primary?,
-    why not). → the outcome, or None when the claim is refused."""
+    """Wait for the program's stop through the engine's watch (its keeper is the one detector), so the stop reaches
+    the Manager once: by this call, settled on its receipt, or (gone, released, no receipt) by the batch. `call` is
+    this call's own identity (oc_call_receipt.own_call); `primary`() → (still the current primary?, why not). → the
+    outcome, or None when the claim is refused."""
     import oc_inbox_agent
     cid, root = conductor["id"], conductor["root"]
     first = (report or "").splitlines()[:1]
@@ -4937,10 +4937,8 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
     finally:
         if not delivered:
             try:
-                let_go = oc_inbox_agent.release(key)
-                if let_go.get("item") and let_go.get("ticking") is False:
-                    _wake_inbox_tick(f"{oc_inbox_agent.TOKEN}{let_go['item']}", "a program's stop this doorbell let go")
-            except Exception:  # noqa: BLE001 — a gone claim lapses anyway: the bell then leaves its stop to the batch
+                oc_inbox_agent.release(key)   # a stop it had claimed returns to the batch, which the keeper sends
+            except Exception:  # noqa: BLE001 — a gone claim lapses anyway: settle_claims returns its stop to the batch
                 pass
     n = delivered["n"]
     stop = f"its program stopped ({oc_inbox_agent.TOKEN}{n}): {delivered.get('summary')}"

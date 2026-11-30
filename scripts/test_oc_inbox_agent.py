@@ -704,7 +704,8 @@ def watched(tmp_path, sid=COND, program="[ap:PROGQ1]"):
 def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=(), code=0, output=None,
               now=T0 + 2 * MIN, band_reader=cold, handle=COND):
     """One ring as the keeper's Switchboard step makes it: `ring` (the facts it decided on, its class), then the
-    watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang, last_item, kind)."""
+    watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang, rang_at, rings,
+    last_item and the ring's own kind)."""
     from engine.switchboard import watches as sb
     watch = inbox.load(tmp_path)["watches"][handle]
     output = stop_output(watch.get("target") or handle, "HALT: which schema?" if kind == "halt" else "Done.") \
@@ -715,19 +716,21 @@ def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=
                      now=now, state_dir=tmp_path, band_reader=band_reader,
                      words=lambda target: (code, output))
     sb.update(inbox.seats().store, watch["id"], state="rang", rang_at=now, rings=int(watch.get("rings") or 0) + 1,
-              last_item=got["n"], kind="finished" if kind in ("result", "owed") else kind)
+              last_item=got["n"], kind=kind)
     return got
 
 
-def test_a_quick_finish_is_one_held_item_finished_result_ready(tmp_path):
-    covering(tmp_path)
+def test_a_quick_finish_is_one_held_item_finished_result_ready_and_no_model_wake(tmp_path, world):
+    s, backend = world
+    seated(s, at=T0 - 31 * MIN)                     # the inbox covers: past its grace, nothing waiting
     assert watched(tmp_path)["registered"]
     got = ring_stop(tmp_path, output=stop_output(COND, "Done: Result in [ap:RESQ01].",
                                                  "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"),
                     facts_=quick_finish(note="## Result\nFor the human → [ap:HUMAN1]\nPushed commit a012bc3."))
     state = inbox.load(tmp_path)
     (item,) = [i for i in state["items"].values()]
-    assert got == {"n": item["n"], "to": "inbox", "summary": item["summary"]}      # the inbox's queue, no model wake
+    assert got == {"n": item["n"], "to": "inbox", "summary": item["summary"]}      # the inbox's queue
+    assert backend.sent == []                       # a held finish wakes no model: the keeper sends the batch
     assert (item["state"], item["sender_kind"], item["summary"]) == (
         "held", "doorbell", "[ap:PROGQ1] finished, Result ready: [ap:RESQ01] · For the human → [ap:HUMAN1]")
     assert "📌" not in item["text"] and "Its last words:\nDone: Result in [ap:RESQ01]." in item["text"]
@@ -903,19 +906,20 @@ def test_a_halt_nudges_the_inbox_and_a_newer_ring_supersedes_the_older_held_stop
     s, backend = world
     seated(s)
     watched(tmp_path)
-    # `ring` reads the Manager on duty's health at the real clock: its own stop times stay real (an open window's due
-    # time in the past would read the inbox overdue and send the ring to the primary instead)
-    now = time.time()
+    # each ring reads the Manager on duty at its own clock (a fake one here), never the real one: at the real clock
+    # the window this stop opens would be long due, the inbox would read overdue and the next ring go to the primary
     ring_stop(tmp_path, kind="halt", facts_=facts(state="halted", question="May I widen the test list?"),
-              output=stop_output(COND, "Halted: may I widen the test list?"), now=now)
+              output=stop_output(COND, "Halted: may I widen the test list?"), now=T0 + 2 * MIN)
     state = inbox.load(tmp_path)
     assert state["items"]["1"]["state"] == "held" and state["items"]["1"]["summary"].endswith(
         "halted: May I widen the test list?")
     (nudge,) = backend.sent                       # the halt bar is the inbox model's to apply: one nudge, no batch
-    assert nudge["session"] == ONE and "is a HALT" in nudge["message"] and "apply the halt bar" in nudge["message"]
+    assert nudge["session"] == ONE and "📥1 is a HALT" in nudge["message"] and "apply the halt bar" in nudge["message"]
+    assert '`oc.sh inbox_agent rule 1 --text "…"`' in nudge["message"]            # its ruling, ready to run
     # the program moves on and its next stop rings: the older held stop is superseded, never batched
     got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
-                    output=stop_output(COND, "Done after the answer."), now=now + 60)
+                    output=stop_output(COND, "Done after the answer."), now=T0 + 3 * MIN)
+    assert got["to"] == "inbox" and len(backend.sent) == 1                       # the inbox's batch, still
     state = inbox.load(tmp_path)
     assert got["n"] == 2 and state["items"]["1"]["state"] == "done" and "superseded by" in state["items"]["1"]["note"]
     assert len(state["items"]) == 2 and state["items"]["2"]["summary"].endswith("Result ready: [ap:RESQ02]")
@@ -926,10 +930,9 @@ def test_a_check_in_finding_and_a_ring_for_one_halt_make_one_item_whichever_come
     covering(tmp_path)
     watched(tmp_path)
     halted = facts(state="halted", question="Which schema?")
-    ring_stop(tmp_path, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"),
-              now=time.time())                     # `ring` reads the Manager on duty at the real clock
+    ring_stop(tmp_path, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"))
     seen = inbox.finding("[ap:PROGQ1] halted, no question asked", "a HALT nobody asked about", program="[ap:PROGQ1]",
-                         now=time.time(), state_dir=tmp_path, band_reader=cold)
+                         now=T0 + 30 * MIN, state_dir=tmp_path, band_reader=cold)
     assert not seen["held"] and seen["seen"]["state"] == "rung" and seen["seen"]["n"] == 1
     assert len(inbox.load(tmp_path)["items"]) == 1
     # the other order: the check-in holds it first, then the keeper rings for the same program
@@ -938,8 +941,8 @@ def test_a_check_in_finding_and_a_ring_for_one_halt_make_one_item_whichever_come
     covering(other)
     watched(other, program="[ap:PROGQ2]")
     first = inbox.finding("[ap:PROGQ2] -002 halted", "HALT nobody asked about: which schema?", program="[ap:PROGQ2]",
-                          now=time.time(), state_dir=other, band_reader=cold)
-    ring_stop(other, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"), now=time.time())
+                          now=T0 + 90, state_dir=other, band_reader=cold)
+    ring_stop(other, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"))
     items = inbox.load(other)["items"]
     assert list(items) == [str(first["n"])] and "Doorbell: [ap:PROGQ2] halted: Which schema?" in items["1"]["summary"]
     assert [e for e in inbox.read_log(other) if e["event"] == "merged"][0]["by"] == "doorbell"
@@ -964,11 +967,24 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
     keeper_up()
     assert inbox.watch_line(watched(tmp_path)).startswith(
         "📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond")
-    ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ01]", landed="Result"))
-    # the ring's own line is the keeper's journal event (engine.switchboard.watches._event, render_journal)
+    # the keeper's own step rings its stop (a turn end after its launch, a new Result) through the real `ring`
+    from engine.switchboard import Switchboard, watches as sb
+    launch = {"v": 1, "kind": "launch", "sender": "cc-conductor", "sender_kind": "conductor"}
+    world_ = {"look": lambda target: {"phase": "done", "input": "1:u1", "stamp": launch, "reasons": []},
+              "facts": lambda w: facts(state="done", result="[ap:RESQ01]", landed="Result"),
+              "conductor_of": lambda program: COND, "settle": lambda now: {},
+              "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path, band_reader=cold,
+                                                      words=lambda target: (0, stop_output(COND, "Done.")))}
+    keeper = Switchboard(inbox.seats().store)
+    for at in (T0 + 2 * MIN, T0 + 2 * MIN + sb.HANDOVER_GRACE + 1):
+        keeper.next_look.clear()
+        keeper.step(at, world=world_)
     inbox.unwatch("[ap:PROGQ1]", now=T0 + 9 * MIN, state_dir=tmp_path)
     text = inbox.render_log(inbox.read_log(tmp_path))
     assert "🔔 watching [ap:PROGQ1] (ses_cond000000000000000001) · by oc.sh quick" in text
+    assert ("🔔 [ap:PROGQ1] rang · socket.landed · [ap:PROGQ1] finished, Result ready: [ap:RESQ01] → inbox · 📥1 · "
+            "after its launch or resume") in text                   # the ring's own line: the keeper's journal
+    assert "⏸ 1 held for the next batch · [ap:PROGQ1] finished, Result ready: [ap:RESQ01]" in text
     assert "🔕 no longer watching [ap:PROGQ1]" in text
 
 
@@ -1043,6 +1059,27 @@ def test_a_claim_needs_the_engines_keeper_and_its_watch(tmp_path):
     report = inbox.watch_report(inbox.load(tmp_path))
     assert report["watches"][0]["claimed_by"] == "cc-lift"
     assert "its stop goes to fork cc-lift's doorbell" in inbox.render_watches(report)
+
+
+def test_the_watches_view_is_read_only_and_a_write_to_it_refuses_loudly_never_drops_silently(tmp_path):
+    covering(tmp_path)
+    watched(tmp_path)
+    keeper_up()
+    assert inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 2 * MIN, state_dir=tmp_path)["claimed"]
+    with pytest.raises(TypeError):                             # a field of a watch, inside the queue's transaction
+        with inbox.transaction(tmp_path) as st:
+            st["watches"][COND]["state"] = "closed"
+    with pytest.raises(AttributeError):                        # a nested record of it (its claim)
+        with inbox.transaction(tmp_path) as st:
+            st["watches"][COND]["claim"].update(pid=1)
+    with pytest.raises(TypeError):                             # the view itself, read or written
+        inbox.load(tmp_path)["watches"][COND2] = {}
+    with pytest.raises(AttributeError):
+        inbox.load(tmp_path)["watches"][COND].pop("claim")
+    w = inbox.load(tmp_path)["watches"][COND]                 # nothing moved: the row is as the verbs wrote it
+    assert (w["state"], w["claim"]["fork"], w["claim"]["call"]) == ("open", "cc-lift", CALL)
+    assert inbox.release(COND, state_dir=tmp_path)["released"]   # the verbs still write it
+    assert not inbox.load(tmp_path)["watches"][COND].get("claim")
 
 
 def test_a_claimed_stop_is_never_batched_or_disposed_of_while_its_claimant_lives(tmp_path):
@@ -1176,7 +1213,7 @@ def test_a_stop_rung_before_the_claim_is_claimed_unless_a_batch_has_taken_it(tmp
 
 def test_release_returns_a_claimed_stop_but_leaves_a_taken_one_to_its_receipt(tmp_path):
     n = taken(tmp_path)
-    assert inbox.release(COND, state_dir=tmp_path) == {"released": False, "item": None, "ticking": True}
+    assert inbox.release(COND, state_dir=tmp_path) == {"released": False, "item": None}
     assert item_of(tmp_path, n)["state"] == "delivering"
     assert inbox.delivered_printed(n, pid=_gone_pid(), state_dir=tmp_path) is False
 
@@ -1211,7 +1248,11 @@ def test_prune_is_the_role_queues_own_rule_and_keeps_a_sending_item_and_any_batc
 
 
 def test_a_program_moving_on_supersedes_a_claimed_stop_with_its_newer_ring(tmp_path):
+    from engine.switchboard import watches as sb
     n = claimed_stop(tmp_path)["n"]
+    sb.update(inbox.seats().store, inbox.load(tmp_path)["watches"][COND]["id"], state="open")   # new input (_one)
+    assert inbox.claimed(COND, state_dir=tmp_path)["state"] == "waiting"        # the claimant keeps waiting
+    assert item_of(tmp_path, n)["state"] == inbox.CLAIMED and inbox.waiting(inbox.load(tmp_path)) == []   # unbatched
     got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
                     output=stop_output(COND, "A new Result: [ap:RESQ02]."), now=T0 + 20 * MIN)
     assert got["n"] == 2

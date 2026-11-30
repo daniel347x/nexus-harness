@@ -70,6 +70,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -132,11 +133,21 @@ def seats():
     return _SEATS[key]
 
 
+def _frozen(value):
+    """A read-only copy (dicts → mappingproxy, lists → tuple): a write to it raises, never drops silently."""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _frozen(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_frozen(v) for v in value)
+    return value
+
+
 def _view(doc: dict, s) -> dict:
-    """The role's queue document plus the engine's live watches by key (a read-only view: a watch is written through
-    engine.switchboard.watches, never through the queue's transaction)."""
+    """The role's queue document plus the engine's live watches by key. The watches are read-only, to any depth (a
+    write raises TypeError or AttributeError): a watch is written through this module's watch verbs or
+    engine.switchboard.watches.update, never through the queue's transaction."""
     from engine.switchboard import watches
-    return {**{k: doc[k] for k in QUEUE_KEYS}, "watches": {w["key"]: w for w in watches.live(s.store)}}
+    return {**{k: doc[k] for k in QUEUE_KEYS}, "watches": _frozen({w["key"]: w for w in watches.live(s.store)})}
 
 
 def load(state_dir=None) -> dict:
@@ -150,7 +161,7 @@ def load(state_dir=None) -> dict:
 @contextlib.contextmanager
 def transaction(state_dir=None):
     """One read-modify-write of the role's queue: one store transaction (BEGIN IMMEDIATE, so writers across processes
-    queue), written on a clean exit only. Its `watches` are a read-only view: changes to them are not kept."""
+    queue), written on a clean exit only. Its `watches` are read-only: a write to one raises (see _view)."""
     from engine.seats import queue
     from engine.switchboard import watches
     s = seats()
@@ -908,7 +919,7 @@ def watching(target: str, *, state: dict | None = None) -> dict | None:
     return _watches().find(seats().store, target)
 
 
-def watch_report(state: dict | None = None, *, alive=None) -> dict:
+def watch_report(state: dict | None = None) -> dict:
     """The engine's watches, for `watches` and `oc.sh doorbells`: the keeper (its pass, live) and each live watch."""
     from engine.seats import health
     beat = health.keeper(seats().store) or {}
@@ -1180,7 +1191,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, 
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), to the Manager on duty resolved now, with today's classes until S-D's table: while the inbox covers, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder to apply its halt bar); else the primary at once through seats.deliver (refused: held for the batch, never lost). A stop a live fork doorbell claims is written claimed whoever is on duty (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. → {n, to, summary}.,
+#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), to the Manager on duty resolved at the ring's own clock (the inbox's health at `now`), with today's classes until S-D's table: while the inbox covers, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder to apply its halt bar); else the primary at once through seats.deliver (refused: held for the batch, never lost). A stop a live fork doorbell claims is written claimed whoever is on duty (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. → {n, to, summary}.,
 # ]
 def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=None, band_reader=None,
          words=None) -> dict:
@@ -1195,7 +1206,7 @@ def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=
     alive = _claim_alive(fresh.get("claim"))         # False when the watch has no claim
     claimed = claimable and alive is not False
     gone = None if alive is not False else (fresh.get("claim") or fresh.get("claim_lapsed"))
-    on_duty = seats().resolve("manager").role
+    on_duty = seats().resolve("manager", inbox_health=seats().health(ROLE, now=now).state).role   # at this ring's clock
     summary = " ".join(str(facts["summary"] or "").split())
     if claimable and (gone or {}).get("receipt"):   # its fork's report never reached the Manager
         summary += f" · its fork's receipt {gone['receipt']} (that doorbell ended before this stop)"
@@ -1367,8 +1378,8 @@ def _to_batch(state: dict, item: dict, now: float, why: str) -> None:
 
 def release(key: str, *, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
     """The claimant ends without taking its stop (its --max, a handover, not the primary, an error): its claim leaves
-    the watch, and a stop it had claimed returns to the batch → {released, item, ticking}. A stop it already took
-    (`delivering`) is settle_claims' to settle or return."""
+    the watch, and a stop it had claimed returns to the batch, which the keeper sends → {released, item}. A stop it
+    already took (`delivering`) is settle_claims' to settle or return."""
     now = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
     released = _watches().drop_claim(seats().store, key, pid)
@@ -1381,7 +1392,7 @@ def release(key: str, *, pid: int | None = None, now: float | None = None, state
             held = item["n"]
     if released or held:
         log_event("unclaim", state_dir=state_dir, now=now, key=key, item=held)
-    return {"released": released, "item": held, "ticking": True}   # the keeper advances the batch every pass
+    return {"released": released, "item": held}
 
 
 def _receipt(call: dict, **kw) -> dict:

@@ -206,6 +206,40 @@ def test_a_changed_owed_rings_once():
     assert kinds(store)[-1] == ("socket.landed", "manager")
 
 
+@pytest.mark.parametrize("phase, changed, rings", [
+    ("done", {"result": "[ap:R2]"}, "result"),
+    ("done", {"heading": "12:## Result"}, "result"),
+    ("done", {"result": None, "landed": None, "heading": None}, "result"),
+    ("done", {"landed": "PARTIAL", "heading": "15:## PARTIAL"}, "partial"),
+    ("done", {"state": "halted", "question": "May I deploy?"}, "halt"),
+    ("done", {"question": "Which schema?"}, "question"),
+    ("attention", {}, "attention"),
+    ("done", {"result_digest": "an edited body"}, None),
+    ("done", {}, None),
+], ids=["new handle", "new heading", "result gone", "partial", "halt", "question", "attention",
+        "edited body, same heading", "nothing new"])
+def test_after_a_relay_a_stop_with_new_information_still_rings_and_one_without_is_logged(phase, changed, rings):
+    """What the bell's repeat filter guarded, on the new rows: after the finish rang and a relay woke the Conductor,
+    a stop that brings anything the facts hold rings (its cause the relay); one that brings nothing (an edit under the
+    same heading, new last words) is logged only."""
+    store, world = Store.memory(), World()
+    sb = Switchboard(store)
+    watched(store)
+    run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0)
+    run(sb, world.turn("running", "2:relay", CLAUDE["inbox relay"]), T0 + 600)
+    changed = dict(changed)
+    digest = changed.pop("result_digest", None)
+    world.turn(phase, **changed)
+    if digest:
+        world.facts = {**world.facts, "result_digest": digest}           # program_facts reads it; a ring never does
+    run(sb, world, T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["result"] + ([rings] if rings else [])
+    if rings:
+        assert world.rings[-1]["cause"] == "relay" and kinds(store)[-1][1] == "relay"
+    else:
+        assert kinds(store)[-1] == ("seat.rested", "relay")
+
+
 # ------------------------------------------------------------------ doubt rings; a stall rings once
 
 def test_an_input_of_unknown_cause_rings_and_unreadable_facts_ring():
@@ -219,6 +253,20 @@ def test_an_input_of_unknown_cause_rings_and_unreadable_facts_ring():
     run(sb, world.turn("running", "3:ask", CLAUDE["worker question"]), T0 + 800)
     run(sb, world.turn("done", why=["its root could not be read (timeout)"]), T0 + 900)
     assert [r["kind"] for r in world.rings] == ["stalled", "unreadable"]   # an ask, but the facts are unreadable
+
+
+def test_a_running_or_unreadable_target_decides_nothing_and_its_turn_end_is_classified_once():
+    """What the bell's re-arm guarded: a target still running, or one whose phase cannot be read, makes no ring and
+    no journal row; once its turn end can be read it is classified, and only once."""
+    store, world = Store.memory(), World()
+    sb = Switchboard(store)
+    watched(store)
+    run(sb, world.turn("running"), T0)
+    run(sb, world.turn("unknown", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0 + 600)
+    assert world.rings == [] and kinds(store) == []                      # nothing decided from an unreadable source
+    run(sb, world.turn("done"), T0 + 700)
+    run(sb, world, T0 + 800)
+    assert [r["kind"] for r in world.rings] == ["result"] and kinds(store) == [("socket.landed", "resume")]
 
 
 @pytest.mark.parametrize("target", [COND, "ses_dd30f9d92ffek3uCv4qcgVhdMy"], ids=["claude", "opencode"])
@@ -263,12 +311,16 @@ def test_both_runtimes_report_an_idle_turn_on_its_own_background_work_as_waiting
     assert W.look_opencode("ses_dd30f9d92ffek3uCv4qcgVhdMy")["phase"] == "done"
 
 
-def test_a_self_resumed_conductor_is_followed_never_rung():
+def test_a_self_resumed_conductor_is_followed_never_rung_even_when_the_registry_lags_its_stop():
+    """The program's registry is read after the handover grace, never at the stop: a successor's row that lands
+    within the grace is followed, with no ring."""
     store, world = Store.memory(), World()
     sb = Switchboard(store)
     watched(store)
-    world.conductor = "cc-c01ac000-0000-4000-8000-000000000002"
-    run(sb, world.turn("done"), T0)
+    sb.step(T0, world=world.turn("done").world())               # the stop: the registry still names the old Conductor
+    world.conductor = "cc-c01ac000-0000-4000-8000-000000000002"  # its successor's row lands within the grace
+    sb.next_look.clear()
+    sb.step(T0 + W.HANDOVER_GRACE + 1, world=world.world())
     w = W.find(store, PROG)
     assert world.rings == [] and w["target"] == world.conductor and w["handovers"][0][0] == COND
 

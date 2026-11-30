@@ -706,7 +706,7 @@ def inbox_rings(ia, cid, kind="done"):
                   band_reader=lambda: ("cold", "test"),
                   words=lambda target: (0, f"✅ {cid} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n"))
     sb.update(ia.seats().store, w["id"], state="rang", last_item=got["n"], rang_at=time.time(),
-              rings=int(w.get("rings") or 0) + 1, kind="finished" if ring_kind == "result" else ring_kind)
+              rings=int(w.get("rings") or 0) + 1, kind=ring_kind)
     return got["n"]
 
 
@@ -838,22 +838,32 @@ def test_auto_at_end_rings_now_exactly_as_today_when_any_piece_of_the_receipt_is
     assert not ia.load()["watches"][cid].get("claim")
 
 
-def test_a_claim_that_cannot_be_recorded_rings_at_the_launch_and_leaves_the_stop_to_the_inbox(
-        world, monkeypatch, capsys):
-    """A claim the inbox cannot write (an unreadable record): the doorbell rings now, and its watch keeps the stop."""
+@pytest.mark.parametrize("how", ["unreadable", "refused"])
+def test_a_claim_that_cannot_be_made_rings_at_the_launch_and_claims_nothing(world, monkeypatch, capsys, how):
+    """A claim the inbox cannot write (an unreadable record), or one it refuses (here its watch closed between the
+    doorbell's look and its claim): the doorbell rings now, naming why, and no claim is left on any row."""
     row, st = conductor(25)
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT25]", monkeypatch)
+    real = ia.claim
 
     def unreadable(*_a, **_k):
         raise RuntimeError("the inbox record is unreadable")
-    monkeypatch.setattr(ia, "claim", unreadable)
+
+    def closed_first(*a, **k):
+        ia.unwatch(cid)
+        return real(*a, **k)
+    monkeypatch.setattr(ia, "claim", unreadable if how == "unreadable" else closed_first)
     code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program")
     out = capsys.readouterr().out
-    assert code == 0 and "the inbox agent watches its program" in code.headline and len(waits.calls) == 1
-    assert "(its stop could not be claimed from the inbox: the inbox record is unreadable)" in out
-    assert not ia.load()["watches"][cid].get("claim")
+    assert code == 0 and len(waits.calls) == 1                         # rang at the launch: no wait on its Conductor
+    why = "the inbox record is unreadable" if how == "unreadable" else "the engine keeps no watch on it"
+    assert f"(its stop could not be claimed from the inbox: {why})" in out
+    from engine.switchboard import watches as sb
+    assert not any(w.get("claim") for w in sb.live(ia.seats().store))
+    if how == "unreadable":                                            # its watch keeps the stop
+        assert "the inbox agent watches its program" in code.headline and ia.watching(cid)
 
 
 def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkeypatch, capsys):
@@ -938,7 +948,10 @@ def test_a_halt_stays_the_inbox_s_while_the_claimant_waits_for_the_end(world, mo
     assert item["state"] == "held" and "claim" not in item and ia.waiting(state) == [item]   # the halt bar's
 
 
-def test_at_max_with_the_keeper_gone_the_call_names_the_conductors_re_arm(world, monkeypatch, capsys):
+@pytest.mark.parametrize("change", ["the inbox stands down", "the keeper stops"])
+def test_at_max_only_a_silent_keeper_makes_the_call_name_the_conductors_re_arm(world, monkeypatch, capsys, change):
+    """The watch is the engine's, not the inbox's: an inbox standing down leaves the stop to the engine (it then goes
+    to the primary at once), so the call arms nothing; only a keeper that stopped passing leaves it unheard."""
     row, st = conductor(35)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -947,13 +960,20 @@ def test_at_max_with_the_keeper_gone_the_call_names_the_conductors_re_arm(world,
 
     def sleep(s):
         if t[0] == 0:
-            ia.stop("ses_inbox1")                      # the inbox stands down with no successor
-            keeper_up(ia, now=time.time() - 3600)      # and the engine's keeper stops passing: nothing looks at it
+            if change == "the inbox stands down":
+                ia.stop("ses_inbox1")                  # no successor: the Manager on duty is the primary now
+            else:
+                keeper_up(ia, now=time.time() - 3600)  # nothing looks at the watch any more
         t[0] += s
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", max_s=6, sleep=sleep, clock=lambda: t[0])
     out = capsys.readouterr().out
-    assert code == 2 and "no inbox covers its stop now: re-arm on its Conductor" in code.headline
-    assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out and "arm nothing" not in out
+    assert code == 2
+    if change == "the inbox stands down":
+        assert "arm nothing" in code.headline and "re-arm on its Conductor" not in out
+        assert ia.watching(cid) and not ia.load()["watches"][cid].get("claim")
+    else:
+        assert "no inbox covers its stop now: re-arm on its Conductor" in code.headline
+        assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out and "arm nothing" not in out
 
 
 def test_a_stop_it_cannot_take_is_left_to_the_inbox_never_retried_in_a_loop(world, monkeypatch, capsys):
