@@ -651,7 +651,7 @@ def test_a_close_never_journaled_as_ended_then_a_send_killed_before_its_write_ad
     storage failure just after the close queued it (H1: not journaled as ended, resolved, released to ready, its end
     control left pending: H2). A Send is then acknowledged, and the host is killed at its write (item 108). The next
     host adopts the generation by both rules in its one batch: the session ready, with no stdin_closed and no close
-    fields; the Send uncertain (the generation's first unwritten input) and never sent; the old end_session abandoned
+    fields; the Send uncertain (queued, never journaled as written) and never sent; the old end_session abandoned
     as uncertain and never reissued. Once release_input dispositions the Send, a later close ends input with exactly
     one end_session. On fix zeta's branch alone the withheld close is journaled as ended and its release returns
     input_closing, which refuses the Send; on fix eta's alone the Send stays accepted."""

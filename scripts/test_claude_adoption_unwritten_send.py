@@ -1,13 +1,13 @@
 """Item 108 (clarifications 106 and 108 in [ap:BQKQDF]; line F leg 5 [ap:4TPQTC]): a Send acknowledged and durable but
 not yet written to the CLI's stdin when the host died is never left ``accepted`` on the adopted, live session, and it is
-never sent: adoption sends no user input. The writer takes one input at a time, in intent order, and journals each
-written one before it takes the next, so of the generation's inputs still unwritten only the first can have reached the
-CLI. It becomes ``uncertain``, unless its echo already shows it arrived. Every later one, and one whose admission never
-journaled its intent, provably never reached the CLI and becomes ``withheld``. None is delivered twice. One that reached
-the CLI before the kill is not delivered again: its echo and result complete it. A session whose CLI died with the host
-keeps its existing rule (its pending inputs become ``uncertain`` through its exit), and an ordinary warm restart writes
-no receipt. Real scratch host processes (test_claude_adoption's Scratch and stand-in) are killed with SIGKILL at the
-write, then a second host adopts the live stand-in, in both sync modes."""
+never sent: adoption sends no user input. Each input queued for the writer (it has an intent) and never journaled as
+written may have reached the CLI, so it becomes ``uncertain``, unless its echo already shows it arrived. Only one whose
+admission never journaled its intent, never queued, provably never reached the CLI and becomes ``withheld``. Nothing is
+inferred from the inputs' order (fix zeta leg 5: a storage release or a late echo can re-label an earlier one). None is
+delivered twice. One that reached the CLI before the kill is not delivered again: its echo and result complete it. A
+session whose CLI died with the host keeps its existing rule (its pending inputs become ``uncertain`` through its exit),
+and an ordinary warm restart writes no receipt. Real scratch host processes (test_claude_adoption's Scratch and
+stand-in) are killed with SIGKILL at the write, then a second host adopts the live stand-in, in both sync modes."""
 import asyncio
 import hashlib
 import json
@@ -88,8 +88,8 @@ def admit(store, record, text, mid, *, steer=False, intent=True, pending=True, *
 
 def test_a_send_acknowledged_then_killed_before_its_write_is_uncertain_and_never_sent(tmp_path, sync_mode):
     """The gap itself (line F's control: 10 of 50 acknowledged Sends): the caller holds "accepted" and nothing reached
-    the CLI. Nothing the host keeps proves it unwritten (a kill can fall between a write and its evidence), so as the
-    generation's first unwritten input it is uncertain: pending for release_input, never sent."""
+    the CLI. Nothing the host keeps proves it unwritten (a kill can fall between a write and its evidence), so, queued
+    and never journaled as written, it is uncertain: pending for release_input, never sent."""
     with Scratch(tmp_path, kill_on=NEVER) as scratch:
         scratch.start()
         row = scratch.launch()
@@ -170,13 +170,14 @@ def test_a_steer_acknowledged_then_killed_before_its_write_is_uncertain_and_neve
 
 
 @pytest.mark.parametrize('first', ['accepted', 'arrived'])
-def test_several_unwritten_inputs_the_first_in_intent_order_is_uncertain_and_each_later_one_withheld(
+def test_several_unwritten_inputs_each_queued_one_is_uncertain_and_only_the_never_queued_one_withheld(
         tmp_path, sync_mode, first):
-    """Several inputs on one session when the host died (a Send and steers behind it, as a busy loop leaves them). The
-    writer's order is the intents' order, not the rows' (these UUIDs sort in reverse). An input the writer already
-    resolved (its stdin_uncertain) is passed over. The first still unwritten becomes uncertain, or is left as it is when
-    its echo already arrived; each later one is withheld, as is one whose admission never journaled its intent. None
-    is sent. release_input frees them all at once, and the next Send is delivered once."""
+    """Several inputs on one session when the host died (a Send and steers behind it, as a busy loop leaves them). Each
+    one queued may have reached the CLI, whatever its place in the writer's order: that order proves nothing once a
+    storage release or a late echo has re-labelled an earlier input (fix zeta leg 5; Audit 3 checks 9 and 10). So each
+    becomes uncertain, or is left as it is when its echo already arrived, and one the writer already resolved (its
+    stdin_uncertain) is passed over. Only the one whose admission never journaled its intent, never queued, is withheld.
+    None is sent. release_input frees them all at once, and the next Send is delivered once."""
     with Scratch(tmp_path) as scratch:
         scratch.start()
         row = scratch.launch()
@@ -197,7 +198,7 @@ def test_several_unwritten_inputs_the_first_in_intent_order_is_uncertain_and_eac
         finally:
             store.db.close()
         expected = {passed: 'uncertain', head: 'uncertain' if first == 'accepted' else 'acknowledged',
-                    second: 'withheld', third: 'withheld', never: 'withheld'}
+                    second: 'uncertain', third: 'uncertain', never: 'withheld'}  # leg 5: queued, so maybe arrived
 
         async def scenario():
             async with serving(scratch) as host:
@@ -207,7 +208,7 @@ def test_several_unwritten_inputs_the_first_in_intent_order_is_uncertain_and_eac
                     return {mid: host.store.get('receipts', sid, mid)['status'] for mid in expected}
                 assert states() == expected
                 assert [bool(host.store.get('receipts', sid, mid).get('withheld')) for mid in expected] == [
-                    False, False, True, True, True]
+                    False, False, False, False, True]
                 await caught_up(host, session)
                 assert states() == expected
                 assert not [frame for frame in users(row) if frame.get('uuid') in expected]  # none sent
@@ -216,7 +217,7 @@ def test_several_unwritten_inputs_the_first_in_intent_order_is_uncertain_and_eac
                 assert sorted(released['released']) == sorted(expected) and not released['held']
                 assert released['message_replayed'] is False and not session.pending
                 assert [host.store.get('receipts', sid, mid)['status'] for mid in expected] == [
-                    'uncertain', 'uncertain', 'withheld', 'withheld', 'withheld']
+                    'uncertain', 'uncertain', 'uncertain', 'uncertain', 'withheld']
                 mid = str(uuid.uuid4())
                 await session.send(mid, 'Fixture: after the release', 'Fixture: after the release')
                 await until(lambda: (host.store.get('receipts', sid, mid) or {}).get('completed'))
