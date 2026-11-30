@@ -338,7 +338,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | Method | Exact params / result |
 |---|---|
 | `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the four-key `rows_backfill` (`built_through` removed by line E), `agenda: 1`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
-| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. Optional `preconditions: {socket_idle?: socket, seats_below?: N}` (contract rev 1 §5; `catalog/launch.py`), judged from cards under the launch lock before any admission or spawn: `LaunchRefused: socket_busy` (a busy non-Manager session on that socket) or `seat_cap` (N or more busy seats of roles worker, helper and base, `quota_guard`'s count), naming the blocking ids, nothing written; one the host cannot judge yet is a `ValueError`. Health `launch_preconditions: 1` once it can judge; without `preconditions` a launch is judged as before. |
+| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. Optional `preconditions: {socket_idle?: socket, seats_below?: N}` (contract rev 1 §5; `catalog/launch.py`), judged from cards under the launch lock before any admission or spawn: `LaunchRefused: socket_busy` (a busy non-Manager session on that socket) or `seat_cap` (N or more busy seats of roles worker, helper and base, less Conductor forks by their card's `fork_source: conductor` label: `quota_guard`'s count), naming the blocking ids, nothing written; one the host cannot judge yet is a `ValueError`. Health `launch_preconditions: 1` once it can judge; without `preconditions` a launch is judged as before. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. A fork's process alone carries the source-alive boundary, frozen at its creation, while the current binary passes `fork_notice.probe` (`docs/claude-headless-manager.md`, *The false "tasks stopped" notice*; health `fork_notice_proof`). Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
@@ -900,8 +900,8 @@ as an alias and exposes `default_for_new_work`, `running_accounts` and
 **default for new work** and **still running on …**; each session retains its actual login.
 
 Fresh workers/seats/new Managers, ordinary seat forks and ended non-fork resumes capture the new-work
-default account/revision for quota guard and launch. A proven Manager self-fork follows its recorded
-login for the same model with fresh weekly room; its ended resumes follow the fork's own login under
+default account/revision for quota guard and launch. A proven self-fork (a Manager's, or a Conductor's
+`fork --self`) follows the login its base's live generation runs on now, for the same model with fresh weekly room; its ended resumes follow the fork's own login under
 the same rule. These exceptions never change the selector or propagate to fresh child launches.
 An admitted launch retains that capture across a
 concurrent selector change. LIVE follow-ups, idle Send and native internal subagents keep their
@@ -927,8 +927,8 @@ Send and follow-up paths do not consult this deadline. Renewal and warning steps
 [ap:MKM0TW](https://workflowy.com/#/a1b2c3d4e5f6).
 
 Health `fork_login: 1` gates the additive fork account parameters. `admit_account` takes
-`execution_id` plus, for a Manager self-fork only, `fork_from`, `fork_self_binding`, `model` and
-`login: "parent"|"default"|LABEL`; a fork resume uses `resume: true`. It proves the Manager binding
+`execution_id` plus, for a self-fork only (a Manager's or a Conductor's), `fork_from`, `fork_self_binding`, `model` and
+`login: "parent"|"default"|LABEL`; a fork resume uses `resume: true`. It proves the base's binding
 through `fork_base`, captures the chosen account and returns its exact UUID-bound admission ticket
 plus `fork_login: {requested, source, reason, label}`. `launch` consumes that ticket; without one it
 uses the same admission owner before waiting on the launch lock. Records retain the decision.
@@ -1834,7 +1834,7 @@ prompt and configuration, with the base's model and level unless `--variant` (on
 kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
 names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
 and so does a Conductor or Manager base (a Manager's only fork is its own `oc_seat quick --fork-self`,
-below, which takes the same `--model`). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
+below, which takes the same `--model`; a Conductor's is its own `oc_seat fork --self`, below). Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
 labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
 `--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
 `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
@@ -1933,6 +1933,28 @@ host's socket, in `‹socket filename›.failed-fork-inputs/`; it holds no job/c
 fork, and is ignored once any input is accepted. The host record and its one-fork-per-call claim stay
 intact. This releases the count rather than closing a possibly still-running startup turn (the host
 refuses that close); ordinary seats, base forks and follow-ups retain their existing behavior.
+
+**A Claude Conductor forks itself (`oc_seat fork --self`).** `fork --self --return "[ap:…]" [--return …]
+[--note "…"] [--max 3000] [--variant V] [--allow-high-context]`, one background call by a program's live bound
+Conductor (contract [ap:CCKOJZ] §9.2-§9.6), forks its whole conversation where it stands into a worker that handles
+the returns (or the note) as the Conductor and ends with its account; the call prints `🍴 CONDUCTOR FORK …`, a
+`⚠️ beside:` line per other live fork of that base (one at a time is doctrine, not a refusal), and at the end
+`── account ──`, the fork's last message, the HIT/MISS line and its final context (exit 0 · 2 still running, re-arm
+`wait --fork ‹id› --max 3000` · 4 no account · 5 unknown · 6 quota · 8 no usable host · 1 refused, Nothing started).
+It shares the Manager door's parts (`manager_fork_call` keyed on `fork --self` and the exact `--return`/`--note`
+words, `check_fork_room`: past 65% "hand off: your successor forks with a fresh window", the one-call-one-fork check
+in the start lock, `fork_self_binding`); the host's `fork_base` admits a `conductor` base on the same binding proof,
+its open turn admitted, fork role `worker`, on the login its live generation runs on now. Labels `kind: fork`,
+`fork_source: conductor`, `forked_from`, `fork_point: call`, `fork_call`, `program`, `program_core`, `conductor_n`,
+`conductor_id`, `returns` (space-separated handles; empty for a note), `variant`, `model_ref` and the launch stamp
+(`CONDUCTOR.fork`, `oc_seat.fork_self_conductor`); no socket, `quick` or `registry_n`, no registry row; title
+`[ap:PROG]-NNN ▸ 🍴 Conductor fork · ‹returns›` (`· note`); context target the base's Conductor target (0.70 for
+Opus). Its first message is §9.6's text (`conductor_fork_prompt`; the quick variant by the root's
+`policy.profile`). Left out of the seat cap, counted and refused alike (`oc_backend.conductor_fork`, and the cards
+in `check_launch`); the quota applies. Refused in plain words: a Manager, worker, helper, base or fork; a Conductor
+the registry does not bind live; an unproved call; a host without `conductor_fork` (exit 8); an OpenCode Conductor
+until `CONDUCTOR_FORK_OPENCODE_RELEASED`. `oc_seat forks "[ap:ROOT]" [--live]` lists a program's Conductor forks;
+`fork --base` still refuses a Conductor base.
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket
@@ -2068,7 +2090,7 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
-`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) are
+`seat_interface`, D2 health, `seat_fork`, `manager_fork`, `conductor_fork`, `MANAGER_REQUEST_ENV` and the fork fields) are
 host code, so `--warm` activates a change to them; role-policy JSON applies to the next
 fresh launch of each seat role, never to an adopted process.
 

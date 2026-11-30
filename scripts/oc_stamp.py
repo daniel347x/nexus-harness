@@ -150,6 +150,7 @@ ROWS: dict[str, str] = {
     "UNCLEAR": "unclear (reader-only)",
     # Codebook t3 §1's rows that area 3 lacks.
     "CONDUCTOR": "Conductor",
+    "CONDUCTOR.fork": "Conductor fork",
     "MANAGER": "Manager",
     "MANAGER.native_subagent": "Manager's native subagent (reader-only)",
     "HELPER": "Helper",
@@ -214,7 +215,7 @@ AUDIT_ROLES: dict[str, tuple[str | None, str]] = {
 LAUNCHERS: tuple[str, ...] = (
     "oc_seat.quick", "oc_seat.dispatch", "oc_seat.fork", "oc_seat.fork_self", "oc_seat.forklift", "oc_seat.warm",
     "oc_launch", "oc_launch.resume", "oc_launch.self_resume", "oc_quick", "oc_view.research", "oc_view.find",
-    "oc_view.answer", "oc_relay",
+    "oc_view.answer", "oc_relay", "oc_seat.fork_self_conductor",
 )
 KINDS: tuple[str, ...] = (
     "launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota", "human", "notice",

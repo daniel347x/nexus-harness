@@ -306,6 +306,26 @@ def test_identity_from_an_opencode_session():
     assert (fork["kind"], fork["fork"], fork["stamp"]) == ("session", True, "261")
 
 
+def test_a_conductor_fork_is_never_a_managers_fork_nor_a_conductor_on_either_runtime():
+    """R10: `fork_source: conductor` is tested first in both branches. A Conductor fork (kind fork, even with a
+    manager_session label, an OpenCode agent `conductor` and its base's number) is a plain session of its program: no
+    Manager stamp, no relay of Dan's ruling, no Conductor label."""
+    ident = oc_managers.identity_of
+    claude = ident(claude_caller(), {"role": "worker", "program": "[ap:PROG01]", "labels": {
+        "kind": "fork", "fork_source": "conductor", "forked_from": "cc-base", "conductor_n": 20,
+        "conductor_id": "cc-base", "manager_session": "261", "returns": "[ap:RET001]"}})
+    opencode = ident(opencode_caller(), {"id": "ses_abc123", "agent": "conductor",
+                                         "title": "[ap:PROG01]-020 ▸ 🍴 Conductor fork · [ap:RET001]",
+                                         "metadata": {"kind": "fork", "fork_source": "conductor", "conductor_n": 20,
+                                                      "conductor_sid": "ses_base", "manager_session": "261",
+                                                      "program": "[ap:PROG01]"}})
+    for who in (claude, opencode):
+        assert (who["kind"], who["fork"], who["stamp"], who["result"], who["manager"]) == (
+            "session", False, None, None, False), who
+        assert not who["label"].startswith("Conductor") and who["conductor_n"] is None
+        assert who["program"] == "[ap:PROG01]" and who["reply"].startswith('oc.sh steer "[ap:PROG01]" --sid ')
+
+
 def test_caller_identity_reads_only_its_own_record_and_never_for_a_known_manager():
     reads = []
 
