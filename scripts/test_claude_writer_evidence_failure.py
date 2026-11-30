@@ -12,23 +12,27 @@ again", for a steer the CLI already had. So adoption no longer infers anything f
 queued and never journaled as written is ``uncertain`` unless its arrival is already known, and only one never queued
 is ``withheld``. Both steers stay uncertain until native evidence resolves them, and a late exact echo and result
 complete the later one with no replay, each UUID on the CLI's stdin once. The release's own edges (its mark failing, a
-failure in ``stdin_uncertain``'s own evidence, a host killed before any release) keep the same truth. Real scratch host
+failure in ``stdin_uncertain``'s own evidence, a host killed before any release) keep the same truth, and so does an
+inline admission whose last receipt put, the one carrying its intent cursor, fails after the input was queued (check
+11): its journaled ``stdin_intent``, not the receipt's copy of the cursor, says it was queued (leg 6). Real scratch host
 processes (test_claude_adoption's Scratch and stand-in), killed with SIGKILL, in both sync modes; the stand-in holds
 back both steers' echoes, as a running turn can until the model takes them. These are the auditors' reproducers, kept
 as maintained tests."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import signal
 import sqlite3
 import sys
+import uuid
 
 import pytest
 
 import test_claude_adoption
 from claude_headless.client import HostError
-from claude_headless.store import Store
+from claude_headless.store import Store, private_file
 from test_claude_adoption import Scratch, caught_up, emit, line, result_frame, rows_of, serving
 from test_claude_adoption_unwritten_send import acknowledged, delivered, stored, sync_mode  # noqa: F401 (a fixture)
 from test_claude_headless_host import until
@@ -36,6 +40,7 @@ from test_claude_headless_host import until
 A = 'hold Fixture A: its bytes reach the CLI, then the disk write recording them fails'
 B = 'hold Fixture B: the host is killed right after this write'
 RELEASE = 'Fixture: the disk works again.'
+GATED = 'Fixture: a release already waiting at the host when the admission begins.'
 
 
 def running_turn(scratch, role='Manager'):
@@ -242,15 +247,103 @@ def test_a_host_killed_before_any_release_adopts_the_unrecorded_input_as_uncerta
         asyncio.run(scenario())
 
 
+def journaled_intents(scratch, sid, mid):
+    """How many stdin_intent events the store journals for this message, while no host runs."""
+    store = Store(scratch.root)
+    try:
+        return store.db.execute("SELECT COUNT(*) FROM events WHERE sid=? AND kind='stdin_intent' "
+                                "AND json_extract(detail, '$.message_uuid')=?", (sid, mid)).fetchone()[0]
+    finally:
+        store.db.close()
+
+
+def test_an_inline_send_whose_cursor_put_failed_written_after_a_concurrent_release_is_uncertain(
+        tmp_path, sync_mode, monkeypatch):
+    """Check 11's case (WorkOrder [ap:GJYP67]'s required proof). An inline admission commits its receipt, its pending
+    update and its stdin_intent (so its input is queued), and then the receipt put that carries the intent cursor
+    fails. A release request already waiting at the host runs before the writer that enqueue woke, so storage is
+    released first and the writer writes the input; the host is killed right after that write, before its evidence.
+    The receipt has no cursor, but this generation's journal holds the input's stdin_intent, so the successor makes it
+    uncertain (it may have reached the CLI), never withheld, and sends nothing; its own late echo and result complete
+    it, and it reached the CLI's stdin once. Under group sync the failed put rolls back the whole admission: no
+    receipt, no pending input, no intent and nothing written (the negative control)."""
+    monkeypatch.setenv('FIXTURE_FAIL_ADMISSION_CURSOR', '1')
+    monkeypatch.setenv('FIXTURE_KILL_AFTER_WRITE', A)
+    monkeypatch.setattr(test_claude_adoption, 'HERE', Path(__file__).resolve())  # the scratch host runs evidence_host
+    with Scratch(tmp_path) as scratch:
+        client = scratch.start()
+        row = scratch.launch(role='Manager')  # a Manager gets no automatic continue: the receipts are all there is
+        sid, eid, mid = row['native_uuid'], row['execution_id'], str(uuid.uuid4())
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            clearing = requests.submit(client.call, 'clear_infrastructure_error', execution_id=eid, disposition=GATED)
+            scratch.wait(lambda: (tmp_path / 'release-primed').exists())  # the release request waits at the host
+            with pytest.raises(HostError, match='OperationalError'):
+                client.call('send', execution_id=eid, generation=row['generation'], mid=mid, submitted=A, original=A)
+            assert not clearing.result(timeout=20).get('infrastructure_error')  # released before the writer woke
+        if sync_mode == 'group':
+            assert scratch.host.poll() is None  # nothing was queued, so nothing was written and no kill came
+            assert client.call('receipt', execution_id=eid, message_uuid=mid) is None
+            assert mid not in (scratch.state(row).get('pending_message_uuids') or [])
+            scratch.stop_host()
+            assert journaled_intents(scratch, sid, mid) == 0 and delivered(row, mid) == 0
+            return
+        assert scratch.host.wait(timeout=20) == -signal.SIGKILL  # right after the input's write, before its evidence
+        scratch.wait(lambda: delivered(row, mid) == 1)
+        left = stored(scratch, sid)[mid]
+        assert (left['status'], left['written'], left.get('intent_cursor')) == ('accepted', False, None)
+        assert journaled_intents(scratch, sid, mid) == 1  # the admission evidence the receipt's copy lacks
+        monkeypatch.delenv('FIXTURE_KILL_AFTER_WRITE')
+
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[sid]
+                await caught_up(host, session)
+                after = host.store.get('receipts', sid, mid)
+                assert not after.get('withheld') and after['status'] != 'withheld', (
+                    'its stdin_intent is journaled and the CLI received it: a missing receipt cursor is no proof '
+                    'that it was never queued')
+                assert (after['status'], after['written']) == ('uncertain', False)
+                assert mid in session.pending and host.input_hold(sid, after)  # pending as before; its turn runs: held
+                emit(row, echo(mid, A) + line(result_frame(mid)))  # the native echo and result its running turn delayed
+                await until(lambda: host.store.get('receipts', sid, mid).get('completed'))
+                done = host.store.get('receipts', sid, mid)
+                assert done['status'] == 'completed' and done['acknowledged'] and not done.get('withheld')
+                assert delivered(row, mid) == 1  # no replay, no duplicate
+        asyncio.run(scenario())
+
+
 def evidence_host(root, sock):
     """The scratch host process: test_claude_adoption's own, with this file's stand-in as its CLI. Steer A's
     stdin_written fails once (the disk write recording it, after A's bytes reached the CLI). With
     FIXTURE_FAIL_UNCERTAIN_EVIDENCE A's write breaks the pipe instead, and its stdin_uncertain evidence fails once; with
-    FIXTURE_FAIL_RELEASE_MARK the release's first uncertain mark for A fails too."""
+    FIXTURE_FAIL_RELEASE_MARK the release's first uncertain mark for A fails too. With FIXTURE_FAIL_ADMISSION_CURSOR
+    A's own write and evidence work; instead its inline admission's last receipt put, the one carrying its intent
+    cursor, fails once, and a release request with the GATED disposition waits at the host until A's first receipt
+    put, so the event loop runs it before the writer the admission wakes (check 11's legal order)."""
     from claude_headless import channels
-    from claude_headless.host import NativeSession
+    from claude_headless.host import Host, NativeSession
     test_claude_adoption.HERE = Path(__file__).resolve()  # the launch builder starts this file's delayed_cli
     real, failed = NativeSession.event, []
+    if os.environ.get('FIXTURE_FAIL_ADMISSION_CURSOR'):
+        gate, real_dispatch, real_put = asyncio.Event(), Host.dispatch, Store.put
+
+        async def dispatch(self, packet, reply=None):
+            if (packet.get('method') == 'clear_infrastructure_error'
+                    and packet.get('params', {}).get('disposition') == GATED):
+                private_file(root.parent / 'release-primed', b'waiting')
+                await gate.wait()
+            return await real_dispatch(self, packet, reply=reply)
+
+        def put(self, table, sid, body, key=None):
+            if table == 'receipts' and body.get('submitted') == A and not failed:
+                if body.get('intent_cursor'):
+                    failed.append(key)
+                    raise sqlite3.OperationalError('Fixture: the admission put carrying the intent cursor fails.')
+                gate.set()  # the waiting release becomes ready before the enqueue that follows wakes the writer
+            return real_put(self, table, sid, body, key)
+        Host.dispatch, Store.put = dispatch, put
+        test_claude_adoption.host_main(root, sock)
+        return
     if os.environ.get('FIXTURE_FAIL_UNCERTAIN_EVIDENCE'):
         real_write = channels.Input.write
 
