@@ -114,6 +114,7 @@ def test_a_crash_between_intent_and_send_retries_the_same_id(tmp_path):
     assert door.receipt("k").state == "pending"   # intent kept, no trace yet: never a new message
 
     later, claude_later, _ = door_with(Store.open(path))   # a new process, a new door
+    claude_later.ids = itertools.count(100)   # a fresh id from here could never pass for the recorded one
     receipt = later.send(CLAUDE, "hello", key="k", label="Seat allocator")
     assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
     assert claude_later.sends == ["claude-msg-1"]   # the recorded id, not a fresh one
