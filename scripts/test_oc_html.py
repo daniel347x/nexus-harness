@@ -56,9 +56,10 @@ class Tree:
         return [deepcopy(self.nodes[k]) for k in self.order.get(nid, [])]
 
     async def read_note(self, handle):
+        """As the live client answers: a decorated name, and the note after a newline."""
         self.calls.append(('live', 'read', handle))
         node = self.nodes[self.resolve(handle)]
-        return node['name'], node['note']
+        return f"[name: not editable] {node['name']}", '\n' + node['note']
 
     async def call(self, family, verb, params):
         self.calls.append((family, verb, deepcopy(params)))

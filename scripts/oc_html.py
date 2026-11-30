@@ -73,6 +73,12 @@ def _stamp(at: float) -> str:
     return f'{L.eastern(at):%Y-%m-%d %H:%M}'
 
 
+async def _read(wf, handle: str) -> tuple[str, str]:
+    """(name, note) of a live page; the client hands the note back after a newline, so it is stripped of them."""
+    name, note = await wf.read_note(handle)
+    return name or '', (note or '').strip('\n')
+
+
 def _ap(handle: str) -> str:
     """[ap:CORE] for an AP-shaped handle; any other handle as given."""
     match = AP.fullmatch(handle.strip()) or re.fullmatch(r'([A-Za-z0-9]{6})', handle.strip())
@@ -323,7 +329,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
         if not AP.fullmatch(reused):
             raise Refused('--reuse takes the report\'s [ap:ID]')
         ident = AP.fullmatch(reused)[1].upper()
-        page_title, note = await wf.read_note(f'[ap:{ident}]')
+        page_title, note = await _read(wf, f'[ap:{ident}]')
         old = read_head(note)
         if old is None or not L.has_tag(page_title, TAG):
             raise Refused(f'--reuse [ap:{ident}] is not a report page opened by oc.sh html')
@@ -416,7 +422,7 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
         return f'skipped  For the human {page}: {error}'
     if why:
         return f'skipped  For the human {page}: {why}, so nothing was tried'
-    _, note = await wf.read_note(page)
+    _, note = await _read(wf, page)
     if f'[ap:{ident}]' in note:
         return f'linked   For the human {page} (already)'
     rows = note.split('\n')
@@ -442,7 +448,7 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     if not match:
         raise Refused('land takes the report\'s [ap:ID]')
     ident, by, now = match[1].upper(), by or _caller(), clock()
-    page_title, note = await wf.read_note(f'[ap:{ident}]')
+    page_title, note = await _read(wf, f'[ap:{ident}]')
     head = read_head(note)
     if head is None or not L.has_tag(page_title, TAG):
         raise Refused(f'[ap:{ident}] is not a report page opened by oc.sh html (no head, or no #{TAG})')
