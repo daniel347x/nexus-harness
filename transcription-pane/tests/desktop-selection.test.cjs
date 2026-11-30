@@ -600,3 +600,35 @@ test('U23-P8 · a model renewal captures its press intent across A to B to A', a
   assert.equal(owner.snapshot().descriptor, chosen);
   assert.equal(owner.snapshot().descriptor.program, 'NEWAAA');
 });
+
+test('U23-P8 · a refused stale View arrival leaves a newer pending jump current', async t => {
+  for (const staleArrival of [false, true]) await t.test(
+    staleArrival ? 'a refused older arrival leaves the current jump alone' : 'control: the jump lands without an older arrival',
+    async child => {
+      const f = await fixture(child, {rows:531, full:false});
+      const staleStamp = f.now();
+      f.advance(10);
+      f.wire.plan({id:'current-jump', path:'/api/claude/events', lane:'read',
+        hold:true, ignoreAbort:true});
+      const turn = turnFor(f, f.api.state.session);
+      const current = f.api.showTurn(turn);
+      await f.observe(() => held(f, 'current-jump'), 'The newer deliberate jump is pending');
+      if (staleArrival)
+        assert.equal(await f.api.showTurn(turnFor(f, f.peer.descriptor, 11,
+          {pressedAt:staleStamp})), false);
+      f.wire.release('current-jump');
+      const landed = await current;
+      const flashed = [...f.api.state.rows].filter(([, row]) =>
+        row.node.classList.contains('reveal-flash'));
+      child.diagnostic(JSON.stringify({landed, flashed:flashed.length,
+        session:f.api.identityOf(f.api.state.session)}));
+      assert.equal(landed, true, 'The rejected older arrival must not take the current navigation token');
+      const row = f.model.lookupRow(turn.uuid);
+      assert.ok(row, 'The current Show reaches its exact source row');
+      assert.deepEqual(flashed.map(([key]) => key), [row.key], 'Only the current source row flashes');
+      const viewport = f.el('history-viewport'), box = flashed[0][1].node.getBoundingClientRect();
+      assert.equal(box.top + box.height / 2,
+        viewport.getBoundingClientRect().top + viewport.clientHeight / 2,
+        'The current source row is centred in the fixture viewport');
+    });
+});

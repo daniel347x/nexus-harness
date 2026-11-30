@@ -453,6 +453,81 @@ test('U23-P10 · OpenCode and native bindings stay truthfully unknown and non-Ma
     'one exact binding read per live projection, never an inventory walk');
 });
 
+test('U23-P10 · a held ★ discovery cannot reopen its conversation after a newer chip press', async t => {
+  const key = 'item:claude:cc-' + UUID(503) + '@finder';
+  const server = phoneServer();
+  const a = server.addClaude({uuid:UUID(503), events:[
+    {seq:1, kind:'assistant', uuid:'finder-A-1', recordRef:'finder-A-rec-1',
+      text:'A saved reply', time:1, calls:[], partial:false, scope:'main',
+      star:{key, ref:'finder-ref'}},
+  ]});
+  const b = server.addClaude({uuid:UUID(504)});
+  server.addStar(key, {live:{backend:'claude', uuid:a.uuid, executionId:a.executionId}, seq:1});
+  const f = phoneRules(server, {itemStars:true});
+  f.api.state.managers = [a, b];
+  await f.api.selectManager(b.executionId);
+  const gate = server.hold('/api/item-stars/resolve');
+  const old = f.api.showItem(key, {label:{title:'A saved reply'}});
+  await f.until(() => gate.matched, 'The old Show is held at discovery');
+  await f.api.selectManager(b.executionId);
+  f.el('draft').value = 'These words still go to B.';
+  gate.release();
+  const landed = await old;
+  const shown = f.api.state.viewing?.chat || f.api.state.chat;
+  const flashed = [...shown.rows.values()].filter(row => row.node.classList.contains('m-flash'));
+  const aReads = server.requests.filter(request => {
+    const url = new URL(request.url, 'http://pane.test');
+    return url.pathname === '/api/claude/events' && url.searchParams.get('sessionRef') === a.sessionRef;
+  });
+  t.diagnostic(JSON.stringify({landed, flashed:flashed.length, aReads:aReads.length,
+    viewing:f.api.state.viewing?.executionId ?? null, selected:f.api.state.selected}));
+  assert.equal(landed, false, 'An older discovery may not begin a fresh Show after the newer press');
+  assert.equal(f.api.state.viewing, null);
+  assert.equal(aReads.length, 0, 'The superseded discovery never opens A');
+  assert.equal(flashed.length, 0, 'The superseded discovery never flashes a row');
+  assert.equal(f.api.state.selected, b.executionId);
+  assert.equal(f.el('draft').value, 'These words still go to B.');
+});
+
+test('U23-P10 · tapping the selected Manager chip from a viewer supersedes a held Show', async t => {
+  const server = phoneServer();
+  const a = server.addClaude({uuid:UUID(501), events:[
+    {seq:99, kind:'assistant', uuid:'A-row-99', recordRef:'A-rec-99',
+      text:'A has its own row here.', time:1, calls:[], partial:false, scope:'main'},
+  ]});
+  const b = server.addClaude({uuid:UUID(502)});
+  const f = phoneRules(server);
+  f.api.state.managers = [a, b];
+  await f.api.selectManager(a.executionId);
+  const message = {type:'open-session', schemaVersion:1, session:{
+    backend:'claude', source:b.source, sessionRef:b.sessionRef, scopeRef:b.scopes[0].scopeRef,
+    executionId:b.executionId, uuid:b.uuid, title:b.title, role:b.role, roleSource:b.roleSource,
+  }};
+  await f.api.openSession(message, {readOnly:true});
+  await f.until(() => f.api.state.viewing?.chat?.rows.size === 2, 'The temporary viewer is loaded');
+  const gate = server.hold('sessionRef=' + b.sessionRef);
+  const old = f.api.showTurn({session:{kind:'viewer', descriptor:message.session}, seq:99});
+  await f.until(() => gate.matched, 'The old viewer Show reached its read');
+  await f.api.selectManager(a.executionId);
+  const currentRow = [...f.api.state.chat.rows.values()].find(row => row.event.seq === 99);
+  assert.ok(currentRow, 'The selected Manager has its own row at the old turn position');
+  gate.release();
+  const landed = await old, flashed = currentRow.node.classList.contains('m-flash');
+  t.diagnostic(JSON.stringify({landed, flashed, selected:f.api.state.selected}));
+  assert.equal(landed, false);
+  assert.equal(flashed, false, 'The old viewer Show never flashes the selected Manager chat');
+  assert.equal(f.api.state.viewing, null);
+  assert.equal(f.api.state.selected, a.executionId);
+});
+
+test('U23-P10 · a recorded worker role with displayRole manager stays non-Manager', t => {
+  const f = phoneRules(phoneServer());
+  f.api.state.viewing = {backend:'claude', uuid:UUID(505), role:'worker', displayRole:'manager'};
+  t.diagnostic(JSON.stringify({recordedRole:f.api.state.viewing.role,
+    displayRole:f.api.state.viewing.displayRole, managerChat:f.api.rules.managerChat()}));
+  assert.equal(f.api.rules.managerChat(), false, 'A recorded worker has no Manager read dots');
+});
+
 // ---- U23-P11 (its own isolated group: Q1–Q3 may strike this policy) ----------------------------
 
 test('U23-P11 · Programs Read of a listed Manager B leaves A’s Send target and draft', async () => {

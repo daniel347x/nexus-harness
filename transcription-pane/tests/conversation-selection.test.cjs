@@ -460,6 +460,30 @@ test('U23-P2 · two page owners retain independent latest intents and destinatio
   assert.equal(right.owner.snapshot().descriptor.sessionKey, b.sessionKey);
 });
 
+test('U23-P8 · a target with no C1 key never attaches: a second keyless choice opens', async t => {
+  const resolveBinding = () => assert.fail('A resident choice needs no binding read in this probe');
+  const control = rig({resolveBinding}), keyed = target();
+  await control.owner.chooseView(keyed);
+  control.owner.attach(keyed.viewId, {});
+  const before = control.events.length;
+  const attached = await control.owner.chooseView(keyed);
+  assert.equal(attached.outcome, 'attached');
+  assert.equal(attached.same, true, 'A keyed reselect keeps its existing attachment');
+  assert.equal(control.events.length, before, 'A keyed reselect does not open again');
+
+  const f = rig({resolveBinding});
+  await f.owner.chooseView({viewId:null, projection:'host', sessionKey:null,
+    scope:'main', session:{id:'a'}});
+  f.owner.attach(null, {});
+  const second = await f.owner.chooseView({viewId:null, projection:'host', sessionKey:null,
+    scope:'main', session:{id:'b'}});
+  const opens = f.events.filter(event => event.type === 'present' && event.phase === 'open');
+  t.diagnostic(JSON.stringify({same:second.same ?? false,
+    openedSessions:opens.map(event => event.target.session.id)}));
+  assert.notEqual(second.same, true, 'Two keyless targets have no identity that makes them the same view');
+  assert.deepEqual(opens.map(event => event.target.session.id), ['a', 'b']);
+});
+
 test('U23-P12 · repeated actual desktop choices add no view-intent keys or damage recovery', async t => {
   // MN1 is a base-green guard: there is no legacy U23 persisted family to seed
   // or retire. The real desktop shell runs with or without the new asset.
