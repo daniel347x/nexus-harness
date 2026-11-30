@@ -53,7 +53,9 @@
     try {
       data = await response.json();
     } catch (error) {
-      throw new Error('HTTP ' + response.status);
+      const failure = new Error('HTTP ' + response.status);
+      failure.status = response.status;
+      throw failure;
     }
     if (!response.ok) {
       const failure = new Error((data && (data.error || data.message)) || 'HTTP ' + response.status);
