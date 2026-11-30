@@ -160,7 +160,7 @@ function clientFor(server){
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   vm.createContext(ctx);
-  vm.runInContext(SHARED,ctx);
+  vm.runInContext(CONTEXT_SERVICE+'\n'+SHARED,ctx);
   return {client:ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage,fetch}),storage,requests};
 }
 
