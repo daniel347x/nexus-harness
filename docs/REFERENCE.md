@@ -1313,8 +1313,9 @@ timings are printed separately.
 The script never edits the program root/state, exports or deletes Workflowy records. `--apply` appends the cut to the cut
 ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, `OC_ARCHIVE_LEDGER`) as pending export, each receipt naming
 the frozen roots it moved. Then either `oc.sh archive_daily --export-only --apply` archives every pending cut in one batch,
-or the Manager adds the root's earlier-record link and follows the printed calls: export, one cache refresh,
-`freeze.verify` of every frozen root, the printed `oc.sh export now` line (the nexus-data checkpoint, `docs/nexus-data.md`:
+or the Manager adds the root's earlier-record link and follows the printed calls: a cache refresh (the moves keep their
+former sibling positions in the daemon's cache until one, and the delete compares child order), export, one cache
+refresh, `freeze.verify` of every frozen root, the printed `oc.sh export now` line (the nexus-data checkpoint, `docs/nexus-data.md`:
 exit 1 stops there with nothing deleted; exit 2, not set up, go on), then `node.delete` naming the verified export, and
 `system.archives.list`. Only a
 `verified: true` export permits the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program:
@@ -1335,8 +1336,14 @@ freeze, by rule, and what its gates held. Then the cut's plan. Each
 line names what moved or would move, the frozen roots still waiting and why, and the sweep's summary. A plan with nothing
 ripe leaves no cut or pending export.
 
-The batch exports in one order. The pending Docks whose cut receipts name frozen roots are exported first (verified, with
-the node count the ledger expects), and the sealed program roots are staged, before the one `system.cache.refresh`. After
+The batch exports in one order. The pending Docks whose cut receipts name frozen roots are exported first, after a
+refresh of their own (verified, with the node count the ledger expects): a cut's moves keep each moved root's former
+sibling position in the daemon's cache until a full refresh, and the delete's fingerprint compares child order, so an
+export taken before it can never match the live Dock (the refusal of 2026-11-30); a refresh that joined an earlier
+download holds them. A piece whose earlier verified export was kept (its delete refused or its checkpoint failed) is
+exported again as `‹file›-retry-N.json`, and its delete names that file; the kept file is never overwritten or removed.
+The sealed program roots are staged before the one
+`system.cache.refresh`. After
 it, each sealed root's refreshed subtree is compared with its file and then deleted — a head holding a frozen root only
 after `freeze.verify` answers equal, naming its verified export. A pending Dock whose receipts name frozen roots is
 verified the same way before its delete. A Dock the old planner cut (no frozen root) keeps the old order: export after the

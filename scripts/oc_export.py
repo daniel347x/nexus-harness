@@ -755,13 +755,15 @@ class Exporter:
     #   id=oc-export@now,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: every program (or Dock tagged #git--nexus) at, above or beneath the handle exported in full, and every earlier-record Dock beneath it rendered into its program's folder (export_earlier); leaving=True marks each commit with an Archive line, made even when nothing changed. Raises ExportFailed when any of them fails, so the delete fails closed.,
+    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: every program (or Dock tagged #git--nexus) at, above or beneath the handle exported in full, and every earlier-record Dock beneath it rendered into its program's folder (export_earlier); leaving=True marks each commit with an Archive line, made even when nothing changed, naming the file the delete names when the checkpoint passes one (a retried piece's -retry-N export), else the cut receipt's. Raises ExportFailed when any of them fails, so the delete fails closed.,
     # ]
     async def now(self, handle: str, reason: str, *, leaving: bool = False, archive: str | None = None) -> list[Outcome]:
         units = await self.units_for(handle)
         outcomes = []
         for unit in units:
             if unit.kind == "earlier":
+                if archive:  # the file this delete names wins over the cut receipt's first file
+                    unit.archive = archive
                 outcomes.append(await self.export_earlier(unit, reason=f"now: {reason}", journal_through=self.cursor()))
                 continue
             gone = {"subject": "leaves Workflowy", "archive": archive} if leaving else None

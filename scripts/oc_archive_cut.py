@@ -925,12 +925,15 @@ def workflowy_folder():
 
 
 def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
-    """The archive step by hand (§6.3, §4.8): export, the one refresh, verify every moved frozen root, commit what
-    is leaving to nexus-data (the hand path's checkpoint, plan [ap:UGRFST] §C), then the delete that names its
-    verified export."""
+    """The archive step by hand (§6.3, §4.8): a refresh first (the moves just made keep their former sibling
+    positions in the daemon's cache until one, and the delete's fingerprint includes child order), export, the one
+    refresh, verify every moved frozen root, commit what is leaving to nexus-data (the hand path's checkpoint, plan
+    [ap:UGRFST] §C), then the delete that names its verified export."""
     path = str(path or archive_target(root, number)[1])
     print("Next calls (export/delete are the Manager's, not this script's):")
+    print("  First a refresh, so the export holds Workflowy's order for the roots just moved:")
     for family, verb, params in (
+        ("system", "cache.refresh", {}),
         ("node", "export", {"node_handle": dock_id, "output_file": path, "archive_name": name}),
         ("system", "cache.refresh", {}),
         ("node", "freeze.verify", {"handles": list(frozen)}),

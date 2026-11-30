@@ -194,6 +194,28 @@ def test_an_earlier_record_docks_pages_land_in_their_programs_folder_and_are_mar
     assert (repo.path / first.folder / "README.md").read_text(encoding="utf-8").count("archived to") == 2
 
 
+def test_a_retried_pieces_archive_line_names_the_file_its_delete_names(world):
+    """A piece exported again as -retry-N (its first verified file kept): the Archive line and the README's
+    archived-to lines name the file the delete names, not the cut receipt's first file."""
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    cut_into_dock(src)
+    ex.settings.cap = 10                                           # chapters
+    first = asyncio.run(ex.export_unit(E.Unit("program", uid(1)), reason="test", journal_through=None))
+    src.add(uid(50), "⚡ QUICK PROGRAM · Program data on disk · earlier record, cut at -003 #wfy-ns--local",
+            parent=uid(0), note="Moved out of [ap:EU5RD2] (Conductor -003, 2026-11-30)")
+    for page in (uid(41), uid(42)):
+        src.nodes[page]["parent_id"] = uid(50)
+    A.ledger_append({"event": "cut", "dock": uid(50), "program": "[ap:EU5RD2]", "root": uid(1),
+                     "file": "E:\\lib\\workflowy\\program-EU5RD2-earlier-record-003.json", "frozen_roots": []})
+    retry ="program-EU5RD2-earlier-record-003-retry-1.json"
+    outcomes = asyncio.run(ex.now(uid(50), "before the archive deletes it", leaving=True, archive=retry))
+    assert [o.error for o in outcomes] == [None]
+    readme = (repo.path / first.folder / "README.md").read_text(encoding="utf-8")
+    assert readme.count(f"archived to {retry}") == 2
+    assert f"Archive: {retry}" in repo.head_message()
+
+
 def test_an_earlier_record_dock_is_tied_to_its_program_by_its_note_without_a_ledger(world):
     src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)

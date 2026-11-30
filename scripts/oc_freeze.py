@@ -193,7 +193,7 @@ async def check_frozen(wf, roots):
 #   id=oc-freeze@archive_delete,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. First the nexus-data checkpoint (oc_export.checkpoint): what is leaving is committed to Git, or ArchiveRefused and nothing is deleted; with the export not set up it lets the delete through as before. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused: nothing deleted, never retried without verified_export (A-3).,
+#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. First the nexus-data checkpoint (oc_export.checkpoint): what is leaving is committed to Git, or ArchiveRefused and nothing is deleted; with the export not set up it lets the delete through as before. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused, led by the daemon's rule (export_mismatch: the file's fingerprint is not the live subtree's): nothing deleted, never retried without verified_export (A-3).,
 # ]
 async def archive_delete(wf, handle, *, export=None):
     """node.delete of one archived subtree → the daemon's reply. `export` (the verified file, as the daemon's path)
@@ -219,9 +219,11 @@ async def archive_delete(wf, handle, *, export=None):
     if export is not None and code in (UNKNOWN_PARAMETER, UNKNOWN_VERB):
         raise ArchiveRefused("the daemon does not know node.delete verified_export yet (it arrives with Dan's "
                              "attended restart): frozen material is never deleted without it")
-    if code == "frozen_target":
-        message = ((reply.get("error") or {}).get("message") or "")[:300]
-        raise ArchiveRefused(f"node.delete refused the frozen material: {message}")
+    if code == "frozen_target":  # the rule first: the receipts shorten the message
+        error = reply.get("error") or {}
+        rule = (error.get("extra") or {}).get("rule")
+        raise ArchiveRefused(f"node.delete refused the frozen material{f' ({rule})' if rule else ''}: "
+                             f"{(error.get('message') or '')[:300]}")
     if reply.get("error") or reply.get("success") is not True:
         raise RuntimeError(f"node.delete: {str(text)[:400]}")
     return reply

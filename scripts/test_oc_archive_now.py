@@ -293,11 +293,13 @@ class FrozenExportStep(unittest.TestCase):
                          "name": "Program · earlier record, cut at -003", "nodes": 4, "moved": 2, "bytes": 40,
                          "working_lane": 1, "file": self.file, "frozen_roots": ["m1", "m2"]})
 
-    def test_export_refresh_verify_then_the_delete_names_its_verified_export(self):
+    def test_refresh_export_refresh_verify_then_the_delete_names_its_verified_export(self):
+        """The first refresh gives the export Workflowy's order for the moved roots; the second is the witness."""
         wf = FrozenWorkflowy(self.target)
         rows, _ = asyncio.run(D.export_pending(wf, True))
-        self.assertEqual([v for _, v, _ in wf.calls], ["export", "cache.refresh", "freeze.verify", "delete", "archives.list"])
-        verify, delete = wf.calls[2][2], wf.calls[3][2]
+        self.assertEqual([v for _, v, _ in wf.calls],
+                         ["cache.refresh", "export", "cache.refresh", "freeze.verify", "delete", "archives.list"])
+        verify, delete = wf.calls[3][2], wf.calls[4][2]
         self.assertEqual(sorted(verify["handles"]), ["m1", "m2", "m9"])  # the receipts' roots and every mark in the file
         self.assertEqual(delete, {"node_handle": "dock-1", "verified_export": self.file})
         self.assertEqual(rows[0]["outcome"], "archived")
@@ -338,11 +340,20 @@ class FrozenExportStep(unittest.TestCase):
         self.assertTrue(self.target.exists())
 
     def test_a_failed_refresh_removes_the_own_export_and_deletes_nothing(self):
-        wf = FrozenWorkflowy(self.target, refresh_ok=False)
+        """The witness refresh after the export fails (the one before it passed)."""
+        wf = FrozenWorkflowy(self.target)
+        original, seen = wf.call, []
+
+        async def call(family, verb, params=None):
+            if verb == "cache.refresh":
+                seen.append(verb)
+                wf.refresh_ok = len(seen) == 1
+            return await original(family, verb, params)
+        wf.call = call
         rows, _ = asyncio.run(D.export_pending(wf, True))
         self.assertEqual(rows[0]["outcome"], "refresh_failed")
         self.assertEqual(rows[1]["outcome"], "held")
-        self.assertEqual([v for _, v, _ in wf.calls], ["export", "cache.refresh"])
+        self.assertEqual([v for _, v, _ in wf.calls], ["cache.refresh", "export", "cache.refresh"])
         self.assertFalse(self.target.exists())
 
 
