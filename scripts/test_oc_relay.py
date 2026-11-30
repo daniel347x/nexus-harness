@@ -2358,6 +2358,13 @@ EOF"""
     assert result.data["findings"] == ["destructive: rm -rf /outside"]
 
 
+def test_shell_commands_malformed_quote_keeps_later_lines_separate():
+    # A stray apostrophe on one line must not merge the next line's command into it.
+    segments = list(R.shell_commands("echo it's done\nrm -rf /outside && git status", "/work"))
+    assert (["rm", "-rf", "/outside"], "/work") in segments
+    assert (["git", "status"], "/work") in segments
+
+
 def fact_blocks(note):
     return [value["facts"] for fence in R.yaml_fences(note)
             for value in [yaml.safe_load(fence.body)] if isinstance(value, dict) and "facts" in value]
