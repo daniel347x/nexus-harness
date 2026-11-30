@@ -1041,11 +1041,12 @@ it returns the linked native reply and live disposition or, at cutoff, the evide
 | still running at `--max` | the re-arm line | 2 |
 | handed over to a newer claim | — | 9 |
 
-AT END waits, within what is left of `--max`, through the inbox's own watch while the inbox agent covers: the call
-claims the stop (`oc_inbox_agent.claim`; never batched), and it settles only on a Manager-side receipt, the stop's own
-text in the Manager's conversation (`oc_call_receipt`). On Claude, prompt-bearing attachments count only if the
+AT END waits, within what is left of `--max`, through the engine's watch on the program while its keeper runs: the
+call claims the stop (`oc_inbox_agent.claim`; never batched), and it settles only on a Manager-side receipt, the stop's
+own text in the Manager's conversation (`oc_call_receipt`). On Claude, prompt-bearing attachments count only if the
 shared transcript reader recognizes them as delivered queued commands. A call that ends first leaves the stop to the
-batch. AT END rings now when no inbox covers or any piece of that receipt does not answer (`oc_seat.claim_identity`).
+batch. AT END rings now when the engine does not watch the program (its keeper silent), a claim cannot be made, or any
+piece of that receipt does not answer (`oc_seat.claim_identity`).
 `--doorbell launch` never waits for a stop; `--doorbell program` waits for one quick program's stop (with no inbox, on
 its Conductor's first stop); `--doorbell none` rings nothing. A STEERED pending route files one inbox item.
 Re-arm with `oc.sh seat wait --fork ses_… --max 3000` (`cc-…` on Claude; `--forklift` is the older spelling).
@@ -1087,8 +1088,9 @@ The bracket says why nothing will wake the caller; the command is exact (the id,
 caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
 nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
 neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
-While the inbox agent covers, `oc.sh launch` and `oc.sh quick` print its watch line instead (`📥 Inbox-NNN watches
-[ap:PROG] …`): its bell rings for that program, and the caller arms no doorbell of its own (*The inbox agent*).
+While the engine's keeper runs, `oc.sh launch` and `oc.sh quick` print the engine's watch line instead (`📥 The engine
+watches [ap:PROG] …`): a change of that program's state reaches the Manager on duty, and the caller arms no doorbell of
+its own (*The inbox agent*, Watches).
 
 The same `seat wait --socket` surface recognizes a typed `boom_view_run` before native session allocation.
 Ordinary exit 0 means local account publication, or a completed metadata check that reused the known account;
@@ -1123,10 +1125,10 @@ and `--all` every Manager. Fresh seats carry only that numeric provenance stamp,
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
 inbox work and unavailable backend reads are explicit. A fork bell that rang at a launch does not watch its running program,
 and a program bell does not follow a successor Conductor. No restart required.
-The inbox agent's waits are listed under their own heading: its bell (live or down) and each program it watches, open
-or rang, with whether a wait holds it now. A start the inbox watches counts as watched (`inbox/Inbox-NNN`). They are
-read from the inbox's state, never registered as a Manager's waiters. While the inbox covers, the Manager arms no
-doorbell of its own on a program it launches: the launch registered it with the inbox.
+The engine's watches are listed under their own heading: its keeper (live or down) and each program it watches, open
+or rang, with whether the keeper looks at it now. A start the engine watches counts as watched (`engine/watch`). They
+are read from the engine's store, never registered as a Manager's waiters. While the keeper runs, the Manager arms no
+doorbell of its own on a program it launches: the launch registered it with the engine.
 
 ## Watch coverage and the primary's check-in
 
@@ -1169,8 +1171,9 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
 
 - **Lifecycle**, as the allocator agent's: `start --page "[ap:P]" [--agent … | --model grok|kimi|gpt] [--successor-of ID]`,
   `status [--json]` (covering · starting · overdue · stopped, exit 0 · 3 · 4 · 5; `oc.sh managers` prints it as
-  `Inbox:`), `beat`, `stop --session ID`. State and history live in
-  `~/.local/state/opencode-companion/inbox-agent/` (`state.json`, `log.jsonl`).
+  `Inbox:`), `beat`, `stop --session ID`. Its queue and the watches live in the engine's store; its history in
+  `~/.local/state/opencode-companion/inbox-agent/log.jsonl` and the store's journal (`oc.sh standing migrate --apply`
+  carried the old `state.json` in and renamed it `state.json.migrated`).
 - **Routing:** while it covers or is starting, a non-Manager's bare `oc.sh steer --manager` or `--manager NNN` naming
   the current primary reaches it, tagged `📥N`, as do the Seat allocator's usual notices. Explicit conversation IDs,
   Manager-to-Manager steers and the inbox and allocator's own routes are unchanged. `oc.sh managers` names it on
@@ -1194,29 +1197,30 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   redirects), a program's through `oc_steer`. Only those lines are sent; a reply without one is asked about once,
   never guessed; unanswered items ride the next batch, and an item the inbox never disposed of rides it after 40
   minutes, marked `not seen by the inbox`. An allocator notice is answered to the allocator role, never a page.
-- **Doorbells:** while it covers or is starting, every Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's,
-  a self-resume) registers its program with the inbox, printed in place of the wake line; by hand,
-  `watch (SESSION | "[ap:PROG]") [--program "[ap:P]"]` (exit 3 when it does not cover: arm your own), `unwatch`,
-  `watches [--json]`. Its one `bell`, run in its background shell with no time limit, keeps a `seat wait` on each
-  watched Conductor or seat, re-arms a wait still running or UNKNOWN itself, and follows a handover to the program's newest
-  live Conductor. It holds stops with what the script found: `[ap:X] finished,
-  Result ready: [ap:R]` (quick_state done and its socket's Result; a full program's current card), `[ap:X] halted:
-  ‹question›`, a PARTIAL, `stopped without a Result or HALT` (quick_state, card and last words) or gone. A watched
-  seat's notice names its session ID and known socket; the notice also carries an explicit `For the human → [ap:H]`
-  from the Result when present. A last-words teaser fits whole sentences in at most 160 characters, with an
-  ellipsis for omitted text. It logs and
-  settles a repeat quick finish only when the same Conductor's last ring has the same Result handle, note and card
-  Result and Owed, the primary answered it with `(noted)` or a successful relay, and the new final words are only
-  a plain closing receipt. The bell ends,
-  waking the inbox, only for a HALT (the halt bar: `rule N` when it clearly answers, else it rides the batch) or when
-  a ring waits with no tick running; any other stop needs no wake. A stop the check-in already holds is one item. A
-  rang program that takes new input is watched again (its held stop can be superseded); changed stop facts ring even
-  when the final words match. Watches move with `--successor-of`. `status` adds `watching` and `bell`
-  (live · down); `Inbox:` ends `watching N, bell …`. A finish never wakes the primary on its own: it rides a batch.
-- **History:** `log [--since 24h] [--json]`, and after each batch the day's history as `📜 Inbox log · YYYY-MM-DD`
-  under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
-  `queue` lists the open items. Doorbell
-  events: `watch`, `unwatch`, `rang`, `rewatch`, `handover`, `merged`.
+- **Watches** (the engine's, `engine.switchboard.watches`, spec [ap:D0GOY0] §15; the inbox arms nothing): every
+  Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's, a self-resume) registers its program, owned by the
+  Manager on duty and resolved when it rings, whether or not the inbox covers; by hand, `watch (SESSION | "[ap:PROG]")
+  [--program "[ap:P]"] [--by WHO]`, `unwatch`, `watches [--json]` (the keeper, and each live watch). The keeper looks
+  at each watched Conductor or seat every pass, follows a handover to the program's newest Conductor, and journals each
+  new input with its **cause**, read from its send stamp: the inbox's relay, a question (`oc.sh ask`), Dan's ruling, a
+  Manager's steer, a launch or resume, a notice, a message from inside the program, or unknown. A turn end **rings only
+  when the program's facts changed**: a new Result, a changed Result heading or a new Owed entry (`[ap:X] finished,
+  Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death (gone). After
+  Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
+  after ‹cause›`); in doubt (an unknown cause, unreadable facts, a session needing attention) it rings. A relay, an
+  `oc.sh ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. A ring goes to
+  the Manager on duty: while the inbox covers, held for its batch (a HALT also tells the inbox to apply its halt bar:
+  `rule N` when it clearly answers, else it rides the batch); otherwise to the primary at once. A stop the check-in
+  already holds is one item, and a newer ring supersedes the watch's earlier stop still only held. A watched seat's
+  notice names its session ID and known socket, and carries an explicit `For the human → [ap:H]` from the Result
+  when present; a last-words teaser fits whole sentences in at most 160 characters. `status` counts the watched
+  programs (`watching`).
+- **History:** `log [--since 24h] [--json]` reads `log.jsonl` (every item, hold, batch and relay, kept for good) and
+  the engine's journal together (each watched program's new input and its cause, each ring, each turn end logged
+  only); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
+  answered, the primary's reply and every relay. After each batch the day's history goes to `📜 Inbox log ·
+  YYYY-MM-DD` under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
+  `queue` lists the open items.
 - **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
   bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
   covers, and each finding into the batch with `finding KEY --text … [--program "[ap:P]"] [--urgent] [--again |
@@ -1246,15 +1250,18 @@ inbox's items, batches, 📥N and B-number counters, batch window) is the role's
   strands nothing, and no agent arms a timer for a role duty.
 - `oc.sh standing ack REV`: the primary acknowledges the watch's coverage notice of revision REV (above).
 - `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as
-  their pages are titled; `--apply` writes once (a second run changes nothing).
+  their pages are titled, with the inbox's queue and its watches (open ones stay open; ones that rang rest with the
+  kind they rang, so the same state never rings again); `--apply` writes once (a second run changes nothing) and
+  renames both state files `state.json.migrated`.
 - A role's page or session of any tenure is a record that redirects: `oc.sh steer "[ap:‹an old allocator page›]"`
   reaches the allocator's holder now, with one line saying so; `oc.sh steer --manager allocator` reaches it too. A
   retired holder's verbs print `You are retired: Inbox-040 holds the inbox; end your turn.` and change nothing.
 - `oc.sh inbox_agent start|stop|beat` and `oc.sh allocator_agent start|stop|beat` are one release's shims onto these.
 
 **The engine's keeper** (`oc.sh engine`, `scripts/engine/keeper.py`, the system unit `oc-engine.service`) runs one
-pass every five seconds: it settles a send whose outcome a crash left unknown, wakes each due duty on the role's holder
-now, sends and collects the inbox's batch, re-nudges an item left undisposed, tells the primary when the watch's
+pass every five seconds: it settles a send whose outcome a crash left unknown, looks at every watched program (the
+Switchboard's step, *The inbox agent*, Watches), wakes each due duty on the role's holder now, sends and collects the
+inbox's batch, re-nudges an item left undisposed, tells the primary when the watch's
 coverage changes, and **recovers** a standing seat proved dead: a holder its backend calls gone (OpenCode 404, the host's
 gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
@@ -1265,6 +1272,12 @@ it at boot without starting it (`--print` shows the unit and the commands); `sud
 At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab answer. The sentinel tripwire's
 halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand; `scripts/start_after_reboot.sh` still
 runs it after waiting briefly for those three, harmlessly beside the keeper.
+
+**The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
+closed list of kinds (`steer.arrived` with its cause, `socket.landed`, `seat.halted`, `seat.gone`, `seat.stalled`,
+`seat.rested`, `seat.waiting`, `seat.ended`; unit 2 adds its own), each row written by the store for the module that
+records it, inside that module's own transaction; an unknown kind is refused. Hourly housekeeping prunes rows older
+than 30 days, and closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`.
 
 ## The frozen state: freeze, unfreeze, frozen, pin, unpin, release
 

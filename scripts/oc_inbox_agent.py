@@ -17,8 +17,9 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
     oc.sh inbox_agent reply N (--text "…" | --file F)  its own bookkeeping answer to item N's sender
     oc.sh inbox_agent finding KEY --text "…" [--program "[ap:P]"] [--recommends "…"] [--urgent] [--again | --known]
                                                        its hourly check-in's finding, held for the batch once per KEY
-                                                       (it is the watch while no #mgr-watch page is open:
-                                                       oc.sh timer 50m --watch --inbox, [ap:Z08PJ3])
+                                                       (it is the watch while no #mgr-watch page is open: the
+                                                       keeper wakes its check-in; oc.sh standing done watch
+                                                       check-in ends it, [ap:Z08PJ3])
     oc.sh inbox_agent rule N (--text "…" | --file F)   its own ruling on a halt the halt bar clearly answers:
                                                        `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission)
     oc.sh inbox_agent tick [--now]                     a by-hand pass of the role's batch duty (the keeper runs it every
