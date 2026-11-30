@@ -1,0 +1,246 @@
+/* One Refine context service, for both devices and every caller (U31; contract C10).
+ *
+ * Every read a caller asks for goes to the network: this module holds no data between calls -- no
+ * map or set, no storage, no timer, no page state -- so a note or a Reply that once said
+ * "conversation unavailable" reads again on its next job, and context grown by new chat is never
+ * served stale. The identity and the choice are copied at the call, before the first await, so a
+ * caller that changes them afterwards changes nothing about the read in flight.
+ *
+ * A transport is (url, { signal, pin }) => the parsed JSON body. Each device injects its own:
+ * the desktop's Claude transport keeps its 8 MiB cap and claudeReadError; the phone's keeps
+ * request() with its existing budgets; the OpenCode journal keeps its own req; a missing one is
+ * the same-origin fetch below. The service never wraps or replaces a transport's error: callers
+ * read its status, code and data (the desktop's refineTargetLost, the phone's stale codes).
+ *
+ * Every read answers one ContextSlice: the reply's own fields, then contextSlice, identity,
+ * subjectItemKey, backend, mode, budget, historyMode, turns, users, boundaries, sourceWitness,
+ * proseBlocks, utf16Ends, exclusions, readAt and at.
+ *
+ * The per-source facts, as they stand when this service is introduced:
+ * - Claude host (desktop and phone; ClaudeFacade.context): prose admitted by the server's one rule
+ *   -- genuine user and assistant words, settled, body stored -- so tools, thinking, notices,
+ *   metadata and still-streaming rows never enter. The witness is claude-host: target ref,
+ *   execution, generation, leaf ref, file epoch and context identity. The server keeps the
+ *   append-tolerant frozen-prefix check: growth while Refine thinks answers, a rewritten prefix or
+ *   a new generation is refused. Prefix boundary: rows read, index revision. UTF-16 ends come from
+ *   HistoryBlocks.
+ * - Claude native (desktop only; ClaudeReader.context): the same route and the same one rule. Its
+ *   witness is claude-native, an exact match of target ref, store, session, scope, leaf ref, file
+ *   epoch and leaf uuid, with no append tolerance and no prefix boundary. UTF-16 ends from
+ *   HistoryBlocks.
+ * - OpenCode Manager (both devices; OpenCodeManagers.context): the one history loop under the same
+ *   one rule. Its witness is opencode-manager: the target compared by the journal's `same` at call
+ *   time. The reply's whole-text hash is never compared, never put in the witness and is no gate
+ *   (append growth would change it). No prefix boundary; UTF-16 ends from HistoryBlocks.
+ * - OpenCode session (the desktop's OpenCode-mode target; OpenCodeManagers.session_context): the
+ *   same loop and admission without a Manager witness. Its witness is the session id. No prefix
+ *   boundary; UTF-16 ends from HistoryBlocks.
+ * - Note item and Reply turn (GET /api/item-stars/note-context): the same one rule on the server,
+ *   read later in this series. Their witness is the item's identity only, with no read. Prefix
+ *   boundary: the note's before share (80% back from the item; whole: all); its after share (20%,
+ *   at most 10 KiB) is head-cropped. UTF-16 ends come from HistoryBlocks.
+ * - Session note (the same route with a session key): the same one rule and the whole budget
+ *   before, newest turn first. Its witness is the session's identity only. UTF-16 ends come from
+ *   HistoryBlocks.
+ */
+'use strict';
+(function (root) {
+  const SCHEMA = 1;
+
+  async function defaultTransport(url, { signal } = {}) {
+    const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw new Error('HTTP ' + response.status);
+    }
+    if (!response.ok) {
+      const failure = new Error((data && (data.error || data.message)) || 'HTTP ' + response.status);
+      failure.status = response.status;
+      failure.code = data && data.status;
+      failure.data = data;
+      throw failure;
+    }
+    return data;
+  }
+
+  function utf8Bytes(text) { return new TextEncoder().encode(text).length; }
+
+  function captured(source) {
+    if (!source || typeof source !== 'object') return source;
+    const copy = { ...source };
+    if (source.target && typeof source.target === 'object') copy.target = { ...source.target };
+    return copy;
+  }
+
+  function capturedChoice(choice) {
+    return choice && typeof choice === 'object'
+      ? { mode: choice.mode, budgetBytes: choice.budgetBytes }
+      : { mode: undefined, budgetBytes: undefined };
+  }
+
+  function slice(data, identity, mode, budgetBytes, witness) {
+    const hints = Array.isArray(data.historyBoundaries) ? data.historyBoundaries : [];
+    const turns = Number.isSafeInteger(data.turns) && data.turns >= 0 ? data.turns : hints.length;
+    const users = Number.isSafeInteger(data.users) && data.users >= 0 ? data.users : 0;
+    const readAt = Number.isSafeInteger(data.readAt) && data.readAt >= 0 ? data.readAt : Date.now();
+    return {
+      ...data,
+      contextSlice: 1,
+      identity,
+      subjectItemKey: null,
+      backend: identity.backend,
+      mode,
+      budget: mode === 'budgeted' ? budgetBytes : null,
+      historyMode: mode,
+      turns,
+      users,
+      boundaries: { before: { turns, bytes: data.bytes }, after: { turns: 0, bytes: 0 } },
+      sourceWitness: witness,
+      proseBlocks: hints.map(block => block?.id),
+      utf16Ends: hints.map(block => block?.end),
+      exclusions: data.exclusions || [],
+      readAt,
+      at: new Date(readAt),
+    };
+  }
+
+  function noneSlice(identity) {
+    const readAt = Date.now();
+    return {
+      contextSlice: 1,
+      identity,
+      subjectItemKey: null,
+      backend: identity?.backend ?? null,
+      mode: 'none',
+      budget: null,
+      text: '',
+      bytes: 0,
+      turns: 0,
+      users: 0,
+      historyMode: 'none',
+      historyBoundaries: [],
+      boundaries: { before: { turns: 0, bytes: 0 }, after: { turns: 0, bytes: 0 } },
+      sourceWitness: { kind: 'none' },
+      proseBlocks: [],
+      utf16Ends: [],
+      exclusions: [],
+      readAt,
+      at: new Date(readAt),
+    };
+  }
+
+  // 'mode' is the history-mode mismatch message; 'identity' is every other refusal.
+  function claudeVerdict(data, target, targetRevision, mode, budgetBytes) {
+    if (!data || typeof data !== 'object') return 'identity';
+    if (data.schemaVersion === 1 && data.historyMode !== undefined && data.historyMode !== mode) return 'mode';
+    if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.status !== 'stored') return 'identity';
+    if (data.targetRevision !== targetRevision) return 'identity';
+    if (typeof data.text !== 'string' || data.bytes !== utf8Bytes(data.text)) return 'identity';
+    if (mode === 'budgeted' && !(data.bytes <= budgetBytes)) return 'identity';
+    if (data.scope !== undefined && data.scope !== 'main') return 'identity';
+    if (data.targetRef !== target.targetRef) return 'identity';
+    for (const key of ['turns', 'users', 'readAt']) {
+      if (data[key] !== undefined && !(Number.isSafeInteger(data[key]) && data[key] >= 0)) return 'identity';
+    }
+    if (data.turns !== undefined && data.users !== undefined && data.users > data.turns) return 'identity';
+    if (target.source === 'host') {
+      if (data.source !== 'host' || data.executionId !== target.executionId || data.generation !== target.generation) return 'identity';
+      for (const key of ['leafRef', 'fileEpoch', 'contextIdentity']) {
+        if (typeof data[key] !== 'string' || !data[key]) return 'identity';
+      }
+      if (!(data.leafUuid === null || (typeof data.leafUuid === 'string' && /^[0-9a-f-]{36}$/i.test(data.leafUuid)))) return 'identity';
+      for (const key of ['storeRef', 'sessionRef', 'scopeRef']) {
+        if (typeof target[key] === 'string' && data[key] !== target[key]) return 'identity';
+      }
+    } else {
+      for (const key of ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch', 'leafUuid']) {
+        if (data[key] !== target[key]) return 'identity';
+      }
+    }
+    return 'ok';
+  }
+
+  function claudeWitness(target, data) {
+    return target.source === 'host'
+      ? { kind: 'claude-host', targetRef: data.targetRef, executionId: data.executionId, generation: data.generation,
+          leafRef: data.leafRef, fileEpoch: data.fileEpoch, contextIdentity: data.contextIdentity }
+      : { kind: 'claude-native', targetRef: data.targetRef, storeRef: data.storeRef, sessionRef: data.sessionRef,
+          scopeRef: data.scopeRef, leafRef: data.leafRef, fileEpoch: data.fileEpoch, leafUuid: data.leafUuid };
+  }
+
+  function contextUrl(path, parts, mode, budgetBytes) {
+    const query = parts.slice();
+    query.push('historyMode=' + encodeURIComponent(mode));
+    if (mode === 'budgeted') query.push('budgetBytes=' + encodeURIComponent(String(budgetBytes)));
+    return path + '?' + query.join('&');
+  }
+
+  function opencodeRefusal() { return new Error('OpenCode Refine context identity/schema mismatch; original retained'); }
+
+  function opencodeAccepted(data, mode) {
+    return !!data && typeof data === 'object' && data.historyMode === mode && typeof data.text === 'string' &&
+      data.bytes === utf8Bytes(data.text) && Array.isArray(data.historyBoundaries);
+  }
+
+  // @beacon[
+  //   id=opc-conversation@opcContextService.create,
+  //   slice_labels=opc-conversation,opc-pane,
+  //   kind=ast,
+  //   comment=One page-side Refine context service: readConversation, readAroundTurn, readSessionNoteHistory and validateSnapshot over injected per-device transports. It holds no data between calls (no map, storage, timer or page state) so every job reads the conversation fresh, copies the identity and choice before its first await, and answers the one ContextSlice shape every caller reads.,
+  // ]
+  function create(transports = {}) {
+    const given = transports || {};
+    const claude = typeof given.claude === 'function' ? given.claude : defaultTransport;
+    const opencode = typeof given.opencode === 'function' ? given.opencode : defaultTransport;
+
+    async function readConversation(identity, choice, { signal } = {}) {
+      const source = captured(identity);
+      const selected = capturedChoice(choice);
+      if (selected.mode === 'none') return noneSlice(source);
+      if (source && source.backend === 'claude') {
+        const target = source.target || {}, mode = selected.mode;
+        const url = contextUrl('/api/claude/context', [
+          'targetRef=' + encodeURIComponent(target.targetRef),
+          'targetRevision=' + encodeURIComponent(String(source.targetRevision)),
+        ], mode, selected.budgetBytes);
+        const data = await claude(url, { signal });
+        const verdict = claudeVerdict(data, target, source.targetRevision, mode, selected.budgetBytes);
+        if (verdict === 'mode') {
+          throw new Error('Claude context history mode mismatch (' + data.historyMode + ' while ' + mode + ' was requested); original retained');
+        }
+        if (verdict !== 'ok') throw new Error('Claude context identity/epoch/schema mismatch; original retained');
+        return slice(data, source, mode, selected.budgetBytes, claudeWitness(target, data));
+      }
+      if (source && source.backend === 'opencode') {
+        const target = source.target || {}, mode = selected.mode;
+        const url = contextUrl('/api/opencode/context', [
+          'id=' + encodeURIComponent(target.sessionId),
+          'witness=' + encodeURIComponent(target.witness),
+        ], mode, selected.budgetBytes);
+        const data = await opencode(url, { signal });
+        if (!opencodeAccepted(data, mode) || !root.opcOpenCodeManager.same(data.target, target)) throw opencodeRefusal();
+        return slice(data, source, mode, selected.budgetBytes, { kind: 'opencode-manager', target: data.target });
+      }
+      if (source && source.backend === 'opencode-session') {
+        const sessionId = source.sessionId, mode = selected.mode;
+        const url = contextUrl('/api/opencode/context', ['id=' + encodeURIComponent(sessionId)], mode, selected.budgetBytes);
+        const data = await opencode(url, { signal });
+        if (!opencodeAccepted(data, mode) || data.sessionId !== sessionId) throw opencodeRefusal();
+        return { ...slice(data, source, mode, selected.budgetBytes, { kind: 'opencode-session', sessionId }), sid: sessionId };
+      }
+      throw new Error('unknown context source');
+    }
+
+    async function readAroundTurn() { throw new Error('U31 P7 not built'); }
+
+    async function readSessionNoteHistory() { throw new Error('U31 P7 not built'); }
+
+    async function validateSnapshot() { throw new Error('U31 P5 not built'); }
+
+    return Object.freeze({ readConversation, readAroundTurn, readSessionNoteHistory, validateSnapshot });
+  }
+
+  root.opcContextService = Object.freeze({ create, SCHEMA });
+})(globalThis);
