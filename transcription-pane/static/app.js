@@ -43,8 +43,6 @@ const K = {
   claudeLaunch: 'pane_claude_launch_v1',
   managerTarget: 'pane_manager_target_v1',
   managerDraft: 'pane_manager_draft_v1',
-  // The Sends the older-Manager banner already carried across (older-manager.js movedStore).
-  olderMoved: 'pane_older_moved_v1',
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
@@ -1097,25 +1095,12 @@ async function replyManagerOrigin(row) {
     claudeEnvelope(await fetchClaudeTarget(row.targetRef, null), row);
   return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
 }
-let lastCurrentManager = null, olderMovedSends = null;
-function olderMoved() {
-  return olderMovedSends ||= opcOlderManager.movedStore(() => ls.get(K.olderMoved), value => ls.set(K.olderMoved, value));
-}
-// This Manager's newest Send from this page, from the Send journals themselves: delivered, or not yet; {id, text, at, delivered}.
-function justSentTo(oc, t) {
-  if (oc) {
-    const api = openCodeManagerApi(), r = api.entries('send', oc).at(-1);
-    return r ? {id: r.operationId, text: r.intent.submitted, at: r.createdAt, delivered: !r.releasedAt && api.acknowledged(r)} : null;
-  }
-  rememberClaudeJournals();
-  const op = [...state.claudeSends.values()].filter(x => x?.target?.executionId === t.executionId).sort((a, b) => (b.at || 0) - (a.at || 0))[0];
-  return op ? {id: op.messageUuid, text: op.submitted, at: op.at, delivered: !op.refused && !op.released && !op.receipt?.cancelled && !!(op.acknowledged || op.receipt?.completed)} : null;
-}
+let lastCurrentManager = null;
 // @beacon[
 //   id=opc-pane@olderManagerView,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner's facts, read only: it follows Send's own validated target (a live or reconnectable Claude Manager, or an OpenCode Manager), never the conversation on screen, so a ★ view-only open, a worker on screen, an ended Manager, 📦 History and the legacy CodeNomad surface get none. The current Manager comes from the sessions frame; Programs on 📦 History keeps the last word, without the move. Nothing is offered while a Send, Refine, control or selection is on its way; just-sent text comes from the Send journals and only with drafts, where a stopped Send keeps it.,
+//   comment=The older-Manager banner's read-only facts follow the validated Send target rather than the viewed conversation. The current Manager comes from the sessions frame; Programs on History keeps the last warning without a button. Pending Send Refine control or selection offers nothing; otherwise only the unsent draft or navigation is offered and delivered-message text is never read.,
 // ]
 function olderManagerView() {
   const lib = globalThis.opcOlderManager, oc = state.ocManagerTarget, t = state.claudeTarget;
@@ -1126,13 +1111,12 @@ function olderManagerView() {
   const verdict = info && lib.judge(managerOrder(), info.targetNames || [oc ? state.ocManager?.title : t.title], info.names);
   if (!verdict) return null;
   const active = drafts ? drafts.activeId() : null, draft = $('transcript').value;
-  let unresolved = true, sent = null;
+  let unresolved = true;
   try {
     unresolved = !!(oc ? openCodeManagerApi().pending(oc) : pendingConversationSend(t));
-    if (drafts && !draft.trim()) sent = justSentTo(oc, t);
   } catch (_) { /* an unreadable journal offers nothing; its own warning stands */ }
   const busy = unresolved || !!(state.sending || state.refineAbort || jobs.size || state.claudeControlSending || state.targetValidationAbort || state.claudePendingSelection || drafts?.live(active)?.mark === 'sending');
-  return {verdict, info, choice: lib.offer({draft, busy, sent, moved: olderMoved()})};
+  return {verdict, info, choice: lib.offer({draft, busy})};
 }
 function renderOlderManager() {
   globalThis.opcReply?.refreshDestination?.();
@@ -1158,17 +1142,16 @@ async function currentManagerSelected(info) {
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. Completion leaves an open Reply or either note host and any newer focused control alone. It undoes nothing the older Manager already received.,
+//   comment=The older-Manager banner selects the current Manager through its row's openCurrentManager path and revokes the older target immediately. It waits for the validated target then calls ordinary send() only for the unsent draft; an empty box navigates without sending or staging anything. The existing move lock and draft-change check remain; completion leaves Reply note hosts and newer focused controls alone.,
 // ]
 async function moveToCurrentManager() {
   const view = state.managerMove ? null : olderManagerView();
   if (!view?.choice || !view.info.sendable) return;
   const {choice, info, verdict} = view;
-  let id = drafts ? drafts.activeId() : null, staged = null;
+  const id = drafts ? drafts.activeId() : null;
   state.managerMove = verdict; renderOlderManager();
   const focused = document.activeElement; // after the moving button's own synchronous disable/blur
   try {
-    if (choice.kind === 'sent') { staged = drafts.stage(choice.text); id = staged.id; olderMoved().add(choice.id); }
     const text = choice.kind === 'go' ? null : draftText(id);
     if (!currentManagerFrame()?.open(info.id)) throw new Error('it could not be opened');
     revokeManagerAuthority();
@@ -1177,7 +1160,6 @@ async function moveToCurrentManager() {
     if (draftText(id) !== text) throw new Error('the text changed while moving');
     await send(id);
   } catch (e) {
-    if (staged) drafts.mark(staged.id, 'failed', 'Not sent: ' + e.message);
     status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
   } finally {
     state.managerMove = null; renderOlderManager();

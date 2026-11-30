@@ -19,7 +19,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const TAIL_PROSE=limits.tailProse ?? 80;
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height', olderMoved:NS+'older_moved'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -649,24 +649,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     chip.setAttribute('aria-label',chip.title);
   }
   // ---- The banner on an older Manager (older-manager.js), above the one text box in every view.
-  let olderMovedSends=null;
-  function olderMoved() { return olderMovedSends ||= opcOlderManager.movedStore(()=>read(KEYS.olderMoved),value=>write(KEYS.olderMoved,value)); }
-  // This Manager's newest Send from this phone, from the Send journals themselves: {id, text, at, delivered}.
-  function justSentTo(t) {
-    if (backendOf(t) === 'opencode') {
-      const r=ocEntries('send').filter(rec=>rec.intent?.target?.sessionId === t.sessionId).at(-1);
-      return r ? {id:r.operationId,text:r.intent.submitted,at:r.createdAt,delivered:!r.releasedAt && ocApi.acknowledged(r)} : null;
-    }
-    const op=[...state.journals.values()].filter(o=>o.target.executionId === t.executionId).sort((a,b)=>b.createdAt-a.createdAt)[0];
-    return op ? {id:op.messageUuid,text:op.submitted,at:op.createdAt,delivered:op.state === 'settled' && !op.receipt?.cancelled && !!(op.receipt?.acknowledged || op.receipt?.completed)} : null;
-  }
   // Can the composer's Send reach this Manager: live, reconnecting on Send, still starting, or an OpenCode Manager.
   function takesSend(t) { return backendOf(t) === 'opencode' ? !!mid(t) : writable(t) || reconnectable(t) || (registered(t) && t.lifecycle === 'pending'); }
   // @beacon[
   //   id=opc-pane@phoneOlderView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The older-Manager banner's facts on the phone, read only: it follows the selected Manager, the composer's one Send target, never a session opened with Read ›; the current Manager is the strip's first, state.managers[0] in managerOrder, Programs' own order across both backends. An ended Manager Send cannot reconnect gets none. Nothing is offered while a Send, Refine or selection is on its way; just-sent text comes from the Send journals and only with drafts, where a stopped Send keeps it.,
+  //   comment=The older-Manager banner's read-only facts follow the selected Send target rather than Read view. The current Manager is the strip's first in Programs order across both backends; an ended target Send cannot reconnect gets none. Pending Send Refine or selection offers nothing; otherwise only the unsent draft or navigation is offered and delivered-message text is never read.,
   // ]
   function olderView() {
     const lib=globalThis.opcOlderManager, t=state.target, row=state.managers[0];
@@ -675,7 +664,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!verdict) return null;
     const active=drafts ? drafts.activeId() : null, draft=$('draft').value;
     const busy=!!(state.sending || state.refineAbort || jobs.size || drafts?.live(active)?.mark === 'sending' || pending(t) || ocPending(backendOf(t) === 'opencode' ? t : null));
-    return {verdict,row,choice:lib.offer({draft,busy,moved:olderMoved(),sent:drafts && !draft.trim() ? justSentTo(t) : null})};
+    return {verdict,row,choice:lib.offer({draft,busy})};
   }
   function renderOlder() {
     globalThis.opcReply?.refreshDestination?.();
@@ -690,16 +679,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneMoveToCurrent,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The older-Manager banner's one tap on the phone (acting on the lift, as the action row does): selects the current Manager as its chip does (selectManager, which binds it at once), then the ordinary phoneSend of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, the box keeps its focus and the view stays where it is. It undoes nothing the older Manager already received.,
+  //   comment=The older-Manager banner acts on touch lift and selects the current Manager through selectManager as its chip does. Only an unsent draft uses ordinary phoneSend; an empty box navigates without sending or staging anything. It adds no Send route journal or receipt; the existing move lock prevents a second tap and the box keeps focus and its view.,
   // ]
   async function phoneMoveToCurrent() {
     const view=state.managerMove ? null : olderView();
     if (!view?.choice || !takesSend(view.row)) return;
     const {choice,verdict,row}=view;
-    let id=drafts ? drafts.activeId() : null;
+    const id=drafts ? drafts.activeId() : null;
     state.managerMove=verdict; renderOlder();
     try {
-      if (choice.kind === 'sent') { id=drafts.stage(choice.text).id; olderMoved().add(choice.id); }
       const selecting=selectManager(mid(row));  // bound before its first await, so this Send has the current Manager
       if (choice.kind !== 'go') await phoneSend(false,id);
       await selecting;

@@ -2319,16 +2319,14 @@ Manager works exactly as before, with no confirmation and no extra tap.
   Conductors, workers, seats and helpers, or the legacy CodeNomad surface. With Programs on 📦 History the desktop has no live
   list: the warning stands on the last word, without the button.
 - **The one tap** (`moveToCurrentManager` in `app.js`, `phoneMoveToCurrent` in `m.js`) says what it will do, and adds no Send route,
-  journal or receipt. **Send to 247** with text in the box; **Send it to 247 too** with an empty box and a Send just delivered to
-  this Manager from this device (from the Send journals: its newest, under 30 minutes old, never carried across before, with
-  a line naming it); **Go to 247** with neither. It selects the current Manager by its row's own path (`openManagerRow`; the
-  phone's `selectManager`), then calls the ordinary Send. Just-sent text becomes a draft of its own first (`drafts.stage`, the
-  reply view's way), so a stopped Send keeps it on a chip; an unsent draft keeps its colour and clears on its own receipt.
+  journal or receipt. **Go to 247** with an empty box only selects the current Manager, even immediately after a delivered
+  Send: it never re-sends that message or stages a copy. **Send to 247** with an unsent draft selects the current Manager
+  by its row's own path (`openManagerRow`; the phone's `selectManager`), then calls the ordinary Send. The draft keeps its
+  colour and clears on its own receipt.
 - **Nothing is offered while a Send, Refine, control or selection is on its way:** a Send's text stays in its draft until
   its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and the desktop revokes
   the older target at the tap, so a stray Send cannot land there during the selection's moment. Any stop keeps the words and says
   so; text edited while moving is not sent.
-- **It undoes nothing:** the older Manager already has a just-sent message and may be acting on it; the line says it keeps it.
 - **Phone:** the bar sits in the composer, above the draft chips, so it shows under every view and above the maximized box.
   Its button acts on the touch's lift (`LIFT_CONTROLS`, with the action row) and keeps the keyboard up. **Desktop:** in the
   dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
