@@ -59,11 +59,12 @@ def acknowledged(scratch, row, text, method='send'):
     return mid
 
 
-def admit(store, record, text, mid, *, steer=False, intent=True, **fields):
+def admit(store, record, text, mid, *, steer=False, intent=True, pending=True, **fields):
     """What a Send's admission commits, as a host killed before its writer reached the input leaves it: the accepted
     receipt, the session's pending set and (unless ``intent`` is False: an inline admission killed between its
-    commits) the stdin intent with its bytes. ``fields`` overrides the receipt: an input the writer or the CLI had
-    already moved on."""
+    commits) the stdin intent with its bytes. ``pending`` False is an inline admission killed even earlier, between
+    its receipt's commit and the session's pending update. ``fields`` overrides the receipt: an input the writer or
+    the CLI had already moved on."""
     sid, generation = record['native_uuid'], record['generation']
     receipt = {'execution_id': record['execution_id'], 'generation': generation, 'message_uuid': mid,
                'original': text, 'submitted': text, 'original_sha256': hashlib.sha256(text.encode()).hexdigest(),
@@ -79,8 +80,9 @@ def admit(store, record, text, mid, *, steer=False, intent=True, **fields):
                                                stream='stdin', offset=offset, length=len(data))
     receipt.update(fields)
     store.put('receipts', sid, receipt, mid)
-    record['pending_message_uuids'] = sorted({*(record.get('pending_message_uuids') or []), mid})
-    store.put('sessions', sid, record)
+    if pending:
+        record['pending_message_uuids'] = sorted({*(record.get('pending_message_uuids') or []), mid})
+        store.put('sessions', sid, record)
     return receipt
 
 
@@ -243,6 +245,41 @@ def test_a_session_whose_cli_died_with_the_host_keeps_its_rule_uncertain_through
                 receipt = host.store.get('receipts', sid, mid)
                 assert not receipt.get('withheld') and receipt['written'] is False
                 assert delivered(row, mid) == 0
+        asyncio.run(scenario())
+
+
+def test_a_dead_cli_leaves_no_input_accepted_its_pending_one_uncertain_and_a_half_admitted_one_withheld(
+        tmp_path, sync_mode):
+    """Leg 2 item 4 (leg 1's Proposal 3): the CLI died with the host. Its pending input becomes uncertain through the
+    exit path, as before. An inline Send killed between its receipt's commit and the session's pending update is in no
+    pending set, so that path never reached it and it stayed accepted. It was never queued, so it is withheld. Nothing
+    is sent."""
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch(role='Manager')   # a Manager gets no automatic continue: the receipts are all there is
+        scratch.stop_host()
+        kill_child(scratch, row)
+        sid = row['native_uuid']
+        queued, half = (str(uuid.UUID(digit * 32)) for digit in '71')
+        store = Store(scratch.root)
+        try:
+            record = store.get('sessions', sid)
+            admit(store, record, 'Fixture: queued when the host and its CLI died', queued)
+            admit(store, record, 'Fixture: killed before its pending update', half, intent=False, pending=False)
+        finally:
+            store.db.close()
+        left = stored(scratch, sid)
+        assert [left[mid]['status'] for mid in (queued, half)] == ['accepted', 'accepted']
+
+        async def scenario():
+            async with serving(scratch) as host:
+                assert host.warm['ended'] == [row['execution_id']]
+                await until(lambda: host.store.get('sessions', sid)['owner'] == 'gone'
+                            and host.store.get('receipts', sid, queued)['status'] == 'uncertain')
+                assert host.store.get('receipts', sid, half)['status'] == 'withheld'
+                assert host.store.get('receipts', sid, half).get('withheld') is True
+                assert not host.store.get('receipts', sid, queued).get('withheld')
+                assert not [frame for frame in users(row) if frame.get('uuid') in (queued, half)]
         asyncio.run(scenario())
 
 
