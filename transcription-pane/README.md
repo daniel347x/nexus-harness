@@ -1447,10 +1447,11 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   more single-document kind with two key forms in its one document: `tag:<id>` → `{name, color, created}` (the id
   opaque and permanent, `[a-z0-9]{4,24}`, so a rename or recolour is one entry; `name` at most 40 printable characters
   on one line; `color` one of red, orange, amber, green, teal, cyan, blue, purple, pink, gray) and `item:<item key>` →
-  `{tags:[<id>…]}` (at most 32), keyed by the ★ list's own permanent item key and never a copy of the item. Commands
+  `{tags:[<id>…]}` (no tag-count cap), keyed by the reader's permanent item key and never a copy of the item. Commands
   are partial and merge into the entry a fresh locked read yields, so two devices keep each other's changes: a tag takes
   `{name}` and/or `{color}`; an item `{add:[ids]}` and/or `{remove:[ids]}`, or `{tags:[ids]}` to set its list whole
-  (the page's Undo sends an entry back as it was). An item left with no tag has no entry; `null` removes an entry, and
+  (an explicit whole-list restore). The tagging panel's bulk Undo uses inverse partial commands for the intended tag
+  on the operation's attempted keys, preserving unrelated device edits. An item left with no tag has no entry; `null` removes an entry, and
   removing a tag takes its id off every item in that same publication. An id no tag defines is ignored by readers, so
   a stale page cannot fail on another device's delete. The kind never reads or writes the item index, a star, a note
   or a saved copy. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
@@ -3291,7 +3292,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   by the sessions frame and `/m`; the ★ list consults it where it is loaded and is exactly as it was without it). They
   are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
   the ten-second cadence, keyed by the list's own item keys; nothing about a tag is kept in the browser except the
-  positive and NOT filter chips. Picked entry keys are transient, never stored. A page asks the kind only once its ★ list mounts, and a page that never shows the list asks nothing;
+  positive and NOT filter chips. Picked entry keys are transient, never stored. A page asks the kind when either its rounds or ★ list mounts, or Tags is opened directly;
   a device that has shown the tagged list before (its chip choice is on record, lit or not) asks at load instead, so
   the list's first paint already carries the chips and the filter in one pass. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
   with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
@@ -3325,10 +3326,20 @@ program ★ and trimming: a starred item never keeps its program or conversation
   **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
   in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
   **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
-  **Undo** that puts each entry's tags back exactly; in Select mode these same commands use picked keys) and **Delete tag** (asked once, naming how many entries it comes
+  **Undo** that restores the intended tag's membership with inverse partial commands, preserving other tags even when another device added them meanwhile; in Select mode these same commands use picked keys) and **Delete tag** (asked once, naming how many entries it comes
   off; the entries, their stars and notes stay). Read Aloud walks the list as the chips leave it. Tags stay with an
   item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
-  copy. A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
+  copy. **Rounds tagging:** every settled message or reply row with a stamped item key offers **⋯ → 🏷 Tags**, starred
+  or not, on desktop and phone. Its coloured chips reopen that same panel, and desktop dwell opens the same hover card.
+  The phone's row hold still reads the whole message; use its visible **⋯** for Tags. The card explains that tagging
+  does not star the turn or save a copy: ★ Starred can find it by tag once it is starred, or while it keeps a saved note.
+  Unstar, restar, trimming and archiving do not remove assignments, but a never-starred tagged turn does not acquire
+  its own saved body or a global backlog entry. Rounds keep their chronological rows, existing ★ filter and unread
+  coverage; the ★ pane's positive/NOT filters, chip bar and Select mode do not filter or select rounds. The rounds
+  card can manage the same definitions but never bulk-tags a hidden ★ selection. Chips update through the existing
+  keyed rounds painter; there is no per-row request or new poll. **Activation for rounds tagging and the removed
+  32-tag bound:** the Manager's guarded pane-server restart, then a reload of desktop and `/m`; no worker restart.
+  A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
   multi-select and the hover card need only a reload of the desktop App and `/m`, no new server restart. The original
   `item-tags` kind must already be served; an older server's 404 hides tags for that page until reloaded after its restart.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
@@ -6014,12 +6025,13 @@ notes. It records fixture hashes, read and write receipts, exact-key presence in
 note repaint and Show timings. These are isolated Chrome measurements, not a latency threshold, native iPhone
 evidence or a claim about cold start on real data.
 The ★ list's tags: `tests/test_item_tags.py` proves the `item-tags` kind on a scratch Library (declaration and paths,
-the two key forms, partial merges from two devices, limits, the one-publication delete, a damaged document, the one
+ the two key forms, partial merges from two devices, uncapped tag counts, the one-publication delete, a damaged document, the one
 marks route), and `--suite starred-tags` drives the actual list, tags module and marks client on a desktop and a phone
 host over an in-memory kind: the list without the module and on an older server, the bar and its counts, a row's
   chips, positive/NOT filters and their device memory, desktop right-click and phone chip holds, individual entry
   picking and the same partial bulk add/remove with exact Undo, the desktop hover card before and after interaction,
-  an entry's panel, the manage panel, tag-all-shown in chunks with Undo, U19's row identity, a way in and no write to the
+  an entry's panel, the manage panel, tag-all-shown in chunks with partial Undo preserving concurrent unrelated tags,
+  U19's row identity, a way in and no write to the
   item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of the tagged list on
   both hosts (mount, one tag change, positive/NOT chips, one picked row and the text filter), observations only.
 

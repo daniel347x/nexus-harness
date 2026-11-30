@@ -188,19 +188,19 @@ class Items(ScratchCase):
         before = self.store.path.read_bytes()
         for bad in ({}, {'add': 'swarm01'}, {'add': ['UPPER01']}, {'add': ['ab']}, {'add': [3]}, {'remove': [None]},
                     {'add': ['swarm01'], 'tags': ['swarm01']}, {'tags': 'swarm01'}, {'tags': ['swarm01'], 'x': 1},
-                    {'add': [f'tag{n:05d}' for n in range(33)]}, {'name': 'not a tag'}, ['swarm01'], 'swarm01'):
+                    {'name': 'not a tag'}, ['swarm01'], 'swarm01'):
             with self.assertRaises(marks.MarkError) as caught:
                 self.write({MESSAGE: bad})
             assert caught.exception.code == 400, bad
         assert self.store.path.read_bytes() == before
 
-    def test_an_item_carries_at_most_the_limit(self):
-        limit = marks.ItemTagsKind.TAGS_MAX
-        ids = [f'tag{n:05d}' for n in range(limit)]
+    def test_an_item_has_no_tag_count_cap_on_write_or_read(self):
+        ids = [f'tag{n:05d}' for n in range(200)]
         assert self.write({MESSAGE: {'add': ids}})[MESSAGE] == {'tags': ids}
-        with self.assertRaises(marks.MarkError) as caught:
-            self.write({MESSAGE: {'add': ['onemore1']}})
-        assert caught.exception.code == 400 and self.entries()[MESSAGE] == {'tags': ids}
+        assert self.write({MESSAGE: {'add': ['onemore1']}})[MESSAGE] == {'tags': ids + ['onemore1']}
+        assert self.entries()[MESSAGE] == {'tags': ids + ['onemore1']}
+        self.write({MESSAGE: {'remove': ids}})
+        assert self.entries()[MESSAGE] == {'tags': ['onemore1']}
 
     def test_thousands_of_tagged_items_all_stay(self):
         keys = [f'item:opencode:ses_fixture256abc@msg_{n}' for n in range(3000)]

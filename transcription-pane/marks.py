@@ -373,10 +373,10 @@ class ModelChoicesKind(DocumentKind):
 #   id=opc-marks@ItemTagsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The ★ Starred list's colour-coded tags as one declared single-document kind (app-marks/item-tags.json through MarkDocument; no route store lock or loader of its own). Two key forms in the one document: tag:<id> is a tag {name color created} whose opaque id never changes so a rename or recolour is one entry; item:<item key> is {tags: [ids]} keyed by the ★ list's own permanent item key and never a copy of the item. Commands are partial and merge into the entry a fresh locked read yields so two devices keep each other's changes: a tag takes name and/or color; an item takes add and/or remove lists or tags to set the list whole (the client's Undo). An item left with no tag has no entry. Removing a tag takes its id off every item in that same publication. An id no tag defines is ignored by readers. The item kind's index and the stars are never read or written here.,
+#   comment=Colour-coded tags on permanent item keys as one declared Library document through MarkDocument, with no star or saved-copy dependency. Tag definitions have stable ids and partial name or colour edits; item add/remove commands merge under the fresh-read lock and tags can replace a whole list. No tag-count cap or expiry. Deleting a definition removes known assignments in the same publication; readers ignore undefined ids. The item index stars notes and bodies are never read or written here.,
 # ]
 class ItemTagsKind(DocumentKind):
-    """`item-tags`: Dan's colour-coded tags for the ★ Starred list's items, in one Library document.
+    """`item-tags`: Dan's colour-coded tags for any permanently keyed item, in one Library document.
 
     Two key forms. `tag:<id>` is a tag, {name, color, created}: the id is opaque and permanent, so renaming or
     recolouring a tag is one entry however many items carry it. `item:<item key>` is an item's tags, {tags: [<id>, …]},
@@ -386,7 +386,8 @@ class ItemTagsKind(DocumentKind):
     A command is partial and merges into the entry a fresh locked read yields (as model-choices does), so a phone and
     a desktop tagging at once keep each other's changes: a tag takes {name?, color?} (a new tag needs its name; the
     colour is one of COLORS, grey by default); an item takes {add?: [ids], remove?: [ids]}, or {tags: [ids]} to set its
-    list whole (the client's Undo sends an entry back as it was). An item left with no tag has no entry. null removes
+    list whole (an explicit whole-list restore). Bulk tagging undoes with inverse partial commands, preserving
+    unrelated device edits. An item left with no tag has no entry. null removes
     an entry; removing a tag also takes its id off every item, in that same publication (write). An id no tag defines
     is ignored by readers. No cap on tags or on tagged items, and nothing expires.
     """
@@ -394,7 +395,6 @@ class ItemTagsKind(DocumentKind):
     name, mark, forms = 'item-tags', 'item_tags', frozenset({'item', 'tag'})
     COLORS = ('red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray')
     NAME_MAX = 40   # a tag's name, after its whitespace is folded
-    TAGS_MAX = 32   # the tags one item carries
     ID = re.compile(r'[a-z0-9]{4,24}\Z')
 
     @classmethod
@@ -408,9 +408,9 @@ class ItemTagsKind(DocumentKind):
     @classmethod
     def _ids(cls, value, what):
         """A list of tag ids, each once, in the order given; ValueError for anything else."""
-        if (not isinstance(value, list) or len(value) > cls.TAGS_MAX
+        if (not isinstance(value, list)
                 or not all(isinstance(tag, str) and cls.ID.fullmatch(tag) for tag in value)):
-            raise ValueError(f'{what} is a list of at most {cls.TAGS_MAX} tag ids')
+            raise ValueError(f'{what} is a list of tag ids')
         return list(dict.fromkeys(value))
 
     def _tag(self, value, old, now):
@@ -437,8 +437,6 @@ class ItemTagsKind(DocumentKind):
             gone = set(self._ids(value.get('remove', []), 'remove'))
             tags = [tag for tag in (old or {}).get('tags', []) if tag not in gone]
             tags += [tag for tag in self._ids(value.get('add', []), 'add') if tag not in tags]
-        if len(tags) > self.TAGS_MAX:
-            raise ValueError(f'an item carries at most {self.TAGS_MAX} tags')
         return {'tags': tags} if tags else None
 
     def check(self, key, value, old, now):
@@ -461,7 +459,7 @@ class ItemTagsKind(DocumentKind):
                     and 0 < len(value['name']) <= self.NAME_MAX and value['color'] in self.COLORS
                     and _number(value['created']))
         return (form == 'item' and set(value) == {'tags'} and isinstance(value['tags'], list)
-                and 0 < len(value['tags']) <= self.TAGS_MAX
+                and bool(value['tags'])
                 and all(isinstance(tag, str) and bool(self.ID.fullmatch(tag)) for tag in value['tags']))
 
     def write(self, shard, body):

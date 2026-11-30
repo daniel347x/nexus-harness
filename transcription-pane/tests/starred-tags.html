@@ -25,6 +25,7 @@
     sticky: 'under a tag filter an item being tagged stays listed while its panel is open and leaves when the panel closes',
     manage: 'rename and recolour are one command each and repaint every row carrying the tag; delete asks once, takes the tag off every item and puts its lit chip out',
     bulk: "Tag all shown tags every item the list shows in chunks of 100 keys, Untag takes it off them, and Undo restores each item's tags exactly",
+    bulkConcurrent: 'bulk Undo restores only the intended tag membership and preserves unrelated tags added by another device before the command or before Undo',
     keyed: 'tagging one item repaints its row alone: every other row keeps its node (U19) and the list keeps its place',
     wayIn: 'a way in (aimList) puts the lit chips out as it clears the text filter; an unchanged aim repaints nothing',
     phone: 'phone: the bar is one line that slides sideways, the hold menu offers 🏷 Tags, and a tagged row keeps its one-line head at 375 and 390 px',
@@ -548,13 +549,43 @@
         undo.click(); await h.settled(6, 'the undo chunks'); await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the undo receipt');
         const back = Object.fromEntries(Object.entries(h.F.tags).filter(([k]) => k.startsWith('item:')));
         const exact = JSON.stringify(back) === JSON.stringify(Object.fromEntries(Object.entries(start).filter(([k]) => k.startsWith('item:')))) &&
-          h.F.tagPosts.slice(3).every(p => Object.values(p.set).every(v => v === null || Array.isArray(v.tags)));
+          h.F.tagPosts.slice(3).every(p => Object.values(p.set).every(v => JSON.stringify(v) === JSON.stringify({remove: [SWARM]})));
         // Untag the shown: only the ten that carry it are named.
         h.panel().querySelector('.opc-tags-none').click(); await h.settled(7, 'the untag'); await sleep(30);
         const untag = Object.keys(h.F.tagPosts[6].set).length === 10 && many.slice(0, 10).every(e => !(e.key in h.F.tags)) && JSON.stringify(h.F.tags[many[15].key]) === JSON.stringify({tags: [IDEA]});
         await h.closePanel();
         check(ROW.bulk, shown === 230 && labels && JSON.stringify(sizes.slice(0, 3)) === JSON.stringify([100, 100, 20]) && firstAdds && carried && kept && painted && offered && exact && untag,
           {shown, labels, sizes, firstAdds, carried, kept, painted, offered, exact, untag});
+      });
+    });
+
+    await scenario(ROW.bulkConcurrent, async () => {
+      await withMount({entries: six(), tags: tagged3()}, async h => {
+        const has = (key, ids) => JSON.stringify([...(h.F.tags[key]?.tags || [])].sort()) === JSON.stringify([...ids].sort());
+        // A second device changes the store without this page first learning the new assignment.
+        h.F.tags[K.a].tags.push(BUG); h.F.tagRev++;
+        h.selectControl().click();
+        h.pickOf(h.rowOf(K.a)).click(); h.pickOf(h.rowOf(K.d)).click();
+        h.strip().querySelector('.opc-tags-picked-edit').click(); await sleep(20);
+        h.pick(IDEA).click(); await sleep(10);
+        h.panel().querySelector('.opc-tags-all').click(); await h.settled(1);
+        await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the concurrent add receipt');
+        const added = has(K.a, [SWARM, BUG, IDEA]) && has(K.d, [BUG, IDEA]);
+        // Another unrelated assignment lands between the command's reply and the Undo tap.
+        h.F.tags[K.d].tags.push(SWARM); h.F.tagRev++;
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(2);
+        await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the concurrent add Undo');
+        const addUndo = has(K.a, [SWARM, BUG]) && has(K.d, [BUG, SWARM]) &&
+          Object.values(h.F.tagPosts[1].set).every(value => JSON.stringify(value) === JSON.stringify({remove: [IDEA]}));
+        h.pick(SWARM).click(); await sleep(10);
+        h.panel().querySelector('.opc-tags-none').click(); await h.settled(3);
+        await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the concurrent remove receipt');
+        h.F.tags[K.a].tags.push(IDEA); h.F.tagRev++;
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(4);
+        await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the concurrent remove Undo');
+        const removeUndo = has(K.a, [SWARM, BUG, IDEA]) && has(K.d, [BUG, SWARM]) &&
+          Object.values(h.F.tagPosts[3].set).every(value => JSON.stringify(value) === JSON.stringify({add: [SWARM]}));
+        check(ROW.bulkConcurrent, added && addUndo && removeUndo && !h.F.starWrites.length, {added, addUndo, removeUndo});
       });
     });
 

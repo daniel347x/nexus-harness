@@ -1143,7 +1143,7 @@
   //   id=opc-pane@opcItemStars.menuControls,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the shared item menu from caller-owned handlers: 🔊 Read aloud (only the ★ list supplies it, and only for a speakable entry, as its first action) Edit/Add note 🏷 Tags (only the ★ list supplies it, where the page has the tags) star ↩ Reply Copy text (the row's exact source through the caller's getter) Copy for Manager (the annotated copy) Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
+  //   comment=Builds the shared item menu from caller-owned handlers: Read aloud for a speakable Starred entry, Edit/Add note, Tags where the caller supplies the one tags panel, star, Reply, exact Copy text, annotated Copy for Manager, Large view and Delete note. Starred alone supplies removeBoth for its one-confirmation combined action. Missing handlers omit actions and titles overrides hover text; no action implies another mark.,
   // ]
   function menuControls(el, {note = '', starred = true, again = false, call = false, listen = null, edit = null, tags = null, star = null, reply = null, waiting = false, copy = null, copyText: copyTextAction = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
     const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
@@ -1237,10 +1237,10 @@
   //   id=opc-pane@opcItemStars.itemMenu,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ⋯ of one conversation entry (a message's head, a tool bar) or rounds-list row: the ★ list's own entry menu (entryMenu) for that row's item, by its stamped star (star(): {key, ref}; hidden while the row has none, painted by paint as its ☆ is). Built as it opens (itemControls), from the item as it is then: Edit note (Add note only where a note can be saved: starred, a star still being saved, or an item keeping its note), Remove star or ☆ Star (the row's ☆ toggle itself: set with the row's ref, never asked, the conversation and its rounds list being one conversation's view), ↩ Reply (the page's own handler for that row when it gives one, the same its ↩ calls; else replyTo from the item's record), Copy text (only where the caller supplies the row's own source getter, so only conversation message rows: that row's exact Markdown through the row read, never the annotated copy) and Copy for Manager (the ★ list's block; an item never starred from describe's record), ⤢ Large view (only where the page gives one: the rounds list's own press-and-hold reader) and, only with a note, Delete note (always asked). hint(): the row's own facts for an item the index does not hold (describe). Its panel mounts in the row (the nearest article or li, never inside a tool bar's summary), so the page's tap rules there hold for it and it goes with the row; its tap never reaches what it sits in.,
+  //   comment=The shared entry menu for a conversation or rounds row, addressed by its stamped item key rather than a lit star. Actions are built at opening from current facts: note where saveable, the row's star toggle and Reply, exact Copy text where supplied, Copy for Manager, Large view where supplied and asked Delete note. A rounds caller may enable Tags through the one tags module, on never-starred items too. The native menu mounts in the row so its presses never jump or inspect.,
   // ]
-  function itemMenu(star, hint = null, {className = '', reply = null, large = null, copyText: copySource = null} = {}) {
-    const node = document.createElement('button'), entry = {node, star, hint, reply, large, copySource, seen: false};
+  function itemMenu(star, hint = null, {className = '', reply = null, large = null, tags = false, copyText: copySource = null} = {}) {
+    const node = document.createElement('button'), entry = {node, star, hint, reply, large, tags, copySource, seen: false};
     node.type = 'button'; node.className = 'opc-item-more' + (className ? ' ' + className : ''); node.hidden = true; node.textContent = '⋯';
     node.title = 'This entry’s actions: its note, its star, ↩ Reply, ' + (copySource ? 'Copy text, ' : '') + 'Copy for Manager';
     const panel = entryMenu(node, () => itemControls(entry), node.ownerDocument, {mount: menu => (node.closest('article, li') || node.parentElement)?.append(menu)});
@@ -1257,6 +1257,7 @@
     const note = noteOf(key), starred = isStarred(key), replies = replyView(), doc = entry.node.ownerDocument, text = entry.hint?.()?.text || '';
     return menuControls(maker(doc), {note, starred, call: record.kind === 'call',
       edit: noteEditor() && (starred || !!note) ? () => editFrom(entry) : null,
+      tags: entry.tags && tagging()?.offered() ? () => tagging().edit(key, entry.node, record.excerpt || '') : null,
       star: () => { const now = entry.star(); if (validStar(now)) void set(now, !isStarred(now.key)); },
       reply: entry.reply || (replies ? () => replyTo(star, record, text) : null), waiting: !!replies?.waiting?.(key),
       copy: () => void copyItem(key, record, doc), copyText: entry.copySource ? () => void copyCurrent(entry, doc) : null,
