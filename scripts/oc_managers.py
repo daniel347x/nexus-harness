@@ -31,7 +31,9 @@ registered inbox agent session calls as kind `inbox`, label Inbox-NNN (as_inbox)
 retired tag) routes nothing; the directory notes it.
 The watch (current_watch): the most recent open sub-session whose page carries #mgr-watch runs it; several → a warning
 (the others stand down); a page carrying both tags is both, with a note. With no such page open, the inbox agent runs it
-(its hourly check-in, oc.sh timer --watch --inbox); a page always wins. Election is never coverage (`Coverage:`).
+(its hourly check-in, which the engine's keeper wakes as the watch role's duty); a page always wins. Election is never
+coverage (`Coverage:`). `Dan waits on:` lists the programs the Manager marked waited on (oc.sh standing wait-on): the
+delivery table sends their finish, HALT, question or death to the primary at once.
 """
 from __future__ import annotations
 
@@ -522,13 +524,14 @@ def _inbox_entry(agent: dict) -> dict:
 #   id=oc-managers@read_standing,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Seats' one health reading of every declared standing role (spec D0GOY0 §16), with the engine keeper's heartbeat and the watch's coverage record: what oc.sh managers' Engine, Watch, Allocator and Inbox lines and its JSON read, in place of the host's coverage record (read_coverage, watch_health: deleted). Unreadable: {error}, never covering.,
+#   comment=Seats' one health reading of every declared standing role (spec D0GOY0 §16), with the engine keeper's heartbeat, the watch's coverage record and the programs Dan is waiting on (the delivery table's mark, policy.waits): what oc.sh managers' Engine, Watch, Allocator, Inbox and Dan-waits-on lines and its JSON read, in place of the host's coverage record (read_coverage, watch_health: deleted). Unreadable: {error}, never covering.,
 # ]
 def read_standing(now=None) -> dict:
     """{"roles": {role: {state, reason, title, session, page, facts}}, "keeper": {pass, at, errors} | None,
-    "coverage": the watch's coverage record | None}; {"error": why} when the engine's store cannot be read."""
+    "coverage": the watch's coverage record | None, "waits": [the waited-on marks]}; {"error": why} when the engine's
+    store cannot be read."""
     try:
-        from engine.seats import Seats, health as seat_health
+        from engine.seats import Seats, health as seat_health, policy
         s = Seats.open()
         roles = {}
         for name in s.roles.roles:
@@ -538,7 +541,8 @@ def read_standing(now=None) -> dict:
                            "page": r.holder.page if r.holder else None, "facts": r.facts}
         beat = seat_health.keeper(s.store)
         keeper = {k: beat.get(k) for k in ("pass", "at", "errors")} if beat else None
-        return {"roles": roles, "keeper": keeper, "coverage": seat_health.coverage(s.store)}
+        return {"roles": roles, "keeper": keeper, "coverage": seat_health.coverage(s.store),
+                "waits": policy.waits(s.store)}
     except Exception as e:  # noqa: BLE001
         return {"error": f"the engine's store could not be read ({str(e)[:160]})"}
 
@@ -912,6 +916,9 @@ def render(state: dict) -> str:
         if name not in shown:   # any other declared standing role: one line from the same reading (§11.2)
             who = " ".join(x for x in (reading.get("title"), reading.get("session")) if x) or "none"
             lines.append(f"{name.capitalize()}: {reading['state']} · {who} · {reading['reason']}")
+    if (state.get("standing") or {}).get("waits"):   # the delivery table's mark (oc.sh standing wait-on)
+        import oc_standing
+        lines.append(oc_standing.waits_line(state["standing"]["waits"]))
     lines.extend(f"⚠️  {login['warning']}" for login in state.get("claude_logins", []) if login.get("warning"))
     if state.get("archive"):
         lines.append(f"Archive: {state['archive']['line']} (oc.sh archive_schedule --status)")

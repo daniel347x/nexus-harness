@@ -15,16 +15,19 @@ What a caller learns:
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
 
 What it hides: the look cadence, turn-end detection (the newest input and the turn's phase, a background wait included),
-the handover grace (a self-resumed Conductor is followed, never rung), the facts comparison, the ring table and the
-journal's events. The ring's delivery is the inbox's (``oc_inbox_agent.ring``: the role's queue while the inbox covers,
-else the primary at once, today's classes until S-D's table), reached through the injectable world as the batch reaches
-the inbox's relay. It writes only ``sb_*`` (and the journal through the store) and imports the Store and Seats.
+the handover grace (a self-resumed Conductor is followed, never rung), the facts comparison, which event a turn end is
+and the journal's events. Each event's class is the delivery table's (Seats' ``policy``, §17): ``log only`` is
+journalled and never rung; anything else is rung with its class. The ring's delivery is the inbox's
+(``oc_inbox_agent.ring``: at once, an urgent item the keeper sends on its next pass; batch, the role's queue), reached
+through the injectable world as the batch reaches the inbox's relay. It writes only ``sb_*`` (and the journal through
+the store) and imports the Store and Seats.
 """
 from __future__ import annotations
 
 import json
 import time
 
+from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
 from ..store import Store
 
 SCHEMA_NAME = "sb.watches"
@@ -49,6 +52,7 @@ KEEP_DAYS = 7                        # a watch quiet this long closes; a closed 
 CAUSES = ("relay", "ask", "dan", "manager", "resume", "notice", "peer", "unknown")
 LOG_ONLY = ("relay", "ask", "resume", "notice", "peer")
 STALL = ("dan", "manager", "unknown")
+STEERS = ("dan", "manager")          # a steer: after one, a program that had already finished only rests (§17, S-D)
 RESUME_KINDS = ("launch", "follow-up", "recovery", "restart")
 MANAGER_SENDERS = ("manager", "fork")                    # a Manager's fork acts as its Manager (oc_steer.voice)
 NOTICE_SENDERS = ("host", "script", "allocator", "runtime")
@@ -290,13 +294,14 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Switchboard,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Switchboard's step in the keeper's pass (§15, §21): every live watch is looked at (open every 15 s; a rang one every minute, every ten after an hour); a new input is journalled steer.arrived with its cause; a turn end (done, attention, gone, or idle with a background wait) is classified once, after the handover grace for a Conductor (a self-resumed Conductor is followed, never rung): changed facts ring (socket.landed, seat.halted, seat.gone), attention or doubt rings, a stall after Dan's or a Manager's word with no background wait rings once (seat.stalled), anything else is logged only (seat.rested, seat.waiting). Rings go to the Manager on duty through the world's ring (oc_inbox_agent.ring). Unreadable phase decides nothing.,
+#   comment=The Switchboard's step in the keeper's pass (§15, §21): every live watch is looked at (open every 15 s; a rang one every minute, every ten after an hour); a new input is journalled steer.arrived with its cause; a turn end (done, attention, gone, or idle with a background wait) is decided once, after the handover grace for a Conductor (a self-resumed Conductor is followed, never rung), as one event: changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word with no background wait (seat.stalled), else seat.rested or seat.waiting; a program whose facts already hold its finish only rests after a steer. The delivery table classes each event (Seats' policy): log only is journalled, never rung; anything else rings the Manager on duty with its class through the world's ring (oc_inbox_agent.ring). Unreadable phase decides nothing.,
 # ]
 class Switchboard:
     """The Manager on duty's watches on one store. ``world`` (tests) replaces the readers and the ring: ``look(target)
     → {phase, input, stamp, stamp_read, reasons, why}``, ``facts(watch) → program/socket facts``, ``conductor_of(program)
-    → session | None``, ``ring(watch, ring, now=) → {n, to, summary}``, ``settle(now=) → {settled, returned,
-    lapsed}`` (the fork doorbells' claims on these rows, oc_inbox_agent.settle_claims)."""
+    → session | None``, ``classify(event, watch) → the delivery table's Verdict`` (default: Seats' policy on this
+    store), ``ring(watch, ring, now=) → {n, to, summary}``, ``settle(now=) → {settled, returned, lapsed}`` (the fork
+    doorbells' claims on these rows, oc_inbox_agent.settle_claims)."""
 
     def __init__(self, store: Store, seats=None):
         self.store = store
@@ -306,7 +311,7 @@ class Switchboard:
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One look at the watches → {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
         now = time.time() if now is None else now
-        world = {**_WORLD, **(world or {})}
+        world = {**_WORLD, "classify": self._delivery, **(world or {})}
         report: dict = {"did": [], "errors": []}
         for w in live(self.store):
             if now < self.next_look.get(w["id"], 0):
@@ -399,45 +404,57 @@ class Switchboard:
         return "; ".join(s for s in said if s) or None
 
     def _classify(self, w: dict, look: dict, mark: dict, turn: str, now: float, world: dict) -> str:
-        """One turn end, decided once (§15.3)."""
+        """One turn end, decided once (§15.3), as one event; its class the delivery table's (§17)."""
         facts = world["facts"](w)
         snap = snapshot(facts)
         found = changes(w.get("facts"), snap)
         why = mark.get("cause") or "unknown"
         mark["classified"] = [look.get("input"), turn]
-        ring = None
-        if turn == "gone":
-            if _finished(snap) and "unreadable" not in found:
-                return self._log(w, "seat.rested", snap, mark, now, why, "its session is gone after its Result",
-                                 state="closed")
-            ring = "gone"
+        ring, said = None, None
+        if turn == "gone" and _finished(snap) and "unreadable" not in found:
+            event, said = "seat.rested", "its session is gone after its Result"
+        elif turn == "gone":
+            event, ring = "seat.gone", "gone"
         elif found:
-            ring = found[0]
+            event, ring = EVENT_OF[found[0]], found[0]
         elif look.get("phase") == "attention":
-            ring = "attention"
+            event, ring = "seat.stalled", "attention"
         elif turn == "waiting":
-            return self._log(w, "seat.waiting", snap, mark, now, why, "; ".join(look.get("reasons") or []) or
-                             "idle, waiting on its own background work")
+            event, said = "seat.waiting", "; ".join(look.get("reasons") or []) or "idle, waiting on its own background work"
         elif why in LOG_ONLY:
-            return self._log(w, "seat.rested", snap, mark, now, why, f"rested after {SAID[why]}")
+            event, said = "seat.rested", f"rested after {SAID[why]}"
+        elif why in STEERS and _finished(snap):   # a Conductor resting after it answered a steer: nothing is owed
+            event, said = "seat.rested", f"rested after {SAID[why]}; its program had already finished"
         else:
-            ring = "stalled"
-        got = world["ring"](w, {"kind": ring, "changes": found, "cause": why, "facts": facts,
-                                "reasons": look.get("reasons") or [], "phase": look.get("phase")}, now=now) or {}
+            event, ring = "seat.stalled", "stalled"
+        verdict = world["classify"](event, w)
+        closing = "closed" if turn == "gone" else None
+        if verdict.cls == LOG_ONLY_CLASS:
+            return self._log(w, event, snap, mark, now, why, said or f"{ring} after {SAID[why]}", state=closing,
+                             delivery=verdict.why)
+        ring = ring or "stalled"   # a resting turn end the table still sends reads as a stop with no next step
+        got = world["ring"](w, {"kind": ring, "event": event, "class": verdict.cls, "why_class": verdict.why,
+                                "changes": found, "cause": why, "facts": facts, "reasons": look.get("reasons") or [],
+                                "phase": look.get("phase")}, now=now) or {}
         kept = snap if not snap.get("unreadable") else w.get("facts")   # doubt never replaces what was known
-        w = update(self.store, w["id"], state="closed" if ring == "gone" else "rang", rang_at=now,
+        w = update(self.store, w["id"], state=closing or "rang", rang_at=now,
                    rings=int(w.get("rings") or 0) + 1, kind=ring, last_item=got.get("n"), facts=kept, mark=mark)
-        self._event(EVENT_OF[ring], w, now, cause=why, changes=found, to=got.get("to"), item=got.get("n"),
-                    summary=got.get("summary"))
-        return f"{w['program'] or w['target']}: rang ({ring}, {SAID[why]}) → {got.get('to') or '?'}"
+        self._event(event, w, now, cause=why, changes=found, to=got.get("to"), item=got.get("n"),
+                    summary=got.get("summary"), delivery=verdict.cls)
+        return f"{w['program'] or w['target']}: rang ({ring}, {SAID[why]}, {verdict.cls}) → {got.get('to') or '?'}"
 
-    def _log(self, w, kind, snap, mark, now, why, said, *, state=None) -> str:
+    def _log(self, w, kind, snap, mark, now, why, said, *, state=None, delivery=None) -> str:
         fields = {"facts": snap if not snap.get("unreadable") else w.get("facts"), "mark": mark}
         if state:
             fields.update(state=state, closed_at=now)
         w = update(self.store, w["id"], **fields)
-        self._event(kind, w, now, cause=why, said=said)
+        self._event(kind, w, now, cause=why, said=said, **({"delivery": LOG_ONLY_CLASS} if delivery else {}))
         return f"{w['program'] or w['target']}: {kind} ({said}): logged, not rung"
+
+    def _delivery(self, event: str, w: dict):
+        """The delivery table's verdict for one event of this watch's program (Seats' policy, on this store)."""
+        from ..seats import policy
+        return policy.classify(event, program=w.get("program"), store=self.store)
 
     def _event(self, kind: str, w: dict, now: float, **fields) -> None:
         self.store.event("sb", kind, at=now, program=w.get("program"), session=w.get("target"), subject=w["key"],

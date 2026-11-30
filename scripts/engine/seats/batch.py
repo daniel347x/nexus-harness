@@ -18,7 +18,10 @@ A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → 
 
 Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
 the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
-``replied`` never send it again.
+``replied`` never send it again. Every window the batch opens (items found waiting without one, carried over, or
+unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
+once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
+reply: it goes out beside it, and each batch out is read in turn.
 
 ``advance(seats, role)`` is the keeper's step for duty kind ``batch`` (S-B's registry calls it); ``oc.sh inbox_agent
 tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats.
@@ -30,12 +33,11 @@ import hashlib
 import re
 import time
 
-from . import queue
+from . import policy, queue
 from .address import Unheld
 from .clock import RETRY_AFTER
 
 TOKEN = "📥"
-EVERY = 15 * 60                    # the window for items carried over or found waiting without one
 ARROW = r"(?:→|->|⟶|=>)"
 TARGET = r"\[ap:[A-Za-z0-9]+\]|(?:role:)?[a-z][a-z0-9_]*"
 REPLY_LINE = re.compile(
@@ -164,7 +166,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else read a sent batch's reply once without waiting (ask once when it has no answer line), else send a composed batch to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else compose one at the window's stored due time from the role's held items and items never seen by the inbox. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else read each sent batch's reply once without waiting (ask once when it has no answer line), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None) -> str | None:
@@ -177,11 +179,17 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
     doc = queue.read(seats.store, role)
     out = sorted((b for b in doc["batches"].values() if b.get("state") in queue.OUT),
                  key=lambda b: (b.get("created_at") or 0, b["id"]))
-    for state, step in (("replied", _settle), ("sent", _read), ("composed", _send)):
+    world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher)
+    for state, step in (("replied", _settle), ("composed", _send)):
         batch = next((b for b in out if b["state"] == state), None)
         if batch is not None:
-            return step(seats, role, batch, now=now, primary=primary, reader=reader, relay=relay, log=log,
-                        publisher=publisher)
+            return step(seats, role, batch, **world)
+    for batch in (b for b in out if b["state"] == "sent"):   # each batch out is read: an urgent one may sit beside
+        said = _read(seats, role, batch, **world)
+        if said is not None:
+            return said
+    if out and not any(i["state"] == "urgent" for i in queue.waiting(doc)):
+        return None   # one batch out at a time, except what the delivery table sends at once: it never waits for one
     return _compose(seats, role, now=now, force=force, log=log)
 
 
@@ -203,9 +211,10 @@ def _compose(seats, role, *, now, force, log) -> str | None:
             return None
         due = queue.due(doc)
         if due is None:
-            doc["window"] = {"opened_at": now, "every": EVERY, "why": "items waited without a window",
-                             "due_at": now + EVERY}
-            due = now + EVERY
+            every = policy.window()
+            doc["window"] = {"opened_at": now, "every": every, "why": "items waited without a window",
+                             "due_at": now + every}
+            due = now + every
         urgent = force or any(i["state"] == "urgent" for i in items)
         if not urgent and now < due:
             return None
@@ -282,7 +291,8 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
             if item and item.get("state") in queue.OPEN:
                 item["asked"] = int(item.get("asked") or 0) + 1
         if not doc.get("window"):
-            doc["window"] = {"opened_at": now, "every": EVERY, "why": f"{batch['id']} unanswered", "due_at": now + EVERY}
+            every = policy.window()
+            doc["window"] = {"opened_at": now, "every": every, "why": f"{batch['id']} unanswered", "due_at": now + every}
     log("unanswered", batch=batch["id"])
     return f"{batch['id']}: asked once, still no answer line: its items ride the next batch"
 
@@ -332,8 +342,9 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
                 left.append(n)
         d["batches"][batch["id"]].update(state="answered", answered_at=now, left=left)
         if left and not d.get("window"):
-            d["window"] = {"opened_at": now, "every": EVERY, "why": f"carried over from {batch['id']}",
-                           "due_at": now + EVERY}
+            every = policy.window()
+            d["window"] = {"opened_at": now, "every": every, "why": f"carried over from {batch['id']}",
+                           "due_at": now + every}
     for n in noted:
         log("noted", batch=batch["id"], n=n)
     try:

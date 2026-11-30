@@ -99,9 +99,11 @@ def _queue(inbox: dict) -> dict:
             item["reply"] = "role:allocator"   # §12.2: the allocator's notices are answered to the role, never a page
         items[str(key)] = item
     window = inbox.get("window") or None
-    if window:
+    if window:   # the delivery table's window, always (§17): an hourly window kept while Claude ran hot is cut to it
+        from . import policy
         window = dict(window)
-        window["due_at"] = float(window.get("opened_at") or time.time()) + float(window.get("every") or 0)
+        window["every"] = min(float(window.get("every") or policy.window()), policy.window())
+        window["due_at"] = float(window.get("opened_at") or time.time()) + window["every"]
     findings = {k: dict(v) for k, v in (inbox.get("findings") or {}).items()}
     for day, pages in (inbox.get("published") or {}).items():   # oc_inbox_agent.PUBLISHED: the day's log pages
         if isinstance(pages, dict) and pages:

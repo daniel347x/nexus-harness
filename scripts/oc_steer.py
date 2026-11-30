@@ -1409,7 +1409,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged; --tripwire is primary only. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
+#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table (delivery_class, engine.seats.policy): at once goes straight to the primary whoever is on duty (the tripwire, the allocator's money and runaway kinds, an opening for Dan or an RTM halt), log only is journalled and never sent, batch goes to the Manager on duty as before (its item records the class). Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1447,16 +1447,22 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 
     current = str(handle or "").strip().lower() in ("current", "")
     primary = str(handle or "").strip().lower() == "primary"
-    if tripwire and current:            # a trip is an emergency: the current primary itself, never the inbox's batch
-        current, primary = False, True
     sender = note = None
     warnings: list[str] = []
+    kinds = verdict = None
     if non:
         if args.session is not None and not fixed:
             return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
         if under:
             return refused(f"--under is a Manager's own ruling under a recorded delegation; {caller_label} is not "
                            "a Manager")
+        if not inbox:   # to the Manager on duty: a structured message takes its class from the delivery table (§17)
+            kinds, verdict = delivery_class(text, caller_label, who)
+        if verdict is not None and (current or primary):
+            if verdict.cls == "log only":
+                return logged_only(caller_label, kinds, verdict, text)
+            if verdict.cls == "at once":   # straight to the primary (the tripwire, a money warning, a word for Dan)
+                current, primary = False, True
     else:
         nnn, source = stamp or manager_session_and_source(args)
         if not stamp:
@@ -1472,23 +1478,29 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         from engine.seats import Seats
         return await run_standing(args, Seats.open().resolve(f"role:{role}"), text, sender, who=who,
                                   allocator=allocator, relay=getattr(args, "relay", None))
+    at_once = verdict is not None and verdict.cls == "at once"
     if current or primary or inbox:
         duty = (oc_managers.inbox_target(state) if inbox else
-                oc_managers.current_target(state, manager=not non, primary=primary, allocator=allocator))
+                oc_managers.current_target(state, manager=not non, primary=primary, allocator=allocator and not at_once))
         if duty["id"] is None:
             return refused(duty["why"], sender=sender)
         if duty.get("kind") == "inbox":
-            return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note)
+            return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note,
+                                   delivery=(kinds, verdict) if verdict is not None else None)
         tid, conv = duty["id"], duty["conversation"]
-        why = duty["how"] if primary else f"the Manager on duty: {duty['how']}"
+        why = (f"{duty['how']}, at once (the delivery table: {verdict.why})" if at_once else
+               duty["how"] if primary else f"the Manager on duty: {duty['how']}")
         warnings = duty.get("warnings") or []
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
         if (non and not fixed and kind != "inbox" and tid and tid == state.get("current")
-                and oc_managers.norm(handle.strip().strip("`'\"")) == tid):
+                and oc_managers.norm(handle.strip().strip("`'\"")) == tid and not at_once):
+            if verdict is not None and verdict.cls == "log only":
+                return logged_only(caller_label, kinds, verdict, text)
             duty = oc_managers.current_target(state)
             if duty.get("kind") == "inbox":
-                return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note)
+                return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note,
+                                       delivery=(kinds, verdict) if verdict is not None else None)
     policy_who = {"kind": "session"} if fixed else who
     rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
@@ -1574,6 +1586,33 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     return await run_opencode(args, resolve_sid_prefix(conv["id"], sessions), short, None, text, sender, manager=ctx)
 
 
+def delivery_class(text: str, label: str | None, who: dict | None = None) -> tuple:
+    """A non-Manager's message to the Manager on duty → (its kinds, the delivery table's verdict) when it is structured
+    (a notice sender's fixed label, the allocator's headline kind, an opening for Dan or an RTM halt: engine.seats.policy
+    kind_of); (None, None) for free text, which the inbox's disposition classes."""
+    from engine.seats import policy
+    kinds = policy.kind_of(label, text)
+    if not kinds:
+        return None, None
+
+    def store():
+        from engine.seats import Seats
+        return Seats.open().store
+    return kinds, policy.classify(kinds, sender=label, program=(who or {}).get("program"), store=store)
+
+
+def logged_only(label: str, kinds, verdict, text: str) -> int:
+    """A message the delivery table logs only: journalled (`oc.sh inbox_agent log` shows it), never sent."""
+    import oc_inbox_agent
+    oc_inbox_agent.log_event("logged", sender=label, kinds=list(kinds or ()), summary=" ".join(text.split())[:300],
+                             why=verdict.why)
+    print("=" * 96)
+    print(f"STEER → the Manager on duty   from {label}")
+    print(f"LOGGED ONLY: the delivery table logs {'/'.join(kinds or ())} from {label} ({verdict.why}): nothing sent "
+          "(`oc.sh inbox_agent log` shows it).")
+    return 0
+
+
 # @beacon[
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,
@@ -1581,8 +1620,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
 #   comment=Admit and deliver one message to the inbox with its true sender label and 📥N. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the registered allocator includes its page as the reply route. Arrival is recorded only on delivery.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
-                    sender: str | None, note: str | None) -> int:
-    """Deliver one message to the covering inbox agent (current_target / inbox_target), or preview without admission."""
+                    sender: str | None, note: str | None, delivery: tuple | None = None) -> int:
+    """Deliver one message to the covering inbox agent (current_target / inbox_target), or preview without admission.
+    `delivery`: (its kinds, the delivery table's verdict) for a structured message, recorded on its item so the
+    inbox's `hold` applies the table's class (delivery_class)."""
     import oc_inbox_agent
     agent = duty["inbox"]
     kind = oc_managers.kind_of(who)
@@ -1620,7 +1661,8 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
         n = int(oc_inbox_agent.load().get("next_item") or 1)
     else:
         n = oc_inbox_agent.admit(session=agent["session"], sender=label, sender_kind=sender_kind, program=program,
-                                 reply=reply_route, sid=None, verb=verb, under=under, text=text)
+                                 reply=reply_route, sid=None, verb=verb, under=under, text=text,
+                                 kinds=delivery[0] if delivery else None, verdict=delivery[1] if delivery else None)
     body = oc_inbox_agent.tagged(n, text)
     if allocator:
         message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_line)

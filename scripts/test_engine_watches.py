@@ -357,8 +357,7 @@ def test_the_fork_doorbells_claim_still_takes_a_stop(tmp_path, monkeypatch):
     assert got["claimed"] and ia.claimed(got["key"])["state"] == "waiting"
     world = World()
     words = lambda target: (0, f"✅ {COND} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n")  # noqa: E731
-    real = {**world.world(), "ring": lambda w, ring, now: ia.ring(w, ring, now=now, words=words,
-                                                                 band_reader=lambda: ("cold", "test"))}
+    real = {**world.world(), "ring": lambda w, ring, now: ia.ring(w, ring, now=now, words=words)}
     sb = Switchboard(ia.seats().store)
     world.turn("done", result="[ap:LEG2]", state="done", landed="Result", heading="3:## Result")
     for at in (time.time(), time.time() + W.HANDOVER_GRACE + 1):

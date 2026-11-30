@@ -136,9 +136,10 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
             sender: str | None = None, kind: str | None = None, now: float | None = None) -> Delivery:
     """Send ``text`` to the holder of the role ``address`` names, once per ``key`` (default: a fresh one). Raises
     ``Unheld`` when nobody holds the role, ``ValueError`` for an address that is not a role's."""
-    if str(address or "").strip().lower() == MANAGER:   # the Manager on duty's messages are queued, never sent at once
-        raise ValueError("a message to the Manager on duty is admitted into the inbox's queue (oc_steer.run_inbox) "
-                         "until the delivery table classifies it (S-D); resolve('manager') names the holder")
+    if str(address or "").strip().lower() == MANAGER:   # classed by the delivery table where it enters, never here
+        raise ValueError("a message to the Manager on duty takes its class from the delivery table (engine.seats.policy) "
+                         "where it enters: oc_steer.run_manager (a notice), oc_inbox_agent.ring (a watch's ring) and "
+                         "hold (the inbox's disposition); resolve('manager') names the holder")
     resolved = resolve(seats, address)
     if resolved.kind != "role":
         raise ValueError(f"{address!r} is not a standing role's address (a program or socket is relayed by oc_steer)")

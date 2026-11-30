@@ -146,11 +146,11 @@ def add(world, *conductors):
         world["host"].states[row["execution_id"]] = st
 
 
-def steered(monkeypatch, route, result, *, wake_error=None):
-    """forklift_wait on a final report ending STEERED `route`, with the inbox filing and the inbox wake faked →
-    (exit code, what was filed, the wakes)."""
+def steered(monkeypatch, route, result):
+    """forklift_wait on a final report ending STEERED `route`, with the inbox filing faked → (exit code, what was
+    filed)."""
     import oc_inbox_agent
-    filed, wakes = {}, []
+    filed = {}
 
     def pending_relay(receipt, text, *, program=None, recommends=None):
         filed.update(receipt=receipt, program=program, text=text)
@@ -158,77 +158,46 @@ def steered(monkeypatch, route, result, *, wake_error=None):
             raise result
         return result
 
-    def wake(held):
-        wakes.append(held)
-        if wake_error:
-            raise wake_error
-
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
         result_text.append(f"[ap:RECEIPT] Forklift report.\nROUTE: STEERED → [ap:PROG1] {route}\n"
                            "Conductor -212 still owns its disposition and any declined launch.\n")
         return 0
 
     monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
-    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", wake)
     monkeypatch.setattr(oc_seat, "wait_any", wait)
-    return oc_seat.fork_wait(FORK, doorbell="launch", max_s=60, caller=CALLER), filed, wakes
+    return oc_seat.fork_wait(FORK, doorbell="launch", max_s=60, caller=CALLER), filed
 
 
-def test_a_pending_steer_is_held_for_the_batch_and_the_inbox_is_woken_to_arm_its_own_tick(world, monkeypatch, capsys):
-    code, filed, wakes = steered(monkeypatch, "(pending)", {"filed": True, "n": 7, "ticking": False})
+def test_a_pending_steer_is_held_for_the_batch_and_nothing_is_woken(world, monkeypatch, capsys):
+    """The engine's keeper sends the batch that carries it: the fork's doorbell wakes no one (S-D: the dead tick wake,
+    `_wake_inbox_tick`, is gone)."""
+    code, filed = steered(monkeypatch, "(pending)", {"filed": True, "n": 7, "urgent": False})
     out = capsys.readouterr().out
-    assert code == 0 and wakes == ["📥7"]
+    assert code == 0 and not hasattr(oc_seat, "_wake_inbox_tick")
     assert filed["receipt"] == "[ap:RECEIPT]" and filed["program"] == "[ap:PROG1]"
     assert "nobody has launched" in filed["text"] and oc_seat.PENDING_OWNER in filed["text"]
     assert "Its route: Conductor -212 still owns its disposition" in filed["text"]
     assert "pending relay held as 📥7 for the inbox's batch" in out
 
 
-def test_a_pending_steer_with_a_live_tick_wakes_no_one(world, monkeypatch, capsys):
-    code, filed, wakes = steered(monkeypatch, "(queued, pending)", {"filed": True, "n": 8, "ticking": True})
-    assert code == 0 and filed and wakes == [] and "held as 📥8" in capsys.readouterr().out
-
-
 def test_a_delivered_pending_route_is_filed_and_an_absorbed_one_is_not(world, monkeypatch, capsys):
-    assert steered(monkeypatch, "(delivered, pending)", {"filed": True, "n": 9, "ticking": True})[1]
+    assert steered(monkeypatch, "(delivered, pending)", {"filed": True, "n": 9, "urgent": False})[1]
     capsys.readouterr()
-    code, filed, wakes = steered(monkeypatch, "(absorbed)", {"filed": True, "n": 10, "ticking": False})
-    assert code == 0 and filed == {} and wakes == [] and "📥" not in capsys.readouterr().out
+    code, filed = steered(monkeypatch, "(absorbed)", {"filed": True, "n": 10, "urgent": False})
+    assert code == 0 and filed == {} and "📥" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("result, wake_error, why", [
-    ({"filed": False, "why": "stopped"}, None, "no inbox covers"),
-    (RuntimeError("unreadable state"), None, "pending relay not filed"),
-    ({"filed": True, "n": 11, "ticking": False}, RuntimeError("refused"), "held as 📥11, but the inbox was not woken"),
+@pytest.mark.parametrize("result, why", [
+    ({"filed": False, "why": "stopped"}, "no inbox covers"),
+    (RuntimeError("unreadable state"), "pending relay not filed"),
 ])
 def test_without_a_covering_inbox_the_pending_line_is_the_managers_now_and_moves_no_launch(
-        world, monkeypatch, capsys, result, wake_error, why):
-    code, _, _ = steered(monkeypatch, "(pending)", result, wake_error=wake_error)
+        world, monkeypatch, capsys, result, why):
+    code, _ = steered(monkeypatch, "(pending)", result)
     out = capsys.readouterr().out
     assert code == 0 and why in out and "this pending line is yours in this wake" in out
     assert oc_seat.PENDING_OWNER in out
     assert "stays its Conductor's even late" in out and "only after telling that Conductor by steer" in out
-
-
-def test_the_inbox_wake_is_this_managers_word_to_the_inbox(monkeypatch):
-    import subprocess
-    calls = []
-
-    class Done:
-        def __init__(self, code):
-            self.returncode, self.stdout, self.stderr = code, "", "REFUSED: no inbox agent covers"
-
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs.get("input"), kwargs.get("timeout")))
-        return Done(0 if len(calls) == 1 else 1)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    oc_seat._wake_inbox_tick("📥7")
-    argv, text, timeout = calls[0]
-    assert argv[-6:] == ["steer", "--manager", "inbox", "--asks", "--file", "-"] and timeout
-    assert "📥7" in text and "arm `inbox_agent tick` in the background" in text
-    with pytest.raises(RuntimeError, match="no inbox agent covers"):
-        oc_seat._wake_inbox_tick("📥8")
 
 
 def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch, capsys):
@@ -703,7 +672,6 @@ def inbox_rings(ia, cid, kind="done"):
              else None, "landed": "Result", "card": None, "why": []}
     ring_kind = "halt" if kind == "halted" else "result"
     got = ia.ring(w, {"kind": ring_kind, "cause": "manager", "facts": found, "reasons": []}, now=time.time(),
-                  band_reader=lambda: ("cold", "test"),
                   words=lambda target: (0, f"✅ {cid} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n"))
     sb.update(ia.seats().store, w["id"], state="rang", last_item=got["n"], rang_at=time.time(),
               rings=int(w.get("rings") or 0) + 1, kind=ring_kind)
@@ -838,10 +806,15 @@ def test_auto_at_end_rings_now_exactly_as_today_when_any_piece_of_the_receipt_is
     assert not ia.load()["watches"][cid].get("claim")
 
 
-@pytest.mark.parametrize("how", ["unreadable", "refused"])
-def test_a_claim_that_cannot_be_made_rings_at_the_launch_and_claims_nothing(world, monkeypatch, capsys, how):
-    """A claim the inbox cannot write (an unreadable record), or one it refuses (here its watch closed between the
-    doorbell's look and its claim): the doorbell rings now, naming why, and no claim is left on any row."""
+@pytest.mark.parametrize("how, doorbell", [("unreadable", "program"), ("refused", None), ("refused", "program")],
+                         ids=["unreadable", "refused-auto", "refused-program"])
+def test_a_claim_that_cannot_be_made_claims_nothing_and_a_refused_one_takes_the_no_inbox_path(
+        world, monkeypatch, capsys, how, doorbell):
+    """A claim the inbox cannot write (an unreadable record) leaves the engine's watch in place: the doorbell rings
+    now and the batch carries the stop. A claim refused because nothing watches the program any more (here its watch
+    closed between the doorbell's look and its claim) takes the no-inbox path, never "the inbox agent watches its
+    program": auto rings now with its headline and the Conductor's re-arm; an explicit program doorbell waits on the
+    Conductor itself. No claim is left on any row."""
     row, st = conductor(25)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -855,15 +828,25 @@ def test_a_claim_that_cannot_be_made_rings_at_the_launch_and_claims_nothing(worl
         ia.unwatch(cid)
         return real(*a, **k)
     monkeypatch.setattr(ia, "claim", unreadable if how == "unreadable" else closed_first)
-    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program")
+    code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell=doorbell,
+                      final=ring_report("RING: AT END · routine"))
     out = capsys.readouterr().out
-    assert code == 0 and len(waits.calls) == 1                         # rang at the launch: no wait on its Conductor
     why = "the inbox record is unreadable" if how == "unreadable" else "the engine keeps no watch on it"
-    assert f"(its stop could not be claimed from the inbox: {why})" in out
+    assert code == 0 and f"(its stop could not be claimed from the inbox: {why})" in out
     from engine.switchboard import watches as sb
     assert not any(w.get("claim") for w in sb.live(ia.seats().store))
     if how == "unreadable":                                            # its watch keeps the stop
         assert "the inbox agent watches its program" in code.headline and ia.watching(cid)
+        assert len(waits.calls) == 1                                   # rang at the launch: no wait on its Conductor
+        return
+    assert "the inbox agent watches its program" not in getattr(code, "headline", "") and not ia.watching(cid)
+    if doorbell is None:                                               # auto: the no-inbox headline and the re-arm
+        assert "(no inbox agent watches its program: this doorbell rings now, with its Conductor's re-arm)" in out
+        assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out
+        assert code.headline == f"🚜 forklift launched: [ap:ROOT25] · {cid}" and len(waits.calls) == 1
+    else:                                                              # program: it waits on the Conductor itself
+        assert f"🔔 this doorbell now waits on its quick program's Conductor {cid}" in out
+        assert [w[0] for w in waits.calls] == [FORK, cid]
 
 
 def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkeypatch, capsys):
@@ -872,7 +855,6 @@ def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkey
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT26]", monkeypatch)
     t = [0.0]
-    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", lambda *a: pytest.fail("no stop was claimed"))
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", max_s=12,
                   sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0])
     assert code == 2 and "arm nothing" in code.headline and t[0] == 12
@@ -886,15 +868,13 @@ def test_a_handover_lets_go_of_a_claimed_stop_and_the_batch_carries_it(world, mo
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT27]", monkeypatch)
-    woke = []
-    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", lambda held, what: woke.append((held, what)))
 
     def sleep(_s):                       # the stop rings, then a newer Manager re-arms this forklift's doorbell
         inbox_rings(ia, cid)
         world["registry"].handed.add(FORK)
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", sleep=sleep)
     assert code == oc_backend.EXIT_HANDED_OVER and "HANDED OVER" in capsys.readouterr().out
-    assert woke == []                    # nothing to arm: the engine's keeper advances the batch every pass
+    assert not hasattr(oc_seat, "_wake_inbox_tick")   # nothing to arm: the engine's keeper advances the batch
     assert [i["n"] for i in ia.waiting(ia.load())] == [1]
 
 
@@ -904,8 +884,6 @@ def test_a_manager_no_longer_the_primary_lets_its_stop_go_to_the_batch(world, mo
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT28]", monkeypatch,
                         primary=(False, "this Manager is no longer the current primary (Manager-Session-220 is)"))
-    woke = []
-    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", lambda held, what: woke.append(held))
     rung = []
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program",
                   sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
@@ -913,7 +891,6 @@ def test_a_manager_no_longer_the_primary_lets_its_stop_go_to_the_batch(world, mo
     assert code == 0 and "its stop goes to the current primary in the inbox's batch" in code.headline
     assert "but this Manager is no longer the current primary (Manager-Session-220 is)" in out
     assert ia.load()["items"]["1"]["state"] == "held" and [i["n"] for i in ia.waiting(ia.load())] == [1]
-    assert woke == []                    # the keeper advances the batch: the doorbell wakes no one
 
 
 def test_a_newer_claim_takes_the_stop_and_the_older_doorbell_stops(world, monkeypatch, capsys):
@@ -981,15 +958,14 @@ def test_a_stop_it_cannot_take_is_left_to_the_inbox_never_retried_in_a_loop(worl
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT33]", monkeypatch)
-    refused, woke = [], []
+    refused = []
     monkeypatch.setattr(ia, "begin_delivery", lambda *a, **k: refused.append(a) and None)
-    monkeypatch.setattr(oc_seat, "_wake_inbox_tick", lambda held, what: woke.append(held))
     rung = []
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program",
                   sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
     assert code == 0 and "its stop is the inbox's" in code.headline and len(refused) == 1
     assert "its stop is already the engine's (📥1, claimed)" in capsys.readouterr().out
-    assert [i["n"] for i in ia.waiting(ia.load())] == [1] and woke == []   # released: the batch carries it
+    assert [i["n"] for i in ia.waiting(ia.load())] == [1]   # released: the batch carries it
 
 
 def test_the_older_names_are_the_one_bell():

@@ -13,6 +13,12 @@
     oc.sh standing ack REV                       the primary acknowledges the watch's coverage notice of revision REV
     oc.sh standing ensure [--dry-run]            one recovery pass by hand: a holder proved gone or at its wall is
                                                  handed over (the keeper runs the same step every minute)
+    oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]
+                                                 Dan is waiting on a program (the Manager's mark): its finish, HALT,
+                                                 question or death reaches the primary at once; the finish's delivery
+                                                 clears it by itself. No program: the programs waited on now
+    oc.sh standing delivery [--json]             the delivery table (config/delivery.toml), in words: what reaches
+                                                 Dan at once, in the batch (its window) or only in the log
 """
 from __future__ import annotations
 
@@ -195,6 +201,43 @@ def tenure_line(tenure) -> str:
     return " · ".join(bits)
 
 
+def waits_line(marks: list[dict]) -> str:
+    """The programs Dan is waiting on, in one line (`oc.sh managers` prints it; `standing wait-on` too)."""
+    if not marks:
+        return "Dan waits on: no program (oc.sh standing wait-on \"[ap:PROG]\" marks one)"
+    return "Dan waits on: " + " · ".join(f"{m['program']} (since {_hhmm(m['set_at'])})" for m in marks) + \
+        " — each one's finish, HALT, question or death reaches the primary at once"
+
+
+# @beacon[
+#   id=oc-standing@wait_on,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh standing wait-on "[ap:PROG]" [--clear]: the Manager's mark that Dan is waiting on a program (engine.seats.policy.wait_on / clear, table seats_waits), so the delivery table sends its finish, HALT, question or death at once; the ring that sends its finish clears it by itself. With no program it lists the programs waited on now (one line, as oc.sh managers shows it); the log records each change.,
+# ]
+def wait_on(program: str | None, *, clear: bool = False, as_json: bool = False) -> int:
+    """Set, clear or list the waited-on mark → exit code (0; 2 for a handle that is not a program root)."""
+    import oc_inbox_agent
+    from engine.seats import Seats, policy
+    if clear and not program:
+        raise ValueError("--clear names the program: oc.sh standing wait-on \"[ap:PROG]\" --clear")
+    store = Seats.open().store
+    by = caller_session() or "by hand"
+    if program and clear:
+        gone = policy.clear(store, program, by=by)
+        if gone:
+            oc_inbox_agent.log_event("wait-off", program=gone["program"], by=by)
+        print(f"{policy.program_key(program)}: " + ("no longer waited on" if gone else "was not waited on"))
+    elif program:
+        mark = policy.wait_on(store, program, by=by)
+        oc_inbox_agent.log_event("wait-on", program=mark["program"], by=by)
+        print(f"{mark['program']}: Dan is waiting on it: its finish, HALT, question or death reaches the primary at "
+              "once; the delivery of its finish clears this by itself (--clear clears it now)")
+    marks = policy.waits(store)
+    print(json.dumps(marks, ensure_ascii=False, indent=1) if as_json else waits_line(marks))
+    return 0
+
+
 async def read_titles(docks: list[str]) -> dict[str, str]:
     """Each page in the role Docks → its title (one Dock peek per role, completed rows included): the numbers the
     migration gives the registered sessions."""
@@ -272,7 +315,7 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), done (a holder's duty complete, from its own session; a retired one refused, exit 6), ack (the primary acknowledges the watch's coverage notice), migrate (the registries into the store; --apply once) and ensure (one recovery pass by hand; at boot it first waits for OpenCode, the Claude host and a Workflowy tab).,
+#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), done (a holder's duty complete, from its own session; a retired one refused, exit 6), ack (the primary acknowledges the watch's coverage notice), migrate (the registries into the store; --apply once), ensure (one recovery pass by hand; at boot it first waits for OpenCode, the Claude host and a Workflowy tab), wait-on (the Manager's mark that Dan waits on a program; --clear) and delivery (the delivery table in words).,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh standing", description=__doc__.split("\n\n")[0])
@@ -311,9 +354,33 @@ def main(argv=None) -> int:
     moves.add_argument("--titles", help="a JSON {page: title} instead of reading the role Docks")
     moves.add_argument("--coverage", help="a JSON of the host's coverage state (next_wake_at, last_check_at)")
     moves.add_argument("--json", action="store_true")
+    waiting = verbs.add_parser("wait-on", help="Dan is waiting on a program: its finish, HALT, question or death goes "
+                                               "at once (the Manager's mark; no program: list them)")
+    waiting.add_argument("program", nargs="?", help="the program's root, [ap:PROG]")
+    waiting.add_argument("--clear", action="store_true", help="clear the mark now (its finish's delivery clears it)")
+    waiting.add_argument("--json", action="store_true")
+    table = verbs.add_parser("delivery", help="the delivery table in words: at once, in the batch, log only")
+    table.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.verb == "migrate":
         return migrate(args)
+    if args.verb == "wait-on":
+        try:
+            return wait_on(args.program, clear=args.clear, as_json=args.json)
+        except ValueError as exc:
+            print(f"oc.sh standing wait-on: {exc}", file=sys.stderr)
+            return 2
+    if args.verb == "delivery":
+        from engine.seats import policy
+        loaded = policy.load()   # a table that does not load says why, loudly
+        if args.json:
+            print(json.dumps({"path": str(loaded.path), "window": loaded.window,
+                              "rows": [{"kinds": list(r.kinds), "senders": list(r.senders), "programs": list(r.programs),
+                                        "class": r.cls, "why": r.why} for r in loaded.rows]},
+                             ensure_ascii=False, indent=1))
+        else:
+            print(policy.render(loaded))
+        return 0
     if args.verb != "ensure":
         from engine.seats import HandoverConflict, Refused, Seats, Unheld
         from engine.seats.roles import UnknownRole

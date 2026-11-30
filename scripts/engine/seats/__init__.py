@@ -7,6 +7,8 @@ step and ``holds`` (whether a session holds a role now, §14.3). S-A added ``del
 §12), ``hand_over``'s prepare and tell steps (§14.1), ``stand_down``, and ``health`` from what the store holds (§16).
 S-B adds ``done``, the elected role's derived holder (the watch is the inbox's holder while no page holds it), and
 ``step``: recovery (§14.2), every declared duty through the duty-kind registry (§13), the watch's coverage notice (§16).
+S-D adds ``policy`` (§17): the delivery table (``config/delivery.toml``) that classes every message to the Manager on
+duty at once · batch · log only, its window, and the Manager's mark of a program Dan is waiting on.
 
 Seats imports the Store and the Door only (§9): never Meta, never the Switchboard.
 """
@@ -16,7 +18,7 @@ import time
 
 from ..door import Door
 from ..store import Store
-from . import address, clock, duties, handover, health as _health, queue, recover, tenures
+from . import address, clock, duties, handover, health as _health, policy, queue, recover, tenures
 from .address import Delivery, Resolved, Unheld
 from .clock import Refused
 from .handover import Handover
@@ -132,7 +134,8 @@ class Seats:
 
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days`` (the keeper's, hourly): each queue's settled items,
-        finished batches and old findings (``queue.prune``), old deliveries and recovery records."""
+        finished batches and old findings (``queue.prune``), old deliveries, recovery records and cleared marks of a
+        program Dan waited on (``policy.prune``)."""
         now = time.time() if now is None else now
         old = now - keep_days * 86400
         pruned = 0
@@ -140,6 +143,7 @@ class Seats:
             if any(d.kind in ("nudge", "batch") for d in decl.duties):
                 with queue.edit(self.store, name) as doc:
                     pruned += queue.prune(doc, old)
+        pruned += policy.prune(self.store, old)
         address.ensure(self.store)
         recover.ensure(self.store)
         with self.store.write("seats") as tx:

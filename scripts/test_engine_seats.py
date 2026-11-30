@@ -477,10 +477,10 @@ def test_the_handover_race_a_message_to_the_inbox_stays_the_roles_and_the_retire
     oc_inbox_agent.arrived(n, now=1_002.0, state_dir=tmp_path)    # it landed on the retiring holder
     monkeypatch.setenv("OPENCODE_SESSION_ID", A)
     with pytest.raises(oc_inbox_agent.Retired, match="You are retired: Inbox-002 holds the inbox; end your turn."):
-        oc_inbox_agent.hold(n, "Finished: R1", now=1_010.0, state_dir=tmp_path, band_reader=lambda: ("cold", ""))
+        oc_inbox_agent.hold(n, "Finished: R1", now=1_010.0, state_dir=tmp_path)
     assert role_queue.read(s.store, "inbox")["items"][str(n)]["state"] == "new"   # nothing changed, still the role's
     monkeypatch.setenv("OPENCODE_SESSION_ID", B)
-    held = oc_inbox_agent.hold(n, "Finished: R1", now=1_020.0, state_dir=tmp_path, band_reader=lambda: ("cold", ""))
+    held = oc_inbox_agent.hold(n, "Finished: R1", now=1_020.0, state_dir=tmp_path)
     assert held["n"] == n and role_queue.waiting(role_queue.read(s.store, "inbox"))[0]["n"] == n
 
 

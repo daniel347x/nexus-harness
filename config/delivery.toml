@@ -1,0 +1,84 @@
+# What reaches Dan, and when: the delivery table (spec [ap:D0GOY0] §17, §25), as Dan ruled it on call 2 ([ap:5SZ1TM]:
+# "100% approved, including what reaches me directly versus at the inbox"). Read only by
+# scripts/engine/seats/policy.py; changed by a reviewed commit; `oc.sh standing delivery` prints it in words, as the
+# inbox's job page carries it.
+#
+# A message to the Manager on duty takes the class of the FIRST row that matches it; of several kinds, the most urgent.
+#   kinds     what the message is, from where it is already structured (the closed list in policy.py):
+#             a watch's event      socket.landed (a finish) · seat.halted (a HALT, a PARTIAL, a question) ·
+#                                  seat.gone (a death) · seat.stalled (a stall, a stop that needs attention,
+#                                  unreadable facts) · seat.rested · seat.waiting
+#             a script's notice    notice (its sender's fixed label, below); the allocator's own headline kinds
+#                                  (🎛️ Allocator-NNN → Manager · ‹kind› · …): money · runaway · spike · wall · login ·
+#                                  drift · stuck · start?
+#             a message's opening  for-dan (MESSAGE FOR DAN, For Dan) · rtm-halt (RTM question · halt)
+#             the inbox's own      finding (its hourly check-in's) · hold · urgent (hold --urgent) · done
+#   senders   (optional) the notice senders' fixed labels
+#   programs  (optional) the program's class: "waited on" (`oc.sh standing wait-on`, until its finish is delivered) or
+#             "critical" (its entry on the status page [ap:153CP4] says class: critical)
+#   class     "at once" (straight to the primary, now) · "batch" (the inbox's next batch, within the window) ·
+#             "log only" (journalled, `oc.sh inbox_agent log` prints it, never sent)
+#   why       the row in words (the inbox's job page shows them)
+# A message no row matches goes in the batch: when in doubt it reaches the Manager, never log only.
+
+window = "15m"   # the batch window, always: Dan's ruling; the hourly window while Claude runs hot is gone
+
+# ------------------------------------------------------------------------------------------------------ at once
+
+[[row]]
+why = "a finish, HALT, question or death of a program Dan is waiting on (`oc.sh standing wait-on`), or of a critical one"
+kinds = ["socket.landed", "seat.halted", "seat.gone"]
+programs = ["waited on", "critical"]
+class = "at once"
+
+[[row]]
+why = "a message addressed to Dan (opening MESSAGE FOR DAN or For Dan), and an RTM question · halt"
+kinds = ["for-dan", "rtm-halt"]
+class = "at once"
+
+[[row]]
+why = "the allocator's money warnings (paid overage possible, a banked click needed, spend near a limit Dan set) and its runaway spike"
+kinds = ["money", "runaway"]
+senders = ["Seat allocator"]
+class = "at once"
+
+[[row]]
+why = "the tripwire"
+kinds = ["notice"]
+senders = ["Sentinel tripwire"]
+class = "at once"
+
+[[row]]
+why = "a message the inbox holds from a program Dan is waiting on, or a critical one: its HALT or question"
+kinds = ["hold"]
+programs = ["waited on", "critical"]
+class = "at once"
+
+[[row]]
+why = "what the inbox sends straight through (`hold --urgent`): one of the rows above, in a message's own words"
+kinds = ["urgent"]
+class = "at once"
+
+# ----------------------------------------------------------------------------------------------------- log only
+
+[[row]]
+why = "acknowledgements, progress notes and repeats (the inbox's `done`), a Conductor resting after it answered someone, or waiting on its own background work"
+kinds = ["done", "seat.rested", "seat.waiting"]
+class = "log only"
+
+# -------------------------------------------------------------------------------------------------------- batch
+
+[[row]]
+why = "every other finish, HALT, question, death or stall"
+kinds = ["socket.landed", "seat.halted", "seat.gone", "seat.stalled", "hold"]
+class = "batch"
+
+[[row]]
+why = "the allocator's other notices, and every other script's notice"
+kinds = ["notice", "spike", "wall", "login", "drift", "stuck", "start?"]
+class = "batch"
+
+[[row]]
+why = "the hourly check-in's findings"
+kinds = ["finding"]
+class = "batch"

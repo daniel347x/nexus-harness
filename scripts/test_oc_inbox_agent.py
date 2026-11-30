@@ -90,10 +90,6 @@ def report(tmp_path, now, **kw):
     return inbox.status(now=now, state=inbox.load(tmp_path), **kw)
 
 
-cold = lambda: ("cold", "Claude cold")   # noqa: E731
-hot = lambda: ("hot", "Claude hot")      # noqa: E731
-
-
 # ------------------------------------------------------------------------------------ lifecycle
 
 def test_a_pending_relay_is_held_once_while_starting_and_not_when_nobody_covers(tmp_path):
@@ -101,9 +97,8 @@ def test_a_pending_relay_is_held_once_while_starting_and_not_when_nobody_covers(
     assert missing["filed"] is False and missing["why"] == "stopped"
     started(tmp_path)
     first = inbox.pending_relay("[ap:RECEIPT]", "Forklift ended STEERED pending. Nobody has launched.",
-                                program="[ap:PROG1]", recommends="say no", now=T0 + 1, state_dir=tmp_path,
-                                band_reader=cold)
-    assert first["filed"] is True and first["n"] == 1 and first["ticking"] is True
+                                program="[ap:PROG1]", recommends="say no", now=T0 + 1, state_dir=tmp_path)
+    assert first["filed"] is True and first["n"] == 1 and first["urgent"] is False
     item = inbox.load(tmp_path)["items"]["1"]
     assert item["state"] == "held" and item["sender_kind"] == "pending-relay" and item["sender"] == "forklift"
     again = inbox.pending_relay("[ap:RECEIPT]", "again", now=T0 + 2, state_dir=tmp_path)
@@ -184,7 +179,7 @@ def test_an_item_without_a_disposition_for_twenty_minutes_reads_overdue(tmp_path
 def test_a_due_batch_not_out_ten_minutes_after_its_time_reads_overdue(tmp_path):
     covering(tmp_path)
     n = message(tmp_path, now=T0)
-    inbox.hold(n, "asks a small grant", now=T0, state_dir=tmp_path, band_reader=cold)
+    inbox.hold(n, "asks a small grant", now=T0, state_dir=tmp_path)
     assert report(tmp_path, T0 + 24 * MIN)["status"] == "covering"      # due 11:15, not late yet
     late = report(tmp_path, T0 + 26 * MIN)
     assert late["status"] == "overdue" and "has not gone out" in late["reason"]
@@ -239,21 +234,22 @@ def test_a_message_is_admitted_tagged_and_logged_only_once_delivered(tmp_path):
     assert entry["sender"] == "Seat allocator" and entry["n"] == n and entry["message_id"] == "msg_1"
 
 
-def test_the_first_hold_opens_a_fifteen_minute_window_or_an_hour_while_claude_reads_hot(tmp_path, monkeypatch):
+def test_the_first_hold_opens_the_tables_fifteen_minute_window_whatever_claude_reads(tmp_path, monkeypatch):
+    """Dan's ruling on call 2 ([ap:5SZ1TM]): the batch window is the delivery table's, 15 minutes, always; hold reads
+    no posture (the hourly window while Claude ran hot is gone, with its 90-second posture read)."""
+    import subprocess
+    real = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: pytest.fail("hold read the posture")
+                        if "posture" in map(str, argv) else real(argv, *a, **k))
     started(tmp_path)
     a, b = message(tmp_path), message(tmp_path, text="second")
-    first = inbox.hold(a, "asks a grant", recommends="yes", now=T0, state_dir=tmp_path, band_reader=cold)
-    assert first["due"] == T0 + 15 * MIN and first["ticking"] is True
-    second = inbox.hold(b, "another", now=T0 + 5 * MIN, state_dir=tmp_path,
-                        band_reader=lambda: pytest.fail("an open window reads no posture"))
-    assert second["due"] == T0 + 15 * MIN
-    hot_store, _ = use_seats(monkeypatch)              # a second role queue, with a window of its own
-    seated(hot_store)
-    other = tmp_path / "hot"
-    c = message(other)
-    assert inbox.hold(c, "x", now=T0, state_dir=other, band_reader=hot)["due"] == T0 + 60 * MIN
-    d = message(other, text="urgent")
-    assert inbox.hold(d, "HALT on a critical program", urgent=True, now=T0 + MIN, state_dir=other)["due"] == T0 + MIN
+    first = inbox.hold(a, "asks a grant", recommends="yes", now=T0, state_dir=tmp_path)
+    assert first["due"] == T0 + 15 * MIN and first["delivery"] == "batch" and not first["urgent"]
+    assert inbox.load(tmp_path)["window"]["every"] == 15 * MIN
+    second = inbox.hold(b, "another", now=T0 + 5 * MIN, state_dir=tmp_path)
+    assert second["due"] == T0 + 15 * MIN                      # it joins the open window
+    d = message(tmp_path, text="urgent")
+    assert inbox.hold(d, "HALT on a critical program", urgent=True, now=T0 + MIN, state_dir=tmp_path)["due"] == T0 + MIN
 
 
 def test_a_settled_item_takes_no_second_disposition_and_an_unknown_one_is_named(tmp_path):
@@ -261,7 +257,7 @@ def test_a_settled_item_takes_no_second_disposition_and_an_unknown_one_is_named(
     n = message(tmp_path)
     inbox.done(n, "progress note", now=T0, state_dir=tmp_path)
     with pytest.raises(ValueError, match="already done"):
-        inbox.hold(n, "x", now=T0, state_dir=tmp_path, band_reader=cold)
+        inbox.hold(n, "x", now=T0, state_dir=tmp_path)
     with pytest.raises(ValueError, match="no inbox item 99"):
         inbox.done(99, state_dir=tmp_path)
     assert [e["event"] for e in inbox.read_log(tmp_path)] == ["start", "in", "done"]
@@ -302,7 +298,7 @@ def held_batch(tmp_path, s=None):
     c = message(tmp_path, sender="Seat allocator", program=None, reply=None, kind="allocator",
                 text="stuck: seat a successor?", now=T0 + 2 * MIN)
     inbox.hold(a, "asks a small grant: one test file outside its write list", recommends="yes", now=T0 + 3 * MIN,
-               state_dir=tmp_path, band_reader=cold)
+               state_dir=tmp_path)
     inbox.hold(b, "HALT [ap:HALT01]: the auditor and the Conductor disagree", recommends="the auditor's option",
                now=T0 + 3 * MIN, state_dir=tmp_path)
     inbox.hold(c, "Conductor -190 of [ap:6MU3WV] idle since 05:10 with no handoff: seat a successor?",
@@ -327,7 +323,7 @@ def test_an_allocator_item_displays_its_reply_page_without_claiming_a_program(tm
     started(tmp_path)
     n = message(tmp_path, sender="Seat allocator", program=None, reply='oc.sh steer "[ap:ALLOC2]"',
                 kind="allocator")
-    inbox.hold(n, "Asks about a wall.", now=T0, state_dir=tmp_path, band_reader=cold)
+    inbox.hold(n, "Asks about a wall.", now=T0, state_dir=tmp_path)
     text = inbox.compose_batch("B0007", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
     assert f"B0007.1 · Seat allocator → [ap:ALLOC2] · 📥{n} " in text
 
@@ -427,7 +423,7 @@ def test_a_worker_asker_gets_the_answer_in_its_own_session(world, tmp_path):
     seated(s)
     n = message(tmp_path, sender="worker on [ap:SOCK01]", reply='oc.sh steer "[ap:PROGA1]" --sid cc-1234abcd',
                 kind="worker")
-    inbox.hold(n, "asks which spec governs", now=T0, state_dir=tmp_path, band_reader=cold)
+    inbox.hold(n, "asks which spec governs", now=T0, state_dir=tmp_path)
     relays = Relays()
     assert run_tick(s, tmp_path, reader=answered("B0001.1 → [ap:PROGA1]: The locked spec, rev 3."),
                     relay=relays)[0] == 0
@@ -584,7 +580,7 @@ def test_a_successor_inherits_the_roles_outstanding_batch(world, tmp_path):
     s, _ = world
     seated(s)
     n = message(tmp_path)
-    inbox.hold(n, "ask the Manager", state_dir=tmp_path, now=T0 + MIN, band_reader=cold)
+    inbox.hold(n, "ask the Manager", state_dir=tmp_path, now=T0 + MIN)
     run_tick(s, tmp_path, T0 + 16 * MIN)                    # the window (T0+16) is due
     assert inbox.load(tmp_path)["batches"]["B0001"]["state"] == "sent"
     launch, _ = launcher_for(TWO)
@@ -643,19 +639,18 @@ def test_the_inbox_rules_a_halt_the_bar_clearly_answers_under_dans_permission_an
 def test_a_check_in_finding_is_held_once_per_key_and_its_successor_inherits_what_was_reported(capsys):
     import oc_inbox_agent as ia
     ia.start("[ap:INBX01]", launcher=lambda *a: "ses_a", check_host=False, now=1000)
-    band = lambda: ("cold", "Claude cold")  # noqa: E731
     key = "[ap:PROG01] -003 stuck since 09:50"
-    first = ia.finding(key, "Conductor -003 ended with no Result", program="[ap:PROG01]", now=1100, band_reader=band)
-    assert first["held"] and not first["urgent"] and first["due"] == 1100 + ia.EVERY
+    first = ia.finding(key, "Conductor -003 ended with no Result", program="[ap:PROG01]", now=1100)
+    assert first["held"] and not first["urgent"] and first["due"] == 1100 + 15 * 60
     item = ia.load()["items"][str(first["n"])]
     assert (item["state"], item["sender"], item["sender_kind"], item["program"]) == (
         "held", "Inbox-001 check-in", "checkin", "[ap:PROG01]")
-    assert not ia.finding(key, "the same, an hour later", now=1200, band_reader=band)["held"]
+    assert not ia.finding(key, "the same, an hour later", now=1200)["held"]
     assert ia.finding("[ap:PROG02] on hold", "Dan's hold", known=True, now=1200)["known"]
-    assert not ia.finding("[ap:PROG02] on hold", "still on hold", now=1300, band_reader=band)["held"]
+    assert not ia.finding("[ap:PROG02] on hold", "still on hold", now=1300)["held"]
     ia.start("[ap:INBX02]", successor_of="ses_a", launcher=lambda *a: "ses_b", check_host=False, now=1400)
-    assert not ia.finding(key, "the successor sees it too", now=1500, band_reader=band)["held"]
-    reminder = ia.finding(key, "still stuck after two wakes", again=True, now=1600, band_reader=band)
+    assert not ia.finding(key, "the successor sees it too", now=1500)["held"]
+    reminder = ia.finding(key, "still stuck after two wakes", again=True, now=1600)
     assert reminder["held"] and reminder["reminder"]
     assert ia.load()["items"][str(reminder["n"])]["summary"].startswith("Reminder (first reported 00:18 UTC)")
     events = [e["event"] for e in ia.read_log()]
@@ -702,7 +697,7 @@ def watched(tmp_path, sid=COND, program="[ap:PROGQ1]"):
 
 
 def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=(), code=0, output=None,
-              now=T0 + 2 * MIN, band_reader=cold, handle=COND):
+              now=T0 + 2 * MIN, handle=COND):
     """One ring as the keeper's Switchboard step makes it: `ring` (the facts it decided on, its class), then the
     watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang, rang_at, rings,
     last_item and the ring's own kind)."""
@@ -713,7 +708,7 @@ def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=
     got = inbox.ring(watch, {"kind": kind, "cause": cause,
                              "facts": facts_ if facts_ is not None else inbox.watch_facts(watch),
                              "reasons": list(reasons)},
-                     now=now, state_dir=tmp_path, band_reader=band_reader,
+                     now=now, state_dir=tmp_path,
                      words=lambda target: (code, output))
     sb.update(inbox.seats().store, watch["id"], state="rang", rang_at=now, rings=int(watch.get("rings") or 0) + 1,
               last_item=got["n"], kind=kind)
@@ -729,7 +724,7 @@ def test_a_quick_finish_is_one_held_item_finished_result_ready_and_no_model_wake
                     facts_=quick_finish(note="## Result\nFor the human → [ap:HUMAN1]\nPushed commit a012bc3."))
     state = inbox.load(tmp_path)
     (item,) = [i for i in state["items"].values()]
-    assert got == {"n": item["n"], "to": "inbox", "summary": item["summary"]}      # the inbox's queue
+    assert got == {"n": item["n"], "to": "inbox", "summary": item["summary"], "delivery": "batch"}   # the queue
     assert backend.sent == []                       # a held finish wakes no model: the keeper sends the batch
     assert (item["state"], item["sender_kind"], item["summary"]) == (
         "held", "doorbell", "[ap:PROGQ1] finished, Result ready: [ap:RESQ01] · For the human → [ap:HUMAN1]")
@@ -932,7 +927,7 @@ def test_a_check_in_finding_and_a_ring_for_one_halt_make_one_item_whichever_come
     halted = facts(state="halted", question="Which schema?")
     ring_stop(tmp_path, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"))
     seen = inbox.finding("[ap:PROGQ1] halted, no question asked", "a HALT nobody asked about", program="[ap:PROGQ1]",
-                         now=T0 + 30 * MIN, state_dir=tmp_path, band_reader=cold)
+                         now=T0 + 30 * MIN, state_dir=tmp_path)
     assert not seen["held"] and seen["seen"]["state"] == "rung" and seen["seen"]["n"] == 1
     assert len(inbox.load(tmp_path)["items"]) == 1
     # the other order: the check-in holds it first, then the keeper rings for the same program
@@ -941,7 +936,7 @@ def test_a_check_in_finding_and_a_ring_for_one_halt_make_one_item_whichever_come
     covering(other)
     watched(other, program="[ap:PROGQ2]")
     first = inbox.finding("[ap:PROGQ2] -002 halted", "HALT nobody asked about: which schema?", program="[ap:PROGQ2]",
-                          now=T0 + 90, state_dir=other, band_reader=cold)
+                          now=T0 + 90, state_dir=other)
     ring_stop(other, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"))
     items = inbox.load(other)["items"]
     assert list(items) == [str(first["n"])] and "Doorbell: [ap:PROGQ2] halted: Which schema?" in items["1"]["summary"]
@@ -973,7 +968,7 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
     world_ = {"look": lambda target: {"phase": "done", "input": "1:u1", "stamp": launch, "reasons": []},
               "facts": lambda w: facts(state="done", result="[ap:RESQ01]", landed="Result"),
               "conductor_of": lambda program: COND, "settle": lambda now: {},
-              "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path, band_reader=cold,
+              "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path,
                                                       words=lambda target: (0, stop_output(COND, "Done.")))}
     keeper = Switchboard(inbox.seats().store)
     for at in (T0 + 2 * MIN, T0 + 2 * MIN + sb.HANDOVER_GRACE + 1):
@@ -983,7 +978,7 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
     text = inbox.render_log(inbox.read_log(tmp_path))
     assert "🔔 watching [ap:PROGQ1] (ses_cond000000000000000001) · by oc.sh quick" in text
     assert ("🔔 [ap:PROGQ1] rang · socket.landed · [ap:PROGQ1] finished, Result ready: [ap:RESQ01] → inbox · 📥1 · "
-            "after its launch or resume") in text                   # the ring's own line: the keeper's journal
+            "batch · after its launch or resume") in text           # the ring's own line, its class: the journal
     assert "⏸ 1 held for the next batch · [ap:PROGQ1] finished, Result ready: [ap:RESQ01]" in text
     assert "🔕 no longer watching [ap:PROGQ1]" in text
 
@@ -1056,7 +1051,7 @@ def test_a_claim_needs_the_engines_keeper_and_its_watch(tmp_path):
     got = inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", now=T0 + 3 * MIN, state_dir=tmp_path)
     assert got["claimed"] and got["key"] == COND and got["item"] is None and got["title"] == "the engine"
     assert inbox.load(tmp_path)["watches"][COND]["claim"]["call"] == CALL
-    report = inbox.watch_report(inbox.load(tmp_path))
+    report = inbox.watch_report()
     assert report["watches"][0]["claimed_by"] == "cc-lift"
     assert "its stop goes to fork cc-lift's doorbell" in inbox.render_watches(report)
 
@@ -1154,7 +1149,7 @@ def test_a_lost_notice_returns_the_stop_to_the_batch_naming_the_forks_receipt(tm
     assert [i["n"] for i in inbox.waiting(state)] == [n]
     assert inbox.due_at(state) is None          # a returned stop carries no window: the duty opens one
     assert inbox.tick(now=T0 + 33 * MIN, steps=1, out=lambda *_: None) == 0
-    assert inbox.load(tmp_path)["window"]["due_at"] == T0 + 33 * MIN + inbox.EVERY   # the next keeper pass sets it
+    assert inbox.load(tmp_path)["window"]["due_at"] == T0 + 33 * MIN + 15 * MIN   # the next keeper pass sets it
     # the one duplicate: a notice that arrives after all is never settled twice and never takes the stop back
     assert inbox.settle_claims(state_dir=tmp_path, now=T0 + 34 * MIN, receipt=reader("received"), alive=gone) == {
         "lapsed": [], "settled": [], "returned": [], "waiting": []}
