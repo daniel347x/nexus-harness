@@ -859,9 +859,9 @@ class NativeSession:
         the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later). One it wrote,
         or may have, whose evidence never committed (its ``stdin_written`` transaction failed: the writer's failure
         handling) is marked ``uncertain``: it may have reached the CLI, so it is never called withheld, and it is never
-        resent (fix zeta leg 4, Audit 3 check 9 F1). Both happen here, before the writer can write again, so of a
-        generation's inputs neither resolved nor journaled as written only the first can have reached the CLI, the rule
-        adoption resolves them by (:func:`adoption.resolve_unwritten`)."""
+        resent (fix zeta leg 4, Audit 3 check 9 F1). Both happen here, before the writer can write again, so the live
+        session's receipts say what is known before any restart; adoption resolves any other input not journaled as
+        written the same way, each by its own record and never by its order (:func:`adoption.resolve_unwritten`)."""
         prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
                  'since': self.record.get('infrastructure_error_at'),
                  'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
@@ -1013,8 +1013,8 @@ class NativeSession:
         the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
         A user input that failed past its storage guard, its write or its ``stdin_written`` evidence, may have reached
         the CLI with nothing journaled: it goes to the release, which marks it ``uncertain`` before this writer writes
-        again (fix zeta leg 4, F1), so a later input is never inferred withheld from its missing ``written``; one the
-        guard or the barrier held back is ``withheld`` as before. A close it took is never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
+        again (fix zeta leg 4, F1); one the guard or the barrier held back is ``withheld`` as before. A close it took is
+        never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
         journaled once its input has ended: on pipes just after the stdin close in the close branch, on channels just
         after the write of its ``end_session`` control, which is the EOF there (H1), so a close journaled as ended has
         always ended input, as adoption reads it (closing only if ``stdin_closed`` is journaled). It stands once that

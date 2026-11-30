@@ -232,10 +232,11 @@ next launch's `owner_lock` stays the gate. What memory held starts fresh, so the
 three-hour settled span and context reads as the last completed call until the next one. For the rest
 of a turn adopted mid-way, the root-search hook treats the folder as unknown: it allows on doubt, and a
 result it never saw raises no false flag. A queued write is not restored, and its receipt is never left
-`accepted` (clarification 108): the writer takes one input at a time in intent order, and one it wrote
-whose `stdin_written` evidence failed is marked `uncertain` by the storage release before it writes again
-(fix ζ leg 4), so of the inputs still unresolved with `written: false` only the first can have reached the CLI. It becomes `uncertain` unless its echo
-already arrived; every later one, provably never written, becomes `withheld`. None is ever sent: each
+`accepted` (clarification 108): each input with `written: false` that was queued (it has an intent) may have
+reached the CLI, so it becomes `uncertain` unless its echo or lifecycle already arrived, as the storage release
+already marks one whose `stdin_written` evidence failed (fix ζ leg 4); only one never queued (no intent: an
+admission killed between its commits) becomes `withheld`. Nothing is inferred from their order (fix ζ leg 5),
+so `withheld` always means nothing was written. None is ever sent: each
 stays pending (`release_input`, or the silence observation, brings it to attention), and its echo or a
 result still advances it. On a dead generation the exit makes its pending inputs `uncertain`, and one in no
 pending set (an inline admission killed before its pending update, never queued) is `withheld`. `oc.sh seat
