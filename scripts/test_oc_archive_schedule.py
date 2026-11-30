@@ -153,7 +153,8 @@ def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(t
     folder = schedule.schedule_dir()
     assert schedule.scheduled_run(folder, clock()) == 23
     assert schedule.scheduled_run(folder, clock(hour=21)) == 0
-    assert launched.read_text().splitlines() == ["archive_daily --apply", "archive_schedule --deliver 2026-11-23"]
+    assert launched.read_text().splitlines() == ["archive_daily --apply --sweep-apply",
+                                                 "archive_schedule --deliver 2026-11-23"]
     notice = schedule.notice_path(folder, clock().date())
     assert schedule.pending(notice)
     capsys.readouterr()
@@ -182,7 +183,7 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
     )
     attempts = []
     launcher = tmp_path / "launcher.sh"
-    launcher.write_text('test "$*" = "archive_daily --apply" || exit 2\n'
+    launcher.write_text('test "$*" = "archive_daily --apply --sweep-apply" || exit 2\n'
                         'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n',
                         encoding="utf-8")
     monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
@@ -209,6 +210,30 @@ def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
     assert schedule.main([]) == 0
     assert not schedule.schedule_dir().exists()
+
+
+def test_the_scheduled_apply_runs_the_sweep_applying_and_a_preview_never_does(tmp_path, monkeypatch):
+    """MasterSpec §11.6 (Unit S): the timer's slot runs archive_daily with --apply AND an explicit --sweep-apply, so
+    the installed daily's sweep freezes what no gate holds; the preview stays a bare archive_daily dry run, and
+    archive_daily's own --apply still never implies the sweep (its flags are untouched)."""
+    launcher, calls = tmp_path / "launcher.sh", tmp_path / "calls"
+    launcher.write_text('printf "%s\\n" "$*" >> "$SCHEDULE_FIXTURE_CALLS"\n', encoding="utf-8")
+    monkeypatch.setenv("SCHEDULE_FIXTURE_CALLS", str(calls))
+    monkeypatch.setattr(schedule, "LAUNCHER", launcher)
+    assert schedule.run_archive(apply=True) == (0, None, "")
+    assert schedule.run_archive(apply=False) == (0, None, "")
+    assert calls.read_text().splitlines() == ["archive_daily --apply --sweep-apply", "archive_daily"]
+    # archive_daily takes the wired command whole under its own lock: both switches reach its run, and --apply alone
+    # still leaves the sweep a dry run.
+    seen = []
+
+    async def fake_daily(args):
+        seen.append((args.apply, args.sweep_apply))
+        return 0
+    monkeypatch.setattr(daily, "daily", fake_daily)
+    monkeypatch.setattr(daily.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert daily.main(["--apply", "--sweep-apply"]) == 0 and daily.main(["--apply"]) == 0
+    assert seen == [(True, True), (True, False)]
 
 
 @pytest.mark.parametrize("route", ["online", "inbox", "offline primary", "no Manager"])

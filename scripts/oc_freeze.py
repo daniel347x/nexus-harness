@@ -670,7 +670,7 @@ def daemon_handle(token):
 async def live_sockets(wf, live, rows):
     """{'ids': {node id: [session, …]}, 'unresolved': [{'session', 'socket', 'why'}]} for the live sessions of
     `live` (live_sessions) that record a socket. A node the inventory lacks resolves through the daemon: wherever
-    it is, it protects only itself, so a node outside the program protects nothing in it."""
+    it is, it protects only its own subtree (socket_overlap), so a node outside the program protects nothing in it."""
     from oc_archive_inventory import HandleIndex
     index = HandleIndex(rows)
     out = {"ids": {}, "unresolved": []}
@@ -700,6 +700,24 @@ async def live_sockets(wf, live, rows):
             found = [str(chain[-1]["id"])]
         out["ids"].setdefault(found[0], []).append(session)
     return out
+
+
+# @beacon[
+#   id=oc-freeze@socket_overlap,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=CF-21 (MasterSpec §6.2(4) and §7.3, rev 5): the one reading of overlap with a live or unclear session's socket subtree, shared by the sweep's gate and the cut's ripeness at plan time and in the per-move recheck. A socket inside the candidate's subtree (the candidate is that socket or encloses it) and a socket above it (the candidate lies beneath that socket) both overlap; a sibling does not. Unresolved and unreadable readings keep their own whole-program holds.,
+# ]
+def socket_overlap(sockets, members, above=()):
+    """[(where, node, session)] for live_sockets' `sockets`: 'inside' for a socket in `members` (the candidate's own
+    subtree, itself included), 'above' for one in `above` (the nodes between the candidate and the program root,
+    the root included). Empty when the candidate and every live socket's subtree are disjoint."""
+    ids = (sockets or {}).get("ids") or {}
+    found = []
+    for where, nodes in (("inside", members), ("above", above)):
+        for node in sorted(set(ids) & set(nodes or ())):
+            found.extend((where, node, session) for session in ids[node])
+    return found
 
 
 async def read_rows(wf, program):

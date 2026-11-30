@@ -376,10 +376,11 @@ def release_state(facts, frozen_at, now):
 #   id=oc-archive-cut@ripeness,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin and no live session's socket in its subtree. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
+#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
 # ]
-def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now):
-    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays])."""
+def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
+    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays]). `above` is the
+    candidate's ancestors within the program, the root included: a live socket there holds it (CF-21)."""
     reasons, settings = [], facts["settings"]
     need, zone = int(settings["window_work_days"]), settings["day_zone"]
     status = (entry or {}).get("status")
@@ -411,9 +412,9 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
     pins = sorted(set(pinned) & members)
     if pins:
         reasons.append("pinned: " + ", ".join(p[:8] for p in pins))
-    for node in sorted(set((sockets or {}).get("ids") or {}) & members):
-        for session in sockets["ids"][node]:
-            reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}")
+    for where, _node, session in oc_freeze.socket_overlap(sockets, members, above):
+        reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}"
+                       + (", above this root" if where == "above" else ""))
     return (None, None, reasons) if reasons else (path, why, [])
 
 
@@ -421,7 +422,7 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unclear live socket or a parent cycle hold the whole program (A-3).,
+#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program (A-3).,
 # ]
 def plan_cut(root, rows, facts, *, interface=None, now=None):
     """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, summary)."""
@@ -473,6 +474,14 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
             current = program[current].get("parent_id")
         return "program"
 
+    def ancestors(identifier):
+        """The candidate's ancestors within the program, the root included (CF-21's direction above it)."""
+        chain, current = [], program[identifier].get("parent_id")
+        while current in program and current not in chain:
+            chain.append(current)
+            current = None if current == root_id else program[current].get("parent_id")
+        return chain
+
     moves, stays = [], []
     for identifier in found:
         row = program[identifier]
@@ -487,7 +496,7 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
         if readable:
             path, why, reasons = ripeness(identifier, entry=entry, marked=piece["marked"], members=members,
                                           facts=freeze, pinned=pinned, sockets=bundle.get("sockets"),
-                                          verified=bundle.get("verified"), now=now)
+                                          verified=bundle.get("verified"), now=now, above=ancestors(identifier))
         if holds:
             path, reasons = None, [*reasons, "the program is held: " + holds[0]]
         if path:
@@ -687,7 +696,7 @@ async def read_facts(wf, program, root, rows, interface=None):
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts. Any fact it cannot read keeps the root (A-3).,
+#   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts, with the ancestors the daemon just answered, so a live or unclear socket at, inside or above the root keeps it (CF-21). Any fact it cannot read keeps the root (A-3).,
 # ]
 async def read_move_evidence(wf, root, entry, plan):
     """{'eligible', 'reasons', 'read_seconds'} for ONE planned move: the facts asked again, never a second planner."""
@@ -736,7 +745,8 @@ async def read_move_evidence(wf, root, entry, plan):
         verified = {str(r["root"]): r.get("answer") for r in reply.get("results") or () if r.get("root")}
         ripe, _why, reasons = ripeness(identifier, entry=own, marked=bool(own and own.get("marked")),
                                        members=set(entry["member_ids"]), facts=facts, pinned=pinned, sockets=sockets,
-                                       verified=verified, now=time.time())
+                                       verified=verified, now=time.time(),
+                                       above=[str(row.get("id")) for row in above])
         if not ripe:
             return kept("; ".join(reasons))
         result["eligible"] = True
