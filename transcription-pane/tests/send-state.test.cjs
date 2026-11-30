@@ -158,6 +158,12 @@ test('Claude Manager Send the host withheld or cannot vouch for: off the box, sa
     assert.match(f.el('status').textContent, /Manager Send delivered: .* the sent draft was cleared/);
     assert.equal(f.box.value, '');
   }
+  // The facade's own passing doubt (the session's infrastructure error or unknown ownership; the host's receipt still
+  // accepted) is not the host's answer: the Send stays on its way and reads accepted, as before.
+  const f = claude(); f.type('Hello, Manager.'); await f.api.send();
+  Object.assign(f.receipt(), { accepted: true, uncertain: true }); await f.api.pollClaudeManager();
+  assert.equal(f.cue(), 'sending');
+  assert.match(f.el('status').textContent, /^Manager Send accepted by the host \(durable receipt\); awaiting its replay ACK · draft retained$/);
 });
 
 function opencode() {

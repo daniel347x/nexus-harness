@@ -3114,9 +3114,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('send').disabled=$('ras-refine').disabled=$('ras-break').disabled=$('structure-send').disabled=!!state.sending || !!claudeHeld || !!ocHeld;
     renderOlder();
     // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
-    // where it waits (its delivered cue lit), and an OpenCode conflict is an error the toast shows instead.
+    // where it waits (its delivered cue lit), a Send the host withheld or cannot vouch for is on its way no more (its status
+    // says so), and an OpenCode conflict is an error the toast shows instead.
     const queued=op=>op.steer && op.receipt?.queued && !op.receipt.uncertain && op.receipt.status !== 'uncertain' && !op.receipt.cancelled;
-    sendCue?.sending(state.sending || (!!claudeHeld && !queued(claudeHeld)) || (!!ocHeld && ocHeld.receipt?.state !== 'conflict'));
+    sendCue?.sending(state.sending || (!!claudeHeld && !queued(claudeHeld) && !undeliveredReceipt(claudeHeld.receipt)) || (!!ocHeld && ocHeld.receipt?.state !== 'conflict'));
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state)) {
@@ -3147,7 +3148,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; a draft whose words changed after Send stays visible and is not described as cleared, the same rule as the OpenCode receipt. Released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet.,
+  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; a draft whose words changed after Send stays visible and is not described as cleared, the same rule as the OpenCode receipt. Released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet. The host's withheld or uncertain answer reads not delivered or may not have reached the Manager, as an error; never resent, the hold kept.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.
@@ -3160,18 +3161,22 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (r.execution_id !== op.target.executionId || r.generation !== op.target.generation || r.message_uuid !== op.messageUuid ||
         r.original !== op.original || r.submitted !== op.submitted || r.durable !== true)
       throw new Error('Exact receipt mismatch; never clear or resend');
-    const receipt={durable:true,...Object.fromEntries(['acknowledged','started','completed','queued','delivered','cancelled','uncertain'].map(k=>[k,r[k] === true])),status:r.status};
+    const receipt={durable:true,...Object.fromEntries(['acknowledged','started','completed','queued','delivered','cancelled','uncertain','withheld'].map(k=>[k,r[k] === true])),status:r.status};
     const queued=op.steer && receipt.queued && !receipt.uncertain && r.status !== 'uncertain' && !receipt.cancelled;
-    const released=op.state === 'released';
+    const released=op.state === 'released', undelivered=!released && undeliveredReceipt(receipt);
     op.receipt=receipt;
     if (!released) op.state=receipt.acknowledged || receipt.completed || receipt.cancelled ? 'settled' : 'accepted';
     // Settled without delivery evidence (cancelled, completed with no ACK) or released: the draft's → mark goes.
     if (drafts && op.witness?.draftId && op.state !== 'accepted' && !(receipt.acknowledged || (op.steer && receipt.queued))) drafts.clearLive(op.witness.draftId);
     op.note=released ? 'Released; receipt observed, never resent.' : receipt.acknowledged ? 'Delivered (exact replay ACK).' :
-      receipt.cancelled ? 'Cancelled before delivery; text retained, never resent.' : queued ? 'Queued for the busy Manager at its next tool step.' :
+      receipt.cancelled ? 'Cancelled before delivery; text retained, never resent.' :
+      undelivered === 'withheld' ? 'Not delivered: the host withheld it, so nothing reached the Manager; never resent. Release held Send…, then send it again.' :
+      undelivered ? 'May not have reached the Manager: the host cannot tell; never resent. Check the conversation; if it is not there, Release held Send…, then send it again.' :
+      queued ? 'Queued for the busy Manager at its next tool step.' :
       receipt.completed ? 'Completed; no exact ACK, text retained.' : 'Durably accepted; awaiting exact replay ACK.';
-    // Routine (no toast): accepted and waiting, queued, delivered. A stop, an uncertain receipt or a kept draft is Dan's to see.
-    let routine=!released && !receipt.cancelled && !receipt.uncertain && r.status !== 'uncertain' && (receipt.acknowledged || queued || !receipt.completed);
+    // Routine (no toast): accepted and waiting, queued, delivered. A stop, an uncertain receipt or a kept draft is Dan's to see;
+    // the host's withheld or uncertain answer is an error (⋯ red).
+    let routine=!undelivered && !released && !receipt.cancelled && !receipt.uncertain && r.status !== 'uncertain' && (receipt.acknowledged || queued || !receipt.completed);
     saveJournal(op);
     if (!released && (receipt.acknowledged || queued) && !op.handledAck) {
       if (op.target.executionId === state.selected) sendCue?.delivered();
@@ -3194,8 +3199,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
       op.handledAck=true; saveJournal(op);
     }
-    if (op.target.executionId === state.selected) notice(op.note,false,'status',routine);
+    if (op.target.executionId === state.selected) notice(op.note,!!undelivered,'status',routine);
     renderJournals();
+  }
+  // The host's own answer that a Send did not, or may not, reach the Manager (item 108): 'withheld' when it wrote nothing to
+  // it (a host crash or a storage failure stopped it; it is never sent later), 'uncertain' when it may have arrived and the
+  // host cannot tell. Read from the host's receipt; neither is ever resent, and the hold stays until Release held Send….
+  function undeliveredReceipt(receipt) {
+    return !receipt || receipt.acknowledged || receipt.completed || receipt.cancelled ? '' :
+      receipt.withheld ? 'withheld' : receipt.status === 'uncertain' ? 'uncertain' : '';
   }
   async function pollReceipts() {
     for (const op of state.journals.values()) {
@@ -3330,7 +3342,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (t.liveState?.settings_unverified && !t.liveState?.settings_mismatch) notice($('status').textContent+' · settings unverified (Send still goes through)');
       const receipt=reply.receipt;
       if (!receipt?.acknowledged && receipt?.cancelled) return { reason: 'the host reports this message was cancelled before delivery' };
-      if (!receipt || !receipt.acknowledged && (receipt.uncertain || receipt.status === 'uncertain' || (receipt.completed && !(op.steer && receipt.queued))))
+      if (!receipt || !receipt.acknowledged && (receipt.uncertain || receipt.status === 'uncertain' || receipt.withheld || (receipt.completed && !(op.steer && receipt.queued))))
         return { reason: 'the host did not confirm delivery of message '+messageUuid.slice(0,8), uncertain: true };
     } catch (e) {
       if (op) {

@@ -3345,7 +3345,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.manager_operation,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer. Send, control and disposition wait out a host gap outside lane and budget; state and receipts stay fast observers.,
+    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer. Send, control and disposition wait out a host gap outside lane and budget; state and receipts stay fast observers. A receipt says accepted, withheld (nothing reached the agent) or uncertain, as the host answered; none is resent.,
     # ]
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         """One Manager operation; a required one waits out a host gap with its same IDs."""
@@ -3357,7 +3357,11 @@ class ClaudeFacade:
 
     @control_operation
     def _manager_operation(self, action, targetRef, executionId, generation, **fields):
-        """Keep identity, receipt reconciliation and one intent together on the control lane."""
+        """Keep identity, receipt reconciliation and one intent together on the control lane.
+
+        A Send's receipt carries the host's answer as three flags: ``accepted`` (durable and not withheld),
+        ``withheld`` (the host wrote nothing to the agent and never sends it later) and ``uncertain`` (it may have
+        reached the agent; never when withheld). The browsers show each as it is; none is ever resent."""
         recovery = action in ('receipt', 'control-receipt')
         state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
                                                mutation=action in ('send', 'control'))
@@ -3434,10 +3438,13 @@ class ClaudeFacade:
                 'receipt does not match exact execution/generation; query only, never resend')
         if action in ('send', 'receipt'):
             if value is not None:
-                value = {**value, 'accepted': value.get('durable') is True,
-                         'uncertain': value.get('status') == 'uncertain' or
+                # Item 108: a withheld input never reached the agent (the host wrote nothing to it and never sends
+                # it later), so it is neither accepted nor uncertain; an uncertain one may have reached it.
+                withheld = value.get('status') == 'withheld' or value.get('withheld') is True
+                value = {**value, 'accepted': value.get('durable') is True and not withheld, 'withheld': withheld,
+                         'uncertain': not withheld and (value.get('status') == 'uncertain' or
                          (not value.get('completed') and bool(state.get('infrastructure_error') or
-                          state.get('state') == 'ownership_unknown'))}
+                          state.get('state') == 'ownership_unknown')))}
             return {**result, 'status': 'accepted' if action == 'send' else 'receipt', 'receipt': value}
         return {**result, 'controlReceipt': value}
 

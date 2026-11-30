@@ -1974,7 +1974,11 @@ with its reason. It keeps the current draft and exact original and does not hold
 Transport invocation is only a possibly-posted boundary, never proof that the host received it.
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain for that execution+generation, not permission to resend it. While it holds the next
+stays uncertain for that execution+generation, not permission to resend it. The host's own answer
+reads plainly, as an error, on both pages: **not delivered** when it withheld the Send (it wrote nothing
+to the Manager, after a host crash or a storage failure, and never sends it later) and **may not have
+reached the Manager** when it is uncertain (it cannot tell); the box's Send cue stops, nothing is resent,
+and the hold stays: check the conversation, release it, and send again. While it holds the next
 Send, **Release held Send…** is immediately clickable beside Send, without waiting for a timer or the
 outstanding request to finish. Its pop-up names the exact message/Manager, reason and consequence,
 then offers **I checked — release it**: your deliberate disposition after looking at the conversation,
