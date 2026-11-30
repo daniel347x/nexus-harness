@@ -171,14 +171,11 @@
         throw new Error('OpenCode Manager identity/authority did not validate');
       return data;
     }
+    // The journal's own transport, kept so an injected fetcher still serves; the one context service
+    // owns the query and the reply checks.
     async function context(target,mode='whole',budget=51200,signal) {
-      const q=new URLSearchParams({id:target.sessionId,witness:target.witness,historyMode:mode});
-      if (mode === 'budgeted') q.set('budgetBytes',String(budget));
-      const data=await req('context?'+q,undefined,signal);
-      if (!same(data.target,target) || data.historyMode !== mode || typeof data.text !== 'string' ||
-          data.bytes !== new TextEncoder().encode(data.text).length || !Array.isArray(data.historyBoundaries))
-        throw new Error('OpenCode Refine context identity/schema mismatch; original retained');
-      return {...data,turns:data.historyBoundaries.length,lastTokens:[],at:new Date()};
+      return root.opcContextService.create({opencode:(url,o)=>req(url.slice('/api/opencode/'.length),undefined,o.signal)})
+        .readConversation({backend:'opencode',target},{mode,budgetBytes:budget},{signal});
     }
     try { prune(); } catch(_) { /* Unavailable storage keeps its records; the next deliberate write reports why. */ }
     return {request:req,save,entries,begin,execute,poll,acknowledged,pending,release,notSent,validate,context,same,valid,prune};

@@ -441,15 +441,23 @@ async function revalidateRefineTarget(frozen, signal, context = null, draft = tr
     const actual=await openCodeManagerApi().validate(frozen.target.sessionId,signal);
     if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
   } else if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
-    const host = frozen.target.source === 'host', pin = host && context ? context : null;
+    const host = frozen.target.source === 'host';
     // A host pin is the server's to judge: its pinned read refuses only a message Refine read being
     // rewritten, so a live turn moving on is fine. leafUuid is not compared: the frozen path's last
     // row may be the reply still in flight, which takes a record UUID as each of its blocks lands.
-    const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin, !host);
-    if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) || (pin &&
-        !['leafRef','fileEpoch','contextIdentity'].every(k=>actual[k] === pin[k])) :
-        !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
-      throw new Error('Claude source/path/epoch changed; original retained');
+    if (context) {
+      try {
+        await contextService().validateSnapshot(context, frozen.target, {signal});
+      } catch (error) {
+        if (error?.message === 'Claude frozen context changed; text kept') throw new Error('Claude source/path/epoch changed; original retained');
+        throw error;
+      }
+    } else {
+      const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, null, !host);
+      if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) :
+          !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
+        throw new Error('Claude source/path/epoch changed; original retained');
+      }
     }
   }
   if (!sameRefineTarget(frozen, draft) || signal?.aborted) throw new Error('Refine canceled or target/draft changed; original retained');
@@ -1251,110 +1259,63 @@ function renderTarget() {
 }
 
 // ---------------------------------------------------------------- context from the conversation
-function messageText(m) {
-  if (m.type === 'user') return (m.text || '').trim();
-  if (m.type === 'assistant') {
-    return (m.content || []).filter((p) => p && p.type === 'text' && p.text).map((p) => p.text).join('\n\n').trim();
-  }
-  return '';
-}
-
-const CONTEXT_SEPARATOR = '\n\n---\n\n';
 // The shared setting: whole conversation unless Budgeted history was explicitly chosen. Any other stored value
 // (an old or invalid one) reads as the default rather than blocking Refine. One resolver, one rule.
 function refineHistoryMode() { return refineResolved().historyMode; }
 // Optional cache-placement metadata, not conversation authority. The core validates end offsets
 // and falls back to text-only partitioning if they are missing/malformed; the text still Refines.
 function readHistoryBoundaries(value) { return Array.isArray(value) ? value : []; }
-// A stable identity per formatted OpenCode block: the message's own wire id, else this read's newest-first position.
-function contextMessageId(m, ordinal) {
-  for (const key of ['id', 'uuid', 'messageId', 'recordRef']) if (typeof m[key] === 'string' && m[key]) return m[key];
-  return 'order-' + ordinal;
+// One page-side context service, made on first use. It holds transports only: every read it is asked
+// for goes to the network, so context grown by new chat, or a conversation that once answered
+// "unavailable", is read fresh for each job.
+let contextServiceInstance = null;
+function contextService() {
+  return contextServiceInstance || (contextServiceInstance = opcContextService.create({claude: desktopClaudeTransport}));
 }
+// The desktop's Claude transport: today's two Claude reads in one function. A context read keeps its
+// 8 MiB cap and its claudeReadError (status, the server's status word and the body); a pin read also
+// answers the validated target the desktop compares, exactly as fetchClaudeTarget did.
+async function desktopClaudeTransport(url, {signal, pin} = {}) {
+  const resp = await fetch(url, {signal, cache:'no-store'});
+  const text = await resp.text();
+  if (utf8len(text) > 8*1024*1024) throw new Error(pin ? 'native target response exceeds limit' : 'Claude context response exceeds limit; not cropped');
+  const data = JSON.parse(text);
+  if (!resp.ok) throw claudeReadError(resp, data, pin ? (data.message || data.error || 'HTTP ' + resp.status) : (data.error || 'Claude context HTTP ' + resp.status));
+  return pin ? {...data, targetInfo:validatedClaudeTarget(data, new URLSearchParams(String(url).split('?')[1] || '').get('targetRef'))} : data;
+}
+
 // @beacon[
 //   id=opc-pane@buildContext,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze genuine Refine prose independently of Send authority: either-device OpenCode Managers use the guarded server paged context; native Claude and legacy desktop OpenCode retain whole/budgeted reads and UTF16 boundaries. A Claude refusal carries its HTTP status and server word (claudeReadError), so a dead handle is recognisable (refineTargetLost).,
+//   comment=Freeze genuine Refine prose through the one context service, read fresh for this job: an OpenCode Manager through the guarded server context, a legacy OpenCode-mode session through the plain server history loop, and Claude through the one prose rule with its frozen target and revision. A Claude refusal carries its HTTP status and server word (claudeReadError), so a dead handle is recognisable (refineTargetLost).,
 // ]
 async function buildContext(sid, signal) {
-  const mode = refineHistoryMode(), whole = mode === 'whole';
+  const mode = refineHistoryMode();
+  // resolved 5–400 KiB; an invalid saved value runs with the shared default and is marked
+  const choice = {mode, budgetBytes: refineResolved().budget * 1024};
   if (sid?.target?.backend === 'opencode') {
-    const budget=refineResolved().budget;  // resolved 5–400 KiB; an invalid saved value runs with the shared default and is marked
-    const ctx=await openCodeManagerApi().context(sid.target,mode,budget*1024,signal);
+    const ctx=await openCodeManagerApi().context(sid.target,mode,choice.budgetBytes,signal);
     if (!sameRefineTarget(sid)) throw new Error('OpenCode context target changed; original retained');
     return ctx;
   }
   if (sid && typeof sid === 'object' && sid.backend === 'claude') {
     const frozen = sid, t = frozen.target;
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
-    const budget = whole ? null : refineResolved().budget * 1024;  // resolved valid; an invalid saved value never blocks here
     const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),12000);
     const cancel = () => ctrl.abort();
     signal?.addEventListener('abort', cancel, {once:true});
     if (signal?.aborted) ctrl.abort();
     try {
-      const query = new URLSearchParams({targetRef:t.targetRef,targetRevision:String(frozen.targetRevision),historyMode:mode});
-      if (!whole) query.set('budgetBytes', String(budget)); // whole history: no byte budget is asked for or enforced
-      const resp = await fetch('/api/claude/context?' + query, {signal:ctrl.signal,cache:'no-store'});
-      const wire = await resp.text();
+      const ctx = await contextService().readConversation({backend:'claude', target:t, targetRevision:frozen.targetRevision}, choice, {signal:ctrl.signal});
       if (ctrl.signal.aborted) throw new Error('Claude context read timed out');
-      if (utf8len(wire) > 8*1024*1024) throw new Error('Claude context response exceeds limit; not cropped');
-      const ctx = JSON.parse(wire);
-      if (!resp.ok) throw claudeReadError(resp, ctx, ctx.error || 'Claude context HTTP ' + resp.status);
-      if (ctx.schemaVersion === 1 && ctx.historyMode !== undefined && ctx.historyMode !== mode)
-        throw new Error('Claude context history mode mismatch (' + ctx.historyMode + ' while ' + mode + ' was requested); original retained');
-      if (ctx.schemaVersion !== 1 || ctx.backend !== 'claude' || ctx.status !== 'stored' ||
-          ctx.targetRevision !== frozen.targetRevision || typeof ctx.text !== 'string' ||
-          ctx.bytes !== utf8len(ctx.text) || (!whole && ctx.bytes > budget) ||
-          !(t.source === 'host' ? ['targetRef','storeRef','sessionRef','scopeRef'] :
-            ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','leafUuid']).every(k=>ctx[k] === t[k]) ||
-          (t.source === 'host' && (ctx.source !== 'host' || ctx.executionId !== t.executionId || ctx.generation !== t.generation ||
-            !targetRefValid(ctx.leafRef) || !targetRefValid(ctx.fileEpoch) || !targetRefValid(ctx.contextIdentity) ||
-            !(ctx.leafUuid === null || /^[0-9a-f-]{36}$/i.test(ctx.leafUuid)))) ||
-          !Number.isSafeInteger(ctx.turns) || ctx.turns < 0 || !Number.isSafeInteger(ctx.users) || ctx.users < 0 || ctx.users > ctx.turns ||
-          !Number.isSafeInteger(ctx.readAt) || ctx.readAt < 0) {
-        throw new Error('Claude context identity/epoch/schema mismatch; original retained');
-      }
       const historyBoundaries = readHistoryBoundaries(ctx.historyBoundaries);
       if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed; original retained');
-      return {...ctx, historyMode:mode, historyBoundaries, at:new Date(ctx.readAt), lastTokens:[]};
+      return {...ctx, historyMode:mode, historyBoundaries, at:new Date(ctx.readAt)};
     } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
   }
-  const budget = whole ? null : refineResolved().budget * 1024;
-  const entries = []; let used = 0, turns = 0, users = 0, lastTokens = [];
-  const seenCursors = new Set();
-  let path = '/api/session/' + encodeURIComponent(sid) + '/message?order=desc&limit=200';
-  for (let page = 0; path && (whole || used < budget); page++) {
-    if (!whole && page >= 8) break; // Budgeted history keeps today's bounded read; whole history pages to exhaustion
-    const r = await oc('GET', path);
-    for (const m of r.data || []) {
-      if (m.type === 'assistant' && m.tokens && lastTokens.length < 5) lastTokens.push(m);
-      const text = messageText(m);
-      if (!text || (!whole && used >= budget)) continue;
-      const label = m.type === 'user' ? '[USER]' : '[ASSISTANT]';
-      let block = label + '\n' + text;
-      const size = utf8len(block) + CONTEXT_SEPARATOR.length;
-      if (!whole && used + size > budget) {
-        // Keep the tail of the oldest block that only partly fits.
-        const room = budget - used - utf8len(label) - 10;
-        if (room < 400) { used = budget; continue; }
-        block = label + '\n…' + utf8Tail(text, room);
-      }
-      entries.push({ id: contextMessageId(m, entries.length), block }); used += utf8len(block) + CONTEXT_SEPARATOR.length;
-      turns++; if (m.type === 'user') users++;
-    }
-    const next = r.cursor && r.cursor.next;
-    if (!next) { path = null; break; }
-    if (seenCursors.has(next)) throw new Error('OpenCode context pagination did not advance; history is incomplete');
-    seenCursors.add(next);
-    path = '/api/session/' + encodeURIComponent(sid) + '/message?cursor=' + encodeURIComponent(next) + '&limit=200';
-  }
-  const chronological = entries.reverse();
-  const text = chronological.map((e) => e.block).join(CONTEXT_SEPARATOR);
-  let end = 0;
-  const historyBoundaries = chronological.map((e, i) => { end += (i ? CONTEXT_SEPARATOR.length : 0) + e.block.length; return { id: e.id, end }; });
-  return { sid, text, bytes: whole ? utf8len(text) : used, turns, users, lastTokens, historyMode: mode, historyBoundaries, at: new Date() };
+  // The legacy OpenCode-mode target: a plain-session form of the same server history loop.
+  return contextService().readConversation({backend:'opencode-session', sessionId:sid}, choice);
 }
 
 // Rows a replay diagnostic kept out of the context: named on the context line, never silent.
