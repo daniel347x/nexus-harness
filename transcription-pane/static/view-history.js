@@ -910,6 +910,8 @@ const opcViewHistory = (() => {
       const empty = $('empty-roots');
       if (empty) { empty.hidden = outer.status === 'off' || (outer.status === 'ready' && !count); $('empty-roots-count').textContent = '· ' + said; }
       const open = !$('roots-panel').hidden, only = savedMode();
+      const list = $('roots-list'), tags = list?._viewTagBar;
+      if (tags && (!open || !only)) { tags.dispose(); tags.node.remove(); list._viewTagBar = null; }
       button.setAttribute('aria-expanded', String(open && !only));
       for (const id of ['saved-open', 'menu-saved', 'empty-saved']) { const door = $(id); if (door) door.hidden = !savedOn(); }
       $('saved-open')?.setAttribute('aria-expanded', String(open && only));
@@ -1078,9 +1080,38 @@ const opcViewHistory = (() => {
     const cardWords = c => { const t = rootText(c.root, false); return [c.root.name, c.root.description, t.title, t.sub, t.source, digText(c), c.note].join('\n').toLowerCase(); };
     // force: rebuild the cards on an unchanged Save settling, Cancel or an explicit list change; otherwise a note in
     // progress keeps its box/focus/caret. Input and ACKs update status against the stored note, not the unsaved buffer.
+    // @beacon[
+    //   id=opc-pane@viewHistory.paintPanel,
+    //   slice_labels=opc-pane,opc-marks,
+    //   kind=ast,
+    //   comment=Paints the existing Recent-roots or saved-view catalogue with its original card and note owners. In Saved mode small hooks mount the shared tags bar with exact view keys and device-local filters; the tags module decorates those same cards. Unfiltered tag changes patch matching chips only and never rerender notes or open a view. Recent roots remain unfiltered; note editing and every saved open path are unchanged.,
+    // ]
     function paintPanel(force = false) {
       const list = $('roots-list'); if (!list) return;
-      const only = savedMode(), all = only ? savedCards() : cards(), q = outer.filter.trim().toLowerCase(), shown = q ? all.filter(c => cardWords(c).includes(q)) : all;
+      const only = savedMode(), all = only ? savedCards() : cards(), q = outer.filter.trim().toLowerCase(), pool = q ? all.filter(c => cardWords(c).includes(q)) : all;
+      const tags = globalThis.opcItemTags;
+      if (only && tags && !list._viewTagBar) {
+        const decorate = node => tags.decorate(savedKey(node.dataset.key), node, {
+          actions: node.querySelector('.g-rcard-foot'), before: node.querySelector('.g-rcard-note,.g-rcard-foot'),
+        });
+        list._viewTagBar = tags.bar(doc, {
+          items: list, rowSelector: '.g-rcard[data-saved="true"]', key: node => savedKey(node.dataset.key),
+          title: node => node.querySelector('.g-hcard-title')?.textContent || 'this saved view',
+          label: key => rootText(savedCard(key.slice(5), saved.get(key))?.root || {handle: key}, false).title,
+          phone: device === 'phone', preferenceKey: 'pane_view_tags_v1:' + (device || 'page'), emptyChips: true,
+          shown: () => [...list.children].filter(node => node.dataset.saved === 'true').map(node => savedKey(node.dataset.key)),
+          refilter: () => paintPanel(true),
+          repaint(keys, filtering) {
+            if ($('roots-panel').hidden || !savedMode()) return;
+            if (filtering) { paintPanel(); return; }
+            const changed = new Set(keys);
+            for (const node of list.children) if (node.dataset.saved === 'true' && changed.has(savedKey(node.dataset.key))) decorate(node);
+          },
+        });
+        list._viewTagBar.decorate = decorate;
+        list.before(list._viewTagBar.node);
+      }
+      const tagBar = only ? list._viewTagBar : null, shown = tagBar ? pool.filter(card => tags.admits(savedKey(card.key))) : pool;
       $('roots-title').textContent = (only ? '★ Saved views · ' : 'Recent roots · ') + all.length;
       const show = $('roots-show');
       if (show) {
@@ -1091,11 +1122,13 @@ const opcViewHistory = (() => {
       paintUndo();
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
       if (!typing) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); }
+      if (tagBar) { for (const node of list.children) tagBar.decorate(node); tagBar.counted(pool.map(card => savedKey(card.key))); }
       if (only) {
         const unknown = !!(saved && !saved.available && saved.status?.() === 'unavailable');
         $('roots-status').textContent = outer.note ? outer.note : unknown ? '⚠ unavailable'
           : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
-          : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';
+          : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.'
+          : tagBar && tags.signature() ? shown.length + ' shown · the tag chips filter this saved list only.' : '';
         return;
       }
       const unsaved = outer.editing && !outer.editing.saved && outer.editing.text !== (outer.list.find(c => c.key === outer.editing.key)?.note || '');

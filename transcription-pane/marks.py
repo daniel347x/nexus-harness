@@ -36,7 +36,7 @@ NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
 # root's marks and its Recent-roots entry join by key at read time, a model by the OpenCode catalog's
 # provider/model: the provider one nonempty segment without a slash, the model free-form (slashes, colons, hyphens,
 # dots and other release-name characters), never whitespace or a control character in either part, and an item tag
-# by its own opaque, permanent id (`item-tags`: the items that carry a tag name that id, so a rename is one entry).
+# by its own opaque, permanent id (`item-tags`: the items and saved views that carry a tag name that id).
 _CONTROL = r'\x00-\x1f\x7f-\x9f'
 ENTITY = {
     'program': re.compile(r'program:[A-Z0-9]{6}\Z'),
@@ -373,26 +373,28 @@ class ModelChoicesKind(DocumentKind):
 #   id=opc-marks@ItemTagsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Colour-coded tags on permanent item keys as one declared Library document through MarkDocument, with no star or saved-copy dependency. Tag definitions have stable ids and partial name or colour edits; item add/remove commands merge under the fresh-read lock and tags can replace a whole list. No tag-count cap or expiry. Deleting a definition removes known assignments in the same publication; readers ignore undefined ids. The item index stars notes and bodies are never read or written here.,
+#   comment=One shared tag vocabulary for permanent item and saved-view entity keys in the existing Library document through MarkDocument. Definitions keep stable ids and partial name or colour edits; assignment add/remove commands merge under the fresh-read lock without changing stored shapes. No tag-count cap or expiry. Deleting a definition strips its id from known item and view assignments in one publication; readers ignore undefined ids. Saved views versions item stars notes and bodies are never read or written here.,
 # ]
 class ItemTagsKind(DocumentKind):
-    """`item-tags`: Dan's colour-coded tags for any permanently keyed item, in one Library document.
+    """`item-tags`: one colour-tag vocabulary for permanently keyed items and saved views, in one Library document.
 
-    Two key forms. `tag:<id>` is a tag, {name, color, created}: the id is opaque and permanent, so renaming or
-    recolouring a tag is one entry however many items carry it. `item:<item key>` is an item's tags, {tags: [<id>, …]},
+    Three key forms. `tag:<id>` is a tag, {name, color, created}: the id is opaque and permanent, so renaming or
+    recolouring a tag is one entry however many entities carry it. `item:<item key>` is an item's tags, {tags: [<id>, …]},
     keyed by the ★ list's own permanent item key (item_keys.KEY), so a tag stays with its item through unstar, restar,
-    trimming and archiving, and nothing here copies or changes the item, its star or its note.
+    trimming and archiving. `view:<root key>` uses the marks layer's existing view entity grammar for the same {tags}
+    value, independently of the saved trail, note and versions. Unstar, Undo and Save again never change its identity
+    or its assignments. Nothing here copies, reads or changes an item or saved view, its star, note or versions.
 
     A command is partial and merges into the entry a fresh locked read yields (as model-choices does), so a phone and
     a desktop tagging at once keep each other's changes: a tag takes {name?, color?} (a new tag needs its name; the
-    colour is one of COLORS, grey by default); an item takes {add?: [ids], remove?: [ids]}, or {tags: [ids]} to set its
+    colour is one of COLORS, grey by default); an item or view takes {add?: [ids], remove?: [ids]}, or {tags: [ids]} to set its
     list whole (an explicit whole-list restore). Bulk tagging undoes with inverse partial commands, preserving
     unrelated device edits. An item left with no tag has no entry. null removes
-    an entry; removing a tag also takes its id off every item, in that same publication (write). An id no tag defines
+    an entry; removing a tag also takes its id off every item and view, in that same publication (write). An id no tag defines
     is ignored by readers. No cap on tags or on tagged items, and nothing expires.
     """
 
-    name, mark, forms = 'item-tags', 'item_tags', frozenset({'item', 'tag'})
+    name, mark, forms = 'item-tags', 'item_tags', frozenset({'item', 'view', 'tag'})
     COLORS = ('red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray')
     NAME_MAX = 40   # a tag's name, after its whitespace is folded
     ID = re.compile(r'[a-z0-9]{4,24}\Z')
@@ -447,7 +449,7 @@ class ItemTagsKind(DocumentKind):
         return self._tag(value, old, now) if key.startswith('tag:') else self._item(value, old)
 
     def valid(self, key, value):
-        """A stored entry, on read: a tag's canonical {name, color, created} or an item's non-empty {tags}."""
+        """A stored entry: a tag's canonical {name, color, created}, or an item/view's unchanged non-empty {tags}."""
         try:
             form = entity(key)
         except ValueError:
@@ -458,14 +460,14 @@ class ItemTagsKind(DocumentKind):
             return (set(value) == {'name', 'color', 'created'} and isinstance(value['name'], str)
                     and 0 < len(value['name']) <= self.NAME_MAX and value['color'] in self.COLORS
                     and _number(value['created']))
-        return (form == 'item' and set(value) == {'tags'} and isinstance(value['tags'], list)
+        return (form in {'item', 'view'} and set(value) == {'tags'} and isinstance(value['tags'], list)
                 and bool(value['tags'])
                 and all(isinstance(tag, str) and bool(self.ID.fullmatch(tag)) for tag in value['tags']))
 
     def write(self, shard, body):
-        """A removed tag leaves no item carrying it: its id comes off every item in the same locked publication. The
-        items are found by one read before the lock; one tagged between that read and the lock keeps an id no tag
-        defines, which readers ignore. An item the same request already names keeps its own command."""
+        """A removed tag's id comes off known item and view assignments in the same locked publication.
+        Assignments are found by one read before the lock; one tagged between that read and the lock keeps an id no
+        tag defines, which readers ignore. An entity the same request already names keeps its own command."""
         changes = dict(body['set'])
         gone = [key[len('tag:'):] for key, value in changes.items() if key.startswith('tag:') and value is None]
         if gone:
@@ -474,7 +476,7 @@ class ItemTagsKind(DocumentKind):
             except mark_document.ReadFailure as error:
                 raise MarkError(502, 'read-failure', str(error)) from None
             for key, value in entries.items():
-                if key.startswith('item:') and key not in changes and not set(gone).isdisjoint(value['tags']):
+                if key.startswith(('item:', 'view:')) and key not in changes and not set(gone).isdisjoint(value['tags']):
                     changes[key] = {'remove': gone}
         try:
             return self.store.write(changes, self.check)

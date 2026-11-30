@@ -74,10 +74,10 @@
       }
       return next;
     }},
-    // The ★ list's tags (item-tags.js): a partial command paints what the server's merge will answer. An item's
+    // Shared item and saved-view tags (item-tags.js): partial commands project the same stored shape. An entity's
     // add/remove lists apply to its tag list, tags sets it whole (Undo), and an emptied list leaves no entry; a tag's
     // name or colour overlays its entry. Only the server stamps created.
-    'item-tags': {shape: 'document', prefix: ['item:', 'tag:'], what: 'Tag', project(value, current) {
+    'item-tags': {shape: 'document', prefix: ['item:', 'view:', 'tag:'], what: 'Tag', project(value, current) {
       if (!value || typeof value !== 'object') return current || null;
       if (Array.isArray(value.tags)) return value.tags.length ? {tags: [...value.tags]} : null;
       if ('add' in value || 'remove' in value) {

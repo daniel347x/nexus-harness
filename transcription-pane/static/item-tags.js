@@ -1,13 +1,13 @@
-// 🏷 Item tags in the rounds and ★ Starred lists, on desktop and phone: colour-coded
-// tags on permanent item keys, the ★ list's tag filter, and the one panel that tags an item and manages the
+// 🏷 Shared tags in Rounds, ★ Starred and View's ★ Saved list, on desktop and phone: colour-coded
+// tags on permanent item or view entity keys, catalogue-local filters, and the one panel that tags an entry and manages the
 // tags (new, rename, recolour, delete, tag or untag the picked entries or everything the list shows). State, order, optimistic paint and the
 // refresh cadence are opcMarks.kind('item-tags') — the one marks client over /api/marks/item-tags (marks.py
-// ItemTagsKind, one Library document). Nothing is kept here but that kind's last answer and one display preference
+// ItemTagsKind, one Library document). Nothing is kept here but that kind's last answer and a catalogue display preference
 // (positive and NOT chips, per device); picked entry keys and an interacted hover card are transient. A tag is tag:<id> → {name, color}; an item's tags are item:<item key> → {tags:
-// [ids]}, keyed by the ★ list's own permanent item key, never a copy of the item. The ★ list consults this module where
+// [ids]}; saved views use the existing view:<root key> with that same value. No entity is copied. Each list consults this module where
 // the page loads it (opcItemTags); without it, or on a pane server from before the kind (404: gone for good), the list
 // is exactly as it was. Interface for the list: bar(doc, hooks), admits(key), signature(), chips(key, box, doc),
-// edit(key, anchor, title), attach(list, hooks), appearance(key), row(key, node), clearFilter(), offered().
+// edit(key, anchor, title), attach(list, hooks), decorate(key, node, slots), appearance(key), row(key, node), clearFilter(), offered().
 (function () {
   'use strict';
   const KIND = 'item-tags', SELECT_KEY = 'pane_stars_tags_v1', STYLE_ID = 'opc-item-tags-style';
@@ -16,25 +16,29 @@
   const COLORS = [['red', '#ff6b61'], ['orange', '#ff9f43'], ['amber', '#ffd75e'], ['green', '#3fcf7a'], ['teal', '#2ec4b6'],
     ['cyan', '#4cc9f0'], ['blue', '#5b9dff'], ['purple', '#b48cff'], ['pink', '#ff7eb6'], ['gray', '#9aa5b5']];
   const NAME_MAX = 40;
+  const entityKey = key => typeof key === 'string' && (key.startsWith('item:') || key.startsWith('view:'));
+  const subjectOf = key => key?.startsWith('view:') ? 'saved view' : 'item';
   const defs = new Map();    // tag id → {id, name, color}
-  const tagged = new Map();  // item key → its tag ids, as stored (an id no tag defines is skipped wherever it is read)
+  const tagged = new Map();  // item or view entity key → tag ids; undefined ids are ignored by every reader
   const usage = new Map();   // tag id → how many items carry it, in every scope
   let ordered = [];          // the tags by name: the order of the bar, the panel and each row's chips
   let kind = null, wasUsable = false, wasOffered = false;
-  let mount = null;          // the open ★ list, its bar and transient picked keys; hooks.items is the existing keyed list
+  let mount = null;          // this document's catalogue bar and transient picks; the caller owns its existing list
   const surfaces = new Map(); // existing rounds lists and their presentation callbacks, never another item index
   let opening = 0;           // the newest opener of the one panel, including one waiting for the kind's first read
   let panel = null;          // the one panel of this document, built on first use
+  let entryMenu = null;      // the catalogue's ⋯ entrance, not another editor
   let editing = null;        // the panel's item stays under positive filters until Close; NOT always wins
   let pool = [], counts = new Map(), untagged = 0;  // pool: the keys the list's scope, kinds and text filter last admitted; the chips count from it
+  let preferenceKey = SELECT_KEY;
   let selection = new Set(remembered());
 
   function remembered() {
-    try { const kept = JSON.parse(localStorage.getItem(SELECT_KEY)); return Array.isArray(kept) ? kept.filter(id => typeof id === 'string') : []; } catch (_) { return []; }
+    try { const kept = JSON.parse(localStorage.getItem(preferenceKey || SELECT_KEY)); return Array.isArray(kept) ? kept.filter(id => typeof id === 'string') : []; } catch (_) { return []; }
   }
-  function recorded() { try { return localStorage.getItem(SELECT_KEY) !== null; } catch (_) { return false; } }
+  function recorded() { try { return localStorage.getItem(preferenceKey) !== null; } catch (_) { return false; } }
   function remember() {
-    try { localStorage.setItem(SELECT_KEY, JSON.stringify([...selection])); } catch (_) { /* a display preference only */ }
+    try { localStorage.setItem(preferenceKey, JSON.stringify([...selection])); } catch (_) { /* a display preference only */ }
   }
   // The kind joins the page's one marks cadence when either list mounts, or an item is edited directly.
   // A device that has shown tags before (its chip choice is on record, lit or not) asks as
@@ -55,7 +59,7 @@
   //   id=opc-pane@opcItemTags.adopt,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Projects the one item-tags document and notifies the existing Starred and rounds painters by changed item key. A definition change reaches every item carrying it. Only Starred applies positive or NOT membership and counts; rounds retain their own chronological membership. Deleted tags lose both filter states. A 404 removes optional tagging presentation; a transient read failure retains last-good tags.,
+  //   comment=Projects the one mixed item/view tags document and notifies existing catalogue and rounds painters by changed entity key. A definition change reaches every assignment carrying it. Catalogue counts and positive/NOT choices are local to that mount; rounds keep chronological membership. Deleted definitions prune both filter states. A 404 removes optional tagging presentation; transient failure keeps last-good tags.,
   // ]
   function adopt() {
     if (!kind) return;
@@ -63,7 +67,7 @@
     const nextDefs = new Map(), nextTagged = new Map(), changedTags = new Set(), changed = new Set();
     for (const [key, value] of Object.entries(entries)) {
       if (key.startsWith('tag:')) { if (value && typeof value.name === 'string') nextDefs.set(key.slice(4), {id: key.slice(4), name: value.name, color: value.color}); }
-      else if (key.startsWith('item:') && Array.isArray(value?.tags)) nextTagged.set(key, value.tags);
+      else if (entityKey(key) && Array.isArray(value?.tags)) nextTagged.set(key, value.tags);
     }
     for (const id of new Set([...defs.keys(), ...nextDefs.keys()])) {
       const was = defs.get(id), now = nextDefs.get(id);
@@ -169,10 +173,16 @@
   //   id=opc-pane@opcItemTags.bar,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Mounts Starred's shared tag bar and transient picker on either device. Positive chips OR and NOT excludes first; All and a way in clear both remembered states. Picked keys feed the same partial bulk command as shown keys. The existing keyed list owns painting and membership; the shared binding supplies desktop hover. Disposal releases this mount's listeners timers and popovers without closing a rounds card or storing picks.,
+  //   comment=Mounts the shared catalogue bar and transient picker for Starred or saved views. Optional row/key/title getters adapt existing cards; a preference key isolates each catalogue's device choices. Positive chips OR and NOT wins; zero-count definitions stay visible in name order. Picked or shown keys feed the same partial bulk command and inverse Undo. The caller owns painting and membership. Disposal releases only this mount's listeners picks menus and card.,
   // ]
   function bar(doc, hooks) {
     style(doc);
+    const choice = hooks.preferenceKey || SELECT_KEY;
+    if (preferenceKey !== choice) { preferenceKey = choice; selection = new Set(remembered()); }
+    if (usable()) {
+      for (const id of [...selection]) if (id !== UNTAGGED && !defs.has(id.startsWith('!') ? id.slice(1) : id)) selection.delete(id);
+      remember();
+    }
     const node = make(doc, 'div', 'opc-tags-bar'), manage = make(doc, 'button', 'opc-tags-manage', '🏷 Tags'), chips = make(doc, 'div', 'opc-tags-chips');
     const select = make(doc, 'button', 'opc-tags-select', '☑ Select'), pickedBar = make(doc, 'div', 'opc-tags-picked');
     const pickedCount = make(doc, 'span', 'opc-tags-picked-count'), pickedEdit = make(doc, 'button', 'opc-tags-picked-edit', 'Tag picked');
@@ -193,7 +203,7 @@
     recount(); paintBar();
     const mine = mount;
     const unbind = bindEntries(mine);
-    return {node, counted, dispose() { if (mount === mine) { cancelHover(mine); unbind(); if (panel?.owner === mine) closePanel(); mine.notMenu?.node.remove(); mount = null; pool = []; } }};
+    return {node, counted, dispose() { if (mount === mine) { cancelHover(mine); unbind(); if (panel?.owner === mine) closePanel(); if (entryMenu?.owner === mine) { entryMenu.node.remove(); entryMenu = null; } mine.notMenu?.node.remove(); mount = null; pool = []; } }};
   }
   function counted(keys) { pool = keys; recount(); paintBar(); paintPanel(); }
   function recount() {
@@ -278,7 +288,7 @@
         (id && id !== UNTAGGED ? 'Right-click or press and hold for NOT.' : ''));
       wanted.push(button);
     };
-    if (ordered.length) {
+    if (ordered.length || mount.hooks.emptyChips) {
       chip('', 'All', 'gray', '', 'Every item, tagged or not');
       chip(UNTAGGED, 'Untagged', 'gray', untagged, 'Only the items that carry no tag yet');
       for (const tag of ordered) chip(tag.id, tag.name, tag.color, counts.get(tag.id) || 0, 'Only the items tagged “' + tag.name + '” (several lit chips: any of them)');
@@ -311,14 +321,17 @@
   }
   function paintPicked() {
     if (!mount) return;
-    for (const li of mount.hooks.items.children) if (li.dataset.key) row(li.dataset.key, li);
+    for (const li of mount.hooks.items.children) {
+      const key = mount.hooks.key ? mount.hooks.key(li) : li.dataset.key;
+      if (key) row(key, li);
+    }
     paintPickedBar(); paintPanel();
   }
   // @beacon[
   //   id=opc-pane@opcItemTags.row,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Patches only the picker presentation of one existing keyed ★ row. Checkboxes are created lazily in Select mode and toggle this mount's transient picked keys without a list repaint or a marks write. Later reconciles call the same hook so filters and external tag updates keep the choice; ending the mount or Done forgets it.,
+  //   comment=Patches only the picker presentation of one existing catalogue row using its supplied entity key. Checkboxes are lazy and toggle transient picks without repainting the list or writing marks. Starred rows and saved-view cards share this implementation; each caller keeps its row and identity. Done or disposal forgets picks.,
   // ]
   function row(key, li) {
     if (!mount) return;
@@ -346,6 +359,50 @@
       li.removeAttribute('data-tag-picking'); li.removeAttribute('data-tag-picked');
     }
   }
+  // @beacon[
+  //   id=opc-pane@opcItemTags.decorate,
+  //   slice_labels=opc-pane,opc-marks,
+  //   kind=ast,
+  //   comment=Adds the shared chips picker and compact Tags menu entrance to an existing catalogue card. The caller supplies its exact entity key and DOM slots; no card painter saved value identity builder or transport is introduced. Repeated calls patch only changed chips and retain the controls. View calls this from its permitted paintPanel hook.,
+  // ]
+  function decorate(key, node, {actions, before = null} = {}) {
+    const had = node.querySelector(':scope > .opc-stars-tags'), box = chips(key, had, node.ownerDocument);
+    if (box && box !== had) node.insertBefore(box, before);
+    else if (!box && had) had.remove();
+    row(key, node);
+    let more = actions?.querySelector('.opc-tags-entry-more');
+    if (offered() && actions && !more) {
+      more = make(node.ownerDocument, 'button', 'opc-tags-entry-more', '⋯');
+      more.setAttribute('aria-label', 'Saved view actions'); more.title = 'Saved view actions: 🏷 Tags';
+      more.setAttribute('aria-haspopup', 'menu');
+      more.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        openEntryMenu(key, more, mount?.hooks.title?.(node) || mount?.hooks.label?.(key) || '');
+      });
+      actions.append(more);
+    } else if (!offered() && more) more.remove();
+  }
+  function openEntryMenu(key, anchor, title) {
+    const doc = anchor.ownerDocument, owner = ownerOf(anchor);
+    if (!entryMenu || entryMenu.node.ownerDocument !== doc) {
+      entryMenu?.node.remove();
+      const node = make(doc, 'div', 'opc-tags-entry-menu'), button = make(doc, 'button', 'opc-tags-entry-action', '🏷 Tags');
+      node.setAttribute('popover', 'auto'); node.setAttribute('role', 'menu'); button.setAttribute('role', 'menuitem');
+      node.setAttribute('aria-label', 'Saved view actions');
+      button.addEventListener('click', event => {
+        event.stopPropagation();
+        const {key, anchor, title} = entryMenu;
+        node.hidePopover(); void edit(key, anchor, title);
+      });
+      node.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); node.hidePopover(); entryMenu.anchor?.focus?.(); }
+      });
+      node.append(button); doc.body.append(node); entryMenu = {node, button};
+    }
+    Object.assign(entryMenu, {key, anchor, title, owner});
+    if (!entryMenu.node.matches(':popover-open')) entryMenu.node.showPopover({source: anchor});
+    place(entryMenu); entryMenu.button.focus({preventScroll: true});
+  }
   function cancelHover(only = null) {
     for (const owner of only ? [only] : [mount, ...surfaces.values()].filter(Boolean)) {
       const win = owner.node.ownerDocument.defaultView;
@@ -370,12 +427,12 @@
   //   id=opc-pane@opcItemTags.bindEntries,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Delegates desktop mouse dwell from an existing Starred or rounds list to the one tags panel. Surface getters supply stamped keys and titles; no saved body or membership is read. An untouched preview leaves on scroll or pointer exit; interaction pins the same panel until Close Escape or light dismissal. Phone hover is absent and its existing hold behavior is unchanged. Disposal releases this surface's listeners.,
+  //   comment=Delegates desktop mouse dwell from an existing catalogue or rounds list to the one tags panel. Optional row selectors and key/title getters adapt saved-view cards without changing the Starred or rounds defaults. No saved body or membership read. Untouched previews leave on scroll or pointer exit; interaction pins until Close Escape or light dismissal. Phone hover stays absent and existing holds are unchanged.,
   // ]
   function bindEntries(owner) {
     const {items} = owner.hooks, doc = owner.node.ownerDocument, win = doc.defaultView;
     const rowOf = target => {
-      const li = target?.closest?.(owner === mount ? '.opc-stars-item' : 'li');
+      const li = target?.closest?.(owner.hooks.rowSelector || (owner === mount ? '.opc-stars-item' : 'li'));
       return li && li.parentElement === items ? li : null;
     };
     const keyOf = li => owner.hooks.key ? owner.hooks.key(li) : li.dataset.key;
@@ -415,7 +472,7 @@
       box = make(doc, 'div', 'opc-stars-tags'); box.tabIndex = 0; box.setAttribute('role', 'button');
       const open = event => {
         event.preventDefault(); event.stopPropagation();
-        const owner = ownerOf(box), li = box.closest('li');
+        const owner = ownerOf(box), li = box.closest(owner?.hooks.rowSelector || (owner === mount ? '.opc-stars-item' : 'li'));
         edit(box.dataset.key, box, owner?.hooks.title?.(li) || owner?.hooks.label?.(box.dataset.key) || '');
       };
       box.addEventListener('click', open);
@@ -487,9 +544,12 @@
   }
   function recolor(id, color) { if (defs.get(id) && defs.get(id).color !== color) void marks().set('tag:' + id, {color}); }
   function remove(id) {
-    const tag = defs.get(id), n = usage.get(id) || 0;
-    if (!tag || !globalThis.confirm('Delete the tag “' + tag.name + '”?\n\n' + (n ? 'It comes off ' + n + (n === 1 ? ' item. ' : ' items. ') : 'No item carries it. ') +
-      'The items, their stars and their notes stay as they are.')) return;
+    const tag = defs.get(id);
+    let items = 0, views = 0;
+    for (const [key, ids] of tagged) if (ids.includes(id)) { if (key.startsWith('view:')) views++; else items++; }
+    if (!tag || !globalThis.confirm('Delete the tag “' + tag.name + '”?\n\nIt comes off ' + items + (items === 1 ? ' item' : ' items') +
+      ' (chat messages or calls) and ' + views + (views === 1 ? ' saved view. ' : ' saved views. ') +
+      'The items, stars, saved views, notes and versions stay as they are.')) return;
     const positive = selection.delete(id), negative = selection.delete('!' + id);
     if (positive || negative) remember();
     if (panel?.current === id) panel.current = null;
@@ -575,7 +635,7 @@
     if (panel) panel.item = null;
     if (editing === null && !key) return;
     editing = null;
-    if (key && panel?.owner === mount) mount?.hooks.repaint([key], true);
+    if (key && panel?.owner === mount) mount?.hooks.repaint([key], filtering());
   }
   function say(text, undo = null) {
     if (!panel) return;
@@ -583,12 +643,12 @@
   }
   function paintPanel() {
     if (!panel || !panel.node.matches(':popover-open')) return;
-    const doc = panel.node.ownerDocument, item = panel.item, wanted = [];
+    const doc = panel.node.ownerDocument, item = panel.item, subject = subjectOf(item), wanted = [];
     const bulk = panel.owner === mount && !!mount, picking = bulk && mount.picking;
     panel.backlog.hidden = !panel.owner || panel.owner === mount;
     if (panel.current && !defs.has(panel.current)) panel.current = null;
     textOf(panel.title, item ? '🏷 Tags · ' + (panel.itemTitle || 'this item') : '🏷 Tags');
-    panel.node.setAttribute('aria-label', item ? 'Tags of this item' : 'Tags');
+    panel.node.setAttribute('aria-label', item ? 'Tags of this ' + subject : 'Tags');
     panel.mode.hidden = !item || !ordered.length;
     textOf(panel.mode, '✎ Edit tags');
     panel.mode.title = 'Rename, recolour or delete tags' + (bulk ? ', or tag the ' + (picking ? 'picked' : 'shown') + ' entries' : '');
@@ -606,15 +666,15 @@
       const on = item ? mine.includes(tag.id) : panel.current === tag.id;
       paintPill(button, tag.name, tag.color, item ? (on ? '✓' : '') : usage.get(tag.id) || 0);
       attrOf(button, 'aria-pressed', String(on));
-      attrOf(button, 'title', item ? (on ? 'On this item: press to take it off' : 'Press to put it on this item') :
-          '“' + tag.name + '” is on ' + (usage.get(tag.id) || 0) + ' item(s): press to edit it' + (bulk ? ' or tag the ' + (picking ? 'picked' : 'shown') + ' entries' : ''));
+      attrOf(button, 'title', item ? (on ? 'On this ' + subject + ': press to take it off' : 'Press to put it on this ' + subject) :
+          '“' + tag.name + '” is on ' + (usage.get(tag.id) || 0) + ' entries: press to edit it' + (bulk ? ' or tag the ' + (picking ? 'picked' : 'shown') + ' entries' : ''));
       wanted.push(button);
     }
     for (const [id, button] of panel.pillOf) if (!wanted.includes(button)) { button.remove(); panel.pillOf.delete(id); }
     wanted.forEach((button, at) => { if (panel.pills.children[at] !== button) panel.pills.insertBefore(button, panel.pills.children[at] || null); });
     panel.pills.hidden = !ordered.length;
-    textOf(panel.hint, !ordered.length ? 'No tags yet. Name the first one below' + (item ? ': it goes on this item.' : '.') :
-      item ? 'Press a tag to put it on this item, or to take it off.' : panel.current ? '' :
+    textOf(panel.hint, !ordered.length ? 'No tags yet. Name the first one below' + (item ? ': it goes on this ' + subject + '.' : '.') :
+      item ? 'Press a tag to put it on this ' + subject + ', or to take it off.' : panel.current ? '' :
         'Press a tag to edit it' + (bulk ? ' or add or remove it on the ' + (picking ? 'picked entries (hidden picks included).' : 'items shown.') : '.'));
     panel.hint.hidden = !panel.hint.textContent;
     const tag = item ? null : defs.get(panel.current);
@@ -630,8 +690,8 @@
       textOf(panel.none, '− Untag the ' + have + ' ' + subject); panel.none.disabled = !have;
       panel.none.title = 'Take “' + tag.name + '” off the ' + subject + ' items that carry it; Undo is offered';
     }
-    panel.fresh.placeholder = item ? 'New tag for this item…' : 'New tag…';
-    panel.fresh.setAttribute('aria-label', item ? 'A new tag for this item' : 'A new tag');
+    panel.fresh.placeholder = item ? 'New tag for this ' + subject + '…' : 'New tag…';
+    panel.fresh.setAttribute('aria-label', item ? 'A new tag for this ' + subject : 'A new tag');
   }
   // Beside its anchor, inside the visible screen (the phone's keyboard included: it follows the visual viewport).
   function place(state = panel) {
@@ -694,10 +754,10 @@
   //   id=opc-pane@opcItemTags.edit,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Opens the one tags panel on any stamped item key from Starred or rounds without requiring a star. Initializes and awaits the existing kind on a cold entrance. Surface ownership keeps rounds bulk-free and explains that tagging is not starring; desktop hover uses this same panel. Edits use partial marks commands at once. Close releases only Starred's positive-filter exception; NOT never changes rounds membership.,
+  //   comment=Opens the one tags panel on an existing item or saved-view entity key. Cold entrances await the same marks kind; partial commands never write a star saved trail note or version. Catalogue owners keep their positive-filter editing exception and bulk targets; NOT always wins. Rounds stay bulk-free with their backlog explanation and unchanged membership. Desktop hover uses this same editor.,
   // ]
   function edit(key, anchor, title = '') {
-    return typeof key === 'string' && key.startsWith('item:') ? openPanel(key, anchor, title) : false;
+    return entityKey(key) ? openPanel(key, anchor, title) : false;
   }
 
   // ---- the look, once per document: the pills and the panel are the same on both devices; only where the bar stands
@@ -713,10 +773,10 @@
 .opc-tag-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .opc-tag-n{flex:none;opacity:.8;font-variant-numeric:tabular-nums}
 .opc-tag-n:empty{display:none}
-:is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-panel) button.opc-tag{cursor:pointer;border:1px solid color-mix(in srgb,var(--tag) 55%,transparent);border-radius:999px;
+:is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-bar,.opc-tags-panel) button.opc-tag{cursor:pointer;border:1px solid color-mix(in srgb,var(--tag) 55%,transparent);border-radius:999px;
   background:transparent;color:color-mix(in srgb,var(--tag) 45%,#fff)}
-:is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-panel) button.opc-tag[aria-pressed="true"]{background:color-mix(in srgb,var(--tag) 48%,transparent);border-color:var(--tag);color:#fff;font-weight:650}
-:is(#item-stars,#stars-pane,#m-stars,#m-starred) button.opc-tag[data-excluded="true"]{border:2px dashed #ff938c;background:#5c242c;color:#fff}
+:is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-bar,.opc-tags-panel) button.opc-tag[aria-pressed="true"]{background:color-mix(in srgb,var(--tag) 48%,transparent);border-color:var(--tag);color:#fff;font-weight:650}
+:is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-bar) button.opc-tag[data-excluded="true"]{border:2px dashed #ff938c;background:#5c242c;color:#fff}
 button.opc-tag[data-excluded="true"]::before{content:"− NOT";color:#ffb5af;font-weight:750;font-size:.9em}
 button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focus-visible{outline:2px solid #9ac3ff;outline-offset:1px}
 .opc-tags-bar{flex:none;display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;min-width:0}
@@ -728,8 +788,8 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
 .opc-tags-picked-count{flex:1}
 .opc-tags-picked button,.opc-tags-select{padding:3px 7px;font:inherit;color:inherit;background:transparent;border:1px solid var(--line-strong,#59667d);border-radius:7px;cursor:pointer}
 .opc-tags-select[aria-pressed="true"]{border-color:#9ac3ff;color:#c9e0ff;background:#254261}
-.opc-stars-item[data-tag-picking="true"]{position:relative;padding-left:42px}
-.opc-stars-item[data-tag-picked="true"]{outline:1px solid #9ac3ff;outline-offset:-1px}
+[data-tag-picking="true"]{position:relative;padding-left:42px}
+[data-tag-picked="true"]{outline:1px solid #9ac3ff;outline-offset:-1px}
 .opc-tags-entry-pick{position:absolute;left:4px;top:8px;width:32px;min-height:32px;padding:0;border:0;background:transparent;color:#bed8ff;font:22px system-ui;cursor:pointer}
 .opc-tags-entry-pick[hidden]{display:none}
 .opc-tags-chips{flex:1 1 0;display:flex;align-items:center;gap:5px;min-width:0}
@@ -748,11 +808,20 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
 :is(#m-stars,#m-starred) .opc-tags-picked button{min-height:38px}
 :is(#m-stars,#m-starred) .opc-tags-entry-pick{min-height:38px}
 :is(#m-stars,#m-starred) .opc-stars-tags .opc-tag{font-size:12.5px}
-.opc-tags-panel,.opc-tags-not-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(380px,calc(100vw - 16px));padding:10px;overflow-y:auto;overscroll-behavior:contain;
+.opc-tags-panel,.opc-tags-not-menu,.opc-tags-entry-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(380px,calc(100vw - 16px));padding:10px;overflow-y:auto;overscroll-behavior:contain;
   border:1px solid var(--line-strong,var(--control-border,#59667d));border-radius:10px;background:var(--surface-3,var(--control,#202837));color:var(--text,#e4e8ef);
   box-shadow:0 6px 24px #0009;font:400 14px/1.4 system-ui,-apple-system,sans-serif;text-align:left}
 .opc-tags-panel:popover-open{display:flex;flex-direction:column;gap:9px}
 .opc-tags-not-menu{width:max-content;max-width:calc(100vw - 16px)}
+.opc-tags-entry-menu{width:max-content;max-width:calc(100vw - 16px);padding:4px}
+.opc-tags-entry-action,.opc-tags-entry-more{min-height:34px;padding:2px 10px;background:transparent;color:inherit;border:1px solid var(--line-strong,var(--control-border,#59667d));border-radius:7px;cursor:pointer;font:inherit}
+.opc-tags-entry-more{flex:none}
+html[data-view-embed] .opc-tags-chips{flex-wrap:wrap}
+html[data-view-embed="phone"] .opc-tags-bar{align-items:center}
+html[data-view-embed="phone"] .opc-tags-chips{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding-block:2px}
+html[data-view-embed="phone"] .opc-tags-chips .opc-tag{flex:none;min-height:38px;font-size:14px;padding:4px 12px}
+html[data-view-embed="phone"] :is(.opc-tags-manage,.opc-tags-select,.opc-tags-picked button,.opc-tags-entry-more,.opc-tags-entry-action){min-height:38px}
+html[data-view-embed="desktop"] .opc-tags-entry-more{min-height:26px;font-size:13px}
 .opc-tags-not-toggle{min-height:38px;padding:4px 10px;background:transparent;border:1px dashed #ff938c;border-radius:8px;color:#ffb5af;font:inherit;cursor:pointer}
 .opc-tags-panel[data-hover="true"][data-sticky="false"]{border-style:dashed}
 .opc-tags-panel-head{display:flex;align-items:center;gap:8px}
@@ -779,7 +848,7 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
     (doc.head || doc.documentElement).append(sheet);
   }
 
-  globalThis.opcItemTags = Object.freeze({bar, admits, signature, appearance, attach, chips, edit, row, clearFilter, offered, usable,
+  globalThis.opcItemTags = Object.freeze({bar, admits, signature, appearance, attach, chips, decorate, edit, row, clearFilter, offered, usable,
     tagsOf: key => (usable() ? tagsOf(key) : []).map(tag => ({...tag})), all: () => ordered.map(tag => ({...tag})), COLORS: COLORS.map(([name]) => name)});
   if (recorded()) marks();
 })();
