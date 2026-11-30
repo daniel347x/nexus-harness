@@ -169,7 +169,7 @@
   //   id=opc-pane@opcItemTags.bar,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Mounts the shared tag bar and its transient entry picker on either device. Positive chips OR together and NOT chips exclude first; right-click or a chip hold offers NOT. All and a way in clear both remembered filter states. Select reveals row checkboxes whose picked keys feed the existing bulk command instead of shown keys. hooks.items is the existing keyed list for delegated desktop hover and row presentation; repaint refilter shown and label remain list-owned. Dispose releases listeners timers and popovers without a stored selection.,
+  //   comment=Mounts Starred's shared tag bar and transient picker on either device. Positive chips OR and NOT excludes first; All and a way in clear both remembered states. Picked keys feed the same partial bulk command as shown keys. The existing keyed list owns painting and membership; the shared binding supplies desktop hover. Disposal releases this mount's listeners timers and popovers without closing a rounds card or storing picks.,
   // ]
   function bar(doc, hooks) {
     style(doc);
@@ -456,8 +456,8 @@
     void marks().setMany(changes);
     return id;
   }
-  // Tag or untag the picked keys, or everything shown when not selecting. Capture the targets before any optimistic
-  // filter change; one existing marks operation supplies partial commands, chunks and exact previous-value Undo.
+  // Tag or untag the picked keys, or everything shown when not selecting. Capture targets before any optimistic
+  // filter change; one marks receipt identifies attempted chunks for inverse Undo of this tag alone.
   async function tagShown(id, on) {
     const tag = defs.get(id), keys = targets(), changes = {};
     if (!tag) return;
