@@ -377,7 +377,7 @@ STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
 #   id=oc_steer@steer_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, independently of the calling session; every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
+#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, Standing seats' sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
 # ]
 def steer_stamp(message: str, who: dict | None) -> dict:
     import oc_stamp
@@ -389,6 +389,10 @@ def steer_stamp(message: str, who: dict | None) -> dict:
         sender, sender_kind = "tripwire", "script"
     elif m and m.group("sender") == STANDING_SENDER:
         sender, sender_kind = "engine", "script"
+    elif (tail := LABEL_TAIL.search(message or "")) and (tail.group("via") or tail.group("rvia")):
+        # the inbox's relay of the primary's answer (`via Inbox-NNN` in its tail), whichever process sends it (the
+        # engine's keeper, or the inbox's own `tick --now`): the watches read its wake cause as `relay` (spec §15.2)
+        sender, sender_kind = tail.group("via") or tail.group("rvia"), "inbox"
     else:
         try:
             sender, sender_kind = oc_stamp.sender_of(who if who is not None else identify())

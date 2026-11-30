@@ -7,8 +7,9 @@ inbox Inbox-037: one number per role, and no second count anywhere.
 
 What moves: both registries (``current``, ``sessions``) → ``seats_tenures``; the inbox's items, batches, counters,
 window and findings → its role queue (``queue.py``); the allocator's next wake → its ``wake`` duty row; the host's
-armed check-in (when given) → the ``watch`` role's ``check-in`` duty row. The inbox's watches stay in its state file
-until the Switchboard's watch table takes them (S-C).
+armed check-in (when given) → the ``watch`` role's ``check-in`` duty row; the inbox's published log pages → its
+findings (``📜 YYYY-MM-DD``). The inbox's watches are the Switchboard's to carry (``engine.switchboard.watches.
+migrate_plan``/``migrate_apply``, which ``oc.sh standing migrate`` runs beside this), so the state file is wholly moved.
 
 ``plan(…)`` is pure and prints; ``apply(store, plan)`` writes it in one transaction and is idempotent: a role the store
 already holds tenures for, or a queue it already holds items for, is left exactly as it is.
@@ -101,9 +102,14 @@ def _queue(inbox: dict) -> dict:
     if window:
         window = dict(window)
         window["due_at"] = float(window.get("opened_at") or time.time()) + float(window.get("every") or 0)
+    findings = {k: dict(v) for k, v in (inbox.get("findings") or {}).items()}
+    for day, pages in (inbox.get("published") or {}).items():   # oc_inbox_agent.PUBLISHED: the day's log pages
+        if isinstance(pages, dict) and pages:
+            at = time.mktime(time.strptime(day, "%Y-%m-%d")) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else time.time()
+            findings[f"📜 {day}"] = {"at": at, "state": "published", "pages": dict(pages)}
     return {"items": items, "batches": {k: dict(v) for k, v in (inbox.get("batches") or {}).items()},
             "next_item": int(inbox.get("next_item") or 1), "next_batch": int(inbox.get("next_batch") or 1),
-            "findings": {k: dict(v) for k, v in (inbox.get("findings") or {}).items()}, "window": window}
+            "findings": findings, "window": window}
 
 
 # @beacon[

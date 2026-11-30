@@ -778,23 +778,25 @@ def identity(s):
 
 
 def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
-    """The inbox agent's waits (oc_inbox_agent.watch_report): its one bell and each watched program, listed beside
-    the Managers' bells and never registered as a Manager waiter (the inbox is no Manager caller)."""
+    """The engine's watches (oc_inbox_agent.watch_report: its keeper and each watched program, owner the Manager on
+    duty), listed beside the Managers' bells and never registered as a Manager waiter."""
     watches = (inbox or {}).get("watches") or []
-    bell = (inbox or {}).get("bell") or {}
-    if not watches and not bell.get("live"):
+    keeper = (inbox or {}).get("keeper") or {}
+    if not watches and not keeper.get("live"):
         return []
-    lines = ["", f"The inbox agent's waits ({(inbox or {}).get('title') or (inbox or {}).get('session') or '?'}; a "
-                 "stop rides its next batch to the Manager):",
-             f"  bell · {'live' if bell.get('live') else 'down'}" + (f" · pid {bell['pid']}" if bell.get("pid") else "")]
+    lines = ["", "The engine's watches (for the Manager on duty: a change of state reaches it, the inbox's batch while "
+                 "it covers, else the primary at once):",
+             f"  keeper · {'live' if keeper.get('live') else 'down'}" + (f" · pid {keeper['pid']}" if keeper.get("pid")
+                                                                          else "")
+             + (f" · {keeper['why']}" if keeper.get("why") else "")]
     for w in watches:
         target = w.get("target")
         lines.append(f"  {w.get('program') or '-'} · "
                      + (f"{target} · {identity(by_id[target])}" if target in by_id else target or "its Conductor not "
                                                                                                     "known yet")
                      + f" · {w['state']}"
-                     + (" · a wait holds it" if w.get("waiting") else " · no wait holds it" if w["state"] == "open"
-                        else "")
+                     + (" · the keeper looks at it" if w.get("waiting") else " · nothing looks at it now"
+                        if w["state"] == "open" else "")
                      + (f" · rang {time.strftime('%H:%M', time.gmtime(w['rang_at']))} UTC ({w.get('kind')})"
                         if w.get("rang_at") else "")
                      + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
@@ -812,7 +814,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
         item["inbox_watchers"] = [w for w in inbox_open if w["target"] == item["session"]["id"]]
     unwatched = sum(not (item["watchers"] or item["registry_watchers"] or item["inbox_watchers"]) for item in started)
     lines = [f"{len(bells)} doorbells live · {unwatched} started session{'s' if unwatched != 1 else ''} unwatched"
-             + (f" · the inbox agent watches {len((inbox or {}).get('watches'))}" if (inbox or {}).get("watches")
+             + (f" · the engine watches {len((inbox or {}).get('watches'))}" if (inbox or {}).get("watches")
                 else ""), "", "Live doorbells:"]
     if not managers:
         lines.append("  (none)")
@@ -847,8 +849,8 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
         watching = ", ".join([f"{b['manager']}/{b['id']}" for b in item["watchers"]]
                              + [f"registry/{str(w.get('conversation') or '?')[:11]}…"
                                 for w in item["registry_watchers"]]
-                             + [f"inbox/{(inbox or {}).get('title') or 'Inbox'}"
-                                + ("" if ((inbox or {}).get("bell") or {}).get("live") else " (bell down)")
+                             + ["engine/watch" + ("" if ((inbox or {}).get("keeper") or {}).get("live")
+                                                  else " (keeper down)")
                                 for _ in item.get("inbox_watchers") or []])
         status = "watched · " + watching if watching else "unwatched"
         phase = (item.get("phase") or s.get("doorbell_activity")
@@ -878,7 +880,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: the Claude records asked, never every record (host_records: the Managers, v1 live, a recent window; then related_records for the ids, launchers and programs the listing names; fast attempts, a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line. The inbox agent's waits (its bell and each watched program, oc_inbox_agent.watch_report) are listed beside them, and a start the inbox watches counts as watched; never registers waits or controls anything.,
+#   comment=Read-only doorbell inventory for BOTH Manager kinds: the Claude records asked, never every record (host_records: the Managers, v1 live, a recent window; then related_records for the ids, launchers and programs the listing names; fast attempts, a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line. The engine's watches (its keeper and each watched program, owner the Manager on duty, oc_inbox_agent.watch_report) are listed beside them, and a start the engine watches counts as watched; never registers waits or controls anything.,
 # ]
 def main(argv=None, *, environ=None):
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
@@ -1000,11 +1002,11 @@ def main(argv=None, *, environ=None):
             notes.append(f"Doorbell conversation mapping UNKNOWN for Manager-Session-{args.session}; "
                          "matching starts are listed by provenance label.")
         inbox = None
-        try:   # the inbox agent's own waits: read from its state, listed, never registered as a Manager waiter
+        try:   # the engine's watches: read from its store, listed, never registered as a Manager waiter
             import oc_inbox_agent
             inbox = oc_inbox_agent.watch_report()
         except Exception as e:  # noqa: BLE001
-            notes.append("The inbox agent's waits UNKNOWN: " + (plain(e) or type(e).__name__))
+            notes.append("The engine's watches UNKNOWN: " + (plain(e) or type(e).__name__))
         watched = [w.get("target") for w in (inbox or {}).get("watches") or []]
         if call is not None and any(t not in {s["id"] for s in sessions} for t in watched if t):
             sessions = sessions + sessions_from([r for r in related_records(call, [], ids=watched)

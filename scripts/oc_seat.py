@@ -4808,12 +4808,10 @@ def inbox_watching(cid: str) -> str | None:
     None: then a doorbell behaves exactly as before."""
     try:
         import oc_inbox_agent
-        state = oc_inbox_agent.load()
-        w = oc_inbox_agent.watching(cid, state=state)
+        w = oc_inbox_agent.watching(cid)
         if not w:
             return None
-        title = ((state.get("sessions") or {}).get(state.get("current")) or {}).get("title")
-        return oc_inbox_agent.watch_line({"registered": True, "already": True, "watch": w, "title": title})
+        return oc_inbox_agent.watch_line({"registered": True, "already": True, "watch": w, "keeper": True})
     except Exception:  # noqa: BLE001 - unreadable: the doorbell stands as before
         return None
 
@@ -4922,12 +4920,8 @@ def inbox_claim_wait(fork: str, conductor: dict, *, report: str, max_s: float, c
                 return oc_doorbell.Outcome(0, f"🚜 forklift launched: {root} · {cid}; its stop is the inbox's")
             left = max_s - (clock() - t0)
             if left <= 0:
-                try:        # its batch carries the stop only while that inbox still covers this watch
-                    state = oc_inbox_agent.load()
-                    w = (state.get("watches") or {}).get(key) or {}
-                    kept = (w.get("state") in oc_inbox_agent.WATCHED and w.get("session") == state.get("current")
-                            and oc_inbox_agent.status(state=state, check_host=False)["status"] in ("covering",
-                                                                                                     "starting"))
+                try:        # its stop reaches the Manager on duty only while the engine's keeper still watches it
+                    kept = oc_inbox_agent.watching(key) is not None
                 except Exception:  # noqa: BLE001 — unreadable: the re-arm line, so the stop is never unheard
                     kept = False
                 headline = (f"⏳ still running: {root} ({cid}); this doorbell let go of its stop, which "

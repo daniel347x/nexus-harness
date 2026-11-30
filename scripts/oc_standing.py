@@ -220,6 +220,7 @@ def migrate(args) -> int:
     import oc_inbox_agent
     from engine.seats import load as load_roles, migrate as moving
     from engine.store import Store
+    from engine.switchboard import watches as watching
     inbox_path = Path(args.inbox_state or oc_inbox_agent.STATE_DIR / "state.json")
     allocator_path = Path(args.allocator_state or oc_allocator_agent.STATE_DIR / "state.json")
     states = [json.loads(path.read_text(encoding="utf-8")) if path.exists() else {} for path in (inbox_path,
@@ -231,8 +232,10 @@ def migrate(args) -> int:
         titles = asyncio.run(read_titles([roles.role(r).dock for r in ("inbox", "allocator")]))
     coverage = json.loads(Path(args.coverage).read_text(encoding="utf-8")) if args.coverage else None
     plan = moving.plan(states[0], states[1], titles, coverage=coverage)
+    watch_rows = watching.migrate_plan(states[0])   # the inbox's watches: the Switchboard's table (§19.1)
     if args.json:
         print(json.dumps({"tenures": plan.tenures, "duties": plan.duties, "problems": plan.problems,
+                          "watches": [{k: r[k] for k in ("key", "program", "target", "state")} for r in watch_rows],
                           "notes": plan.notes, "next": plan.next_numbers(),
                           "queue": {k: (len(v) if isinstance(v, dict) else v) for k, v in (plan.queue or {}).items()}},
                          ensure_ascii=False, indent=1, default=str))
@@ -246,6 +249,8 @@ def migrate(args) -> int:
               f"{'due ' + _hhmm((queue.get('window') or {}).get('due_at')) if queue.get('window') else 'none'}")
         for row in plan.duties:
             print(f"duty {row['role']}:{row['duty']} due {_hhmm(row['due_at'])}")
+        opened = sum(1 for r in watch_rows if r["state"] == "open")
+        print(f"watches: {opened} open, {len(watch_rows) - opened} resting (rang, with their facts), owner manager")
         for line_ in plan.notes:
             print(line_)
         for problem in plan.problems:
@@ -254,11 +259,12 @@ def migrate(args) -> int:
         print("Plan only: nothing written (--apply writes it, once).")
         return 2 if plan.problems else 0
     with Store.open() as store:
-        for said in moving.apply(store, plan):
+        for said in moving.apply(store, plan) + [watching.migrate_apply(store, watch_rows)]:
             print(f"✅ {said}")
-    if allocator_path.exists():   # fully moved: the registry is history (the inbox's file keeps its watches until S-C)
-        allocator_path.rename(allocator_path.with_name(allocator_path.name + ".migrated"))
-        print(f"renamed {allocator_path} → {allocator_path.name}.migrated")
+    for path in (allocator_path, inbox_path):   # fully moved: each state file is history, kept beside its log
+        if path.exists():
+            path.rename(path.with_name(path.name + ".migrated"))
+            print(f"renamed {path} → {path.name}.migrated")
     return 0
 
 

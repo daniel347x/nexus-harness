@@ -9,7 +9,8 @@ A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → 
 |            | batch from the role's held items, plus any item still ``new`` past twice the      |             |
 |            | role's ``nudge`` time, marked *not seen by the inbox*                              |             |
 | composed   | sends it to ``holder("primary")`` through the Door, key ``batch:B0141``, never into | sent        |
-|            | a turn in progress (``when="idle"``; urgent: ``now``); a busy primary: next pass  |             |
+|            | a turn in progress (``when="idle"``; urgent: ``now``); a busy primary: again 30 s |             |
+|            | later (the clock's ``RETRY_AFTER``), each try one Claude gate read               |             |
 | sent       | reads the primary's reply to it once, without waiting (oc_ask's answer window);   | replied     |
 |            | a reply with no answer line is asked about once (key ``batch:B0141:ask``)          |             |
 | replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
@@ -31,6 +32,7 @@ import time
 
 from . import queue
 from .address import Unheld
+from .clock import RETRY_AFTER
 
 TOKEN = "📥"
 EVERY = 15 * 60                    # the window for items carried over or found waiting without one
@@ -162,7 +164,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else read a sent batch's reply once without waiting (ask once when it has no answer line), else send a composed batch to holder("primary") through the Door (idle; urgent now), else compose one at the window's stored due time from the role's held items and items never seen by the inbox. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else read a sent batch's reply once without waiting (ask once when it has no answer line), else send a composed batch to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else compose one at the window's stored due time from the role's held items and items never seen by the inbox. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None) -> str | None:
@@ -221,6 +223,8 @@ def _compose(seats, role, *, now, force, log) -> str | None:
 
 
 def _send(seats, role, batch, *, now, primary, log, **_) -> str | None:
+    if now < float(batch.get("retry_at") or 0):
+        return None   # refused a moment ago (the primary's turn in progress): tried again after RETRY_AFTER
     found = None
     try:
         found = (primary or _adopted_primary)(seats)
@@ -232,7 +236,10 @@ def _send(seats, role, batch, *, now, primary, log, **_) -> str | None:
     receipt = seats.door.send(found.session, batch["text"], key=f"batch:{batch['id']}",
                               label=batch.get("sender") or "Inbox", when="now" if batch.get("urgent") else "idle")
     if receipt.state == "refused":
-        log("unsent", batch=batch["id"], why=receipt.detail[:300])
+        with queue.edit(seats.store, role) as doc:
+            doc["batches"][batch["id"]]["retry_at"] = now + RETRY_AFTER
+        if not batch.get("retry_at"):   # the first refusal is logged; its retries every 30 s are not
+            log("unsent", batch=batch["id"], why=receipt.detail[:300])
         return f"{batch['id']} waits: {receipt.detail[:120]}"
     number = _number(found.title)
     with queue.edit(seats.store, role) as doc:

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import tomllib
 
 import pytest
 
@@ -38,7 +39,7 @@ def test_the_shipped_declarations_name_the_four_roles_and_the_manager_address():
     assert (allocator.title, allocator.dock, allocator.ladder, allocator.row, allocator.grace) == (
         "Allocator", "[ap:5HJ140]", "allocator_agent", "MGR_TOOL.allocator", 3900.0)
     assert allocator.duties == (Duty("wake", "wake", every=3000.0, text="Allocator wake due: run one wake."),)
-    assert inbox.template == allocator.template == ""   # declared, empty until S-A makes the template pages
+    assert (inbox.template, allocator.template) == ("[ap:MUYUJ9]", "[ap:S9M5VD]")   # placed on the Manager's word
     assert (roles.role("primary").how, roles.role("primary").adopt) == ("adopted", "manager-sessions")
     watch = roles.role("watch")
     assert (watch.how, watch.elect, [d.name for d in watch.duties]) == ("elected", "mgr-watch", ["check-in"])
@@ -55,9 +56,10 @@ def test_the_shipped_declarations_name_the_four_roles_and_the_manager_address():
     (lambda t: t.replace('row = "MGR_TOOL.inbox"', 'row = "MGR_TOOL.nowhere"'), "not a row code"),
     (lambda t: t.replace('grace = "30m"', 'grace = "half an hour"'), "a duration"),
     (lambda t: t.replace('target = 0.3\ngrace = "30m"', 'target = 3\ngrace = "30m"'), "fraction of the context"),
-    (lambda t: t.replace('template = ""\nladder = "inbox_agent"', 'ladder = "inbox_agent"'), "missing template"),
-    (lambda t: t.replace('template = ""\nladder = "inbox_agent"', 'template = "Inbox launch"\nladder = "inbox_agent"'),
-     "template is a page handle"),
+    (lambda t: t.replace('template = "[ap:MUYUJ9]"\nladder = "inbox_agent"', 'ladder = "inbox_agent"'),
+     "missing template"),
+    (lambda t: t.replace('template = "[ap:MUYUJ9]"\nladder = "inbox_agent"',
+                         'template = "Inbox launch"\nladder = "inbox_agent"'), "template is a page handle"),
     (lambda t: t.replace('adopt = "manager-sessions"', 'adopt = "whoever-spoke-last"'), "unknown adopt rule"),
     (lambda t: t.replace('elect = "mgr-watch"', 'elect = "mgr-watch"\ntitle = "Watch"'), "exactly one"),
     (lambda t: t.replace('rule = "inbox-if-covering-else-primary"', 'rule = "loudest"'), "unknown rule 'loudest'"),
@@ -128,8 +130,12 @@ def test_only_hand_over_changes_the_holder_and_it_refuses_what_it_cannot_do():
         s.hand_over("inbox", to="Inbox-037")
     with pytest.raises(ValueError, match="a handover ends the open tenure as one of"):
         s.hand_over("inbox", to=A, ending="stood_down")
+    bare = Seats(s.store, parse({**tomllib.loads(ROLES_PATH.read_text(encoding="utf-8")),
+                                 "role": {k: ({**v, "template": ""} if "title" in v else v) for k, v in
+                                          tomllib.loads(ROLES_PATH.read_text(encoding="utf-8"))["role"].items()}}),
+                 s.door)
     with pytest.raises(ValueError, match="no launch template page declared"):   # prepared: refused before any start
-        s.hand_over("inbox")
+        bare.hand_over("inbox")
     with pytest.raises(UnknownRole):
         s.hand_over("archivist", to=A)
     with pytest.raises(sqlite3.IntegrityError):   # the partial unique index holds whatever writes

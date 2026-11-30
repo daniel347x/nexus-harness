@@ -7,14 +7,14 @@
 #
 # A new standing seat is one more [role.‹name›] entry, its rung list in the ladders page and its row code in
 # oc_stamp.ROWS, plus its template and job pages; code only for a new kind of duty (§11.2).
-# `template` is the role's launch template page ({number} {page} {predecessor} filled in by a prepared handover); it
-# stays empty until the Conductor places the two pages, and a prepared handover refuses a role without one. `agent`
-# is the seat started when the ladder cannot be read.
+# `template` is the role's launch template page ({number} {page} {predecessor} filled in by a prepared handover), placed
+# on the Manager's word ([ap:Y69A99]); a prepared handover refuses a role without one. `agent` is the seat started when
+# the ladder cannot be read.
 
 [role.inbox]
 title = "Inbox"
 dock = "5d596123"
-template = ""
+template = "[ap:MUYUJ9]"
 ladder = "inbox_agent"
 row = "MGR_TOOL.inbox"
 target = 0.3
@@ -28,7 +28,7 @@ duties = [
 [role.allocator]
 title = "Allocator"
 dock = "[ap:5HJ140]"
-template = ""
+template = "[ap:S9M5VD]"
 ladder = "allocator_agent"
 row = "MGR_TOOL.allocator"
 target = 0.3

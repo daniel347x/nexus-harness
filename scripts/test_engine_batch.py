@@ -149,7 +149,8 @@ def test_a_composed_batch_is_sent_to_the_primary_once_and_waits_out_its_busy_tur
     assert [m for m in backend.sent if m["session"] == PRIMARY] == []
 
     backend.busy.discard(PRIMARY)
-    assert advance(s, T0 + 902) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 902) is None            # a refused send is tried again 30 s later (clock.RETRY_AFTER)
+    assert advance(s, T0 + 931) == "B0001 sent to Manager-Session-341 (delivered)"
     sent = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert (sent["state"], sent["conversation"], sent["number"]) == ("sent", PRIMARY, "341")
     receipt = s.door.receipt("batch:B0001")

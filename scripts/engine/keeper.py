@@ -10,11 +10,13 @@ simply run again:
 1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
    reconciled through the Door by its exact message id; released only when its session is proved gone and holds no
    trace of it (``Door.settle``).
-2. *(unit 2: Meta looks, the Switchboard matches and acts.)*
+2. **The Switchboard** (``Switchboard.step``): the Manager on duty's watches (§15): each live watch's target looked at,
+   a new input journalled with its cause, a turn end rung only on a change of state. *(Unit 2: Meta looks first; the
+   Switchboard then also matches and acts.)*
 3. **Seats** (``Seats.step``): recovery of a standing seat proved dead (once a minute, after the first readiness at
    boot: OpenCode, the Claude host and a Workflowy tab answer), every declared duty on the role's holder now (wake,
    nudge, the inbox's batch), the watch's coverage notice.
-4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store.
+4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``.
 
@@ -29,8 +31,10 @@ import time
 
 from .seats import Seats
 from .store import Store
+from .switchboard import Switchboard
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
+JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
 SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
 RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this often
 READY_EVERY = 30.0        # before the first readiness, it is asked at most this often
@@ -60,7 +64,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs the Switchboard's step (the Manager on duty's watches: a turn end rings only on a change of state, §15), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -70,6 +74,7 @@ class Keeper:
                  clock=time.time):
         self.store = store
         self.seats = seats if seats is not None else Seats(store)
+        self.switchboard = Switchboard(store, self.seats)
         self.world = dict(world or {})
         self.clock = clock
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
@@ -88,7 +93,8 @@ class Keeper:
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._beat(now, None, report)
         self._step(report, "intents", lambda: self._settle(now))
-        # (unit 2: Meta looks at the change feeds; the Switchboard matches, checks and acts)
+        # (unit 2: Meta looks at the change feeds first; the Switchboard then matches, checks and acts)
+        self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
         recover = self._is_ready(now) and now >= self.next_recovery
         if recover:
             self.next_recovery = now + RECOVERY_EVERY
@@ -151,12 +157,15 @@ class Keeper:
         return self.ready
 
     def _housekeeping(self, now: float) -> list[str]:
-        said = [self.seats.housekeeping(now)]
+        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now)]
         old = now - 7 * 86400
         with self.store.write("engine") as tx:
             done = tx.execute("DELETE FROM engine_once WHERE outcome IS NOT NULL AND outcome_at < ?", (old,)).rowcount
+            dropped = tx.execute("DELETE FROM engine_events WHERE at < ?", (now - JOURNAL_DAYS * 86400,)).rowcount
         if done:
             said.append(f"{done} settled once-only record(s) older than 7 days pruned")
+        if dropped:
+            said.append(f"{dropped} journal event(s) older than {JOURNAL_DAYS} days pruned")
         return said
 
     # ------------------------------------------------------------------ hidden

@@ -128,7 +128,7 @@ def test_the_memory_adapter_keeps_the_same_rules_and_backs_up_to_a_file(tmp_path
     assert [tuple(r) for r in reopened.read("SELECT v, w FROM seats_t")] == [("a", "b")]
     assert [p.key for p in reopened.intents_pending()] == ["k"]
     assert {r["name"]: r["version"] for r in reopened.read("SELECT name, version FROM engine_schema")} == {
-        "engine": 2, "seats.t": 2, "seats.u": 1}   # engine: the once-only acts, then the keeper heartbeat
+        "engine": 3, "seats.t": 2, "seats.u": 1}   # engine: the once-only acts, the keeper heartbeat, the journal
     with pytest.raises(StoreError, match="never overwrites the live store"):
         reopened.backup(copy)
 

@@ -20,10 +20,15 @@ What a caller learns:
   A key already acted on is refused (``act.outcome`` says how it went). ``store.intents_pending()`` lists intents
   with no outcome (a crash between intent and outcome), for reconciliation.
 - ``store.backup(dest)``: SQLite's online copy.
+- The journal (§21, ``engine_events``): ``tx.event(kind, …)`` appends one event inside a module's own transaction (so it
+  commits with that module's rows), ``store.event(module, kind, …)`` in a short one of its own, ``store.events(…)``
+  reads them. ``kind`` is one of ``EVENT_KINDS``, the closed list (P7). The store writes the row for the module that
+  records it, as it writes ``engine_once`` for every module: no module's SQL ever names the journal, so the prefix rule
+  has no exception.
 
 What it hides: the path and its private folder, WAL and ``synchronous=FULL`` (the host store's house pattern), the busy
 timeout that lets CLI verbs, the keeper and readers share one file, the prefix rule's enforcement (an SQLite authorizer,
-so no SQL is parsed here), the version table ``engine_schema`` and the once-only table ``engine_once``.
+so no SQL is parsed here), the version table ``engine_schema``, the once-only table ``engine_once`` and the journal.
 """
 from __future__ import annotations
 
@@ -51,7 +56,16 @@ ENGINE_SCHEMA: tuple = (
     # 2 · the keeper's heartbeat (§5, §13.2): one row, rewritten as each pass starts and ends
     ("CREATE TABLE engine_heartbeat(id INTEGER PRIMARY KEY CHECK (id = 1), pass INTEGER NOT NULL, "
      "started_at REAL NOT NULL, ended_at REAL, pid INTEGER, steps TEXT, errors TEXT)",),
+    # 3 · the journal (§21): one row per event, written by the store for the module that records it (Tx.event)
+    ("CREATE TABLE engine_events(id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, kind TEXT NOT NULL, "
+     "module TEXT NOT NULL, program TEXT, session TEXT, subject TEXT, body TEXT NOT NULL)",
+     "CREATE INDEX engine_events_at ON engine_events(at)",
+     "CREATE INDEX engine_events_program ON engine_events(program, at)"),
 )
+# The journal's closed list of event kinds (P7, §21): unit 1's. Unit 2 appends its own (seat.started, seat.asked,
+# conductor.turn_ended, conductor.gone, conductor.seated, timer.fired); an unknown kind is refused.
+EVENT_KINDS: tuple = ("steer.arrived", "socket.landed", "seat.halted", "seat.gone", "seat.rested", "seat.stalled",
+                      "seat.waiting", "seat.ended")
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -114,7 +128,7 @@ def _dump(value: Any) -> str:
 #   id=engine@Store,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; backup() is the online copy.,
+#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts."""
@@ -236,6 +250,40 @@ class Store:
             raise StoreError("once() inside an open write transaction: an intent commits on its own, before the act")
         yield Act(self, key, self._once_row(key))
 
+    # ------------------------------------------------------------------ the journal
+
+    def event(self, module: str, kind: str, **fields) -> int:
+        """Append one journal event as ``module``, in a short transaction of its own (``Tx.event`` inside one)."""
+        with self.write(module) as tx:
+            return tx.event(kind, **fields)
+
+    def events(self, *, since: float | None = None, until: float | None = None, kinds: Sequence[str] = (),
+               program: str | None = None, limit: int | None = None) -> list[dict]:
+        """Journal events, oldest first, each with its ``body`` fields spread in (``id``, ``at``, ``kind``, ``module``,
+        ``program``, ``session``, ``subject``, then the fields)."""
+        where, args = [], []
+        if since is not None:
+            where.append("at >= ?")
+            args.append(since)
+        if until is not None:
+            where.append("at < ?")
+            args.append(until)
+        if kinds:
+            where.append(f"kind IN ({','.join('?' * len(kinds))})")
+            args.extend(kinds)
+        if program is not None:
+            where.append("program = ?")
+            args.append(program)
+        sql = "SELECT * FROM engine_events" + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY at, id"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        out = []
+        for row in self.read(sql, args):
+            body = json.loads(row["body"]) if row["body"] else {}
+            out.append({**{k: row[k] for k in ("id", "at", "kind", "module", "program", "session", "subject")},
+                        **{k: v for k, v in body.items() if k not in ("id", "at", "kind", "module")}})
+        return out
+
     def intents_pending(self) -> list[Pending]:
         """Every intent with no outcome, oldest first: an act that may or may not have happened."""
         rows = self._run("SELECT key, intent, intent_at FROM engine_once WHERE outcome IS NULL "
@@ -343,6 +391,18 @@ class Tx:
     def executemany(self, sql: str, rows: Sequence[Sequence]) -> sqlite3.Cursor:
         self._open()
         return self.store._execute(self.prefix, sql, rows, f"{self.module} write refused", many=True)
+
+    def event(self, kind: str, *, at: float | None = None, program: str | None = None, session: str | None = None,
+              subject: str | None = None, **fields) -> int:
+        """Append one journal event inside this transaction, recorded as this module's (§21). The store writes the
+        row, never the module's SQL, so the prefix rule stays exceptionless. ``kind``: one of EVENT_KINDS. → its id."""
+        self._open()
+        if kind not in EVENT_KINDS:
+            raise StoreError(f"{kind!r} is not an event kind (the closed list: {', '.join(EVENT_KINDS)})")
+        cursor = self.store._run(
+            "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
+            (time.time() if at is None else float(at), kind, self.module, program, session, subject, _dump(fields)))
+        return int(cursor.lastrowid)
 
     def _open(self) -> None:
         if self.store._tx is not self:

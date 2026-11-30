@@ -24,14 +24,14 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
     oc.sh inbox_agent tick [--now]                     a by-hand pass of the role's batch duty (the keeper runs it every
                                                        pass): compose at the window's due time (--now: at once), send it
                                                        to the primary once its turn is closed, read the reply, fan out
-    oc.sh inbox_agent bell [--max S]                   (background) its one doorbell: a `seat wait` per watched program;
-                                                        a stop rides the next batch unless settled as a repeat;
-                                                        it ends, waking the inbox, only for a HALT (the halt bar)
-  Doorbells (the Manager's launches register themselves while it covers; by hand too):
+  Watches (the engine's, for the Manager on duty: every Conductor start registers its program; by hand too):
     oc.sh inbox_agent watch (SESSION | "[ap:PROG]") [--program "[ap:PROG]"] [--by WHO]
     oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--json]
   Reading (anyone):
-    oc.sh inbox_agent log [--since 24h] [--json] [--publish]   in · held · done · replied · ruled · batched · relayed …
+    oc.sh inbox_agent log [--since 24h] [--json] [--publish] [--batch B0141]
+                                                       in · held · done · replied · ruled · batched · relayed, and the
+                                                       watches' journal (new input and its cause, rang, logged only);
+                                                       --batch prints one batch whole: text, sent, answered, relays
     oc.sh inbox_agent queue                            the open items: what the next batch carries
 
 While it covers (or is starting), a program's `oc.sh steer --manager` (bare or naming the current primary by number)
@@ -41,16 +41,18 @@ overdue and messages fall back to the primary as before. The primary answers a b
 item (`B0007.2 → [ap:PROG]: …`, `B0007.3 → allocator: …`, `B0007.4 (noted)`, `B0007 (hold)`); the batch duty
 (engine.seats.batch) reads that reply from the primary's conversation and sends each line, verbatim, under the
 primary's own label with "via Inbox-NNN": a standing role's to its holder now, a program's through oc_steer. A reply
-with no such line is asked about once, never guessed. While it covers, the programs the Manager
-launches are watched by its bell instead of the Manager's own doorbells. It logs each ring and holds it unless it is
-a repeat finish with no new information and the primary already answered the earlier ring. A fork's doorbell
-waiting for its quick program's end claims that stop (claim): the bell records it as `claimed` (never batched), the
-doorbell takes it (`delivering`) and prints it with the fork's report, and the stop is settled done only on a
-Manager-side receipt, that call's own notice in the Manager's conversation (settle_claims, oc_call_receipt); a
-claimant gone first, or a notice that cannot reach the Manager, leaves the stop to the batch. The queue lives in the
-engine's store; the watches, the bell's registration and the day's published logs stay in
-~/.local/state/opencode-companion/inbox-agent/state.json until the Switchboard's watch table takes them (S-C), and
-the history in log.jsonl. Design: [ap:4URETJ]; build [ap:257TAC]; the standing seats core [ap:D0GOY0].
+with no such line is asked about once, never guessed. Every program the Manager launches is watched by the
+engine's keeper for the Manager on duty (engine.switchboard.watches, spec §15): a turn end rings only when the
+program's facts changed (a new Result, heading or Owed entry, a HALT, a PARTIAL, a question, a death), after Dan's or a
+Manager's word with nothing changed and no background wait (once), or in doubt; a relay, an `oc.sh ask` or a resume
+that changed nothing is journalled, never rung. A ring is this module's `ring`: held for the batch while the inbox
+covers (a HALT also nudges the inbox), else to the primary at once. A fork's doorbell waiting for its quick program's
+end claims that stop (claim): ring writes it `claimed` (never batched), the doorbell takes it (`delivering`) and
+prints it with the fork's report, and the stop is settled done only on a Manager-side receipt, that call's own notice
+in the Manager's conversation (settle_claims, oc_call_receipt); a claimant gone first, or a notice that cannot reach
+the Manager, leaves the stop to the batch. The queue (with the published log pages, as findings) and the watches live
+in the engine's store; the history in log.jsonl and the store's journal. Design: [ap:4URETJ]; build [ap:257TAC]; the
+standing seats core [ap:D0GOY0].
 """
 from __future__ import annotations
 
@@ -88,11 +90,10 @@ TOKEN = "📥"
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 CLAIMED, DELIVERING = "claimed", "delivering"   # a stop held for a fork's doorbell; taken by it, awaiting receipt
 FOR_CALL = (CLAIMED, DELIVERING)   # outside OPEN, so no batch (and no older inbox code) ever takes one
-RECEIPTS = 2                # a bell's capability: it holds claimed stops and settles them on the stop's own text (2)
 RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long after its call ended rides the batch
 ROLE = "inbox"                     # the standing role this agent holds (config/standing_roles.toml)
-FILE_KEYS = ("watches", "published", "bells")   # what state.json still keeps (the watches until S-C moves them)
 QUEUE_KEYS = ("items", "batches", "next_item", "next_batch", "findings", "window")   # the role's queue, in the store
+PUBLISHED = "📜 "                   # a findings key `📜 YYYY-MM-DD`: that day's published log pages {page: handle}
 
 from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
 from engine.seats.batch import reply_target as route_of  # noqa: E402,F401 — the item's reply address
@@ -122,7 +123,7 @@ _SEATS: dict = {}
 
 
 def seats():
-    """Seats on the engine's store (one per store path in this process: the bell reads every lap)."""
+    """Seats on the engine's store (one per store path in this process)."""
     from engine.seats import Seats
     from engine.store import default_path
     key = str(default_path())
@@ -131,77 +132,34 @@ def seats():
     return _SEATS[key]
 
 
-def _file(state_dir=None) -> dict:
-    try:
-        data = json.loads((_dir(state_dir) / "state.json").read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save(state: dict, state_dir=None) -> None:
-    d = _dir(state_dir)
-    d.mkdir(parents=True, exist_ok=True)
-    tmp = d / "state.json.tmp"
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, d / "state.json")
-
-
-def _identity(s) -> tuple[str | None, dict]:
-    """The inbox role's holder now and every tenure keyed by its session, read from the store (never written here):
-    {session: {title, page, started_at, stopped_at, agent, successor_of, number}}."""
-    from engine.seats import tenures
-    tenures.ensure(s.store)
-    rows = s.store.read("SELECT * FROM seats_tenures WHERE role=? ORDER BY number", (ROLE,))
-    sessions = {r["session"]: {"title": r["title"], "page": r["page"], "started_at": r["started_at"],
-                               "stopped_at": r["ended_at"], "agent": r["agent"], "number": r["number"],
-                               "successor_of": r["successor_of"]} for r in rows}
-    holder = next((r for r in rows if r["ended_at"] is None), None)
-    return (holder["session"] if holder else None), sessions
-
-
-def _compose(file: dict, doc: dict, s) -> dict:
-    current, sessions = _identity(s)
-    for sid, bell_entry in (file.get("bells") or {}).items():
-        sessions.setdefault(sid, {})["bell"] = bell_entry
-    state = {k: file[k] for k in FILE_KEYS if k in file and k != "bells"}
-    state.update({k: doc[k] for k in QUEUE_KEYS})
-    state.update(current=current, sessions=sessions)
-    return state
+def _view(doc: dict, s) -> dict:
+    """The role's queue document plus the engine's live watches by key (a read-only view: a watch is written through
+    engine.switchboard.watches, never through the queue's transaction)."""
+    from engine.switchboard import watches
+    return {**{k: doc[k] for k in QUEUE_KEYS}, "watches": {w["key"]: w for w in watches.live(s.store)}}
 
 
 def load(state_dir=None) -> dict:
-    """The inbox's state as its verbs read it: the role's queue from the store, the watches and the bell from
-    state.json, and (derived, read-only) the holder now (`current`) and every tenure by session (`sessions`)."""
+    """The inbox's state as its verbs read it: the role's queue (items, batches, counters, findings, window) and the
+    engine's live watches, both from the store. Who holds the inbox is never part of it: ``seats().holder("inbox")``."""
     from engine.seats import queue
     s = seats()
-    return _compose(_file(state_dir), queue.read(s.store, ROLE), s)
+    return _view(queue.read(s.store, ROLE), s)
 
 
 @contextlib.contextmanager
 def transaction(state_dir=None):
-    """One read-modify-write under an exclusive lock: the role's queue in one store transaction, state.json's watches,
-    bell registrations and published logs under its file lock (always taken first); saved on a clean exit only.
-    `current` and `sessions` are derived from the store's tenures: a write to them is never kept (only a handover
-    changes who holds the inbox), except each session's `bell`, the bell process's registration."""
+    """One read-modify-write of the role's queue: one store transaction (BEGIN IMMEDIATE, so writers across processes
+    queue), written on a clean exit only. Its `watches` are a read-only view: changes to them are not kept."""
     from engine.seats import queue
-    d = _dir(state_dir)
-    d.mkdir(parents=True, exist_ok=True)
+    from engine.switchboard import watches
     s = seats()
-    with open(d / "lock", "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        file = _file(d)
-        with queue.edit(s.store, ROLE) as doc:
-            state = _compose(file, doc, s)
-            yield state
-            for k in QUEUE_KEYS:
-                doc[k] = state.get(k) if k != "window" else (state.get("window") or None)
-            for k in FILE_KEYS:
-                if k != "bells" and k in state:
-                    file[k] = state[k]
-            file["bells"] = {sid: rec["bell"] for sid, rec in (state.get("sessions") or {}).items()
-                             if isinstance(rec, dict) and rec.get("bell")}
-            save(file, d)
+    watches.ensure(s.store)   # its schema step is a write of its own: never inside the queue's transaction
+    with queue.edit(s.store, ROLE) as doc:
+        state = _view(doc, s)
+        yield state
+        for k in QUEUE_KEYS:
+            doc[k] = state.get(k) if k != "window" else (state.get("window") or None)
 
 
 def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
@@ -215,12 +173,18 @@ def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
     return entry
 
 
-def read_log(state_dir=None, since: float | None = None) -> list[dict]:
+# @beacon[
+#   id=oc-inbox-agent@read_log,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The inbox's history, read together (spec §26.3): log.jsonl (every item, hold, batch composed, sent, answered and relayed, kept for good) and the store's journal (engine_events: each watched program's new input with its cause, each ring, each turn end logged only), merged by time; journal=False reads log.jsonl alone. `oc.sh inbox_agent log` prints it; `--batch B0141` prints one batch whole.,
+# ]
+def read_log(state_dir=None, since: float | None = None, *, journal: bool = True) -> list[dict]:
+    out = []
     try:
         lines = (_dir(state_dir) / "log.jsonl").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return []
-    out = []
+        lines = []
     for line in lines:
         try:
             entry = json.loads(line)
@@ -228,6 +192,15 @@ def read_log(state_dir=None, since: float | None = None) -> list[dict]:
             continue
         if isinstance(entry, dict) and (since is None or (entry.get("at") or 0) >= since):
             out.append(entry)
+    if journal:
+        try:
+            rows = seats().store.events(since=since)
+        except Exception:  # noqa: BLE001 — a store not yet built has no journal; log.jsonl still reads
+            rows = []
+        for e in rows:
+            out.append({**{k: v for k, v in e.items() if k not in ("kind", "session", "subject", "id")},
+                        "event": e["kind"], "target": e.get("session"), "key": e.get("subject"), "journal": True})
+        out.sort(key=lambda e: e.get("at") or 0)
     return out
 
 
@@ -247,34 +220,36 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
     the current, not stood-down one may rule under Dan's standing permission (oc_steer.rules_refusal)."""
     if not conversation:
         return None
-    state = load() if state is None else state
-    record = (state.get("sessions") or {}).get(conversation)
-    if not record:
+    from engine.seats import address
+    s = seats()
+    tenure = address.tenure_of(s.store, conversation)
+    if tenure is None or tenure.role != ROLE or tenure.session != conversation:
         return None
-    return {"session": conversation, "title": record.get("title") or "Inbox", "page": record.get("page"),
-            "current": state.get("current") == conversation, "stopped": bool(record.get("stopped_at"))}
+    holder = s.holder(ROLE)
+    return {"session": conversation, "title": tenure.title or "Inbox", "page": tenure.page,
+            "current": bool(holder and holder.session == conversation), "stopped": tenure.ended_at is not None}
 
 
-def _timer_alive(timer: dict | None) -> bool | None:
-    """Whether a registered tick or collect process still runs (its pid with the same start, claude_headless.host
-    witness); None when it cannot be told."""
-    if not timer or not timer.get("pid"):
+def _process_alive(entry: dict | None) -> bool | None:
+    """Whether a recorded process still runs (its pid with the same start, claude_headless.host witness); None when
+    it cannot be told."""
+    if not entry or not entry.get("pid"):
         return False
     try:
         from claude_headless.host import witness
-        seen = witness(timer["pid"])
+        seen = witness(entry["pid"])
     except Exception:  # noqa: BLE001
         return None
-    if timer.get("witness") is None:
+    if entry.get("witness") is None:
         return seen is not None
-    return seen == timer["witness"]
+    return seen == entry["witness"]
 
 
 def _claim_alive(claim: dict | None) -> bool | None:
-    """Whether a fork doorbell's claim or delivery still has its process, by pid and start witness as a tick's:
-    False when it is gone or there is none; None when it cannot be told, which counts as alive (nothing it may still
-    deliver is settled or batched)."""
-    return _timer_alive(claim) if claim else False
+    """Whether a fork doorbell's claim or delivery still has its process, by pid and start witness: False when it is
+    gone or there is none; None when it cannot be told, which counts as alive (nothing it may still deliver is
+    settled or batched)."""
+    return _process_alive(claim) if claim else False
 
 
 def open_items(state: dict, session: str | None = None) -> list[dict]:
@@ -300,10 +275,9 @@ def due_at(state: dict, session: str | None = None) -> float | None:
 #   id=oc-inbox-agent@status,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One release's shim onto Seats' health of the inbox role (engine.seats.health): covering · starting (a new tenure within its 30-minute grace) · overdue (an item left new past 20 minutes, a due batch not out, or a holder its backend says is gone) · stopped; exit 0 · 3 · 4 · 5; plus the watches and the bell from state.json. Routes to the inbox while covering or starting. No backend read with check_host=False.,
+#   comment=One release's shim onto Seats' health of the inbox role (engine.seats.health): covering · starting (a new tenure within its 30-minute grace) · overdue (an item left new past 20 minutes, a due batch not out, or a holder its backend says is gone) · stopped; exit 0 · 3 · 4 · 5; plus how many programs the engine watches for the Manager on duty. Routes to the inbox while covering or starting. No backend read with check_host=False.,
 # ]
-def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None,
-           timer_alive=None) -> dict:
+def status(*, now: float | None = None, state: dict | None = None, check_host: bool = True, alive=None) -> dict:
     """The inbox role's one reading, in the shape `oc.sh managers`, the App and the host read."""
     now = time.time() if now is None else now
     state = load() if state is None else state
@@ -316,12 +290,8 @@ def status(*, now: float | None = None, state: dict | None = None, check_host: b
            "stopped_at": None, "last_wake_at": None, "next_wake_at": facts.get("due_at"), "wakes": 0,
            "host": facts.get("host"), "alive": facts.get("alive"), "reason": reading.reason,
            "open": facts.get("open", 0), "unhandled": facts.get("unhandled", 0), "due_at": facts.get("due_at"),
-           "out": facts.get("out"), "watching": 0, "bell": None}
-    mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
-    entry = ((state.get("sessions") or {}).get(current) or {}).get("bell") if current else None
-    rung = (timer_alive or _timer_alive)(entry) if entry else False
-    out.update(watching=len(mine), bell=("live" if rung else "unknown" if rung is None else "down")
-               if mine or entry else None)
+           "out": facts.get("out"), "watching": 0}
+    out["watching"] = sum(1 for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED)
     return out
 
 
@@ -334,10 +304,6 @@ def line(report: dict) -> str:
     bits.append(report["reason"])
     if report.get("host"):
         bits.append(f"host: {report['host']}")
-    if report.get("watching"):
-        bits.append(f"watching {report['watching']}, bell {report.get('bell') or 'down'}"
-                    + ("" if report["status"] in ("covering", "starting") else
-                       ": their stops ring no one now (oc.sh inbox_agent watches)"))
     return " · ".join(bits)
 
 
@@ -537,12 +503,12 @@ def window_every(band: str | None) -> float:
 #   id=oc-inbox-agent@hold,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation. The first item into an empty window opens it at 15 minutes, or an hour while oc.sh posture reads Claude hot or at its wall (--every overrides); --urgent sends at once (a critical program's HALT, a message for Dan, a runaway spike); the window's due time is stored and the engine's keeper sends the batch (nothing to arm). A retired holder is refused. The bell holds a program's stop itself (wake=False): a script's disposition, not a wake of the inbox.,
+#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation. The first item into an empty window opens it at 15 minutes, or an hour while oc.sh posture reads Claude hot or at its wall (--every overrides); --urgent sends at once (a critical program's HALT, a message for Dan, a runaway spike); the window's due time is stored and the engine's keeper sends the batch (nothing to arm). A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox.,
 # ]
 def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = False, every: float | None = None,
          session: str | None = None, now: float | None = None, state_dir=None, band_reader=None,
          wake: bool = True) -> dict:
-    """`wake` False: the bell holds a ring itself (a script, not a wake of the inbox model)."""
+    """`wake` False: a ring is held by `ring` (a script, not a wake of the inbox model)."""
     now = time.time() if now is None else now
     summary = " ".join(str(summary or "").split())
     if not summary:
@@ -575,7 +541,7 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
 #   id=oc-inbox-agent@finding,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Hold the hourly check-in's finding as an inbox item, or record it as known. Remember its KEY across successors; --again holds a reminder. A stop the bell already rang is one item, but a repeat finish settled by the bell never stands in for a new finding.,
+#   comment=Hold the hourly check-in's finding as an inbox item, or record it as known. Remember its KEY across successors; --again holds a reminder. A program whose stop already rang (its watch rests, rang) is one item, never two.,
 # ]
 def finding(key: str, text: str, *, program: str | None = None, recommends: str | None = None, urgent: bool = False,
             again: bool = False, known: bool = False, session: str | None = None, now: float | None = None,
@@ -586,7 +552,8 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
         raise ValueError("a finding needs its KEY and --text")
     _guard(session)
     state = load(state_dir)
-    owner = state.get("current") or session
+    holder = seats().holder(ROLE)
+    owner = holder.session if holder else session
     if not owner:
         raise ValueError("nobody holds the inbox")
     seen = (state.get("findings") or {}).get(key)
@@ -598,14 +565,14 @@ def finding(key: str, text: str, *, program: str | None = None, recommends: str 
         log_event("known", state_dir=state_dir, now=now, key=key, text=text)
         return {"key": key, "held": False, "known": True}
     rung = next((w for w in (state.get("watches") or {}).values() if program and not again and w.get("state") == "rang"
-                  and not w.get("repeat_of") and ap_core(w.get("program")) == ap_core(program)), None)
-    if rung:   # the bell already rang for this program's stop, and the program has taken no input since: one item
+                  and ap_core(w.get("program")) == ap_core(program)), None)
+    if rung:   # its watch already rang for this program's stop, and the program has taken no input since: one item
         seen = {"at": rung.get("rang_at") or now, "state": "rung", "n": rung.get("last_item"), "session": owner}
         with transaction(state_dir) as st:
             st.setdefault("findings", {})[key] = seen
         log_event("merged", state_dir=state_dir, now=now, n=seen["n"], key=key, program=program, by="check-in")
         return {"key": key, "held": False, "seen": seen}
-    title =((state.get("sessions") or {}).get(owner) or {}).get("title") or "Inbox"
+    title = holder.title if holder else "Inbox"
     summary = f"Reminder (first reported {hhmm(seen['at'])} UTC): {text}" if seen else text
     n = admit(session=owner, sender=f"{title} check-in", sender_kind="checkin", program=program, reply=None, sid=None,
               verb="writes", under=None, text=summary, now=now, state_dir=state_dir)
@@ -756,13 +723,16 @@ def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str
     return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under})
 
 
-def _session_of(state: dict, session: str | None) -> str | None:
+def _session_of(session: str | None) -> str | None:
+    """The session a verb speaks for: the one named, else this runtime's own when it ever held the inbox, else the
+    inbox's holder now."""
     if session:
         return session
     own = os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("CC_CONTEXT_EXECUTION_ID")
-    if own and own in (state.get("sessions") or {}):
+    if own and registered(own):
         return own
-    return state.get("current")
+    holder = seats().holder(ROLE)
+    return holder.session if holder else None
 
 
 # @beacon[
@@ -788,17 +758,10 @@ def tick(*, now_flag: bool = False, steps: int = 8, out=print, **world) -> int:
     return 0
 
 
-# ----------------------------------------------------------------------------- doorbells: the programs' stops
+# ----------------------------------------------------------------------------- watches: the programs' stops
 
-WATCHED = ("open", "rang")   # a watch waiting for its target to stop (open), or for its program to move again (rang)
-BELL_LAP = 15.0              # seconds between the bell's looks at its waits
-WAIT_MAX = 3000              # one `seat wait` child's --max: a child still running there is re-armed by the bell itself
-WAIT_TAIL = 3000             # characters of final text requested from the wait
-EXIT_STILL, EXIT_UNSURE = 2, 5   # `seat wait`'s still running and UNKNOWN (oc_backend.EXIT_RUNNING / EXIT_UNKNOWN)
-MARK_EVERY = 60.0            # seconds between looks at a rang watch's newest input (a new input re-opens the watch)
-MARK_LATER = 600.0           # the same, once its ring is an hour old
-RESOLVE_EVERY = 300.0        # seconds between looks for the live Conductor of a program watch that has none
-HANDOVER_GRACE = 30.0        # a stopped Conductor's registry is read again this long after its stop (a self-resume)
+WATCHED = ("open", "rang")   # a live watch: waiting for its target's next turn end (open), or its last one rang (rang)
+WAIT_TAIL = 3000             # characters of final text a ring reads (a zero-second `seat wait`)
 LAST_WORDS = 600             # raw last words retained in the ring record
 LAST_WORDS_EXCERPT = 160     # maximum characters in the batch teaser, including any omission marks
 NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar)
@@ -807,12 +770,9 @@ _QUICK_PIN = re.compile(r"📌 (?:result \S+|no result yet) · quick_state \S+ �
 _HUMAN_POINTER = re.compile(r"\bFor the human[ \t]+→[ \t]+(\[ap:[A-Za-z0-9]{4,}\])")
 _SENTENCE_TOKEN = re.compile(r"""`+[^`]+`+|(?P<end>[.!?]+["'”’)\]*_]*)(?=\s|$)""")
 _ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs)|\b(?:[a-z]\.)+[a-z])\.$", re.I)
-# Whole final replies only. A closing phrase followed by any new words is not a receipt.
-_CLOSING_WORDS = re.compile(
-    r"(?:(?:Acknowledged(?: via the Manager channel| to Manager Session [0-9]{1,4}| through Inbox-[0-9]{1,4})?"
-    r"|Noted|Thanks(?: for relaying it)?)\.(?: |$))?"
-    r"(?:The program (?:is|remains) closed\.|No further work is pending\.|Nothing remains to do\.)?",
-    re.IGNORECASE)
+CAUSE_WORDS = {"relay": "the inbox's relay of the primary's answer", "ask": "a question (oc.sh ask)",
+               "dan": "Dan's ruling", "manager": "a Manager's steer", "resume": "its launch or resume",
+               "notice": "a notice", "peer": "a message from its program", "unknown": "an input of unknown cause"}
 
 
 def _is_session(handle) -> bool:
@@ -835,6 +795,31 @@ def _ever_out(state: dict, n: int) -> bool:
     return any(n in (b.get("items") or []) for b in (state.get("batches") or {}).values() if b.get("state") != "unsent")
 
 
+def _witness(pid: int):
+    try:
+        from claude_headless.host import witness
+        return witness(pid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _watches():
+    from engine.switchboard import watches
+    return watches
+
+
+def keeper_alive(now: float | None = None) -> tuple[bool, str]:
+    """(whether the engine's keeper runs: a pass within five minutes, the watches' one detector, why not)."""
+    from engine.seats import health
+    beat = health.keeper(seats().store)
+    now = time.time() if now is None else now
+    if beat is None:
+        return False, "the engine's keeper has never run on this store"
+    if now - beat["at"] > health.STALE_AFTER:
+        return False, f"the engine's keeper has not run since {hhmm(beat['at'])} UTC"
+    return True, f"the engine's keeper runs (pass {beat.get('pass')})"
+
+
 def program_conductor(program: str) -> str | None:
     """A program's current Conductor session (oc_common.current_conductor: its newest live registry row), or None."""
     from oc_common import WorkflowyHTTP, current_conductor
@@ -851,7 +836,7 @@ def describe_target(handle: str) -> dict:
             raise ValueError(f"{handle!r} is neither a session id (cc-…, ses_…) nor a program root ([ap:PROG])")
         try:
             return {"target": program_conductor(program), "program": program, "conductor": True, "why": None}
-        except Exception as exc:  # noqa: BLE001 - the bell looks for its Conductor again
+        except Exception as exc:  # noqa: BLE001 - the keeper looks for its Conductor again
             return {"target": None, "program": program, "conductor": True,
                     "why": f"its Conductor could not be read now ({' '.join(str(exc).split())[:120]})"}
     try:
@@ -878,30 +863,16 @@ def describe_target(handle: str) -> dict:
                 "why": f"its own record could not be read ({' '.join(str(exc).split())[:120]})"}
 
 
-def _find_watch(state: dict, handle) -> dict | None:
-    """A watch by its key, its target, or its program (a root handle or core)."""
-    h = str(handle or "").strip().strip("`'\"")
-    watches = list((state.get("watches") or {}).values())
-    core = None if _is_session(h) else ap_core(h)
-    return (next((w for w in watches if w.get("key") == h), None)
-            or next((w for w in watches if w.get("target") == h), None)
-            or next((w for w in watches if core and ap_core(w.get("program")) == core and w.get("state") in WATCHED),
-                    None))
-
-
 # @beacon[
 #   id=oc-inbox-agent@watch,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Registers one program or session while the inbox covers or is starting, storing a watched seat's known socket for its stop notice. A launcher that supplies the Conductor and program needs no record read. Reuse open watches, reopen rang or closed watches, and retarget a program's watch on a new Conductor id. Not covering: the caller arms its own doorbell as before.,
+#   comment=Registers one program or session with the engine's watches (engine.switchboard.watches.register: owner the Manager on duty, resolved when it rings), whether or not the inbox covers; a launcher that supplies the Conductor and program needs no record read. Reuses an open watch, opens a rang one again on a new run (its last facts kept), follows a program's new Conductor id. registered stays True; keeper False (the engine's keeper silent) tells the caller to arm its own doorbell too.,
 # ]
 def watch(handle: str, *, program: str | None = None, conductor: bool | None = None, by: str | None = None,
           now: float | None = None, state_dir=None, describe=None, check_host: bool = True, alive=None) -> dict:
     """Register or reuse a watch, keeping the socket read from a seat's launch record."""
     now = time.time() if now is None else now
-    report = status(state=load(state_dir), check_host=check_host, now=now, alive=alive)
-    if report["status"] not in ("covering", "starting") or not report.get("session"):
-        return {"registered": False, "status": report["status"], "why": report["reason"], "title": report["title"]}
     h = str(handle or "").strip().strip("`'\"")
     if _is_session(h) and _ap(program) and conductor is not None:
         found = {"target": h, "program": _ap(program), "conductor": bool(conductor), "why": None}   # nothing to read
@@ -909,80 +880,48 @@ def watch(handle: str, *, program: str | None = None, conductor: bool | None = N
         found = (describe or describe_target)(h)
     target, prog = found.get("target"), _ap(program) or found.get("program")
     is_conductor = bool(found.get("conductor") if conductor is None else conductor)
-    socket = found.get("socket")
     key = target if _is_session(h) else ap_core(prog)
-    with transaction(state_dir) as state:
-        watches = state.setdefault("watches", {})
-        same = next((w for w in watches.values() if w.get("key") == key or (target and w.get("target") == target)
-                     or (is_conductor and w.get("conductor") and prog and ap_core(w.get("program")) == ap_core(prog))),
-                    None)
-        if same and same.get("state") == "open" and same.get("session") == report["session"] \
-                and (not target or same.get("target") == target):
-            if socket:
-                same["socket"] = socket
-            entry, already, reopened = dict(same), True, False
-        else:
-            entry = same if same is not None else {"key": key, "added_at": now, "rings": 0}
-            if target and target != entry.get("target"):
-                entry.pop("socket", None)
-            if socket:
-                entry["socket"] = socket
-            entry.update(target=target or entry.get("target"), program=prog or entry.get("program"),
-                         conductor=is_conductor or bool(entry.get("conductor")), session=report["session"],
-                         by=by or entry.get("by"), state="open", opened_at=now, waiter=None, mark=None)
-            watches[entry["key"]] = entry
-            already, reopened = False, same is not None
-            entry = dict(entry)
+    entry, already, reopened = _watches().register(seats().store, key=key, target=target, program=prog,
+                                                   socket=found.get("socket"), conductor=is_conductor, by=by, now=now)
     if not already:
         log_event("watch", state_dir=state_dir, now=now, key=entry["key"], program=entry.get("program"),
-                  target=entry.get("target"), by=by, reopened=reopened, session=report["session"])
-    return {"registered": True, "already": already, "reopened": reopened, "watch": entry, "title": report["title"],
-            "status": report["status"], "why": found.get("why")}
+                  target=entry.get("target"), by=by, reopened=reopened)
+    running, why = keeper_alive(now)
+    return {"registered": True, "already": already, "reopened": reopened, "watch": entry, "keeper": running,
+            "title": "the engine", "why": found.get("why") or (None if running else why)}
 
 
 def unwatch(handle: str, *, now: float | None = None, state_dir=None) -> dict:
-    """Closes one watch (by key, target or program): the bell stops waiting on it; nothing else changes."""
+    """Closes one watch (by key, target or program): the keeper stops looking at it; nothing else changes."""
     now = time.time() if now is None else now
-    with transaction(state_dir) as state:
-        w = _find_watch(state, handle)
-        if w is None:
-            raise ValueError(f"no watch {handle} (`oc.sh inbox_agent watches` lists them)")
-        w.update(state="closed", closed_at=now, waiter=None)
-        entry = dict(w)
+    entry = _watches().close(seats().store, handle, now=now)
     log_event("unwatch", state_dir=state_dir, now=now, key=entry["key"], program=entry.get("program"),
               target=entry.get("target"))
     return entry
 
 
 def watching(target: str, *, state: dict | None = None) -> dict | None:
-    """The open watch the covering inbox keeps on this session or program, or None (a fork's doorbell then
-    waits on its program itself, as before)."""
-    state = load() if state is None else state
-    if status(state=state, check_host=False)["status"] not in ("covering", "starting"):
+    """The live watch the engine keeps on this session or program while its keeper runs, or None (a fork's doorbell
+    then waits on its program itself, as before)."""
+    if not keeper_alive()[0]:
         return None
-    w = _find_watch(state, target)
-    return w if w and w.get("state") == "open" and state.get("current") else None
+    return _watches().find(seats().store, target)
 
 
 def watch_report(state: dict | None = None, *, alive=None) -> dict:
-    """The inbox's waits, for `watches` and `oc.sh doorbells`: its bell (pid, live) and each open or rang watch, with
-    whether a live wait holds it now."""
-    state = load() if state is None else state
-    current = state.get("current")
-    record = (state.get("sessions") or {}).get(current) or {}
-    bell_entry = record.get("bell")
-    live = (alive or _timer_alive)(bell_entry) if bell_entry else False
+    """The engine's watches, for `watches` and `oc.sh doorbells`: the keeper (its pass, live) and each live watch."""
+    from engine.seats import health
+    beat = health.keeper(seats().store) or {}
+    running, why = keeper_alive()
     rows = []
-    for w in sorted((state.get("watches") or {}).values(), key=lambda w: w.get("added_at") or 0):
-        if w.get("state") not in WATCHED:
-            continue
-        held = w.get("state") == "open" and bool(live) and bool(w.get("waiter")) \
-            and (alive or _timer_alive)(w.get("waiter")) is not False
-        rows.append({**{k: w.get(k) for k in ("key", "program", "target", "state", "session", "rings", "rang_at",
-                                               "last_item", "added_at", "by", "conductor", "kind")}, "waiting": held,
-                     "claimed_by": (w["claim"].get("fork") if _claim_alive(w.get("claim")) is not False else None)})
-    return {"session": current, "title": record.get("title"), "bell": {"pid": (bell_entry or {}).get("pid"),
-                                                                       "live": bool(live)}, "watches": rows}
+    for w in _watches().live(seats().store):
+        rows.append({**{k: w.get(k) for k in ("key", "program", "target", "state", "rings", "rang_at", "last_item",
+                                              "added_at", "by", "conductor", "kind", "owner")},
+                     "waiting": w.get("state") == "open" and running,
+                     "claimed_by": (w["claim"].get("fork") if w.get("claim") and _claim_alive(w["claim"]) is not False
+                                    else None)})
+    return {"title": "the engine's keeper", "keeper": {"live": running, "why": why, "pass": beat.get("pass"),
+                                                       "pid": beat.get("pid")}, "watches": rows}
 
 
 def _last_words(output: str) -> str:
@@ -1048,17 +987,26 @@ def _result_human(note: str, marker: tuple[str, int] | None) -> str | None:
     return None
 
 
+def _heading(note: str, marker) -> str | None:
+    """The socket's newest heading, as a ring compares it: its line number and text (a new Result or PARTIAL moves
+    it or changes it)."""
+    if not marker:
+        return None
+    lines = note.splitlines()
+    return f"{marker[1]}:{lines[marker[1]].strip()}" if 0 <= marker[1] < len(lines) else f"{marker[1]}:"
+
+
 def program_facts(program: str, *, since: float | None = None, read_note=None, read_card=None) -> dict:
-    """What a script can say about a program whose Conductor stopped: one read of its root (a quick program's
+    """What a script can say about a program at a turn end of its Conductor: one read of its root (a quick program's
     quick_state: state, result, question; else full), its Result socket's newest marker (Result or PARTIAL,
-    oc_socket_wait.landed), note digest and human pointer, and its local 📇 card. A card Result predating a resume or
-    `since` is stale for stop classification. Its recorded Result, Owed and resume stamp still witness changes between
-    stops. A full program's current card Result may supply the human pointer directly. Read failures are named in `why`."""
-    facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
+    oc_socket_wait.landed) and heading, note digest and human pointer, and its local 📇 card (state, when, Owed). A
+    card Result predating a resume or `since` is stale. Read failures are named in `why` (a ring then says so)."""
+    facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
+             "card": None, "why": []}
     read = read_note or _read_note
     try:
         note = read(program)
-    except Exception as exc:  # noqa: BLE001 - a ring with fewer facts still rides the batch
+    except Exception as exc:  # noqa: BLE001 - doubt rings, with what is known
         facts["why"].append(f"its root could not be read ({' '.join(str(exc).split())[:100]})")
         note = None
     if note is not None:
@@ -1073,6 +1021,7 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
                     result_note = read(facts["result"])
                     marker = oc_socket_wait.landed(result_note)
                     facts["landed"] = marker[0] if marker else "none"
+                    facts["heading"] = _heading(result_note, marker)
                     facts["result_digest"] = hashlib.sha256(result_note.encode("utf-8")).hexdigest()
                     if human := _result_human(result_note, marker):
                         facts["human"] = human
@@ -1091,10 +1040,8 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
             at, resumed = result.get("at") or 0, (card or {}).get("resumed_at")
             stale = (resumed is not None and at < resumed) or (since is not None and at < since)
             owed = card.get("owed")
-            digest = hashlib.sha256(json.dumps([result, owed, resumed], sort_keys=True).encode("utf-8")).hexdigest()
-            facts["card"] = {"state": None if stale else result.get("state"), "stale": stale,
+            facts["card"] = {"state": None if stale else result.get("state"), "stale": stale, "at": at,
                              "text": " ".join(str(result.get("text") or "").split()),
-                             "done_digest": digest if result.get("state") == "done" else None,
                              "owed": (owed or {}).get("items") if isinstance(owed, dict) else None}
             if facts["kind"] != "quick" and not stale and (pointer := _HUMAN_POINTER.search(facts["card"]["text"])):
                 facts["human"] = _ap(pointer[1])
@@ -1103,41 +1050,65 @@ def program_facts(program: str, *, since: float | None = None, read_note=None, r
     return facts
 
 
+def watch_facts(w: dict, *, read_note=None, read_card=None) -> dict:
+    """The facts a turn end is decided on: a Conductor watch's program facts; a seat's own socket (its newest heading,
+    its human pointer), for a seat that is no program's Conductor."""
+    if w.get("conductor") and w.get("program"):
+        return program_facts(w["program"], since=w.get("reopened_at") or w.get("opened_at"), read_note=read_note,
+                             read_card=read_card)
+    facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
+             "card": None, "why": []}
+    socket = w.get("socket")
+    if not socket and _is_session(w.get("target")):   # watches registered before sockets were saved
+        socket = describe_target(w["target"]).get("socket")
+    if socket:
+        facts["socket"] = socket
+        try:
+            from oc_socket_wait import landed as note_landed
+            note = (read_note or _read_note)(socket)
+            marker = note_landed(note)
+            facts.update(landed=marker[0] if marker else "none", heading=_heading(note, marker))
+            if human := _result_human(note, marker):
+                facts["human"] = human
+        except Exception as exc:  # noqa: BLE001 - doubt rings
+            facts["why"].append(f"its socket could not be read ({' '.join(str(exc).split())[:100]})")
+    return facts
+
+
+def last_words(target: str) -> tuple[int, str]:
+    """A watched session's final text and state, read once (a zero-second `seat wait`, as a stopped Conductor's
+    closing message is read) → (its exit code, its output). Unreadable: (5, why)."""
+    try:
+        import oc_seat
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = oc_seat.wait_any(target, 0, tail=WAIT_TAIL)
+        return int(code or 0), buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - the ring still goes, without its last words
+        return 5, f"(its last words could not be read: {' '.join(str(exc).split())[:120]})"
+
+
 # @beacon[
 #   id=oc-inbox-agent@ring_facts,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Build the inbox doorbell summary from stop facts, the watched seat's own socket and the Result's explicit human pointer. Fit its last words at sentence boundaries after the handles. Only a verified quick Result and card with a whole closing receipt can witness a repeat finish.,
+#   comment=Builds a ring's notice from the facts the keeper decided on (its kind: finished, halt, partial, question, owed, gone, attention, stalled after Dan's or a Manager's word, unreadable facts), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do).,
 # ]
-def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) -> dict:
-    """Read the stop and build its compact notice, putting the source handles before any last-words excerpt.
-    Only a verified quick Result and card can witness a repeat finish with a whole closing receipt."""
+def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, kind: str | None = None,
+               cause: str | None = None, reasons_: list | None = None) -> dict:
+    """The ring's compact notice (summary) and full text, handles before any last-words excerpt."""
     target, program = watch_entry.get("target") or "?", watch_entry.get("program")
     short = target[:11] if str(target).startswith("cc-") else target
     observed_final = _last_words(output)
     final = observed_final.strip()
     leading_cut = len(observed_final) >= WAIT_TAIL
     clip = lambda s, k: (lambda t: t if len(t) <= k else t[:k - 1] + "…")(" ".join(str(s or "").split()))  # noqa: E731
-    reasons = [line.strip()[2:] for line in (output or "").splitlines() if line.startswith("   - ")]
-    gone = code not in (0, 4) and re.search(r"no longer has this session|no Claude session|deleted\?", output or "")
+    reasons = list(reasons_ or []) + [line.strip()[2:] for line in (output or "").splitlines() if line.startswith("   - ")]
     conductor = bool(program and watch_entry.get("conductor"))
     seat = target
-    if conductor:
-        facts = (facts_reader or program_facts)(program, since=watch_entry.get("reopened_at"))
-    else:
-        facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "card": None, "why": []}
-        socket = watch_entry.get("socket")
-        if not socket and _is_session(target):   # watches registered before sockets were saved, or without a record then
-            socket = describe_target(target).get("socket")
-        if socket:
-            facts["socket"] = socket
-            seat += f" (socket {socket})"
-            with contextlib.suppress(Exception):  # the stop still rings if the socket note cannot be read
-                from oc_socket_wait import landed as note_landed
-
-                note = _read_note(socket)
-                if human := _result_human(note, note_landed(note)):
-                    facts["human"] = human
+    facts = (facts_reader or (lambda *_a, **_k: watch_facts(watch_entry)))(program, since=watch_entry.get("opened_at"))
+    if facts.get("socket") and not conductor:
+        seat += f" (socket {facts['socket']})"
     card = facts.get("card") or {}
     quick, state, landed = facts.get("kind") == "quick", facts.get("state"), facts.get("landed")
     found = []
@@ -1151,36 +1122,41 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) 
         found.append(f"card {card['state']}")
     found += facts.get("why") or []
     who = program or short
+    halted = state == "halted" or card.get("state") == "halted"
+    kind = kind or ("halt" if halted else "partial" if landed == "PARTIAL" else "result"
+                    if (quick and state == "done") or card.get("state") == "done" else "stalled")
     show_last = False
-    if gone:
+    if kind == "gone":
         missing = f"{who}: its session {short}" if conductor else seat
-        kind, summary = "gone", f"{missing} is gone ({clip(output.strip().splitlines()[-1], 120)})"
-    elif state == "halted" or card.get("state") == "halted":
-        kind = "halt"
+        summary = f"{missing} is gone" + (f" ({clip(reasons[0], 120)})" if reasons else "")
+    elif kind in ("halt", "question"):
         question = facts.get("question") or card.get("text")
         summary = f"{who} halted: " + (clip(question, 200) if question else
                                        _sentence_excerpt(final, 200, leading_cut=leading_cut))
-    elif landed == "PARTIAL":
-        kind = "partial"
+    elif kind == "partial":
         summary = f"{who} stopped with a PARTIAL in {facts['result']} ({'; '.join(found)})"
-    elif (quick and state == "done" and landed in ("Result", None) and not facts.get("why")) or (
-            not quick and card.get("state") == "done"):
-        kind = "finished"
+    elif kind in ("result", "owed"):
         card_text = card.get("text") or ""
         if facts.get("human"):
             card_text = _HUMAN_POINTER.sub("", card_text).strip(" ·;")
         summary = (f"{who} finished, Result ready: {facts['result']}" if facts.get("result") else
                    f"{who} finished (quick_state done, no result handle)" if quick else
-                   f"{who} finished, Result ready" + (f" (card: {clip(card_text, 140)})" if card_text else ""))
-    elif not conductor:
-        kind = "stopped"
-        summary = f"{seat} stopped" + (f" needing attention: {clip(reasons[0], 120)}" if code == 4 and reasons else "")
+                   f"{who} finished, Result ready" + (f" (card: {clip(card_text, 140)})" if card_text else "")
+                   if (quick and state == "done") or card.get("state") == "done" else
+                   f"{who}: its Owed changed" + (f" (card: {clip(card_text, 140)})" if card_text else ""))
+    elif kind == "attention":
+        summary = f"{seat if not conductor else who + chr(39) + 's Conductor ' + short} needs attention" + (
+            f": {clip(reasons[0], 160)}" if reasons else "")
         show_last = True
-    else:
-        kind = "stuck"
-        summary = (f"{who}'s Conductor {short} stopped without a Result or HALT"
-                   + (f" ({'; '.join(found)})" if found else "")
-                   + (f"; needs attention: {clip(reasons[0], 120)}" if code == 4 and reasons else ""))
+    elif kind == "unreadable":
+        summary = (f"{who}'s Conductor {short} stopped, and its facts could not be read ({'; '.join(found)})"
+                   if conductor else f"{seat} stopped, and its socket could not be read")
+        show_last = True
+    else:   # stalled: nothing changed after Dan's or a Manager's word (or an input of unknown cause), no wait running
+        after = CAUSE_WORDS.get(cause or "unknown", cause or "an input")
+        summary = (f"{who}'s Conductor {short} stopped without a next step after {after}"
+                   + (f" ({'; '.join(found)})" if found else "") if conductor else
+                   f"{seat} stopped without a next step after {after}")
         show_last = True
     human_link = f" · For the human → {facts['human']}" if facts.get("human") else ""
     summary = clip(summary, 300 - len(human_link)) + human_link
@@ -1190,166 +1166,53 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None) 
         if excerpt := _sentence_excerpt(final, budget, leading_cut=leading_cut):
             summary += label + excerpt
     details = [f"- wait: exit {code}" + (" (needs attention)" if code == 4 else "")] + [f"- {f}" for f in found] \
-         + [f"- attention: {r}" for r in reasons[:3]]
+        + [f"- attention: {r}" for r in reasons[:3]]
     if owed := card.get("owed"):
         details += [f"- Owed: {row}" for row in owed]
-    text = (summary + "\n\n" + "\n".join(details)
-            + (f"\n\nIts last words:\n{final[-LAST_WORDS:]}" if final else ""))
-    clean_finish = (kind == "finished" and code == 0 and not reasons and not facts.get("why")
+    text = (summary + "\n\n" + "\n".join(details) + (f"\n\nIts last words:\n{final[-LAST_WORDS:]}" if final else ""))
+    clean_finish = (kind == "result" and code == 0 and not reasons and not facts.get("why")
                     and not facts.get("question") and (not quick or landed == "Result"))
-    completion = ([target, state, facts["result"], facts["result_digest"], card["done_digest"]]
-                  if clean_finish and quick and landed == "Result" and facts.get("result")
-                  and facts.get("result_digest") and card.get("done_digest") else None)
-    lines = (output or "").splitlines()
-    successful = any(line.startswith(f"✅ {target} ") and
-                     (not target.startswith("ses_") or line.endswith(" · outcome succeeded")) for line in lines)
-    pin = f"📌 result {facts.get('result')} · quick_state done · program {program}"
-    closing_only = (bool(completion and successful and lines[-1] == pin and final and not leading_cut)
-                    and bool(_CLOSING_WORDS.fullmatch(final)))
-    signature = hashlib.sha256(json.dumps([kind, code, facts, final], sort_keys=True).encode("utf-8")).hexdigest()
-    return {"kind": kind, "summary": summary, "text": text, "facts": facts, "signature": signature,
-            "clean_finish": clean_finish, "completion": completion, "closing_only": closing_only,
-            "last_words": final, "leading_cut": leading_cut}
-
-
-def activity_mark(target: str) -> str | None:
-    """A session's newest-input mark (Claude: generation and last input; OpenCode: its last update), or None when it
-    cannot be read: a rang watch whose mark moves is re-opened (its program got new input: a ruling, an answer, a
-    resume)."""
-    try:
-        if str(target).startswith("cc-"):
-            import oc_claude
-            record = oc_claude.connect(require_seats=False, wait=False).call("state", execution_id=target,
-                                                                             wait=False) or {}
-            return f"{record.get('generation')}:{record.get('last_input_uuid')}"
-        from oc_client import oc_get
-        session = oc_get(f"/api/session/{target}", timeout=20) or {}
-        return str((session.get("time") or {}).get("updated"))
-    except Exception:  # noqa: BLE001
-        return None
-
-
-class SeatWait:
-    """One `oc.sh seat wait ‹target›` child of the bell (the existing wait, with its own exit codes; the inbox is no
-    Manager caller, so they are raw): its output goes to a file the bell reads when the child ends."""
-
-    def __init__(self, target: str, path: Path, max_s: int = WAIT_MAX):
-        self.target, self.path = target, path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(path, "w", encoding="utf-8")
-        self.proc = subprocess.Popen(["bash", str(OC_SH), "seat", "wait", target, "--max", str(int(max_s)),
-                                      "--tail", str(WAIT_TAIL)], stdout=self._fh, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL)
-        self.pid = self.proc.pid
-
-    def poll(self) -> int | None:
-        return self.proc.poll()
-
-    def output(self) -> str:
-        self._fh.close()
-        try:
-            return self.path.read_text(encoding="utf-8", errors="replace")
-        finally:
-            with contextlib.suppress(OSError):
-                self.path.unlink()
-
-    def stop(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self._fh.close()
-        with contextlib.suppress(OSError):
-            self.path.unlink()
-
-
-def _witness(pid: int):
-    try:
-        from claude_headless.host import witness
-        return witness(pid)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _update_watch(key: str, state_dir=None, **fields) -> dict | None:
-    with transaction(state_dir) as state:
-        w = (state.get("watches") or {}).get(key)
-        if w is None:
-            return None
-        w.update(fields)
-        return dict(w)
-
-
-def _claim_bell(session: str, state_dir=None, now: float | None = None) -> dict | None:
-    """Registers this process as the session's bell → None; or the live bell already holding it (never two)."""
-    with transaction(state_dir) as state:
-        record = state.setdefault("sessions", {}).setdefault(session, {"started_at": now or time.time()})
-        held = record.get("bell")
-        if held and held.get("pid") != os.getpid() and _timer_alive(held):
-            return dict(held)
-        record["bell"] = {"pid": os.getpid(), "witness": _witness(os.getpid()), "at": now or time.time(),
-                          "receipts": RECEIPTS}   # this code holds claimed stops (claim refuses a bell without it)
-    return None
-
-
-def _release_bell(session: str, state_dir=None) -> None:
-    with transaction(state_dir) as state:
-        record = (state.get("sessions") or {}).get(session)
-        if record and (record.get("bell") or {}).get("pid") == os.getpid():
-            record["bell"] = None
-        for w in (state.get("watches") or {}).values():
-            if (w.get("waiter") or {}).get("bell") == os.getpid():
-                w["waiter"] = None
-
-
-def _reopen(w: dict, now: float, state_dir=None) -> int | None:
-    """A rang watch whose target took new input watches again. Its ring's item, when still only held (no batch has
-    carried it), is superseded: the program moved on, so no batch carries a stop that is over. → that item's number."""
-    superseded = None
-    with transaction(state_dir) as st:
-        entry = (st.get("watches") or {}).get(w["key"])
-        if entry is None:
-            return None
-        entry.update(state="open", mark=None, waiter=None, reopened_at=now)
-        n = entry.get("last_item")
-        item = (st.get("items") or {}).get(str(n)) if n else None
-        if (item and item.get("sender_kind") == "doorbell" and item.get("state") in ("held", CLAIMED)
-                and n not in _sent(st)):
-            item.update(state="done", note="superseded: its program took new input before a batch carried it",
-                        settled_at=now)
-            superseded = n
-    log_event("rewatch", state_dir=state_dir, now=now, key=w["key"], program=w.get("program"), target=w.get("target"),
-              superseded=superseded)
-    return superseded
-
-
-def _handover(w: dict, successor: str, now: float, state_dir=None) -> None:
-    _update_watch(w["key"], state_dir, target=successor, waiter=None,
-                  handovers=list(w.get("handovers") or []) + [[w.get("target"), successor, now]])
-    log_event("handover", state_dir=state_dir, now=now, key=w["key"], program=w.get("program"), target=successor,
-              previous=w.get("target"))
+    return {"kind": "finished" if kind in ("result", "owed") else kind, "summary": summary, "text": text,
+            "facts": facts, "clean_finish": clean_finish, "last_words": final, "leading_cut": leading_cut}
 
 
 # @beacon[
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Hold a stop with its source links unless it is a closing receipt for the same verified quick Result and card already answered by the primary. A changed finish can add Owed and whole-sentence last words. Preserve check-in merging, atomic fork-doorbell claims for stops other than HALT, and the receipt pointer when a claimant is gone.,
+#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), to the Manager on duty resolved now, with today's classes until S-D's table: while the inbox covers, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder to apply its halt bar); else the primary at once through seats.deliver (refused: held for the batch, never lost). A stop a live fork doorbell claims is written claimed whoever is on duty (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. → {n, to, summary}.,
 # ]
-def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=None, band_reader=None,
-         mark: str | None = None) -> tuple[int, bool, int | None]:
-    """File the stop and any whole-sentence repeat detail; return its number, merge flag and prior answered item."""
-    program = watch_entry.get("program")
-    folded = prior = None
-    key = watch_entry["key"]
+def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=None, band_reader=None,
+         words=None) -> dict:
+    """Deliver one ring: its notice built from the keeper's facts, its class today's (§17)."""
+    now = time.time() if now is None else now
+    program, key = watch_entry.get("program"), watch_entry["key"]
+    code, output = (words or last_words)(watch_entry.get("target")) if watch_entry.get("target") else (5, "")
+    facts = ring_facts(watch_entry, code, output, facts_reader=lambda *_a, **_k: ring_.get("facts") or {},
+                       kind=ring_.get("kind"), cause=ring_.get("cause"), reasons_=ring_.get("reasons"))
     claimable = facts["kind"] not in NEEDS_LOOK      # a HALT stays the inbox's: its halt bar decides who answers
-    fresh = (load(state_dir).get("watches") or {}).get(key) or {}
-    alive = _claim_alive(fresh.get("claim"))          # False when the watch has no claim
+    fresh = _watches().find(seats().store, key) or watch_entry
+    alive = _claim_alive(fresh.get("claim"))         # False when the watch has no claim
     claimed = claimable and alive is not False
     gone = None if alive is not False else (fresh.get("claim") or fresh.get("claim_lapsed"))
-    if program and facts["kind"] != "finished" and not claimed:
+    on_duty = seats().resolve("manager").role
+    summary = " ".join(str(facts["summary"] or "").split())
+    if claimable and (gone or {}).get("receipt"):   # its fork's report never reached the Manager
+        summary += f" · its fork's receipt {gone['receipt']} (that doorbell ended before this stop)"
+    if on_duty == "primary" and not claimed:
+        from engine.seats.handover import STANDING_SENDER
+        try:
+            got = seats().deliver("primary", f"🔔 {summary}\n\n{facts['text'].split(chr(10) * 2, 1)[-1]}",
+                                  label=STANDING_SENDER, key=f"ring:{watch_entry['id']}:{int(watch_entry.get('rings') or 0) + 1}",
+                                  sender="doorbell", kind=facts["kind"])
+            if got.state in ("delivered", "pending"):
+                log_event("rang", state_dir=state_dir, now=now, key=key, program=program, kind=facts["kind"],
+                          summary=summary, to="primary", target=watch_entry.get("target"))
+                return {"n": None, "to": "primary", "summary": summary}
+        except Exception:  # noqa: BLE001 — refused or nobody adopted: the batch carries it, never lost
+            pass
+    folded = None
+    if on_duty == "inbox" and program and facts["kind"] != "finished" and not claimed:
         state = load(state_dir)
         sent = _sent(state)
         folded = next((i for i in open_items(state) if i.get("sender_kind") == "checkin" and i["n"] not in sent
@@ -1360,142 +1223,96 @@ def ring(watch_entry: dict, facts: dict, code: int, *, now: float, state_dir=Non
             item = st["items"][str(n)]
             item["summary"] = f"{item.get('summary') or ''} · Doorbell: {facts['summary']}".strip(" ·")
             item["text"] = f"{item.get('text') or ''}\n\nDoorbell: {facts['text']}".strip()
-        log_event("merged", state_dir=state_dir, now=now, n=n, program=program, by="doorbell",
-                  summary=facts["summary"])
-    else:
-        n = admit(session=watch_entry["session"], sender="doorbell", sender_kind="doorbell", program=program,
-                   reply=f'oc.sh steer "{program}"' if program else None, sid=None, verb="rings", under=None,
-                   text=facts["text"], now=now, state_dir=state_dir)
-        arrived(n, conversation=watch_entry.get("target"), now=now, state_dir=state_dir)
-        if facts["kind"] == "finished":
-            with transaction(state_dir) as state:
-                item = _item(state, n)
-                item.update(clean_finish=facts["clean_finish"], completion=facts["completion"])
-                items = state["items"]
-                last = items.get(str(watch_entry.get("last_item"))) or {}
-                prior = _answered_finish(state, last, item, now) if facts["closing_only"] else None
-                if prior:
-                    note = f"repeat finish {program}; the primary already answered {TOKEN}{prior['n']} in {prior['batch']}"
-                    item.update(state="done", note=note, settled_at=now, repeat_of=prior["n"])
-                elif last and watch_entry.get("kind") == "finished":
-                    owed = (facts["facts"].get("card") or {}).get("owed") or []
-                    extra = " · Owed: " + "; ".join(owed) if owed else ""
-                    if len(extra) > 250:
-                        extra = extra[:233].rstrip() + "… (see inbox log)"
-                    elif not facts["closing_only"]:
-                        label = " · Last words: "
-                        budget = min(LAST_WORDS_EXCERPT, 250 - len(extra) - len(label))
-                        excerpt = _sentence_excerpt(facts["last_words"], budget, leading_cut=facts.get("leading_cut", False))
-                        if excerpt:
-                            extra += label + excerpt
-                    if extra:
-                        item["stop_detail"] = extra
-        if prior:
-            log_event("done", state_dir=state_dir, now=now, n=n, note=note, repeat_of=prior["n"], batch=prior["batch"])
-        else:
-            summary = " ".join(str(facts["summary"] or "").split())
-            if claimable and (gone or {}).get("receipt"):   # its fork's report never reached the Manager
-                summary += f" · its fork's receipt {gone['receipt']} (that doorbell ended before this stop)"
-            taken = False
-            if claimed:   # one transaction: the item is never `held` (batchable) while its claimant lives
-                with transaction(state_dir) as state:
-                    claim = ((state.get("watches") or {}).get(key) or {}).get("claim")
-                    if claim and _claim_alive(claim) is not False:
-                        _item(state, n).update(state=CLAIMED, summary=summary, held_at=now, claim=dict(claim))
-                        taken = True
-                if taken:
-                    log_event(CLAIMED, state_dir=state_dir, now=now, n=n, summary=summary, fork=claim.get("fork"))
-            if not taken:
-                hold(n, summary, now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
+        log_event("merged", state_dir=state_dir, now=now, n=n, program=program, by="doorbell", summary=facts["summary"])
+        return {"n": n, "to": "inbox (folded)", "summary": summary}
+    holder = seats().holder(ROLE)
+    n = admit(session=holder.session if holder else "-", sender="doorbell", sender_kind="doorbell", program=program,
+              reply=f'oc.sh steer "{program}"' if program else None, sid=None, verb="rings", under=None,
+              text=facts["text"], now=now, state_dir=state_dir)
+    arrived(n, conversation=watch_entry.get("target"), now=now, state_dir=state_dir)
+    previous = watch_entry.get("last_item")
     with transaction(state_dir) as state:
-        w = state["watches"][key]
-        w.update(state="rang", rang_at=now, rings=int(w.get("rings") or 0) + 1, last_item=n, kind=facts["kind"],
-                 stop_signature=facts["signature"], repeat_of=prior and prior["n"], mark=mark, waiter=None)
-        w.pop("claim_lapsed", None)
-        item = (state.get("items") or {}).get(str(n)) or {}
-        late = w.get("claim") if claimable and not folded and not prior else None
-        if (late and item.get("state") == "held" and item.get("sender_kind") == "doorbell"
-                and _claim_alive(late) is not False and not _ever_out(state, n)):
-            item.update(state=CLAIMED, claim=dict(late))   # claimed while this stop was being written: never batched
-    log_event("rang", state_dir=state_dir, now=now, n=n, key=key, program=program,
-              target=watch_entry.get("target"), kind=facts["kind"], code=code, summary=facts["summary"],
-              merged=bool(folded))
-    return n, bool(folded), prior and prior["n"]
-
-
-def _answered_finish(state: dict, last: dict, item: dict, now: float) -> dict | None:
-    """Use only the last stop's receipt (or its recorded original), not any older finish for this program."""
-    completion = item["completion"]
-    if not completion or last.get("completion") != completion or last.get("program") != item["program"]:
-        return None
-    prior = state["items"].get(str(last.get("repeat_of", last["n"]))) or {}
-    if (prior.get("sender_kind") != "doorbell" or prior.get("program") != item["program"]
-            or prior.get("completion") != completion or not prior.get("settled_at") or prior["settled_at"] > now):
-        return None
-    batch = (state.get("batches") or {}).get(prior.get("batch")) or {}
-    if batch.get("state") != "answered" or prior["n"] not in (batch.get("items") or []):
-        return None
-    if prior["state"] == "noted" or (prior["state"] == "relayed" and any(
-            r.get("item") == prior["n"] and r.get("rc") == 0 for r in (batch.get("relays") or {}).values())):
-        return prior
-    return None
+        item = _item(state, n)
+        item.update(clean_finish=facts["clean_finish"], watch=key)
+        old = (state.get("items") or {}).get(str(previous)) if previous else None
+        if (old and old.get("sender_kind") == "doorbell" and old.get("state") in ("held", CLAIMED)
+                and not _ever_out(state, int(previous))):
+            old.update(state="done", settled_at=now, note=f"superseded by {TOKEN}{n}: its program's newer state")
+    taken, to = False, "inbox"
+    if claimed:   # one transaction: the item is never `held` (batchable) while its claimant lives
+        with transaction(state_dir) as state:
+            claim = (_watches().find(seats().store, key) or {}).get("claim")
+            if claim and _claim_alive(claim) is not False:
+                _item(state, n).update(state=CLAIMED, summary=summary, held_at=now, claim=dict(claim))
+                taken, to = True, f"fork {claim.get('fork')}'s doorbell"
+        if taken:
+            log_event(CLAIMED, state_dir=state_dir, now=now, n=n, summary=summary, fork=claim.get("fork"))
+    if not taken:
+        hold(n, summary, now=now, state_dir=state_dir, band_reader=band_reader, wake=False)
+        late = (_watches().find(seats().store, key) or {}).get("claim") if claimable else None
+        if late and _claim_alive(late) is not False:     # claimed while this stop was being written: never batched
+            with transaction(state_dir) as state:
+                item = (state.get("items") or {}).get(str(n)) or {}
+                if item.get("state") == "held" and not _ever_out(state, n):
+                    item.update(state=CLAIMED, claim=dict(late))
+                    to = f"fork {late.get('fork')}'s doorbell"
+        if facts["kind"] in NEEDS_LOOK and on_duty == "inbox" and holder is not None:
+            from engine.seats.handover import STANDING_SENDER
+            with contextlib.suppress(Exception):   # the item is held either way; the batch carries it
+                seats().deliver("inbox", f"{TOKEN}{n} is a HALT ({summary[:200]}): apply the halt bar ([ap:Z08PJ3]). "
+                                         f"Clearly answered: `oc.sh inbox_agent rule {n} --text \"…\"`. A critical "
+                                         f"program's: `oc.sh inbox_agent hold {n} --urgent --text \"…\"`. Otherwise "
+                                         "leave it held: it rides the batch.",
+                                label=STANDING_SENDER, key=f"halt:{n}", sender="doorbell", kind="halt")
+    return {"n": n, "to": to, "summary": summary}
 
 
 # @beacon[
 #   id=oc-inbox-agent@claim,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A fork's doorbell (oc_seat.fork_wait waiting for the one quick program it launched) claims a watched program's next stop while the inbox covers or is starting and its live bell runs this code (RECEIPTS); the claim records the doorbell's process and its own call (oc_call_receipt.own_call). The bell still detects the stop and writes it `claimed`, which no batch takes. A rung stop still held and never batched is claimed at once; a newer claim replaces an older one (a re-armed doorbell). A HALT is never claimed: the halt bar stays the inbox's. A refused claim says why: the doorbell then rings as before.,
+#   comment=A fork's doorbell (oc_seat.fork_wait waiting for the one quick program it launched) claims a watched program's next stop while the engine's keeper runs (it is the one detector); the claim on the watch's row records the doorbell's process and its own call (oc_call_receipt.own_call). The keeper still detects the stop and ring writes it `claimed`, which no batch takes. A rung stop still held and never batched is claimed at once; a newer claim replaces an older one (a re-armed doorbell). A HALT is never claimed: the halt bar stays the inbox's. A refused claim says why: the doorbell then rings as before.,
 # ]
 def claim(handle: str, *, fork: str, call: dict | None = None, program: str | None = None,
           receipt: str | None = None, pid: int | None = None, now: float | None = None, state_dir=None) -> dict:
     """→ {claimed, key, title, item (a rung stop claimed for it now), previous (the claim it replaced), why}."""
     now = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
-    state = load(state_dir)
-    report = status(state=state, check_host=False, now=now)
-    if report["status"] not in ("covering", "starting") or not report.get("session"):
-        return {"claimed": False, "why": f"no inbox covers ({report['status']})", "title": report.get("title")}
-    bell_entry = ((state.get("sessions") or {}).get(report["session"]) or {}).get("bell") or {}
-    if int(bell_entry.get("receipts") or 0) < RECEIPTS or _timer_alive(bell_entry) is False:
-        return {"claimed": False, "title": report.get("title"),
-                "why": "the inbox's bell does not hold claimed stops yet (none runs, or it started before this code)"}
+    running, why = keeper_alive(now)
+    if not running:
+        return {"claimed": False, "why": why, "title": "the engine"}
     # "by": "forklift" is the stored claim value (any fork's doorbell since F1); kept so in-flight claims read as before.
     mine = {"by": "forklift", "fork": fork, "receipt": receipt, "pid": pid, "witness": _witness(pid), "at": now,
             "call": call}
-    with transaction(state_dir) as state:
-        w = _find_watch(state, handle) or (_find_watch(state, program) if program else None)
-        if w is None or w.get("state") not in WATCHED:
-            return {"claimed": False, "why": "the inbox keeps no watch on it", "title": report.get("title")}
-        previous = w.get("claim")
-        w["claim"] = mine
-        w.pop("claim_lapsed", None)
-        item = (state.get("items") or {}).get(str(w.get("last_item"))) if w["state"] == "rang" else None
-        held = None
-        if (item and w.get("kind") not in NEEDS_LOOK and item.get("sender_kind") == "doorbell"
-                and item.get("state") in ("held", CLAIMED) and not _ever_out(state, item["n"])):
-            item.update(state=CLAIMED, claim=dict(mine))
-            held = item["n"]
-        key, where = w["key"], {k: w.get(k) for k in ("program", "target")}
-    log_event("claim", state_dir=state_dir, now=now, key=key, fork=fork, receipt=receipt, item=held,
-              replaced=(previous or {}).get("fork"), call=call, **where)
-    return {"claimed": True, "key": key, "title": report.get("title"), "item": held, "previous": previous}
+    w, previous = _watches().set_claim(seats().store, handle, mine, program=program)
+    if w is None:
+        return {"claimed": False, "why": "the engine keeps no watch on it", "title": "the engine"}
+    held = None
+    if w["state"] == "rang" and w.get("kind") not in NEEDS_LOOK and w.get("last_item"):
+        with transaction(state_dir) as state:
+            item = (state.get("items") or {}).get(str(w["last_item"]))
+            if (item and item.get("sender_kind") == "doorbell" and item.get("state") in ("held", CLAIMED)
+                    and not _ever_out(state, item["n"])):
+                item.update(state=CLAIMED, claim=dict(mine))
+                held = item["n"]
+    log_event("claim", state_dir=state_dir, now=now, key=w["key"], fork=fork, receipt=receipt, item=held,
+              replaced=(previous or {}).get("fork"), call=call, program=w.get("program"), target=w.get("target"))
+    return {"claimed": True, "key": w["key"], "title": "the engine", "item": held, "previous": previous}
 
 
 def claimed(key: str, *, pid: int | None = None, state_dir=None) -> dict:
-    """The claimant's look at its watch (a read, no lock) → {state, watch, item}: waiting (open, or a HALT the inbox
-    holds), ready (its stop, claimed for this claimant: take it), lost (a newer doorbell claimed it), gone (the watch
-    closed), or theirs (its stop is already the inbox's: batched, folded, a repeat, or rung before any claim)."""
+    """The claimant's look at its watch (a read) → {state, watch, item}: waiting (open, or a HALT the inbox holds),
+    ready (its stop, claimed for this claimant: take it), lost (a newer doorbell claimed it), gone (the watch closed),
+    or theirs (its stop is already the Manager on duty's: batched, folded, delivered, or rung before any claim)."""
     pid = os.getpid() if pid is None else pid
-    state = load(state_dir)
-    w = (state.get("watches") or {}).get(key)
-    if not w or w.get("state") not in WATCHED:
+    w = _watches().find(seats().store, key)
+    if not w:
         return {"state": "gone", "watch": w, "item": None}
     if (w.get("claim") or {}).get("pid") != pid:
         return {"state": "lost", "watch": w, "item": None}
     if w["state"] == "open":
         return {"state": "waiting", "watch": w, "item": None}
-    item = (state.get("items") or {}).get(str(w.get("last_item")))
+    item = (load(state_dir).get("items") or {}).get(str(w.get("last_item")))
     if item and (item.get("claim") or {}).get("pid") == pid and item.get("state") == CLAIMED:
         return {"state": "ready", "watch": w, "item": item}
     return {"state": "waiting" if w.get("kind") in NEEDS_LOOK else "theirs", "watch": w, "item": item}
@@ -1505,7 +1322,7 @@ def claimed(key: str, *, pid: int | None = None, state_dir=None) -> dict:
 #   id=oc-inbox-agent@begin_delivery,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The claimant takes its stop to print it: item N, still claimed by this very process and never in a batch, becomes `delivering` with the claim (its call identity) and the watch's claim ends. Not done: only settle_claims settles it, on the call's Manager-side receipt; delivered_printed records that the whole report was written to the call's output first.,
+#   comment=The claimant takes its stop to print it: item N, still claimed by this very process and never in a batch, becomes `delivering` with the claim (its call identity), then the watch row's claim ends. Not done: only settle_claims settles it, on the call's Manager-side receipt; delivered_printed records that the whole report was written to the call's output first.,
 # ]
 def begin_delivery(key: str, n: int, *, fork: str, pid: int | None = None, now: float | None = None,
                    state_dir=None) -> dict | None:
@@ -1518,10 +1335,8 @@ def begin_delivery(key: str, n: int, *, fork: str, pid: int | None = None, now: 
                 or _ever_out(state, n)):
             return None
         item.update(state=DELIVERING, delivery={**item.pop("claim"), "fork": fork, "started_at": now})
-        w = (state.get("watches") or {}).get(key)
-        if w and (w.get("claim") or {}).get("pid") == pid:
-            w.pop("claim", None)
         out = dict(item)
+    _watches().drop_claim(seats().store, key, pid)
     log_event(DELIVERING, state_dir=state_dir, now=now, n=n, key=key, fork=fork, program=out.get("program"),
               call=out["delivery"].get("call"))
     return out
@@ -1542,8 +1357,8 @@ def delivered_printed(n: int, *, pid: int | None = None, now: float | None = Non
 
 
 def _to_batch(state: dict, item: dict, now: float, why: str) -> None:
-    """A stop held for a fork's doorbell returns to the batch: `held` again, under the current inbox when its own
-    stood down, its summary naming the fork's receipt and why the doorbell did not bring it."""
+    """A stop held for a fork's doorbell returns to the batch: `held` again, its summary naming the fork's receipt and
+    why the doorbell did not bring it."""
     gone = item.pop("claim", None) or item.get("delivery") or {}
     item.update(state="held", returned_at=now, returned_why=why, held_at=item.get("held_at") or now)
     if gone.get("receipt"):
@@ -1556,20 +1371,17 @@ def release(key: str, *, pid: int | None = None, now: float | None = None, state
     (`delivering`) is settle_claims' to settle or return."""
     now = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
+    released = _watches().drop_claim(seats().store, key, pid)
+    w = _watches().find(seats().store, key) or {}
+    held = None
     with transaction(state_dir) as state:
-        w = (state.get("watches") or {}).get(key) or {}
-        released = (w.get("claim") or {}).get("pid") == pid
-        if released:
-            w.pop("claim", None)
         item = (state.get("items") or {}).get(str(w.get("last_item"))) or {}
-        held = None
         if (item.get("claim") or {}).get("pid") == pid and item.get("state") == CLAIMED:
             _to_batch(state, item, now, "its doorbell let go of it")
             held = item["n"]
-        ticking = True   # the keeper advances the role's batch duty every pass
     if released or held:
         log_event("unclaim", state_dir=state_dir, now=now, key=key, item=held)
-    return {"released": released, "item": held, "ticking": ticking}
+    return {"released": released, "item": held, "ticking": True}   # the keeper advances the batch every pass
 
 
 def _receipt(call: dict, **kw) -> dict:
@@ -1587,7 +1399,7 @@ def stop_marker(n: int) -> str:
 #   id=oc-inbox-agent@settle_claims,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The delivery contract's settler, run by the bell every lap and by the tick: a claimed stop whose doorbell is gone returns to the batch; a delivering stop is settled done only on its call's Manager-side receipt (oc_call_receipt) after the whole report was printed, returned to the batch when the receipt is lost (or arrived without the printed report), and otherwise left waiting; while its call still runs nothing is settled or returned; pending or unreadable past RECEIPT_WAIT after the call ended rides the batch (a late notice can then duplicate it, never lose it). Session-agnostic, so an inbox successor settles its predecessor's.,
+#   comment=The delivery contract's settler, run by the keeper's Switchboard step every pass and by the tick: a claimed stop whose doorbell is gone returns to the batch (its watch row's claim lapses); a delivering stop is settled done only on its call's Manager-side receipt (oc_call_receipt) after the whole report was printed, returned to the batch when the receipt is lost (or arrived without the printed report), and otherwise left waiting; while its call still runs nothing is settled or returned; pending or unreadable past RECEIPT_WAIT after the call ended rides the batch (a late notice can then duplicate it, never lose it). Session-agnostic: the queue and the watches are the role's and the Manager on duty's.,
 # ]
 def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, alive=None) -> dict:
     """→ {lapsed, settled, returned, waiting}: item numbers returned to the batch from `claimed`, settled done on a
@@ -1595,10 +1407,9 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
     `alive`(process entry) replace oc_call_receipt.receipt and the pid-and-witness check (tests)."""
     now = time.time() if now is None else now
     reader, alive = receipt or _receipt, alive or _claim_alive
-    state = load(state_dir)
-    items = state.get("items") or {}
+    _watches().lapse_claims(seats().store, alive)
+    items = load(state_dir).get("items") or {}
     lapse = [i["n"] for i in items.values() if i.get("state") == CLAIMED and alive(i.get("claim")) is False]
-    stale = [k for k, w in (state.get("watches") or {}).items() if w.get("claim") and alive(w["claim"]) is False]
     verdicts = {}
     for i in items.values():
         d = i.get("delivery") or {}
@@ -1608,7 +1419,7 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
         verdicts[i["n"]] = (reader(d.get("call") or {}, ended_for=now - ended, now=now, marker=stop_marker(i["n"])),
                             ended)
     out = {"lapsed": [], "settled": [], "returned": [], "waiting": []}
-    if not (lapse or stale or verdicts):
+    if not (lapse or verdicts):
         return out
     with transaction(state_dir) as st:
         for n in lapse:
@@ -1616,10 +1427,6 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
             if item.get("state") == CLAIMED and alive(item.get("claim")) is False:
                 _to_batch(st, item, now, "that doorbell ended before this stop")
                 out["lapsed"].append(n)
-        for key in stale:
-            w = (st.get("watches") or {}).get(key) or {}
-            if w.get("claim") and alive(w["claim"]) is False:
-                w["claim_lapsed"] = w.pop("claim")
         for n, (seen, ended) in verdicts.items():
             item = (st.get("items") or {}).get(str(n)) or {}
             d = item.get("delivery") or {}
@@ -1651,191 +1458,6 @@ def settle_claims(*, state_dir=None, now: float | None = None, receipt=None, ali
         item = (load(state_dir).get("items") or {}).get(str(n)) or {}
         log_event("returned", state_dir=state_dir, now=now, n=n, why=item.get("returned_why"))
     return out
-
-
-def _successor(conductor_of, w: dict) -> str | None:
-    """The program's current Conductor when it is not the watched one (a self-resume), else None."""
-    try:
-        found = conductor_of(w["program"])
-    except Exception:  # noqa: BLE001 - its registry unread: the stop rings, with what is known
-        return None
-    return found if found and found != w.get("target") else None
-
-
-# @beacon[
-#   id=oc-inbox-agent@bell,
-#   slice_labels=opc-allocator-agent,
-#   kind=ast,
-#   comment=One background seat wait per open watch. Re-arm still running or UNKNOWN waits and follow a newer Conductor after the handover grace. Rewatch on new input. A changed stop rings even if the final words match; a verified repeat finish is logged and settled by ring without waking the inbox. A stop a fork's doorbell claims is written claimed and left to it; every lap settle_claims settles deliveries on their Manager-side receipt and returns to the batch a claimed stop whose doorbell is gone or a delivery whose notice cannot reach the Manager. Its registration advertises RECEIPTS, the capability claim requires. Wake it only for a HALT or when items need a tick. Never two bells per inbox session.,
-# ]
-def bell(*, session: str | None = None, max_s: float = 0, state_dir=None, clock=time.time, sleep=time.sleep,
-         spawn=None, conductor_of=None, mark_of=None, facts_of=None, band_reader=None, ticking=None,
-         out=print) -> int:
-    """Exit 0 when the inbox model has something to do (a HALT rang, or a ring waits with no tick running), when
-    another bell holds the session, or when the session stood down; 2 at --max (0, the default: none). Every other
-    ring is held or logged as a settled repeat while the bell keeps watching. No watches is not an exit."""
-    state = load(state_dir)
-    session = _session_of(state, session)
-    if not session:
-        out("No inbox agent is registered: no bell to arm.")
-        return 2
-    held = _claim_bell(session, state_dir, clock())
-    if held:
-        out(f"🔔 a bell already runs for {session} (pid {held.get('pid')}): nothing armed.")
-        return 0
-    spawn = spawn or (lambda target, path: SeatWait(target, path))
-    conductor_of = conductor_of or program_conductor
-    mark_of = mark_of or activity_mark
-    facts_of = facts_of or ring_facts
-    ticking = ticking or _timer_alive
-    folder = _dir(state_dir) / "bell"
-    children: dict[str, object] = {}
-    looked: dict[str, float] = {}
-    stopped: dict[str, tuple] = {}   # a Conductor's stop awaiting its second registry read: key → (code, output, at)
-    t0 = clock()
-
-    def one_ring(w: dict, code: int, output: str, now: float):
-        facts = facts_of(w, code, output)
-        if facts["kind"] != "finished" and facts["last_words"] and facts["signature"] == w.get("stop_signature"):
-            # Keep the old re-read rule for other stops, but compare facts as well as final words.
-            _update_watch(w["key"], state_dir, state="rang", mark=mark_of(w["target"]), waiter=None)
-            return None
-        n, folded, repeat = ring(w, facts, code, now=now, state_dir=state_dir, band_reader=band_reader,
-                                  mark=mark_of(w["target"]))
-        if repeat:
-            return None    # logged by ring; no held item and no reason to wake the inbox model
-        return n, facts, folded
-
-    try:
-        while True:
-            state = load(state_dir)
-            record = (state.get("sessions") or {}).get(session) or {}
-            if state.get("current") != session:   # the watches are the role's: only its holder's bell keeps them
-                now_title = ((state.get("sessions") or {}).get(state.get("current")) or {}).get("title")
-                out(f"🔕 {record.get('title') or session} does not hold the inbox"
-                    + (f"; {now_title or state.get('current')} holds the watches now" if state.get("current") else "")
-                    + ": no bell re-armed.")
-                return 0
-            mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
-            now = clock()
-            waited = {w["key"] for w in mine if w["state"] == "open"}
-            for key in [k for k in children if k not in waited]:
-                children.pop(key).stop()                      # unwatched, moved or rang elsewhere: its wait ends
-            rung = []
-            for w in mine:
-                key = w["key"]
-                if w["state"] == "rang":
-                    every = MARK_EVERY if now - (w.get("rang_at") or 0) < 3600 else MARK_LATER
-                    if w.get("target") and now - looked.get(key, 0) >= every:
-                        looked[key] = now
-                        mark = mark_of(w["target"])
-                        if mark and not w.get("mark"):
-                            _update_watch(key, state_dir, mark=mark)
-                        elif mark and mark != w["mark"]:
-                            _reopen(w, now, state_dir)
-                    continue
-                if not w.get("target"):
-                    if w.get("program") and now - looked.get(key, 0) >= RESOLVE_EVERY:
-                        looked[key] = now
-                        with contextlib.suppress(Exception):
-                            sid = conductor_of(w["program"])
-                            if sid:
-                                _update_watch(key, state_dir, target=sid)
-                    continue
-                if key in stopped:
-                    code, output, at = stopped[key]
-                    if now - at < HANDOVER_GRACE:
-                        continue
-                    del stopped[key]
-                    successor = _successor(conductor_of, w)
-                    if successor:
-                        _handover(w, successor, now, state_dir)
-                    else:
-                        rung.append(one_ring(w, code, output, now))
-                    continue
-                child = children.get(key)
-                if child is not None and child.target != w["target"]:
-                    children.pop(key).stop()
-                    child = None
-                if child is None:
-                    children[key] = spawn(w["target"], folder / f"{re.sub(r'[^A-Za-z0-9_-]', '_', key)}.log")
-                    _update_watch(key, state_dir, waiter={"pid": children[key].pid, "bell": os.getpid(),
-                                                          "witness": _witness(children[key].pid)})
-                    continue
-                code = child.poll()
-                if code is None:
-                    continue
-                output = children.pop(key).output()
-                if code in (EXIT_STILL, EXIT_UNSURE):   # still running, or UNKNOWN: re-armed here, never a wake
-                    _update_watch(key, state_dir, rearms=int(w.get("rearms") or 0) + 1, waiter=None)
-                    continue
-                if w.get("conductor") and w.get("program"):
-                    successor = _successor(conductor_of, w)
-                    if successor:
-                        _handover(w, successor, now, state_dir)
-                    else:                               # read its registry once more after the grace
-                        stopped[key] = (code, output, now)
-                        _update_watch(key, state_dir, waiter=None)
-                    continue
-                rung.append(one_ring(w, code, output, now))
-            rung = [r for r in rung if r]
-            try:      # claimed stops whose doorbell is gone, and deliveries settled or returned on their receipt
-                moved = settle_claims(state_dir=state_dir, now=clock())
-            except Exception as exc:  # noqa: BLE001 — nothing is settled or returned on an error; the next lap retries
-                moved = {"lapsed": [], "settled": [], "returned": []}
-                out(f"   (the claimed stops could not be settled this lap: {str(exc)[:160]})")
-            for n in moved["settled"]:
-                out(f"🔔 {TOKEN}{n}: settled · its fork's doorbell brought it to the Manager (receipt in the log)")
-            back = moved["lapsed"] + moved["returned"]
-            if rung or back:
-                after = load(state_dir)
-                due = due_at(after, session)
-                halts = [(n, facts) for n, facts, _ in rung if facts["kind"] in NEEDS_LOOK]
-                claims = {i["n"]: (i.get("claim") or {}).get("fork")
-                          for i in (after.get("items") or {}).values() if i.get("state") == CLAIMED}
-                for n, facts, folded in rung:
-                    out(f"🔔 {TOKEN}{n} {facts['summary']}"
-                        + (" · folded into the check-in's item for it" if folded else "")
-                        + ("" if facts["kind"] in NEEDS_LOOK else
-                           f" · claimed by fork {claims[n]}'s doorbell, which brings it to the Manager"
-                           if n in claims else f" · held for the batch{' due ' + hhmm(due) + ' UTC' if due else ''}"))
-                for n in back:
-                    why = (((after.get("items") or {}).get(str(n)) or {}).get("returned_why") or "its doorbell ended")
-                    out(f"🔔 {TOKEN}{n}: a fork doorbell's claimed stop returns to the batch ({why})"
-                        + (f" · due {hhmm(due)} UTC" if due else ""))
-                if halts:
-                    for n, facts in halts:
-                        out(f"   {TOKEN}{n} is a HALT: apply the halt bar ([ap:Z08PJ3]). Clearly answered: "
-                            f"`bash {OC_SH} inbox_agent rule {n} --text \"…\"`. A critical program's: "
-                            f"`bash {OC_SH} inbox_agent hold {n} --urgent --text \"…\"`. Otherwise leave it held: it "
-                            "rides the batch.")
-                    out(f"Re-arm the bell in the background: bash {OC_SH} inbox_agent bell")
-                    return 0
-            if max_s and clock() - t0 >= max_s:
-                out(f"⏳ the bell reached its --max ({int(max_s)} s): re-arm it in the background: "
-                    f"bash {OC_SH} inbox_agent bell")
-                return 2
-            sleep(BELL_LAP)
-    finally:
-        for child in children.values():
-            with contextlib.suppress(Exception):
-                child.stop()
-        _release_bell(session, state_dir)
-
-
-def bell_nudge(state: dict | None = None, *, alive=None) -> str | None:
-    """One line for the inbox's own verbs: its current session keeps open watches and no bell runs (it ended for a
-    ring, or a restart took it), so rings wait until it is armed again; None otherwise."""
-    state = load() if state is None else state
-    current = state.get("current")
-    record = (state.get("sessions") or {}).get(current) or {}
-    if not current or record.get("stopped_at"):
-        return None
-    mine = [w for w in (state.get("watches") or {}).values() if w.get("state") in WATCHED]
-    if not mine or (alive or _timer_alive)(record.get("bell")) is not False:
-        return None
-    return (f"🔔 {len(mine)} program watch{'es' if len(mine) > 1 else ''} and no bell running: arm it in the "
-            f"background: bash {OC_SH} inbox_agent bell")
 
 
 # ----------------------------------------------------------------------------- reading the history
@@ -1925,6 +1547,23 @@ def render_event(e: dict) -> str:
     return f"{t} · {ev} · {clip(json.dumps({k: v for k, v in e.items() if k not in ('at', 'event')}))}"
 
 
+def render_journal(e: dict) -> str | None:
+    """One journal event (engine_events) as a log line, or None for a kind this log does not show."""
+    t = hhmm(e.get("at") or 0)
+    ev, who = e.get("event"), e.get("program") or e.get("target") or e.get("key")
+    cause = CAUSE_WORDS.get(e.get("cause") or "", e.get("cause") or "?")
+    if ev == "steer.arrived":
+        sender = " ".join(str(x) for x in (e.get("kind"), e.get("sender_kind")) if x)
+        return f"{t} ↘ {who} took new input · {cause}" + (f" ({sender})" if sender else "")
+    if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.stalled"):
+        return (f"{t} 🔔 {who} rang · {ev} · {' '.join(str(e.get('summary') or '').split())[:140]}"
+                + (f" → {e['to']}" if e.get("to") else "") + (f" · {TOKEN}{e['item']}" if e.get("item") else "")
+                + f" · after {cause}")
+    if ev in ("seat.rested", "seat.waiting"):
+        return f"{t} · {who} {ev}: logged, not rung · {' '.join(str(e.get('said') or '').split())[:140]}"
+    return None
+
+
 def render_log(events: list[dict]) -> str:
     out, day = [], None
     for e in events:
@@ -1932,8 +1571,34 @@ def render_log(events: list[dict]) -> str:
         if d != day:
             out.append(f"## {d} (UTC)")
             day = d
-        out.append(render_event(e))
+        out.append((render_journal(e) if e.get("journal") else None) or render_event(e))
     return "\n".join(out) if out else "(no inbox history yet)"
+
+
+def render_batch(batch_id: str, *, state_dir=None) -> str:
+    """One batch whole, from the store (its row, while housekeeping keeps it) and log.jsonl (its events, kept for
+    good): its text, when it was composed, sent (to whom) and answered, the reply's lines and every relay."""
+    batch_id = batch_id.strip().upper()
+    row = (load(state_dir).get("batches") or {}).get(batch_id) or {}
+    events = [e for e in read_log(state_dir, journal=False) if e.get("batch") == batch_id]
+    if not row and not events:
+        return f"No batch {batch_id} in the store or the log."
+    sent = next((e for e in events if e.get("event") == "batched"), {})
+    answered = next((e for e in events if e.get("event") == "answered"), {})
+    when = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ts else "—"  # noqa: E731
+    lines = [f"📦 {batch_id} · items {', '.join(map(str, row.get('items') or sent.get('items') or []))} · "
+             f"{row.get('state') or 'from the log'}",
+             f"composed {when(row.get('created_at') or next((e['at'] for e in events if e.get('event') == 'composed'), None))}"
+             f" · sent {when(row.get('sent_at') or sent.get('at'))} to {sent.get('to') or row.get('conversation') or '—'}"
+             f" · answered {when(row.get('replied_at') or row.get('answered_at') or answered.get('at'))}", "",
+             row.get("text") or sent.get("text") or "(its text is not kept)"]
+    reply = row.get("reply") or answered.get("text")
+    if reply:
+        lines += ["", "The primary's reply:", reply]
+    relays = [e for e in events if e.get("event") in ("relayed", "noted", "asked-again", "unanswered", "unsent")]
+    if relays:
+        lines += ["", "What became of it:"] + [render_event(e) for e in relays]
+    return "\n".join(lines)
 
 
 # @beacon[
@@ -1944,8 +1609,8 @@ def render_log(events: list[dict]) -> str:
 # ]
 def publish(day: str | None = None, *, state_dir=None) -> str | None:
     state = load(state_dir)
-    session = state.get("current")
-    page = ((state.get("sessions") or {}).get(session) or {}).get("page")
+    holder = seats().holder(ROLE)
+    page = holder.page if holder else None
     if not page:
         return None
     day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1956,7 +1621,7 @@ def publish(day: str | None = None, *, state_dir=None) -> str | None:
     from oc_common import Workflowy, note_json, find_yaml_key
 
     async def write() -> str | None:
-        handle = ((state.get("published") or {}).get(day) or {}).get(page)
+        handle = (((state.get("findings") or {}).get(PUBLISHED + day) or {}).get("pages") or {}).get(page)
         async with Workflowy() as wf:
             if handle:
                 reply_text = await wf.call("node", "edit", {"node_handle": handle, "note": body, "diff": "none"})
@@ -1972,23 +1637,20 @@ def publish(day: str | None = None, *, state_dir=None) -> str | None:
             return found if isinstance(found, str) else None
 
     handle = asyncio.run(asyncio.wait_for(write(), 60))
-    if handle:
+    if handle:   # the day's page, remembered as the role's once-per-key memory (pruned with the findings)
         with transaction(state_dir) as st:
-            st.setdefault("published", {}).setdefault(day, {})[page] = handle
+            seen = st.setdefault("findings", {}).setdefault(PUBLISHED + day, {"at": time.time(), "state": "published",
+                                                                             "pages": {}})
+            seen.setdefault("pages", {})[page] = handle
     return handle
 
 
 def prune(state: dict, now: float) -> None:
-    """Settled items, finished batches, closed watches and watches rang longer ago than KEEP_DAYS leave state.json;
-    log.jsonl keeps them. The queue's half is the role queue's own rule (engine.seats.queue.prune, which the keeper's
-    housekeeping runs too)."""
+    """Settled items, finished batches and old findings older than KEEP_DAYS leave the role's queue (log.jsonl and the
+    journal keep them): the queue's own rule (engine.seats.queue.prune), which the keeper's housekeeping runs too; the
+    watches are the Switchboard's housekeeping."""
     from engine.seats import queue
-    old = now - KEEP_DAYS * 86400
-    queue.prune(state, old)
-    watches = state.get("watches") or {}
-    for key in [k for k, w in watches.items() if (w.get("state") == "closed" and (w.get("closed_at") or 0) < old)
-                or (w.get("state") == "rang" and (w.get("rang_at") or 0) < old)]:
-        watches.pop(key)
+    queue.prune(state, now - KEEP_DAYS * 86400)
 
 
 # ----------------------------------------------------------------------------- the command
@@ -2000,37 +1662,29 @@ def _print_hold(result: dict) -> None:
           " (the engine's keeper sends it; nothing to arm).")
 
 
-def _nudge() -> None:
-    """After each of the inbox's own verbs: its watches wait for a bell that is not running."""
-    with contextlib.suppress(Exception):
-        said = bell_nudge()
-        if said:
-            print(said)
-
-
 def watch_line(result: dict) -> str:
     """The one line a registration prints: the watch verb, `oc.sh quick` and a fork's program doorbell."""
     w = result.get("watch") or {}
-    if not result.get("registered"):
-        return (f"🔔 not watched by the inbox agent ({result.get('status')}: {result.get('why')}): the caller arms its "
-                "own doorbell")
-    return (f"📥 {result.get('title') or 'The inbox agent'} {'already watches' if result.get('already') else 'watches'} "
-            f"{w.get('program') or w.get('target')}"
-            + (f" (Conductor {w.get('target')})" if w.get("program") and w.get("target") else "")
-            + ": its stop rides the inbox's next batch to the Manager; arm no doorbell of your own."
-            + (f" Note: {result['why']}." if result.get("why") else ""))
+    what = f"{w.get('program') or w.get('target')}" + (f" (Conductor {w.get('target')})" if w.get("program")
+                                                       and w.get("target") else "")
+    if not result.get("registered") or result.get("keeper") is False:
+        return (f"🔔 the engine registered {what}, but {result.get('why') or 'its keeper is not running'}: the caller "
+                "arms its own doorbell too")
+    return (f"📥 The engine {'already watches' if result.get('already') else 'watches'} {what} for the Manager on "
+            "duty: a change of state reaches it (the inbox's batch while it covers, else the primary at once); arm "
+            "no doorbell of your own." + (f" Note: {result['why']}." if result.get("why") else ""))
 
 
 def render_watches(report: dict) -> str:
-    bell_entry = report.get("bell") or {}
-    lines = [f"Bell: {'live' if bell_entry.get('live') else 'down'}"
-             + (f" · pid {bell_entry['pid']}" if bell_entry.get("pid") else "")
-             + f" · {report.get('title') or report.get('session') or 'no inbox agent'}"]
+    keeper = report.get("keeper") or {}
+    lines = [f"Keeper: {'live' if keeper.get('live') else 'down'} · {keeper.get('why') or ''}"
+             + (f" · pid {keeper['pid']}" if keeper.get("pid") else "")
+             + " · the watches are the Manager on duty's"]
     for w in report.get("watches") or []:
         lines.append(f"  {'⏳' if w['state'] == 'open' else '🔔'} {w.get('program') or '-'} · "
                      f"{w.get('target') or 'its Conductor not known yet'} · {w['state']}"
-                     + (" · a wait holds it" if w.get("waiting") else " · no wait holds it" if w["state"] == "open"
-                        else "")
+                     + (" · the keeper looks at it" if w.get("waiting") else " · nothing looks at it now"
+                        if w["state"] == "open" else "")
                      + (f" · rang {hhmm(w['rang_at'])} UTC ({w.get('kind')}, {TOKEN}{w.get('last_item')})"
                         if w.get("rang_at") else "")
                      + (f" · by {w['by']}" if w.get("by") else "")
@@ -2090,23 +1744,20 @@ def main(argv=None) -> int:
         replies.add_argument("--session")
     ticks = verbs.add_parser("tick", help="a by-hand pass of the batch duty (the keeper runs it every pass)")
     ticks.add_argument("--now", action="store_true", help="compose what waits now, as urgent")
-    bells = verbs.add_parser("bell", help="(background) the inbox's one doorbell: a seat wait per watched program; "
-                                          "ends only for a HALT")
-    bells.add_argument("--max", type=float, default=0, help="seconds before it ends with nothing rung (0: never)")
-    bells.add_argument("--session")
-    watches_p = verbs.add_parser("watch", help="register one program or session with the inbox's bell (while it "
-                                               "covers): its stop rides the next batch instead of waking the Manager")
+    watches_p = verbs.add_parser("watch", help="register one program or session with the engine's watches (for the "
+                                               "Manager on duty): it rings only on a change of state")
     watches_p.add_argument("handle", help="a program root [ap:PROG] (its current Conductor) or a session id")
     watches_p.add_argument("--program", help="with a session id: the program it is the Conductor of")
     watches_p.add_argument("--by", help="who registers it (default: the caller)")
     unwatches = verbs.add_parser("unwatch", help="stop watching one program or session")
     unwatches.add_argument("handle")
-    lists = verbs.add_parser("watches", help="the bell and every watched program, and whether a wait holds it")
+    lists = verbs.add_parser("watches", help="the engine's keeper and every watched program")
     lists.add_argument("--json", action="store_true")
     logs = verbs.add_parser("log", help="the history: in, held, settled, answered, ruled, batched, relayed")
     logs.add_argument("--since", default="24h", help="how far back (default 24h; 0 = everything)")
     logs.add_argument("--json", action="store_true")
     logs.add_argument("--publish", action="store_true", help="also copy today's history into Workflowy")
+    logs.add_argument("--batch", help="print one batch whole (B0141): its text, sent, answered, its relays")
     verbs.add_parser("queue", help="the open items: what the next batch carries")
     args = parser.parse_args(argv)
     try:
@@ -2132,20 +1783,18 @@ def main(argv=None) -> int:
             print(f"Inbox: {args.session} stood down · now {line(report)}")
             return 0
         if args.verb == "beat":
-            session = _session_of(load(), args.session)
+            session = _session_of(args.session)
             if not session:
                 raise ValueError("--session: which inbox session is beating")
             report, warning = beat(session)
             if warning:
                 print(f"⚠️  {warning}", file=sys.stderr)
             print("Inbox: " + line(report))
-            _nudge()
             return 0
         if args.verb == "hold":
             result = hold(args.n, args.text, recommends=args.recommends, urgent=args.urgent,
                           every=duration(args.every) if args.every else None, session=args.session)
             _print_hold(result)
-            _nudge()
             return 0
         if args.verb == "finding":
             result = finding(args.key, args.text, program=args.program, recommends=args.recommends,
@@ -2160,12 +1809,10 @@ def main(argv=None) -> int:
                 print(f"Already {said} since {hhmm(seen['at'])} "
                       f"UTC{' (' + TOKEN + str(seen['n']) + ')' if seen.get('n') else ''}: not held again "
                       "(--again holds a reminder).")
-            _nudge()
             return 0
         if args.verb == "done":
             done(args.n, args.note, session=args.session)
             print(f"{TOKEN}{args.n} settled: no reply, no batch.")
-            _nudge()
             return 0
         if args.verb in ("reply", "rule"):
             text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8")
@@ -2174,16 +1821,12 @@ def main(argv=None) -> int:
             print(f"{TOKEN}{args.n} {'ruled' if rules else 'answered'} by the inbox." if rc == 0 else
                   f"{TOKEN}{args.n}: the {'ruling' if rules else 'reply'} was not sent (exit {rc}); the item stays "
                   "open.")
-            _nudge()
             return rc
         if args.verb == "tick":
             with transaction() as state:
                 prune(state, time.time())
             rc = tick(now_flag=args.now)
-            _nudge()
             return rc
-        if args.verb == "bell":
-            return bell(session=args.session, max_s=args.max)
         if args.verb == "watch":
             from oc_managers import caller_identity
             by = args.by
@@ -2196,13 +1839,16 @@ def main(argv=None) -> int:
             return 0 if result["registered"] else 3
         if args.verb == "unwatch":
             entry = unwatch(args.handle)
-            print(f"🔕 no longer watching {entry.get('program') or entry.get('target')}: its stop rings no one.")
+            print(f"🔕 no longer watching {entry.get('program') or entry.get('target')}: the engine stops looking at it.")
             return 0
         if args.verb == "watches":
             report = watch_report()
             print(json.dumps(report, indent=1, ensure_ascii=False) if args.json else render_watches(report))
             return 0
         if args.verb == "log":
+            if args.batch:
+                print(render_batch(args.batch))
+                return 0
             since = None if str(args.since).strip() in ("0", "all") else since_of(args.since)
             events = read_log(since=since)
             print(json.dumps(events, indent=1, ensure_ascii=False) if args.json else render_log(events))
@@ -2211,13 +1857,13 @@ def main(argv=None) -> int:
                 print(f"published: {handle}" if handle else "not published (no inbox page, or Workflowy refused)")
             return 0
         state = load()
-        items = open_items(state, state.get("current"))
+        items = open_items(state)
         held = sorted((i for i in (state.get("items") or {}).values() if i.get("state") in FOR_CALL),
                       key=lambda i: i["n"])
         if not items and not held:
             print("No open items.")
             return 0
-        due = due_at(state, state.get("current"))
+        due = due_at(state)
         if items:
             print(f"Open items (next batch {hhmm(due) + ' UTC' if due else 'not due'}):")
         for item in items:

@@ -1197,7 +1197,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-launch@inbox_watch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Every Conductor start (oc.sh launch, oc.sh quick's, a forklift's, a self-resume) registers its program with the inbox agent's bell while the inbox covers or is starting (oc_inbox_agent.watch: the Conductor and its program, nothing read), so the program's stop rides the inbox's next batch instead of waking the Manager; returns the line printed in place of the wake line. Not covering: None, and the wake line stands byte for byte. A failure warns and never fails the launch.,
+#   comment=Every Conductor start (oc.sh launch, oc.sh quick's, a forklift's, a self-resume) registers its program's watch with the engine, owner the Manager on duty, whether or not the inbox covers (oc_inbox_agent.watch: the Conductor and its program, nothing read): a change of state reaches the Manager on duty (the inbox's batch while it covers, else the primary at once); returns the line printed in place of the wake line. With the engine's keeper not running (or a failure), None: the wake line stands byte for byte. A failure warns and never fails the launch.,
 # ]
 def inbox_watch(sid: str, program: str, args) -> str | None:
     try:
@@ -1206,8 +1206,11 @@ def inbox_watch(sid: str, program: str, args) -> str | None:
                                       by="self-resume" if args.self_resume else
                                       "oc.sh quick" if getattr(args, "quick", False) else "oc.sh launch")
     except Exception as exc:  # noqa: BLE001 - the Manager's own doorbell stands
-        print(f"⚠️ the inbox agent did not register {program} ({' '.join(str(exc).split())[:160]}): the wake line "
+        print(f"⚠️ the engine did not register {program} ({' '.join(str(exc).split())[:160]}): the wake line "
               "below stands", file=sys.stderr)
+        return None
+    if result.get("keeper") is False:   # registered, but nothing looks at it until the keeper runs: ring as before too
+        print(oc_inbox_agent.watch_line(result), file=sys.stderr)
         return None
     return oc_inbox_agent.watch_line(result) if result.get("registered") else None
 
