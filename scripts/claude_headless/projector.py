@@ -1570,7 +1570,7 @@ def _send(sock, message):
 #   id=opc@projector.main,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file in bounded time, then ready at once (the core never waited on it), then passes whenever the store's data_version moves or work remains, the whole-file check's verdict and a found foreign file acted on between passes, status every 250 ms, forget requests deleted and confirmed after their commit, the bookkeeping read back from the file after a failed pass (Audit 2's F4); exits on the core's end-of-file, its check interrupted and joined first. With until_idle (tests, scratch) it runs passes until caught up and its check has a verdict, and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
+#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file in bounded time, then its first status and ready at once (the core never waited on it, and never reads it serving without its own account), then passes whenever the store's data_version moves or work remains, the whole-file check's verdict and a found foreign file acted on between passes, status every 250 ms, forget requests deleted and confirmed after their commit, the bookkeeping read back from the file after a failed pass (Audit 2's F4); exits on the core's end-of-file, its check interrupted and joined first. With until_idle (tests, scratch) it runs passes until caught up and its check has a verdict, and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
 # ]
 def main(fd=None, config=None):
     """Run one Projector. ``fd`` is its end of the core's link: the socket line B's fork parent hands its child
@@ -1578,7 +1578,8 @@ def main(fd=None, config=None):
     ``config['until_idle']``. Config: ``root``, ``events_from``, ``core_pid``; scratch only ``until_idle``,
     ``rows_path`` and ``sessions`` (:class:`_Projector`).
 
-    Its ready follows an open that is bounded whatever the rows file's size (Audit 2's F1): the whole-file check runs
+    Its ready follows an open that is bounded whatever the rows file's size (Audit 2's F1), its first status just
+    before it, so the core never reads ``serving`` without the Projector's own account: the whole-file check runs
     beside the passes, and its verdict, like a start walk's finding that the file is ahead of its store, is acted on
     only between passes, by this thread. A pass that fails leaves the in-memory bookkeeping ahead of the file, so it
     is read back from the file before the next one (F4); a forget not yet confirmed stays and is retried."""
@@ -1611,6 +1612,10 @@ def main(fd=None, config=None):
         _send(sock, {'op': 'failed', 'error': f'{type(error).__name__}: {str(error)[:200]}'})
         projector.close()
         return None
+    try:
+        _send(sock, projector.numbers())  # its own account first: health never says serving without one
+    except Exception:  # noqa: BLE001 - a status that could not be read is sent at the next one
+        pass
     _send(sock, {'op': 'ready', 'pid': os.getpid(), 'open_ms': projector.open_ms})
     try:
         _serve(projector, sock)

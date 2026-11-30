@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import struct
 import time
@@ -148,6 +149,35 @@ def test_a_big_rows_file_delays_neither_the_bind_nor_the_projector_on_the_fork_p
         if GIB >= 1:
             assert first['state'] == 'running', checks  # health says while the whole-file check still runs
         assert last['state'] == 'ok' and last['seconds'] is not None, checks
+    assert not list(big.glob('rows.sqlite3.bad-*'))
+
+
+def test_the_projectors_first_status_comes_before_its_ready(big):
+    """The order on its link that the start above relies on: the Projector's first status comes before its ready, so
+    the core never reads ``serving`` without the Projector's own account (``check`` was missing in that window once the
+    host answered health in under a millisecond). That status comes before any pass and claims nothing not yet done:
+    the kept file's whole-file check still running, the backfill not complete."""
+    core, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    proc = projector._child_from_disk(child, {'root': str(big), 'events_from': 0})
+    child.close()  # only the Projector keeps its end
+    heard = []
+    try:
+        core.settimeout(30)
+        while not heard or heard[-1].get('op') != 'ready':
+            data = core.recv(65536)
+            assert data, heard  # the Projector ended before its ready
+            heard.append(json.loads(data))
+    finally:
+        core.close()  # its end-of-file: the Projector interrupts its check and exits
+        try:
+            proc.wait(30)
+        except Exception:
+            proc.kill()
+            raise
+    assert [message['op'] for message in heard] == ['status', 'ready'], heard
+    first = heard[0]
+    assert first['passes'] == 0 and first['backfill'] == 'running', first
+    assert first['check']['state'] in (('running',) if GIB >= 1 else ('running', 'ok')), first
     assert not list(big.glob('rows.sqlite3.bad-*'))
 
 
