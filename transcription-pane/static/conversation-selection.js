@@ -151,7 +151,7 @@
   //   id=opc-conversation@createConversationSelection,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=One selection owner per shell: every press allocates an intent before any await and every continuation checks it, so a slow lookup never republishes an older conversation. A view or Show never chooses the composer's Send target, and a Manager choice publishes its destination and revision in the press task.,
+  //   comment=One selection owner per shell: every press allocates an intent before any await and every continuation checks it, including descriptor presentation before reporting attachment, so a slow lookup never republishes an older conversation. A view or Show never chooses the composer's Send target, and a Manager choice publishes its destination and revision in the press task.,
   // ]
   function createConversationSelection({resolveBinding, present, targetOwner, itemReader = null, clock = {now: () => Date.now()}} = {}) {
     const private_ = {seq:0, intent:null, lastPressAt:0, descriptor:null, binding:null, destination:null, selectionRevision:0, attached:new Map()};
@@ -190,6 +190,7 @@
           if (r && r.outcome === 'ok') {
             private_.descriptor = mergeDescriptor(private_.descriptor, describe({descriptor: r.descriptor}));
             await present({phase:'descriptor', intent, target, descriptor: private_.descriptor});
+            if (!current(intent)) return {outcome:'superseded', intent};
           }
         }
         return {outcome: out?.outcome || 'attached', intent, descriptor: private_.descriptor};
