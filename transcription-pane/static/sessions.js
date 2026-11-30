@@ -269,7 +269,7 @@
     function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
-    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
+    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','conductor-fork':'🍴 Conductor fork','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
     // The real role for the sidebar badge, filter and the Manager group (display only): the
     // server's displayRole (host registry role refined by seat labels; a host twin's role for its
     // native transcript; else the working folder), never a name. Older rows fall back to role().
@@ -489,11 +489,12 @@
     // nothing else on its row says. The mark is what it did, never its title: 🚜 once it launched a program
     // (`launched`: a listed Conductor names it launched_by), else 🍴, the hint's `▸ 🚜 forklift ·` title included.
     // A sub-session's prefix (Manager-Session-084-b) goes too.
+    // A Conductor's fork of itself ("[ap:CORE]-NNN ▸ 🍴 Conductor fork · ‹returns›") keeps only what returned: its badge says the rest.
     function shortTitle(text,launched=false) {
       const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
       const fork=/^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$/i.exec(tail);
       if(fork)return fork[1].trim()?(launched?'🚜 ':'🍴 ')+fork[1].trim():'';
-      return tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat)\s*·\s*/i,'').trim();
+      return tail.replace(/^(?:🍴\s*Conductor fork|(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat))\s*·\s*/i,'').trim();
     }
     // Whether the sidebar tree marks this session as one that launched a program (lineageTree).
     function launchedSession(row) { return state.tree?.byId.get(row?.executionId || row?.id)?.launched===true; }
@@ -2436,7 +2437,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots; a Conductor fork (lin.conductorFork) sits beneath its base by conductorN/conductorId, never in a slot and never naming the program. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -2485,7 +2486,7 @@
       for(const p of programs.values()) {
         p.top.sort((a,b)=>(a.slot?0:1)-(b.slot?0:1) || (a.slot||0)-(b.slot||0) || byCreated(a,b));
         const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
-        const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor');
+        const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor' && m.lin.conductorFork!==true);
         p.conductorListed=!!newest;
         p.title=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,'') || '[ap:'+p.core+']';
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
@@ -2505,6 +2506,7 @@
     // Program liveness stays distinct from activity: Claude not ended, OpenCode busy in this render's map.
     function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row) && !hostActivityFailure(it.row); }
     function nodeRole(it) {
+      if((it.lin || it.row)?.conductorFork===true)return 'conductor-fork'; // a Conductor's fork of itself: never a Manager, a Conductor or a worker
       if(it.backend==='claude')return realRole(it.row);
       const r=it.row;
       return r.kind==='manager'?'manager':r.kind==='conductor'?'conductor':r.kind==='helper'?'helper':r.kind==='subagent'?(it.parent?.lin.kind==='conductor'?'worker':'subagent'):
@@ -4520,7 +4522,7 @@
       }
       // One level of a tree (a program's first level, or the sessions one session started): each quiet run (quietRuns) is one
       // bar, ▸ Conductors -001 – -025 for numbered Conductors, else ▸ 6 inactive quick workers; a click shows or folds its members.
-      const RUN_WORDS={conductor:'Conductors','lead-seat':'lead seats','quick-worker':'quick workers',helper:'helpers',worker:'workers',manager:'Managers',subagent:'subagents'};
+      const RUN_WORDS={conductor:'Conductors','conductor-fork':'Conductor forks','lead-seat':'lead seats','quick-worker':'quick workers',helper:'helpers',worker:'workers',manager:'Managers',subagent:'subagents'};
       function drawLevel(container,list,entry,runs=quietRuns(list,entry)) {
         const byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
         for(let i=0;i<list.length;i++){

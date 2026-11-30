@@ -1474,6 +1474,49 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   assert.match(f.el('sessions-list').children.find(g=>g.dataset.group==='folder:quick-worker').textContent,/Quick worker:Throwaway/);
   assert.equal(sidebarItems(f).length,4); // Manager, Conductor, lead, the lone quick worker: each Claude row once
 });
+test('a Conductor fork sits beneath its base Conductor on either backend: its own badge, never a slot, and the base stays the program\'s newest Conductor and its name',async()=>{
+  const f=fixture();
+  // Claude rows as the server gives them: _lineage marks a fork conductorFork (kind seat), with its stamped number and its base's id.
+  const c=cond(1,'CFORKA',4,{title:'[ap:CFORKA]-004 · The program',lineage:{title:'[ap:CFORKA]-004 · The program'}});
+  const fork=seat(2,{program:'CFORKA',kind:'seat',conductorFork:true,conductorN:4,conductorId:c.executionId,
+    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2000});
+  const note=seat(3,{program:'CFORKA',kind:'seat',conductorFork:true,conductorN:4,conductorId:c.executionId,
+    title:'[ap:CFORKA]-004 ▸ 🍴 Conductor fork · note'},{displayRole:'conductor-fork',cwd:'/home/dan',createdAt:2001});
+  // OpenCode rows as opencode_row gives them: a seat row marked conductorFork, its base by conductor_sid.
+  const ocBase=ocRow('cbase',{program:'CFORKB',kind:'conductor',conductorN:2,title:'[ap:CFORKB]-002 · Other program',createdAt:1000});
+  const ocFork=ocRow('cfork',{program:'CFORKB',kind:'seat',conductorFork:true,conductorN:2,conductorId:'ses_cbasexxxxx',
+    title:'[ap:CFORKB]-002 ▸ 🍴 Conductor fork · [ap:CCCCCC]',createdAt:2000});
+  const tree=f.api.lineageTree([fork,c,note],[ocFork,ocBase]),byId=tree.byId;
+  for(const [core,base,forks] of [['CFORKA',c.executionId,[fork.executionId,note.executionId]],['CFORKB',ocBase.id,[ocFork.id]]]) {
+    const p=tree.programs.find(x=>x.core===core);
+    assert.deepEqual([...p.slots.keys()],[core==='CFORKA'?4:2],core+': one Conductor slot');
+    assert.equal([...p.slots.values()][0].id,base,core+': the base holds it');
+    assert.deepEqual(Array.from(p.top,x=>x.id),[base],core+': nothing beside the base at the program level');
+    for(const id of forks){const it=byId.get(id);assert.equal(it.parent.id,base,core+': the fork sits beneath its base');assert.equal(it.note,null);}
+    assert.ok(p.conductorListed);
+  }
+  assert.equal(tree.programs.find(x=>x.core==='CFORKA').title,'The program','the base names the program');
+  assert.equal(tree.programs.find(x=>x.core==='CFORKB').title,'Other program');
+  // Its base not listed: the fork never names the program and takes no slot.
+  const alone=f.api.lineageTree([fork]).programs[0];
+  assert.equal(alone.title,'[ap:CFORKA]');assert.equal(alone.slots.size,0);assert.equal(alone.conductorListed,false);
+  assert.match(f.api.lineageTree([fork]).byId.get(fork.executionId).note,/started by Conductor -004 \(cc-00000001\), not listed/);
+  // Drawn: the badge, the returns as its name, never a second Conductor, a Worker or a Manager.
+  const g=fixture(sessionsOf(c,fork,note),{opencode:url=>url==='/api/opencode/programs'?ocEnv([ocBase,ocFork]):undefined});
+  await g.api.list();await g.api.ocList();
+  g.api.state.lineageOpen.set('p:CFORKA',true);g.api.state.lineageOpen.set('p:CFORKB',true);g.api.setAllPrograms(true);g.api.inventory();
+  const programs=find(g.el('sessions-list'),'program'),text=programs.map(p=>p.textContent).join('\n');
+  const words=find(g.el('sessions-list'),'role-word').map(n=>n.textContent);
+  assert.ok(!words.includes('Worker:') && !words.includes('Manager:'),words.join(' '));
+  assert.equal(words.filter(w=>w==='Conductor:').length,2,'one Conductor per program: '+words.join(' '));
+  // The base's two ended forks fold into one quiet run under it, counted in their own words; the OpenCode fork shows its badge.
+  assert.match(text,/Conductor:\[ap:CFORKA\]-004▸2\/2.*▸ 2 inactive Conductor forks/s);
+  assert.match(text,/Conductor:\[ap:CFORKB\]-002▸1\/1.*🍴 Conductor fork:\[ap:CCCCCC\]/s);
+  // One of them held open: both Claude forks are drawn as rows, each with its badge and what returned.
+  g.api.state.lineageOpen.set('leaf:s:'+fork.executionId,true);g.api.inventory();
+  const open=find(g.el('sessions-list'),'program').map(p=>p.textContent).join('\n');
+  assert.match(open,/Conductor:\[ap:CFORKA\]-004.*🍴 Conductor fork:\[ap:AAAAAA\] \[ap:BBBBBB\].*🍴 Conductor fork:note/s);
+});
 test('a program row says how many of its sessions were trimmed into 📦 History, from History\'s count, on desktop and phone',async()=>{
   for(const sidebarOnly of [false,true]) {
     const c=cond(1,'TRIM01',1),lead=seat(2,{program:'TRIM01',kind:'seat',quick:true,conductorN:1,conductorId:cc(1)}),kept=cond(3,'KEPT01',1);
@@ -1565,6 +1608,9 @@ test('role word first on line 1 and the script prefixes stripped; a name chosen 
   assert.equal(f.api.shortTitle('Manager-Session-219 ▸ ⚡ quick fork worker · [ap:JOB123] · fix X'),'🍴 [ap:JOB123] · fix X');
   assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ ⚡ quick fork worker · [ap:4VW7V3] · leg 1'),'🍴 [ap:4VW7V3] · leg 1');
   assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ fork · [ap:4VW7V3]'),'fork · [ap:4VW7V3]');
+  // A Conductor's fork of itself keeps only what returned: its 🍴 Conductor fork badge says the rest.
+  assert.equal(f.api.shortTitle('[ap:O220H4]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'),'[ap:AAAAAA] [ap:BBBBBB]');
+  assert.equal(f.api.shortTitle('[ap:O220H4]-004 ▸ 🍴 Conductor fork · note'),'note');
   assert.equal(f.api.shortTitle(''),'');
   const s=seat(1,{program:'EEEEEE',kind:'seat',quick:true,conductorN:1,title:'[ap:EEEEEE]-001 ▸ ⚡ quick worker · job'},{sessionLabel:'My chosen name',nameSource:'chosen',lifecycle:'live',state:'ready'});
   const g=fixture(sessionsOf(s));await g.api.list();

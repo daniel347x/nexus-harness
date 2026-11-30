@@ -63,6 +63,26 @@ class Lineage(unittest.TestCase):
         titled = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'title': f'[ap:{CORE}]-003 ▸ ⚡ quick worker · t'}))
         self.assertEqual((titled['conductorN'], titled['numberSource']), (3, 'title'))
 
+    def test_a_conductor_fork_sits_beneath_its_base_by_its_stamped_number_never_in_a_slot(self):
+        """A Conductor's fork of itself ([ap:CCKOJZ] §9.4): host role worker, labels kind fork, fork_source conductor.
+        It is marked conductorFork, is never a Conductor, and takes its number from conductor_n, never its title."""
+        title = f'[ap:{CORE}]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]'
+        labels = {'title': title, 'kind': 'fork', 'fork_source': 'conductor', 'forked_from': COND, 'fork_point': 'call',
+                  'fork_call': 'toolu_x', 'program': f'[ap:{CORE}]', 'program_core': CORE, 'conductor_n': 4,
+                  'conductor_id': COND, 'returns': '[ap:AAAAAA] [ap:BBBBBB]', 'variant': 'xhigh',
+                  'model_ref': 'anthropic/claude-opus-5-5'}
+        got = ClaudeFacade._lineage(record('worker', labels, forked_from=COND))
+        self.assertEqual(got, {'program': CORE, 'kind': 'seat', 'conductorFork': True, 'conductorN': 4,
+                               'conductorId': COND, 'title': title})
+        # No stamped number: none from the title either; its base is still found by conductor_id.
+        note = ClaudeFacade._lineage(record('worker', {**labels, 'conductor_n': None, 'returns': '',
+                                                        'title': f'[ap:{CORE}]-004 ▸ 🍴 Conductor fork · note'}))
+        self.assertNotIn('conductorN', note)
+        self.assertNotIn('numberSource', note)
+        self.assertEqual((note['kind'], note['conductorId'], note['conductorFork']), ('seat', COND, True))
+        # Whatever its host role, a Conductor fork never takes a Conductor slot.
+        self.assertEqual(ClaudeFacade._lineage(record('conductor', labels))['kind'], 'seat')
+
     def test_malformed_values_drop_out_and_non_program_sessions_have_none(self):
         got = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'conductor_n': '1', 'conductor_id': 'cc-short',
                                                        'parent_seat': 'not an id', 'manager_session': '18x',
@@ -144,6 +164,32 @@ class ProgramRows(unittest.TestCase):
                     self.assertEqual(stored['title'], title, 'never rewrite the stored source')
                     self.assertEqual((len(row['agent']), len(row['model']), len(row['outcome'])), (80, 200, 40),
                                      'unrelated display-field limits are unchanged')
+
+    def test_a_conductor_fork_is_a_seat_row_beneath_its_base_never_a_conductor(self):
+        base = oc_session('ses_cfbase00001', f'[ap:{CORE}]-002 · program',
+                          {'kind': 'conductor', 'program': f'[ap:{CORE}]', 'conductor_n': 2}, agent='conductor')
+        md = {'kind': 'fork', 'fork_source': 'conductor', 'forked_from': 'ses_cfbase00001', 'fork_point': 'call',
+              'program': f'[ap:{CORE}]', 'program_core': CORE, 'conductor_n': 2, 'conductor_id': 'ses_cfbase00001',
+              'conductor_sid': 'ses_cfbase00001', 'returns': '[ap:AAAAAA]'}
+        fork = oc_session('ses_cfork000001', f'[ap:{CORE}]-002 ▸ 🍴 Conductor fork · [ap:AAAAAA]', md,
+                          agent='conductor', fork={'sessionID': 'ses_cfbase00001'})
+        by_id = {s['id']: s for s in (base, fork)}
+        row = opencode_programs.opencode_row(fork, by_id)
+        self.assertEqual((row['kind'], row['program'], row['conductorN'], row['conductorId'], row['conductorFork']),
+                         ('seat', CORE, 2, 'ses_cfbase00001', True))
+        self.assertNotIn('numberSource', row)
+        self.assertEqual(opencode_programs.opencode_row(base, by_id)['kind'], 'conductor')
+        self.assertNotIn('conductorFork', opencode_programs.opencode_row(base, by_id))
+        # The title alone (no launch metadata) says the same; the role words are still SEAT_TITLE's group 4.
+        match = opencode_programs.SEAT_TITLE.match(fork['title'])
+        self.assertEqual(match.group(1, 2, 3, 4), (CORE, '002', None, 'Conductor fork'))
+        self.assertIsNone(opencode_programs.CONDUCTOR_TITLE.match(fork['title']))
+        bare = opencode_programs.opencode_row({**fork, 'metadata': None}, by_id)
+        self.assertEqual((bare['kind'], bare['program'], bare['conductorN'], bare['numberSource'], bare['conductorFork']),
+                         ('seat', CORE, 2, 'title', True))
+        # Launch metadata still saying conductor (copied from its base) never makes it a second Conductor.
+        copied = opencode_programs.opencode_row({**fork, 'metadata': {**md, 'kind': 'conductor'}}, by_id)
+        self.assertEqual((copied['kind'], copied['conductorId'], copied['conductorFork']), ('seat', 'ses_cfbase00001', True))
 
     def test_metadata_first_title_fallback_children_by_parent_only_parked_warm_sessions_dropped(self):
         rows = {r['id']: r for r in program_rows(SESSIONS, {'ses_seat0000001'}, NOW)}

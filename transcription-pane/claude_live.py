@@ -1080,17 +1080,20 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._display_role,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar role badge and grouping from the host registry role refined by the oc_* seat labels (quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
+    #   comment=Sidebar role badge and grouping from the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
     # ]
     @staticmethod
     def _display_role(record):
         """The session's real role for the sidebar badge and grouping (display only, never authority).
 
-        The host registry's role, refined by the labels the oc_* scripts stamp on a seat: a quick
-        seat is a quick worker, a helper is a helper. A name or first message that mentions a
-        Manager Session never makes a session a Manager."""
+        The host registry's role, refined by the labels the oc_* scripts stamp on a seat: a Conductor's
+        fork of itself (fork_source conductor, host role worker) is a Conductor fork, never a Manager,
+        a Conductor or a worker; a quick seat is a quick worker, a helper is a helper. A name or first
+        message that mentions a Manager Session never makes a session a Manager."""
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         role = str(record.get('role') or '').lower()
+        if labels.get('fork_source') == 'conductor':
+            return 'conductor-fork'
         if role == 'manager':
             return 'manager'
         if role == 'conductor' or labels.get('kind') == 'conductor':
@@ -1117,7 +1120,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot, and takes its number only from its stamped conductor_n. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
     # ]
     @staticmethod
     def _lineage(record):
@@ -1126,7 +1129,8 @@ class ClaudeFacade:
         other session.
 
         Every field comes from labels the oc_* scripts stamp at launch (immutable); a value of the wrong shape is
-        dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped."""
+        dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped, and never
+        for a Conductor fork, which sits beneath its base by its stamped conductor_n and conductor_id."""
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         program = record.get('program') if isinstance(record.get('program'), str) else ''
         found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
@@ -1138,16 +1142,19 @@ class ClaudeFacade:
                     or role not in ('worker', 'helper'):
                 return None
             core = None
+        fork = labels.get('fork_source') == 'conductor'   # a Conductor's fork of itself: the Conductor at work
         kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
-        kind = 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
+        kind = 'seat' if fork else 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
         lineage = {'program': core, 'kind': kind} if core else {'kind': kind}
+        if fork:
+            lineage['conductorFork'] = True
 
         def number(value):
             return value if type(value) is int and 1 <= value <= 999 else None
 
         n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        if n is None and title and core:
+        if n is None and title and core and not fork:
             prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
             if prefix and number(int(prefix.group(1))):
                 n, lineage['numberSource'] = int(prefix.group(1)), 'title'

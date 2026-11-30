@@ -118,7 +118,10 @@ window.opcHelpContent = {
     + ' 2026-11-27 · the allocator tab brought to the allocator governing every running program (governed at defaults, done and dormant, `unlined`), '
     + 'the one writer `oc.sh allocator_queue` and the launch, resume, steer and seal events that call it, holds with `release:` and `held_at`, '
     + 'posture\'s `runaways` and the pause they allow, and its Glossary terms; the Conductors tab\'s launch, follow-up and promotion lines with them; '
-    + 'against `oc_allocator_queue.py`, `oc_posture.py`, `oc_launch.py`, `oc_steer.py`, `oc_seal.py`, `program_cards.py` and `oc_seat.py` on `main` at `9aa8f376`.',
+    + 'against `oc_allocator_queue.py`, `oc_posture.py`, `oc_launch.py`, `oc_steer.py`, `oc_seal.py`, `program_cards.py` and `oc_seat.py` on `main` at `9aa8f376`.'
+    + ' 2026-11-30 · the Conductors tab\'s *A Conductor fork* (in *How it continues*) and its Glossary term, against the specification [ap:CCKOJZ] rev 1 '
+    + '(§9.4, §9.9, §12.13) with its LOCK [ap:Q5N5IY], the Toolkit page 🍴 CONDUCTOR FORK [ap:KBE3LV], and `claude_live.py`, `opencode_programs.py`, '
+    + '`static/sessions.js`, `static/running-gauges.js` and `scripts/usage_db_sources.py` as changed on `cfork-u3-app` from `main` at `99d1c8c2`.',
   glance: {
     title: 'At a glance',
     sub: 'what you say, what happens, what comes back: six questions',
@@ -4974,6 +4977,22 @@ window.opcHelpContent = {
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]: *For the Conductor* step 1, *Context*, and *Later, from any session*.'],
             ],
           },
+          {group: 'Its forks: one return at a time', cat: 'cd-both'},
+          {
+            id: 'cd-c-fork', cat: 'cd-both', name: '🍴 A Conductor fork', toc: 'Its forks', cmd: 'oc_seat.sh fork --self --return "[ap:OUTPUT]"',
+            in: 'A Conductor that works with forks handles each return in a [[Conductor fork|fork of itself]]. The fork is the Conductor at work, not a second Conductor.',
+            lives: 'The fork reads what came back, rules, writes the next job and ends with a short account. The Conductor keeps the account, starts what it names and waits: its own conversation now reads as the program\'s log, one account per return.',
+            back: '**The Conductor** forks itself at a return; the fork does that return\'s work, then ends.',
+            fields: [
+              ['In the App', 'The fork shows for a few minutes beneath its Conductor, with the badge *🍴 Conductor fork*, titled `[ap:PROG]-NNN ▸ 🍴 Conductor fork · ‹what returned›` (`· note` when it was started for a message rather than a return). It never takes its Conductor\'s place in the tree, and never names the program.'],
+              ['Steering', 'Steer and ask the program as before: `oc.sh steer "[ap:ROOT]"` reaches the Conductor itself, which relays what bears on the return in hand. Do not steer a fork yourself.'],
+              ['On the gauge', 'A fork\'s tokens are the *Conductor fork* slice, right beside *Conductor*. Add the two together when you compare with earlier days: before the forks, *Conductor* held both.'],
+              ['Where it is written', '🍴 CONDUCTOR FORK [ap:KBE3LV] in the Toolkit; the specification [ap:CCKOJZ] §9.4 and §9.9. Code: `fork --self` in `scripts/oc_seat.py`; the badge in `transcription-pane/claude_live.py` (`_display_role`, `_lineage`), `opencode_programs.py` (`opencode_row`) and `static/sessions.js` (`nodeRole`); the slice in `scripts/usage_db_sources.py` (`role`).'],
+            ],
+            fine: [
+              '- Not the Manager\'s fork: a [[fork]] or a [[forklift]] is a copy of the Manager\'s conversation, for a job of yours. A Conductor fork is a copy of its Conductor\'s, for one return of its program.',
+            ],
+          },
           {mark: 'Not settled', note: '**Who starts a quick Conductor\'s successor when its context is full.** The quick page says: save `quick_state`, close your row and stop; *"a successor is launched with `oc_launch --resume`"*. It does not say by whom. A Claude Conductor\'s own standing instructions, the same in both modes, tell it to seat its successor itself with the self-resume script. The launch script accepts either on a quick root and sends the same quick start message. Which is meant is yours to rule: this Help states the page\'s rule and does not choose.'},
           {group: 'When the old one left nothing', cat: 'cd-limit'},
           {note: '**A Conductor that died wrote no baton.** The next one finds no handoff block. It rebuilds where the program stands from the records themselves (every worker start is a socket, every ruling a DECISION, every Result is in its note), and says so in its report. Nothing that was written down is lost; what lived only in the dead conversation is. That is why a Conductor records before it acts: a worker is entered in its state before it is started.'},
@@ -7191,6 +7210,7 @@ window.opcHelpContent = {
         {term: 'Quick program', text: 'The simplest program: one bounded job, a Conductor, and one worker at a time.'},
         {term: 'Full program', text: 'A program run by the whole procedure, with whichever pieces the work needs: several workers side by side, units grouped in waves, a specification, independent audits, a Navigator. It can also be small: a promoted quick program is usually one worker and one report.'},
         {term: 'Conductor', text: 'The agent that owns a program: it starts the workers, reads their results and decides what happens next. Its successive conversations are numbered -001, -002 and so on.'},
+        {term: 'Conductor fork', also: ['Conductor forks'], text: 'A Conductor\'s fork of itself, started at a return of its program: it reads what came back, rules, writes the next job and ends with a short account to its Conductor. It is the Conductor at work for that one return: not a second Conductor, and not the Manager\'s [[fork]].'},
         {term: 'Program root', also: ['root'], text: 'The program\'s home in Workflowy. Its note holds the registry and the program\'s settings; its results sit beneath it.'},
         {term: 'Registry', text: 'The list of a program\'s Conductor sessions, kept in the root\'s note: one row per session, with its number, id and state.'},
         {term: 'ConductorState', text: 'A full program\'s state record, kept by its Conductor: what is in flight, the last decision, the next step.'},

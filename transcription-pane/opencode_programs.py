@@ -46,9 +46,11 @@ SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-# `[ap:CORE]-NNN · name` is a Conductor; `[ap:CORE](-NNN) ▸ …` a seat, helper or warm fork (the scripts' titles).
+# `[ap:CORE]-NNN · name` is a Conductor; `[ap:CORE](-NNN) ▸ …` a seat, helper, warm fork or Conductor fork
+# (`▸ 🍴 Conductor fork · …`), the scripts' titles. Group 3 is the ⚡ quick mark, group 4 the role words.
 CONDUCTOR_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\]-(\d{3})(?!\d)(?!\s*▸)")
-SEAT_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\](?:-(\d{3}))?\s*▸\s*(⚡\s*quick\s+)?(fork worker|seat|worker|helper|warm)\b", re.I)
+SEAT_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\](?:-(\d{3}))?\s*▸\s*(⚡\s*quick\s+)?(?:🍴\s*)?"
+                        r"(conductor fork|fork worker|seat|worker|helper|warm)\b", re.I)
 
 
 class Unavailable(Exception):
@@ -163,7 +165,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -203,12 +205,18 @@ def opencode_row(info, by_id) -> dict | None:
                 word = seat_title.group(4).lower() if seat_title else ""
                 kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
                         else "worker" if word == "worker" and not seat_title.group(3) else "seat")
+            # A Conductor's fork of itself keeps its base's conductor agent: it sits beneath its base, never in a slot.
+            fork = md.get("fork_source") == "conductor" or bool(seat_title and seat_title.group(4).lower() == "conductor fork")
+            if fork:
+                kind = "seat"
             n, source = _number(md.get("conductor_n")), None
             if n is None:
                 prefix = cond_title or seat_title
                 if prefix and prefix.group(1) == core and _number(prefix.group(2)):
                     n, source = _number(prefix.group(2)), "title"
             row = {"id": sid, "kind": kind, "program": core}
+            if fork:
+                row["conductorFork"] = True
             if isinstance(md.get("socket"), str) and 0 < len(md["socket"].strip()) <= SOCKET_LIMIT:
                 row["socket"] = md["socket"].strip()
             if parent:

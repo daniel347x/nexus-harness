@@ -102,14 +102,34 @@ test('one scale for every gauge: a full-height bar is the largest bucket of any 
 test('one colour for every seat role: the Tokens palette pinned per role, the pane\'s own colour for what is unknown, and a colour of its own for a role named later', () => {
   const colors = Object.values(G.ROLE_COLORS);
   assert.equal(new Set(colors).size, colors.length, 'no two roles share a colour');
-  assert.deepEqual(colors.slice(0, 12), C.PALETTE, 'the twelve leading roles carry the Tokens pane\'s palette, in its order');
-  assert.deepEqual(Object.keys(G.ROLE_COLORS).slice(0, 4), ['Conductor', 'quick worker', 'implementer', 'helper']);
+  // A Conductor fork sits right after Conductor in a shade of its own; every other leading role keeps its palette colour.
+  const pinned = Object.entries(G.ROLE_COLORS).filter(([role]) => role !== 'Conductor fork').map(([, color]) => color);
+  assert.deepEqual(pinned.slice(0, 12), C.PALETTE, 'the twelve leading roles carry the Tokens pane\'s palette, in its order');
+  assert.deepEqual(Object.keys(G.ROLE_COLORS).slice(0, 5), ['Conductor', 'Conductor fork', 'quick worker', 'implementer', 'helper']);
   for (const role of ['Conductor', 'implementer', 'helper', 'quick worker', 'fork / forklift', 'allocator', 'inbox agent', 'RECON', 'test analyst', 'prompt author', 'findings auditor'])
     assert.equal(G.roleColor({key: role, tag: 'value'}), G.ROLE_COLORS[role]);
   assert.equal(G.roleColor({key: 'unknown', tag: 'missing'}), C.TAG_COLORS.missing); assert.equal(G.roleName({key: 'unknown', tag: 'missing'}), 'role unknown');
   const later = G.roleColor({key: 'a role named next year', tag: 'value'});
   assert.match(later, /^#[0-9a-f]{6}$/); assert.equal(later, G.roleColor({key: 'a role named next year', tag: 'value'})); assert.ok(!colors.includes(later));
   for (const answer of Object.values(A)) for (const role of answer.gauges.roles) assert.ok(role.tag === 'missing' || G.ROLE_COLORS[role.key], role.key + ' has a colour of its own');
+});
+
+test('a Conductor fork\'s tokens sit right beside the Conductor\'s, in the key and in every bar\'s stack', () => {
+  const keys = Object.keys(G.ROLE_COLORS);
+  assert.equal(keys.indexOf('Conductor fork'), keys.indexOf('Conductor') + 1);
+  assert.equal(G.roleColor({key: 'Conductor fork', tag: 'value'}), G.ROLE_COLORS['Conductor fork']);
+  // The fixture's day, with its implementer slice taken as Conductor forks: in each bar both are in, the fork's part is
+  // stacked directly on the Conductor's, ahead of every other role.
+  const day = JSON.parse(JSON.stringify(DAY)), fork = day.gauges.roles.findIndex(role => role.key === 'implementer');
+  const base = day.gauges.roles.findIndex(role => role.key === 'Conductor');
+  Object.assign(day.gauges.roles[fork], {key: 'Conductor fork', label: 'Conductor fork'});
+  const bars = G.gaugeBars(G.matchEntry(ITEMS[0], day), day);
+  const both = bars.stacks.filter(stack => stack.some(part => part[0] === fork) && stack.some(part => part[0] === base));
+  assert.ok(both.length > 0, 'the fixture has bars with both slices');
+  for (const stack of both) {
+    const order = stack.map(part => part[0]);
+    assert.equal(order.indexOf(fork), order.indexOf(base) + 1, 'the fork\'s slice is next to the Conductor\'s');
+  }
 });
 
 test('a gauge\'s hover gives the entry, the range, the largest bucket and the total by seat role', () => {

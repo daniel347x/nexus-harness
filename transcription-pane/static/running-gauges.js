@@ -27,9 +27,11 @@ const opcRunningGauges = (() => {
   // ---- one colour for every seat role
   // The Tokens pane colours a seat-role split by rank in the view, so it has no colour of a role's own. These are its
   // twelve palette colours pinned to the twelve roles that lead a thirty-day view (so the key never reshuffles), a shade of
-  // its own for every other role the ledger names, and the pane's own colour for what is missing (role unknown).
+  // its own for every other role the ledger names, and the pane's own colour for what is missing (role unknown). A
+  // Conductor fork (the Conductor at work for one return) sits right after Conductor, in the key and in every stack, in a
+  // deeper shade of its blue: the two together are what "Conductor" meant before Conductors forked themselves.
   const P = C.PALETTE;
-  const ROLE_COLORS = {Conductor: P[0], 'quick worker': P[1], implementer: P[2], helper: P[3], Manager: P[4], 'prompt author': P[5],
+  const ROLE_COLORS = {Conductor: P[0], 'Conductor fork': '#2f6fc6', 'quick worker': P[1], implementer: P[2], helper: P[3], Manager: P[4], 'prompt author': P[5],
     'fork / forklift': P[6], RECON: P[7], consolidator: P[8], 'findings auditor': P[9], 'spec author': P[10], adjudicator: P[11],
     allocator: '#f08a5d', 'inbox agent': '#9be3de', 'test author': '#4fbf8b', 'step down implementer': '#b5ecc0', 'focused auditor': '#d2f28f',
     'adjudicator / verdict': '#a6def2', 'piece checker': '#7fb8cc', 'consolidation auditor': '#bcc8ff', 'pre-pass / base': '#2fa99b',

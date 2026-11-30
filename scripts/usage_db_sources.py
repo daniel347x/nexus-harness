@@ -93,6 +93,11 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
     """
     md = session.get("metadata") or {}
     title = session.get("title") or ""
+    # A Conductor's fork of itself (oc_seat.sh fork --self) is the Conductor at work for one return: a slice of its
+    # own beside "Conductor", ahead of the rules that would take it for a Conductor (an OpenCode fork keeps the
+    # conductor agent) or a pre-pass fork (a Claude fork is kind fork).
+    if md.get("fork_source") == "conductor":
+        return "Conductor fork", "Stored Conductor fork metadata"
     if conductor or session.get("agent") == "conductor":
         return "Conductor", "Shared view classification"
     if md.get("kind") == "helper":
@@ -150,7 +155,7 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass and seat_base labels, counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
+#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass, seat_base and fork_source labels (fork_source conductor: the Conductor fork role), counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
 # ]
 def classify_sessions(db, source, records):
     from usage_db_turns import launch_stamp
@@ -173,8 +178,8 @@ def classify_sessions(db, source, records):
             if "stamp_v" in (record.get("labels") or {}):
                 stamps[s["id"]] = launch_stamp(record, warnings)
             labels = record.get("labels") or {}
-            # The shared view projection drops these two labels; the role ladder needs them.
-            for key in ("pre_pass", "seat_base"):
+            # The shared view projection drops these labels; the role ladder needs them.
+            for key in ("pre_pass", "seat_base", "fork_source"):
                 if labels.get(key):
                     s.setdefault("metadata", {})[key] = labels[key]
             first = record.get("fork_first_call") or {}
