@@ -915,8 +915,9 @@ def workflowy_folder():
 
 
 def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
-    """The archive step by hand (§6.3, §4.8): export, the one refresh, verify every moved frozen root, then the
-    delete that names its verified export."""
+    """The archive step by hand (§6.3, §4.8): export, the one refresh, verify every moved frozen root, commit what
+    is leaving to nexus-data (the hand path's checkpoint, plan [ap:UGRFST] §C), then the delete that names its
+    verified export."""
     path = str(path or archive_target(root, number)[1])
     print("Next calls (export/delete are the Manager's, not this script's):")
     for family, verb, params in (
@@ -927,8 +928,10 @@ def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
         ("system", "archives.list", {}),
     ):
         if verb == "delete":
+            print(f'  bash {Path(__file__).resolve().parent / "oc.sh"} export now "{dock_id}" --reason "{name}" '
+                  "(nexus-data: exit 1 stops here, nothing deleted; exit 2, not set up: go on)")
             print("  Only after export returns verified: true and freeze.verify answers equal for every root, "
-                  "delete the Dock:")
+                  "and the export now line above, delete the Dock:")
         print(f"  {family}(verb={verb!r}, params={json.dumps(params, ensure_ascii=False)})")
 
 

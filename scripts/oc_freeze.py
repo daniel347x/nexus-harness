@@ -193,11 +193,18 @@ async def check_frozen(wf, roots):
 #   id=oc-freeze@archive_delete,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused: nothing deleted, never retried without verified_export (A-3).,
+#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. First the nexus-data checkpoint (oc_export.checkpoint): what is leaving is committed to Git, or ArchiveRefused and nothing is deleted; with the export not set up it lets the delete through as before. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused: nothing deleted, never retried without verified_export (A-3).,
 # ]
 async def archive_delete(wf, handle, *, export=None):
     """node.delete of one archived subtree → the daemon's reply. `export` (the verified file, as the daemon's path)
-    is passed only for frozen material; without it the call is the plain delete the archive paths always made."""
+    is passed only for frozen material; without it the call is the plain delete the archive paths always made.
+    Nothing leaves Workflowy before nexus-data has committed it (plan [ap:UGRFST] §C): the checkpoint runs first."""
+    try:
+        import oc_export
+        await oc_export.checkpoint(wf, handle, archive=export)
+    except Exception as error:  # noqa: BLE001 — fail closed: a set-up export that did not commit deletes nothing
+        raise ArchiveRefused(f"the nexus-data checkpoint did not commit what is leaving ({str(error)[:300]}); "
+                             "nothing deleted") from None
     params = {"node_handle": handle}
     if export is not None:
         params["verified_export"] = str(export)
