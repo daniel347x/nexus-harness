@@ -17,6 +17,7 @@
   const LEAD_KEY = 'pane_read_aloud_lead_ins_v1';
   const ROUTE_KEY = 'pane_read_aloud_route_v1';
   const routePainters = new Set();
+  const audioReset = new WeakSet();
   let routeChoice = null, routeError = '';
   let sinkInfo = '', sinkTail = null, sinkRevision = 0, receiverDevice = null;
   const leadPainters = new Set();
@@ -62,13 +63,14 @@
   //   id=opc-pane@readAloudAudioRoute,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Requests the device-local listening policy before every body cue and unlock play and after foreground return. Playback is the default; a receiver request uses play-and-record plus a genuine enumerated receiver sink when available without opening a microphone. Readback proves only accepted intent not a physical port. Unsupported refused and best-effort choices remain visible. Dictation requests recording separately and never changes this preference.,
+  //   comment=Requests the device-local listening policy after capture release before every body or cue. Open and foreground recovery clear an unchanged override through auto first because WebKit otherwise skips reapplication. Playback is the default; receiver requests pair play-and-record with a genuine exposed sink where available. Readback proves accepted intent not a physical port. Dictation requests recording separately and never changes this preference.,
   // ]
-  function applyAudioRoute(recording = false) {
+  function applyAudioRoute(recording = false, reset = false) {
     const session = audioSession(), type = recording || audioRoute() === 'earpiece' ? 'play-and-record' : 'playback';
     routeError = '';
     if (session) {
       try {
+        if (reset && session.type === type) session.type = 'auto';
         session.type = type;
         if (session.type !== type) routeError = 'The browser did not accept the audio session request.';
       } catch (_) { routeError = 'The browser refused the audio session request.'; }
@@ -82,9 +84,9 @@
     try { store()?.setItem(ROUTE_KEY, routeChoice); } catch (_) {}
     // Settings may be open during dictation. This is the next listening choice, never a recording-mode change.
     if (current) {
-      applyAudioRoute();
       const view = current;
-      void selectAudioOutput(view.audio, () => !view.closed);
+      const apply = () => { if (!view.closed) { applyAudioRoute(); void selectAudioOutput(view.audio, () => !view.closed); } };
+      if (view.handoff) void view.handoff.then(apply, () => {}); else apply();
     } else { routeError = ''; paintRoutes(); }
   }
   // Safari 26 can expose a real receiver output. Use only a labelled audiooutput, never an input, a guessed device id,
@@ -129,7 +131,7 @@
   function playAudio(audio, active = () => true, beforePlay = () => {}) {
     const play = () => {
       if (!active()) return Promise.resolve();
-      applyAudioRoute();
+      applyAudioRoute(false, audioReset.has(audio)); audioReset.delete(audio);
       beforePlay();
       try { return Promise.resolve(audio.play()); } catch (e) { return Promise.reject(e); }
     };
@@ -1173,7 +1175,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The synchronous unlocked sheet keeps one element for bodies cues playlists and Contents. Opening hands live dictation capture back before audible play and requests the remembered session policy before the silent unlock; the phone shows its route switch outside settings too. Captured native context and outer rounds stay separate from section keys. One bounded future reading and latest playback intents fence late cues/navigation; internal sections never mark. Regenerate replaces the held job. Items share countdown and Auto-play but mark nothing. Existing full words Copy generation failures selection and rewrite warnings remain intact.,
+  //   comment=The synchronous unlocked sheet keeps one element for bodies cues playlists and Contents. Opening flushes and releases dictation before changing session type or playing speech; the silent unlock alone stays inside the opening tap during capture teardown. The phone shows its local route switch outside settings. Native context outer rounds section keys bounded preparation latest intents marks full words Copy generation failures selection and rewrite warnings retain their existing owners.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1185,10 +1187,11 @@
     let reading = spec;
     const doc = spec.doc || document, win = doc.defaultView || globalThis;
     const audio = spec.audio || new (win.Audio || Audio)();
-    // Start releasing capture inside the opening tap, but never await before the SAME element's silent unlock.
-    // Real speech goes through playAudio and waits for the handoff; the prime itself contains only silence.
-    globalThis.opcDictation?.preparePlayback?.()?.catch?.(() => {});
-    applyAudioRoute();
+    // Start releasing capture inside the tap, but never await before the SAME element's silent unlock. Changing type
+    // while a microphone is live can end its tracks in WebKit, so wait for its final flush before changing the policy.
+    const handoff = globalThis.opcDictation?.preparePlayback?.() || null;
+    audioReset.add(audio);
+    if (!handoff) { applyAudioRoute(false, true); audioReset.delete(audio); }
     try { audio.src = SILENT_WAV; const p = audio.play(); if (p && p.then) p.then(() => { if (audio.src === SILENT_WAV) audio.pause(); }, () => {}); } catch (_) {}
     const overlay = element(doc, 'div', null, 'ra-overlay', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Read aloud' });
     const panel = element(doc, 'div', null, 'ra-panel');
@@ -1262,7 +1265,8 @@
     cancel.hidden = true; bare.hidden = true;
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
-      rate: 1.35, dragging: false, job: null, detach: null, closed: false, playlist: outer, plan: null, section: null, contents: [] };
+      rate: 1.35, dragging: false, job: null, detach: null, closed: false, playlist: outer, plan: null, section: null, contents: [], handoff };
+    handoff?.then?.(() => { view.handoff = null; }, () => { view.handoff = null; });
     const rewriteThinking = () => settingsFor(view.spec).thinking;
     for (const button of [regen, bare, retry]) warnRewrite(button, rewriteThinking);
     let lead = null, leadController = null, waitingLead = null, sectionStates = [], sectionNodes = [];
@@ -1801,10 +1805,10 @@
 
   globalThis.addEventListener?.('storage', e => {
     if (e.key === LEAD_KEY) for (const paint of leadPainters) paint();
-    if (e.key === ROUTE_KEY || e.key === null) { routeChoice = null; if (current) applyAudioRoute(); else paintRoutes(); }
+    if (e.key === ROUTE_KEY || e.key === null) { routeChoice = null; if (current && !current.handoff) applyAudioRoute(); else paintRoutes(); }
   });
   globalThis.document?.addEventListener?.('visibilitychange', () => {
-    if (!document.hidden && current) applyAudioRoute();
+    if (!document.hidden && current && !current.handoff) applyAudioRoute(false, true);
   });
 
   globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, ownThinking, itemKey, sha256, createPlayer,

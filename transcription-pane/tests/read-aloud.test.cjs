@@ -313,6 +313,8 @@ test('speaker route defaults before unlock and every body play, with one live ch
     session.value = 'play-and-record';  // an interruption changed platform state
     f.page.doc.fire('visibilitychange');
     assert.equal(session.type, 'playback', 'foreground return restores the chosen policy');
+    f.page.doc.fire('visibilitychange');  // the requested type can stay unchanged while iOS changes the underlying route
+    assert.deepEqual(calls.slice(-2), ['auto', 'playback'], 'recovery forces WebKit to reapply an unchanged override');
     view.player.toggle(); session.value = 'play-and-record'; view.player.toggle(); await settle();
     assert.equal(session.type, 'playback', 'resume reapplies it too');
     session.value = 'play-and-record'; view.player.restart(); await settle();
@@ -346,10 +348,11 @@ test('audible playback waits for the microphone handoff; close during that wait 
   for (const close of [false, true]) {
     let release, handoffs = 0;
     const held = new Promise(resolve => { release = resolve; });
-    const session = { type: 'auto' };
+    const writes = [], session = { value: 'auto', get type() { return this.value; }, set type(value) { this.value = value; writes.push(value); } };
     const f = bootPage({}, { navigator: { audioSession: session }, dictation: { preparePlayback() { handoffs++; return held; } } });
     const audioPlays = [];
     const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'gate', text: 'Hello.' });
+    assert.deepEqual(writes, [], 'do not change session type while the microphone is still flushing');
     const audio = f.page.audios[0], play = audio.play.bind(audio);
     audio.play = () => { audioPlays.push({ src: audio.src, type: session.type }); return play(); };
     await settle();
