@@ -162,7 +162,7 @@ def workflowy_bearer(record):
 #   id=opc@adoption.resolve_unwritten,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Item 108: a generation's user inputs the dead host's writer never journaled as written are resolved at adoption and never sent: the first in intent order (the one it may have been writing) uncertain unless its echo already arrived, every later one and one never queued withheld. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
+#   comment=Item 108: a generation's user inputs the dead host's writer never journaled as written are resolved at adoption and never sent: the first in intent order (the one it may have been writing) uncertain unless its echo already arrived, every later one and one never queued withheld. The order holds across a storage release, which first marks an input written without its evidence uncertain (fix zeta leg 4), so withheld is proof of non-delivery. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
 # ]
 def resolve_unwritten(store, sid, generation, *, exiting=()):
     """The inputs the previous host had queued and not written: a queued write is not restored, and no acknowledged
@@ -173,9 +173,13 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
     killed between its receipt's commit and the session's pending update, never queued and so ``withheld``.
 
     The writer takes one input at a time in intent order, and journals each written one (``stdin_written`` with the
-    receipt's ``written``) before it takes the next. So of this generation's user inputs still unwritten (not
-    completed, not released, not already ``uncertain``, ``withheld`` or ``cancelled``), only the first by intent cursor
-    can have reached the CLI. It becomes ``uncertain``: nothing the host keeps proves it unwritten.
+    receipt's ``written``) before it takes the next. When that evidence itself fails, storage has failed: the writer
+    writes nothing more until the storage release, and the release first marks that input ``uncertain``
+    (``NativeSession.clear_infrastructure_error``, fix zeta leg 4), so the order holds across a release; a host killed
+    before it leaves that input the last one written, the first one unwritten. So of this generation's user inputs
+    still unwritten (not completed, not released, not already ``uncertain``, ``withheld`` or ``cancelled``), only the
+    first by intent cursor can have reached the CLI. It becomes ``uncertain``: nothing the host keeps proves it
+    unwritten.
 
     Every later one provably never reached the CLI, nor did one whose admission never journaled its intent (an inline
     admission killed between its commits). Each of these becomes ``withheld``, as

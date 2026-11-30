@@ -466,8 +466,8 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
     t0 = clock()
     while not (receipt.get("acknowledged") or receipt.get("completed")):
         if receipt.get("status") == "uncertain":
-            raise SeatError(f"❌ {eid}: message {mid} became uncertain before Claude acknowledged it (the process "
-                            f"ended); inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+            raise SeatError(f"❌ {eid}: message {mid} became uncertain before Claude acknowledged it (the host "
+                            f"cannot confirm delivery); inspect `{HINT} info {eid}`", EXIT_ATTENTION)
         if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
             raise SeatError(f"❌ {eid}: message {mid} was never delivered: nothing reached Claude (withheld; it was "
                             f"NOT resent). Release it (`{HINT} resolve {eid} --release-input --note \"…\"`), then send "
@@ -757,8 +757,8 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
           clock: Callable = time.monotonic, stamp: dict | None = None, message_uuid: str | None = None) -> dict:
     """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
     seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
-    or when it became uncertain (its process ended), was cancelled (an interrupt dropped it) or was withheld (never
-    written after a host restart: nothing reached Claude) before delivery."""
+    or when it became uncertain (the host cannot confirm delivery), was cancelled (an interrupt dropped it) or was
+    withheld (never written after a host restart: nothing reached Claude) before delivery."""
     mid = message_uuid or str(uuid.uuid4())
     try:
         receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
@@ -785,8 +785,8 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
                                                                    else ""))
             return receipt
         if receipt.get("status") == "uncertain":
-            raise SeatError(f"❌ {eid}: steer {mid} became uncertain before delivery (the process ended); it was NOT "
-                            f"resent. Inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+            raise SeatError(f"❌ {eid}: steer {mid} became uncertain before delivery (the host cannot confirm "
+                            f"delivery); it was NOT resent. Inspect `{HINT} info {eid}`", EXIT_ATTENTION)
         if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
             raise SeatError(f"❌ {eid}: steer {mid} was never delivered: nothing reached Claude (withheld; it was NOT "
                             f"resent). Steer it again (a new message UUID); release this one with `{HINT} resolve "

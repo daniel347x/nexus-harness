@@ -154,8 +154,9 @@ reselection, a caveat, a settings warning, an error) goes to the page-local **St
 progress notes are still marked quiet (`data-toast="quiet"`), which no longer changes what shows; the
 text box shows a Send's state. From the press until the Manager's acknowledgement (or a busy Manager's
 queued steer) light dashes march along the box's inner bottom edge; then the edge turns solid green for
-two seconds; then nothing (`sendCue`, following Send's own hold and its receipts, never a timer, on both
-backends; still dashes with reduced motion). It is a background layer inside the border, so the draft's
+two seconds; then nothing (the host's answer that the Send was not delivered, or may not have reached the
+Manager, stops them at once, with no green; `sendCue`, following Send's own hold and its receipts, never a
+timer, on both backends; still dashes with reduced motion). It is a background layer inside the border, so the draft's
 colour ring and its refining pulse are untouched and nothing moves. **An error turns Status red** (on the
 phone, the ⋯ that holds Status messages too): a refused, failed, uncertain, released or cancelled Send, a
 cancelled or failed Refine, every RA&S stop. The mark covers nothing and stays, whatever notes follow,
@@ -5610,7 +5611,8 @@ routine Refine and Send notes, a Manager switch, a caveat, an error), with the c
 beneath it at xhigh or max, goes to **⋯ → Status messages** only, and the text box itself shows the
 Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
-is solid green for two seconds; then nothing. It follows the Send's real receipt (a lost reply keeps it
+is solid green for two seconds; then nothing (the host's answer that it was not delivered, or may not have
+reached the Manager, stops them at once, with no green). It follows the Send's real receipt (a lost reply keeps it
 on until the receipt is found), shows whichever draft is in the box (the chips' → and ✓ say which draft
 went), and works with the keyboard up or down and maximized, moving nothing and never touching the
 draft's colour ring or its refining pulse. An error (a refused, failed, uncertain or released Send, a

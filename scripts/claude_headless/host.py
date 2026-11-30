@@ -664,10 +664,12 @@ class NativeSession:
         self.adopted_turn = False  # adopted mid-turn: which Bash calls are running is unknown until its result
         self.infrastructure_error = None
         self.channel_space_loss = False  # statvfs observed zero; lost native output length is unknowable
-        # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
-        # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
+        # While storage fails: bytes read and not retained, inputs never written, inputs written (or maybe) whose
+        # evidence never committed, and whether the stdout parser lost its place (clear_infrastructure_error journals
+        # the bytes, marks the inputs withheld and uncertain, and resyncs the parser).
         self.lost_bytes = {'stdout': 0, 'stderr': 0}
         self.withheld = set()
+        self.unrecorded = set()  # fix zeta leg 4: the writer's handoff to the release, never stored
         self.stdout_broken = False
         self.stdout_resync = False  # False · 'boundary' (restart at the file end) · 'fragment' (and skip to a newline)
         self.stdout_at_boundary = True  # the last stdout chunk read, retained or not, ended with a newline
@@ -848,13 +850,18 @@ class NativeSession:
     #   id=opc@NativeSession.clear_infrastructure_error,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Journal storage release before opening input: channels rewind readers to committed frame/byte checkpoints without output gaps or resync; pipes retain their counted-loss reconciliation. Disk-full channel loss stays unknown and visible, with one native readback and no continue.,
+    #   comment=Journal storage release before opening input: channels rewind readers to committed frame/byte checkpoints without output gaps or resync; pipes retain their counted-loss reconciliation. Disk-full channel loss stays unknown and visible, with one native readback and no continue. Before the writer can write again, an input it never wrote is marked withheld and one it wrote (or may have) whose evidence failed uncertain, never withheld (fix zeta leg 4).,
     # ]
     def clear_infrastructure_error(self, disposition):
         """Resume durable retention after a storage failure, with the gap journaled, never hidden.
 
         Inputs the gap may have answered stay pending (uncertain): ``release_input`` dispositions them. An input
-        the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later)."""
+        the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later). One it wrote,
+        or may have, whose evidence never committed (its ``stdin_written`` transaction failed: the writer's failure
+        handling) is marked ``uncertain``: it may have reached the CLI, so it is never called withheld, and it is never
+        resent (fix zeta leg 4, Audit 3 check 9 F1). Both happen here, before the writer can write again, so of a
+        generation's inputs neither resolved nor journaled as written only the first can have reached the CLI, the rule
+        adoption resolves them by (:func:`adoption.resolve_unwritten`)."""
         prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
                  'since': self.record.get('infrastructure_error_at'),
                  'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
@@ -880,6 +887,11 @@ class NativeSession:
             if receipt and not receipt.get('written') and not receipt.get('completed'):
                 receipt.update(status='withheld', withheld=True)
                 self.store.put('receipts', self.sid, receipt, mid)
+        for mid in sorted(self.unrecorded):
+            receipt = self.store.get('receipts', self.sid, mid)
+            if receipt and not receipt.get('written') and receipt.get('status') == 'accepted':  # an echo is evidence
+                receipt['status'] = 'uncertain'  # it may have reached the CLI: never withheld, never resent
+                self.store.put('receipts', self.sid, receipt, mid)
         gap = {**prior, 'cursor': cursor, 'raw_gaps': gaps, 'disposition': disposition}
         values = {'infrastructure_error': None, 'incident_unpersisted': None, 'infrastructure_error_at': None,
                   'state_before_infrastructure_error': None, 'retention_gap': gap}
@@ -892,7 +904,7 @@ class NativeSession:
             values.update(state='exited_draining', owner='draining')  # exited() completes it once drained
         self.infrastructure_error = None
         self.stdout_broken, self.stdout_resync = False, resync
-        self.lost_bytes, self.withheld = {'stdout': 0, 'stderr': 0}, set()
+        self.lost_bytes, self.withheld, self.unrecorded = {'stdout': 0, 'stderr': 0}, set(), set()
         self.update(**values)
         if self.on_channels:
             self.process.resume(*ends)
@@ -985,7 +997,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
+    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1); a user input that failed past its guard (its write or its stdin_written evidence) goes to the release, which marks it uncertain before the writer writes again, never withheld (fix zeta leg 4). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -999,7 +1011,10 @@ class NativeSession:
         Every failure while it takes an item goes to its one failure handling, the close and an uncertain write's
         evidence included (P1, clarification 146): the record back to the committed one, the session storage-failed and
         the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
-        A close it took is never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
+        A user input that failed past its storage guard, its write or its ``stdin_written`` evidence, may have reached
+        the CLI with nothing journaled: it goes to the release, which marks it ``uncertain`` before this writer writes
+        again (fix zeta leg 4, F1), so a later input is never inferred withheld from its missing ``written``; one the
+        guard or the barrier held back is ``withheld`` as before. A close it took is never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
         journaled once its input has ended: on pipes just after the stdin close in the close branch, on channels just
         after the write of its ``end_session`` control, which is the EOF there (H1), so a close journaled as ended has
         always ended input, as adoption reads it (closing only if ``stdin_closed`` is journaled). It stands once that
@@ -1155,6 +1170,10 @@ class NativeSession:
                     # restore it; the release returns the session to the readiness its facts warrant (147). An
                     # end_session of it still queued meets the storage guard, never written.
                     unended()
+                if item != 'close_input' and kind == 'user' and detail['message_uuid'] not in self.withheld:
+                    # Fix zeta leg 4 (F1): past its storage guard, so its bytes may have reached the CLI, and its
+                    # evidence never committed. The release marks it uncertain before this writer writes again.
+                    self.unrecorded.add(detail['message_uuid'])
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
