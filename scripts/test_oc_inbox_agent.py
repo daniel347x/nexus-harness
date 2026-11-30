@@ -1,6 +1,7 @@
 """oc.sh inbox_agent offline: covering · starting · overdue · stopped on a fake clock, never two, the handoff, every
 item's disposition (hold · done · reply), the batch as the primary reads it, the reply guard (only lines echoing the
-batch's id; none → asked once, never guessed) and the fan-out, each line once under the primary's own words.
+batch's id; none → asked once, never guessed) and the fan-out, each line once under the primary's own words; the
+engine's watches, a ring the keeper's Switchboard step decided, and a fork doorbell's claim on its stop.
 
 The state directory is a temporary folder (conftest), and the launcher, the liveness read, the primary, its reply and
 the relays are stubs: nothing here reaches Workflowy, OpenCode or the Claude host."""
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -32,14 +34,6 @@ def alive(_session):
 
 def dead(_session):
     return False, "its OpenCode session is gone"
-
-
-def ticking(_timer):
-    return True
-
-
-def idle(_timer):
-    return False
 
 
 def launcher_for(session):
@@ -81,11 +75,6 @@ def seated(s, *, at=T0, session=ONE, primary=PRIMARY, title="Manager-Session-341
     return s
 
 
-def adopt(s, *, at=T0 - 31 * MIN, primary=PRIMARY, title="Manager-Session-341"):
-    """Adopt the primary in the store (the inbox is seated separately)."""
-    return s.hand_over("primary", to=primary, title=title, ending="adopted", now=at)
-
-
 def message(tmp_path, *, sender="Conductor -004 of [ap:PROGA1]", program="[ap:PROGA1]",
             reply='oc.sh steer "[ap:PROGA1]"', text="May I add one test file outside my write list?", now=T0,
             kind="conductor", session=ONE):
@@ -98,7 +87,6 @@ def message(tmp_path, *, sender="Conductor -004 of [ap:PROGA1]", program="[ap:PR
 
 def report(tmp_path, now, **kw):
     kw.setdefault("alive", alive)
-    kw.setdefault("timer_alive", idle)
     return inbox.status(now=now, state=inbox.load(tmp_path), **kw)
 
 
@@ -152,7 +140,7 @@ def test_never_two_and_the_handoff_moves_the_role_to_the_successor(tmp_path):
                       alive=alive)
     assert out["session"] == TWO and out["title"] == "Inbox-002" and calls[0][1] == "Inbox-002"
     state = inbox.load(tmp_path)
-    assert state["current"] == TWO                      # the queue is the role's: the item needs no moving
+    assert inbox.seats().holder("inbox").session == TWO      # the queue is the role's: the item needs no moving
     assert [i["n"] for i in inbox.open_items(state)] == [n] and state["items"][str(n)]["state"] == "new"
     with pytest.raises(ValueError, match="does not hold the inbox"):
         inbox.stop(ONE, now=T0 + 4 * MIN, state_dir=tmp_path)    # a retired holder cannot stand the role down
@@ -681,37 +669,10 @@ def test_a_check_in_finding_is_held_once_per_key_and_its_successor_inherits_what
     assert state["findings"] == {}
 
 
-# ------------------------------------------------------------------------------------ doorbells: the inbox's bell
+# ------------------------------------------------------------------------------------ the engine's watches, and a ring
 
 COND, COND2 = "ses_cond000000000000000001", "ses_cond000000000000000002"
 RULE = "-" * 96
-
-
-class Child:
-    """A stand-in `oc.sh seat wait` child: its scripted exit (None = still waiting) and printed output."""
-    def __init__(self, target, code, output):
-        self.target, self.code, self.out, self.pid, self.stopped = target, code, output, 4_000_001, False
-
-    def poll(self):
-        return self.code
-
-    def output(self):
-        return self.out
-
-    def stop(self):
-        self.stopped = True
-
-
-class Waits:
-    """Scripted waits per target: each spawn takes the next (code, output); none left = still waiting."""
-    def __init__(self, **script):
-        self.script, self.spawned = {k: list(v) for k, v in script.items()}, []
-
-    def __call__(self, target, _path):
-        self.spawned.append(target)
-        left = self.script.get(target) or []
-        code, output = left.pop(0) if left else (None, "")
-        return Child(target, code, output)
 
 
 def stop_output(sid, final, pin=None):
@@ -724,20 +685,15 @@ def facts(**kw):
     return {**base, **kw}
 
 
-def ring_bell(tmp_path, waits, *, program_facts=None, conductor_of=None, marks=None, tick=False, max_s=120,
-              t0=T0 + 2 * MIN, session=ONE):
-    """One bell run on a stand-in clock; returns (exit code, printed lines)."""
-    clock = [t0]
-    printed = []
-    mark_seq = list(marks or [])
-    code = inbox.bell(
-        session=session, max_s=max_s, state_dir=tmp_path, clock=lambda: clock[0],
-        sleep=lambda s: clock.__setitem__(0, clock[0] + s), spawn=waits,
-        conductor_of=conductor_of or (lambda program: None),
-        mark_of=lambda target: (mark_seq.pop(0) if len(mark_seq) > 1 else (mark_seq[0] if mark_seq else "m1")),
-        facts_of=lambda w, c, o: inbox.ring_facts(w, c, o, facts_reader=lambda p, **_: (program_facts or facts)()),
-        band_reader=cold, ticking=lambda _t: tick, out=printed.append)
-    return code, printed
+def keeper_up(*, at=None):
+    """The engine's keeper's last pass: one heartbeat row, as a live pass writes it (health.keeper reads it)."""
+    import os
+    import time
+    now = time.time() if at is None else at
+    with inbox.seats().store.write("engine") as tx:
+        tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid) VALUES (1, 1, ?, ?, ?) "
+                   "ON CONFLICT(id) DO UPDATE SET started_at=excluded.started_at, ended_at=excluded.ended_at",
+                   (now, now, os.getpid()))
 
 
 def watched(tmp_path, sid=COND, program="[ap:PROGQ1]"):
@@ -745,21 +701,37 @@ def watched(tmp_path, sid=COND, program="[ap:PROGQ1]"):
                        alive=alive)
 
 
-def test_a_quick_finish_is_one_held_item_finished_result_ready_and_no_model_wake(tmp_path):
+def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=(), code=0, output=None,
+              now=T0 + 2 * MIN, band_reader=cold, handle=COND):
+    """One ring as the keeper's Switchboard step makes it: `ring` (the facts it decided on, its class), then the
+    watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang, last_item, kind)."""
+    from engine.switchboard import watches as sb
+    watch = inbox.load(tmp_path)["watches"][handle]
+    output = stop_output(watch.get("target") or handle, "HALT: which schema?" if kind == "halt" else "Done.") \
+        if output is None else output
+    got = inbox.ring(watch, {"kind": kind, "cause": cause,
+                             "facts": facts_ if facts_ is not None else inbox.watch_facts(watch),
+                             "reasons": list(reasons)},
+                     now=now, state_dir=tmp_path, band_reader=band_reader,
+                     words=lambda target: (code, output))
+    sb.update(inbox.seats().store, watch["id"], state="rang", rang_at=now, rings=int(watch.get("rings") or 0) + 1,
+              last_item=got["n"], kind="finished" if kind in ("result", "owed") else kind)
+    return got
+
+
+def test_a_quick_finish_is_one_held_item_finished_result_ready(tmp_path):
     covering(tmp_path)
     assert watched(tmp_path)["registered"]
-    waits = Waits(**{COND: [(0, stop_output(COND, "Done: Result in [ap:RESQ01].",
-                                            "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"))]})
-    code, printed = ring_bell(tmp_path, waits, tick=True, program_facts=lambda: quick_finish(note=(
-        "## Result\nFor the human → [ap:HUMAN1]\nPushed commit a012bc3.")))
-    assert code == 2                      # kept watching: a held finish needs no model wake
+    got = ring_stop(tmp_path, output=stop_output(COND, "Done: Result in [ap:RESQ01].",
+                                                 "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"),
+                    facts_=quick_finish(note="## Result\nFor the human → [ap:HUMAN1]\nPushed commit a012bc3."))
     state = inbox.load(tmp_path)
     (item,) = [i for i in state["items"].values()]
+    assert got == {"n": item["n"], "to": "inbox", "summary": item["summary"]}      # the inbox's queue, no model wake
     assert (item["state"], item["sender_kind"], item["summary"]) == (
         "held", "doorbell", "[ap:PROGQ1] finished, Result ready: [ap:RESQ01] · For the human → [ap:HUMAN1]")
     assert "📌" not in item["text"] and "Its last words:\nDone: Result in [ap:RESQ01]." in item["text"]
-    assert state["watches"][COND]["state"] == "rang" and waits.spawned == [COND]
-    assert any("held for the batch" in p for p in printed) and not any("Re-arm" in p for p in printed)
+    assert state["watches"][COND]["state"] == "rang" and state["watches"][COND]["last_item"] == item["n"]
     text = inbox.compose_batch("B0001", inbox.waiting(state), title="Inbox-001", now=T0 + 5 * MIN)
     assert "B0001.1 · doorbell → [ap:PROGQ1] · 📥1" in text and item["summary"] in text
     assert "`(noted)` if no reply is needed; a reply wakes the Conductor." in text.splitlines()[2]
@@ -801,24 +773,27 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
 
     monkeypatch.setattr(inbox, "_read_note", note)
     covering(tmp_path)
-    watched = inbox.watch(sid, now=T0 + MIN, state_dir=tmp_path, alive=alive)
-    assert watched["watch"]["socket"] == "[ap:YGEEGV]"
-    if backend == "opencode legacy watch":
-        with inbox.transaction(tmp_path) as state:
-            state["watches"][sid].pop("socket")
-    final = ("OpenCode **2.3.2 passes `--check`**. Both alarms came from stale source patterns: "
-             "GPT effort and Workflowy invocation keys still reach their destinations.")
-    waits = Waits(**{sid: [(0, stop_output(sid, final + " The rest of the message belongs in the source record."))]})
-    ring_bell(tmp_path, waits, tick=True)
+    registered = inbox.watch(sid, now=T0 + MIN, state_dir=tmp_path, alive=alive)
+    assert registered["watch"]["socket"] == "[ap:YGEEGV]"
+    if backend == "opencode legacy watch":     # saved before sockets were kept: the seat's own record is read once more
+        from engine.switchboard import watches as sb
+
+        sb.update(inbox.seats().store, registered["watch"]["id"], socket=None)
+    final = ("OpenCode **2.3.2 passes `--check`**. Both alarms came from stale source patterns.")
+    ring_stop(tmp_path, kind="stalled", cause="dan", handle=sid,
+              output=stop_output(sid, final + " The rest of the message belongs in the source record and is not "
+                                                       "repeated here at all."))
     assert len(calls) == (2 if backend == "opencode legacy watch" else 1)
     batch = inbox.compose_batch("B0080", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
     assert batch.splitlines()[2].split(" · ", 3)[3] == (
-        f"{sid} (socket [ap:YGEEGV]) stopped · For the human → [ap:NMBB1W]; last words: {final} …")
+        f"{sid} (socket [ap:YGEEGV]) stopped without a next step after Dan's ruling · For the human → [ap:NMBB1W]; "
+        f"last words: {final} …")
 
 
 @pytest.mark.parametrize("note", [
     None,
     "## Task\nFor the human → [ap:DECOY1]\n## Result\nNo human page.\n## Example\nFor the human → [ap:DECOY2]",
+    # a later Continuation means the work resumed: its Result is no longer the current one (oc_socket_wait.landed)
     "## Result\nFor the human → [ap:DECOY1]\n## Continuation\nWork resumed.",
 ])
 def test_the_socket_stays_in_the_notice_without_an_available_current_human_pointer(monkeypatch, note):
@@ -829,7 +804,8 @@ def test_the_socket_stays_in_the_notice_without_an_available_current_human_point
 
     monkeypatch.setattr(inbox, "_read_note", read)
     stop = inbox.ring_facts({"target": COND, "socket": "[ap:SOCK01]"}, 0, stop_output(COND, "Done."))
-    assert stop["summary"] == f"{COND} (socket [ap:SOCK01]) stopped; last words: Done."
+    assert stop["summary"] == (f"{COND} (socket [ap:SOCK01]) stopped without a next step after an input of unknown "
+                               "cause; last words: Done.")
 
 
 @pytest.mark.parametrize("text,budget,leading_cut,expected", [
@@ -875,159 +851,45 @@ def quick_finish(*, result="[ap:RESQ01]", note="## Result\nPushed commit a012bc3
                                read_card=lambda _: card)
 
 
-@pytest.mark.parametrize("answer,ack", [
-    ("B0001.1 (noted)", "Acknowledged via the Manager channel. No further work is pending."),
-    ("B0001.1 → [ap:PROGQ1]: Relayed to Dan.", "Acknowledged to Manager Session 318. The program remains closed."),
-])
-def test_an_answered_quick_result_with_only_closing_words_rings_but_arms_nothing(tmp_path, world, answer, ack):
-    s, backend = world
-    covering(tmp_path)
-    adopt(s)
-    watched(tmp_path)
-    pin = "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "New result: [ap:RESQ01].", pin))]}),
-              program_facts=lambda: quick_finish(owed=["Dan: reload the App."]))
-    relays = Relays()
-    assert run_tick(s, tmp_path, reader=answered(answer), relay=relays)[0] == 0
-    assert [call["text"] for call in relays.calls] == (["Relayed to Dan."] if "→" in answer else [])
-    for n in (2, 3):
-        code, printed = ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, ack, pin))]}),
-                                  program_facts=lambda: quick_finish(owed=["Dan: reload the App."], since=T0 + MIN),
-                                  marks=[f"m{n}"], t0=T0 + (20 + n) * MIN)
-        assert code == 2 and not any("No tick runs" in line or "held for the batch" in line for line in printed)
-        state = inbox.load(tmp_path)
-        item = state["items"][str(n)]
-        assert (item["state"], item["repeat_of"]) == ("done", 1)
-        assert not inbox.waiting(state) and state["watches"][COND]["last_item"] == n
-        assert ack in item["text"] and "its card's Result predates this run" in item["text"]
-        assert f"settled, no reply · repeat finish [ap:PROGQ1]; the primary already answered 📥1 in B0001" in \
-            inbox.render_log(inbox.read_log(tmp_path))
-    assert run_tick(s, tmp_path, T0 + 30 * MIN)[1] == "Nothing waits or is due: no batch step to take."
-    assert len(backend.sent) == 1                      # one batch to the primary: the repeat never sends another
-    finding = inbox.finding("new HALT", "Asks whether to deploy", program="[ap:PROGQ1]", state_dir=tmp_path,
-                            now=T0 + 25 * MIN, band_reader=cold)
-    assert finding["held"] and finding["n"] == 4
-
-
-@pytest.mark.parametrize("case", [
-    "held", "in flight", "failed relay", "new handle", "edited result", "new owed", "partial", "halt",
-    "no result", "new words", "divider in reply", "needs attention", "unconfirmed output",
-])
-def test_a_repeat_without_proof_or_with_new_stop_information_still_batches(tmp_path, world, case):
-    s, _ = world
-    covering(tmp_path)
-    adopt(s)
-    watched(tmp_path)
-    final = "Acknowledged. The program remains closed."
-    pin = "result [ap:RESQ01] · quick_state done · program [ap:PROGQ1]"
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, final, pin))]}), program_facts=quick_finish)
-    answer = {"held": "B0001 (hold)", "failed relay": "B0001.1 → [ap:PROGQ1]: Relayed to Dan."}
-    reader = None if case == "in flight" else answered(answer.get(case, "B0001.1 (noted)"))
-    run_tick(s, tmp_path, reader=reader, relay=Relays(rc=1 if case == "failed relay" else 0))
-    newest, exit_code = quick_finish(since=T0 + MIN), 0
-    if case == "new handle":
-        newest = quick_finish(result="[ap:RESQ02]")
-        pin = pin.replace("RESQ01", "RESQ02")
-    elif case == "edited result":
-        newest = quick_finish(note="## Result\nAlso pushed commit b012cd4.")
-    elif case == "new owed":
-        newest = quick_finish(owed=["Dan: decide whether to run the test."])
-    elif case == "partial":
-        newest = quick_finish(note="## PARTIAL\nUnable to finish.")
-    elif case == "halt":
-        newest = facts(state="halted", question="May I deploy?")
-    elif case == "no result":
-        newest = facts(state="done")
-    elif case == "new words":
-        final += " Dan, may I deploy b012cd4? " + "word " * 40 + "is a long sentence."
-    elif case == "divider in reply":
-        final = "Dan, may I deploy b012cd4?\n" + RULE + "\n" + final
-    elif case == "needs attention":
-        exit_code = 4
-    elif case == "unconfirmed output":
-        pin = None
-    ring_bell(tmp_path, Waits(**{COND: [(exit_code, stop_output(COND, final, pin))]}),
-              program_facts=lambda: newest, marks=["m2"], t0=T0 + 22 * MIN)
-    waiting = inbox.waiting(inbox.load(tmp_path))
-    item = next(i for i in waiting if i["n"] == 2)
-    assert item["state"] == "held" and "repeat_of" not in item
-    batch = inbox.compose_batch("B0002", [item], title="Inbox-001", now=T0)
-    if case in ("new words", "divider in reply"):
-        assert "Dan, may I deploy b012cd4?" in batch
-    if case == "new words":
-        assert item["stop_detail"].endswith("Dan, may I deploy b012cd4? …")
-    if case == "new owed":
-        assert "Owed: Dan: decide whether to run the test." in batch
-    if case in ("partial", "halt", "no result", "needs attention"):
-        assert "a reply wakes the Conductor" not in batch
-
-
-def test_a_full_finish_reads_its_card_and_is_held_while_the_bell_keeps_watching(tmp_path):
+def test_a_full_finish_reads_its_card_and_is_held_while_the_keeper_keeps_watching(tmp_path):
     covering(tmp_path)
     inbox.watch("[ap:PROGF1]", now=T0 + MIN, state_dir=tmp_path, alive=alive,
                 describe=lambda h: {"target": COND, "program": "[ap:PROGF1]", "conductor": True, "why": None})
-    waits = Waits(**{COND: [(0, stop_output(COND, "FINAL landed; sealed."))]})
     card = {"result": {"at": T0, "state": "done", "text": "FINAL landed. For the human → [ap:HUMAN1]"}}
-    code, printed = ring_bell(tmp_path, waits, tick=False, conductor_of=lambda p: COND, program_facts=lambda:
-                              inbox.program_facts("[ap:PROGF1]", read_note=lambda _: "A full program.",
-                                                  read_card=lambda _: card))
-    assert code == 2                                  # kept watching: the keeper runs the batch, nothing to arm
+    got = ring_stop(tmp_path, kind="result", handle="PROGF1", output=stop_output(COND, "FINAL landed; sealed."),
+                    facts_=inbox.program_facts("[ap:PROGF1]", read_note=lambda _: "A full program.",
+                                               read_card=lambda _: card))
     (item,) = inbox.load(tmp_path)["items"].values()
+    assert got["to"] == "inbox" and item["state"] == "held"
     assert item["summary"] == "[ap:PROGF1] finished, Result ready (card: FINAL landed.) · For the human → [ap:HUMAN1]"
-    assert any("held for the batch" in p for p in printed)
-    assert not any("Re-arm" in p or "No tick runs" in p for p in printed)
+    (w,) = inbox.watch_report()["watches"]                    # live: the keeper looks at it again next pass
+    assert (w["key"], w["state"], w["last_item"]) == ("PROGF1", "rang", got["n"])
 
 
 def test_a_stuck_stop_is_held_with_the_scripts_facts(tmp_path):
     covering(tmp_path)
     watched(tmp_path)
-    waits = Waits(**{COND: [(0, stop_output(COND, "Waiting for the worker; ending my turn."))]})
-    ring_bell(tmp_path, waits, tick=True, program_facts=lambda: facts(state="running"))
+    ring_stop(tmp_path, kind="stalled", cause="manager", facts_=facts(state="running"),
+              output=stop_output(COND, "Waiting for the worker; ending my turn."))
     (item,) = inbox.load(tmp_path)["items"].values()
-    assert item["summary"].startswith("[ap:PROGQ1]'s Conductor ses_cond000000000000000001 stopped without a Result "
-                                      "or HALT (quick_state running, no result); last words: Waiting for the worker")
+    assert item["summary"].startswith("[ap:PROGQ1]'s Conductor ses_cond000000000000000001 stopped without a next step "
+                                      "after a Manager's steer (quick_state running, no result); last words: Waiting "
+                                      "for the worker")
     assert "- wait: exit 0" in item["text"] and "- quick_state running, no result" in item["text"]
 
 
-def test_a_wait_still_running_or_unknown_is_re_armed_inside_the_bell_with_no_item_and_no_wake(tmp_path):
-    covering(tmp_path)
-    watched(tmp_path)
-    waits = Waits(**{COND: [(2, "⏳ still running"), (5, "❓ UNKNOWN after 3000s")]})
-    code, printed = ring_bell(tmp_path, waits, max_s=300)
-    state = inbox.load(tmp_path)
-    assert code == 2 and not state.get("items") and state["watches"][COND]["rearms"] == 2
-    assert waits.spawned == [COND, COND, COND]
-    assert printed == ["⏳ the bell reached its --max (300 s): re-arm it in the background: "
-                       f"bash {inbox.OC_SH} inbox_agent bell"]
-
-
-def test_a_conductors_handover_is_followed_silently_even_when_the_registry_lags_the_stop(tmp_path):
-    covering(tmp_path)
-    watched(tmp_path)
-    registry = [COND, COND2]          # the successor's row shows up only on the second read, after the grace
-    waits = Waits(**{COND: [(0, stop_output(COND, "Handing over to my successor."))]})
-    ring_bell(tmp_path, waits, conductor_of=lambda p: registry.pop(0) if len(registry) > 1 else registry[0])
-    state = inbox.load(tmp_path)
-    assert not state.get("items") and state["watches"][COND]["target"] == COND2
-    assert waits.spawned == [COND, COND2] and [e["event"] for e in inbox.read_log(tmp_path)].count("handover") == 1
-
-
-def test_a_successor_keeps_the_roles_watches_and_the_predecessors_bell_stands_down(tmp_path):
+def test_a_successor_keeps_the_roles_watches(tmp_path):
     covering(tmp_path)
     watched(tmp_path)
     launch, _ = launcher_for(TWO)
     inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 3 * MIN, state_dir=tmp_path, launcher=launch, alive=alive)
-    state = inbox.load(tmp_path)
-    assert inbox.watching(COND, state=state)["key"] == COND          # the watches are the role's: they stay
-    code, printed = ring_bell(tmp_path, Waits())
-    assert code == 0 and "holds the watches now" in printed[0]       # the predecessor's bell re-arms nothing
-    code, printed = ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), session=TWO,
-                              program_facts=_finish)
-    assert code == 2 and not any("does not hold the inbox" in p for p in printed)   # the successor's bell keeps them
+    keeper_up()
+    assert inbox.watching(COND)["key"] == COND                       # the watches are the role's: they stay
+    report = inbox.watch_report()
+    assert (report["keeper"]["live"], [w["key"] for w in report["watches"]]) == (True, [COND])
 
 
-def test_one_bell_per_session_and_one_watch_per_program(tmp_path):
-    import os
+def test_one_watch_per_program(tmp_path):
     covering(tmp_path)
     first = watched(tmp_path)
     again = watched(tmp_path)
@@ -1035,83 +897,78 @@ def test_one_bell_per_session_and_one_watch_per_program(tmp_path):
                           describe=lambda h: {"target": COND, "program": "[ap:PROGQ1]", "conductor": True, "why": None})
     assert first["registered"] and not first["already"] and again["already"] and by_root["already"]
     assert list(inbox.load(tmp_path)["watches"]) == [COND]
-    with inbox.transaction(tmp_path) as st:
-        st["sessions"][ONE]["bell"] = {"pid": os.getppid(), "witness": inbox._witness(os.getppid())}
-    waits = Waits()
-    code, printed = ring_bell(tmp_path, waits)
-    assert code == 0 and "a bell already runs" in printed[0] and waits.spawned == []
 
 
-def test_a_rang_watch_re_opens_on_new_input_and_never_rings_twice_on_the_same_final_message(tmp_path):
-    covering(tmp_path)
+def test_a_halt_nudges_the_inbox_and_a_newer_ring_supersedes_the_older_held_stop(tmp_path, world):
+    s, backend = world
+    seated(s)
     watched(tmp_path)
-    stop = stop_output(COND, "Halted: may I widen the test list?")
-    waits = Waits(**{COND: [(0, stop), (0, stop), (0, stop_output(COND, "Done after the answer."))]})
-    halted = lambda: facts(state="halted", question="May I widen the test list?")   # noqa: E731
-    code, printed = ring_bell(tmp_path, waits, program_facts=halted, marks=["m1"])
-    assert code == 0 and any("is a HALT: apply the halt bar" in p for p in printed)
-    assert any(f"inbox_agent rule 1 --text" in p for p in printed)
-    # Dan answers the Conductor directly: new input; the stop it re-reads is the same final message
-    ring_bell(tmp_path, waits, program_facts=halted, marks=["m2", "m2"], t0=T0 + 10 * MIN)
+    # `ring` reads the Manager on duty's health at the real clock: its own stop times stay real (an open window's due
+    # time in the past would read the inbox overdue and send the ring to the primary instead)
+    now = time.time()
+    ring_stop(tmp_path, kind="halt", facts_=facts(state="halted", question="May I widen the test list?"),
+              output=stop_output(COND, "Halted: may I widen the test list?"), now=now)
     state = inbox.load(tmp_path)
-    assert state["items"]["1"]["state"] == "done" and "superseded" in state["items"]["1"]["note"]
-    assert len(state["items"]) == 1 and state["watches"][COND]["state"] == "rang"
-    # real new work, a new final message: a second ring
-    ring_bell(tmp_path, waits, tick=True, program_facts=lambda: facts(state="done", result="[ap:RESQ02]",
-                                                                      landed="Result"),
-              marks=["m3", "m3"], t0=T0 + 20 * MIN)
+    assert state["items"]["1"]["state"] == "held" and state["items"]["1"]["summary"].endswith(
+        "halted: May I widen the test list?")
+    (nudge,) = backend.sent                       # the halt bar is the inbox model's to apply: one nudge, no batch
+    assert nudge["session"] == ONE and "is a HALT" in nudge["message"] and "apply the halt bar" in nudge["message"]
+    # the program moves on and its next stop rings: the older held stop is superseded, never batched
+    got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
+                    output=stop_output(COND, "Done after the answer."), now=now + 60)
     state = inbox.load(tmp_path)
+    assert got["n"] == 2 and state["items"]["1"]["state"] == "done" and "superseded by" in state["items"]["1"]["note"]
     assert len(state["items"]) == 2 and state["items"]["2"]["summary"].endswith("Result ready: [ap:RESQ02]")
-    events = [e["event"] for e in inbox.read_log(tmp_path)]
-    assert events.count("rang") == 2 and events.count("rewatch") == 2
+    assert state["watches"][COND]["state"] == "rang" and state["watches"][COND]["last_item"] == 2
 
 
 def test_a_check_in_finding_and_a_ring_for_one_halt_make_one_item_whichever_comes_first(tmp_path, monkeypatch):
     covering(tmp_path)
     watched(tmp_path)
-    halted = lambda: facts(state="halted", question="Which schema?")   # noqa: E731
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "HALT: which schema?"))]}), program_facts=halted)
+    halted = facts(state="halted", question="Which schema?")
+    ring_stop(tmp_path, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"),
+              now=time.time())                     # `ring` reads the Manager on duty at the real clock
     seen = inbox.finding("[ap:PROGQ1] halted, no question asked", "a HALT nobody asked about", program="[ap:PROGQ1]",
-                         now=T0 + 30 * MIN, state_dir=tmp_path, band_reader=cold)
+                         now=time.time(), state_dir=tmp_path, band_reader=cold)
     assert not seen["held"] and seen["seen"]["state"] == "rung" and seen["seen"]["n"] == 1
     assert len(inbox.load(tmp_path)["items"]) == 1
-    # the other order: the check-in holds it first, then the bell rings for the same program
+    # the other order: the check-in holds it first, then the keeper rings for the same program
     use_seats(monkeypatch)                       # a second role queue, with no holder yet
     other = tmp_path / "other"
     covering(other)
     watched(other, program="[ap:PROGQ2]")
     first = inbox.finding("[ap:PROGQ2] -002 halted", "HALT nobody asked about: which schema?", program="[ap:PROGQ2]",
-                          now=T0 + 90, state_dir=other, band_reader=cold)
-    ring_bell(other, Waits(**{COND: [(0, stop_output(COND, "HALT: which schema?"))]}), program_facts=halted)
+                          now=time.time(), state_dir=other, band_reader=cold)
+    ring_stop(other, kind="halt", facts_=halted, output=stop_output(COND, "HALT: which schema?"), now=time.time())
     items = inbox.load(other)["items"]
     assert list(items) == [str(first["n"])] and "Doorbell: [ap:PROGQ2] halted: Which schema?" in items["1"]["summary"]
-    assert [e for e in inbox.read_log(other) if e["event"] == "rang"][0]["merged"] is True
+    assert [e for e in inbox.read_log(other) if e["event"] == "merged"][0]["by"] == "doorbell"
 
 
-def test_status_keeps_its_keys_and_adds_watching_and_bell(tmp_path):
+def test_status_keeps_its_keys_and_counts_the_watched_programs(tmp_path):
     covering(tmp_path)
     before = set(report(tmp_path, T0 + 2 * MIN))
     assert {"status", "session", "page", "title", "agent", "last_wake_at", "next_wake_at", "due_at", "wakes", "host",
-            "reason", "open", "unhandled", "out"} <= before
+            "reason", "open", "unhandled", "out"} <= before and "bell" not in before
     watched(tmp_path)
     out = report(tmp_path, T0 + 2 * MIN)
-    assert (out["status"], out["watching"], out["bell"]) == ("covering", 1, "down")
-    assert inbox.line(out).endswith("· watching 1, bell down")
-    assert inbox.bell_nudge(inbox.load(tmp_path), alive=idle).startswith("🔔 1 program watch and no bell running")
-    assert inbox.bell_nudge(inbox.load(tmp_path), alive=ticking) is None
+    assert (out["status"], out["watching"]) == ("covering", 1)
+    assert inbox.line(out).startswith("covering · Inbox-001 ") and "bell" not in inbox.line(out)
 
 
-def test_watching_needs_a_covering_inbox_and_the_log_tells_the_doorbells_story(tmp_path):
-    out = inbox.watch(COND, program="[ap:PROGQ1]", conductor=True, now=T0, state_dir=tmp_path, alive=alive)
-    assert not out["registered"] and out["status"] == "stopped" and "arms its own doorbell" in inbox.watch_line(out)
+def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_watches_story(tmp_path):
+    out = inbox.watch(COND, program="[ap:PROGQ1]", conductor=True, by="oc.sh quick", now=T0, state_dir=tmp_path,
+                      alive=alive)
+    assert out["registered"] and out["keeper"] is False and "arms its own doorbell too" in inbox.watch_line(out)
     covering(tmp_path)
-    assert inbox.watch_line(watched(tmp_path)).startswith("📥 Inbox-001 watches [ap:PROGQ1] (Conductor ses_cond")
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), tick=True,
-              program_facts=lambda: facts(state="done", result="[ap:RESQ01]", landed="Result"))
+    keeper_up()
+    assert inbox.watch_line(watched(tmp_path)).startswith(
+        "📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond")
+    ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ01]", landed="Result"))
+    # the ring's own line is the keeper's journal event (engine.switchboard.watches._event, render_journal)
     inbox.unwatch("[ap:PROGQ1]", now=T0 + 9 * MIN, state_dir=tmp_path)
     text = inbox.render_log(inbox.read_log(tmp_path))
     assert "🔔 watching [ap:PROGQ1] (ses_cond000000000000000001) · by oc.sh quick" in text
-    assert "🔔 1 rang · finished · [ap:PROGQ1] finished, Result ready: [ap:RESQ01]" in text
     assert "🔕 no longer watching [ap:PROGQ1]" in text
 
 
@@ -1124,23 +981,14 @@ def _finish():
 CALL = {"runtime": "claude", "manager": "cc-mgr", "task_id": "btask1"}
 
 
-def bell_up(tmp_path):
-    """A live bell of this code (RECEIPTS) on the inbox session: what a claim requires."""
-    import os
-    with inbox.transaction(tmp_path) as st:
-        st["sessions"][ONE]["bell"] = {"pid": os.getpid(), "witness": inbox._witness(os.getpid()),
-                                       "receipts": inbox.RECEIPTS}
-
-
 def claimed_stop(tmp_path):
-    """Covering, watched, claimed by this process, then the stop rung by the bell → the item (claimed)."""
+    """Covering, watched, the engine's keeper alive, claimed by this process, then the stop rung → the item."""
     covering(tmp_path)
     watched(tmp_path)
-    bell_up(tmp_path)
+    keeper_up()
     assert inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", now=T0 + MIN, state_dir=tmp_path)[
         "claimed"]
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done: Result in [ap:RESQ01]."))]}),
-              program_facts=_finish)
+    ring_stop(tmp_path, facts_=_finish())
     (item,) = inbox.load(tmp_path)["items"].values()
     return item
 
@@ -1181,22 +1029,18 @@ def item_of(tmp_path, n):
     return inbox.load(tmp_path)["items"][str(n)]
 
 
-def test_a_claim_needs_a_covering_inbox_a_live_bell_of_this_code_and_its_watch(tmp_path):
-    import os
+def test_a_claim_needs_the_engines_keeper_and_its_watch(tmp_path):
     assert not inbox.claim(COND, fork="cc-lift", call=CALL, now=T0, state_dir=tmp_path)["claimed"]
     covering(tmp_path)
     refused = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 2 * MIN, state_dir=tmp_path)
-    assert not refused["claimed"] and "does not hold claimed stops yet" in refused["why"]
-    with inbox.transaction(tmp_path) as st:          # a bell started before this code: no RECEIPTS capability
-        st["sessions"][ONE]["bell"] = {"pid": os.getpid(), "witness": inbox._witness(os.getpid())}
-    assert "does not hold claimed stops yet" in inbox.claim(COND, fork="cc-lift", call=CALL, state_dir=tmp_path)["why"]
-    bell_up(tmp_path)
-    assert inbox.claim(COND, fork="cc-lift", call=CALL, state_dir=tmp_path)["why"] == "the inbox keeps no watch on it"
+    assert not refused["claimed"] and refused["why"] == "the engine's keeper has never run on this store"
+    keeper_up()
+    assert inbox.claim(COND, fork="cc-lift", call=CALL, state_dir=tmp_path)["why"] == "the engine keeps no watch on it"
     watched(tmp_path)
     got = inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", now=T0 + 3 * MIN, state_dir=tmp_path)
-    assert got["claimed"] and got["key"] == COND and got["item"] is None and got["title"] == "Inbox-001"
+    assert got["claimed"] and got["key"] == COND and got["item"] is None and got["title"] == "the engine"
     assert inbox.load(tmp_path)["watches"][COND]["claim"]["call"] == CALL
-    report = inbox.watch_report(inbox.load(tmp_path), alive=idle)
+    report = inbox.watch_report(inbox.load(tmp_path))
     assert report["watches"][0]["claimed_by"] == "cc-lift"
     assert "its stop goes to fork cc-lift's doorbell" in inbox.render_watches(report)
 
@@ -1227,7 +1071,7 @@ def test_taking_the_stop_is_not_delivery_only_a_receipt_for_the_printed_report_s
     n = taken(tmp_path)
     item = item_of(tmp_path, n)
     assert item["state"] == "delivering" and item["delivery"]["call"] == CALL and item["delivery"]["printed_at"]
-    assert "claim" not in inbox.load(tmp_path)["watches"][COND]
+    assert not inbox.load(tmp_path)["watches"][COND].get("claim")
     seen = []
     assert inbox.settle_claims(state_dir=tmp_path, now=T0 + 31 * MIN, receipt=reader("received", seen),
                                alive=running)["waiting"] == []
@@ -1281,18 +1125,20 @@ def test_a_lost_notice_returns_the_stop_to_the_batch_naming_the_forks_receipt(tm
     assert "returns to the batch" in inbox.render_log(inbox.read_log(tmp_path))
 
 
-def test_a_claimant_gone_before_taking_its_stop_returns_it_through_the_bell(tmp_path):
+def test_a_claimant_gone_before_taking_its_stop_returns_it_to_the_batch(tmp_path):
+    from engine.switchboard import watches as sb
+
     n = claimed_stop(tmp_path)["n"]
-    with inbox.transaction(tmp_path) as st:          # the doorbell's process ends (a restart, TaskStop) unheard
-        for claimed in (st["items"][str(n)], st["watches"][COND]):
-            claimed["claim"].update(pid=_gone_pid(), witness=None)
-    code, printed = ring_bell(tmp_path, Waits(), t0=T0 + 10 * MIN)
-    assert code == 2 and any("claimed stop returns to the batch (that doorbell ended before this stop)" in p
-                             for p in printed)
-    assert not any("No tick runs" in p or "arm one" in p for p in printed)
+    store = inbox.seats().store
+    (w,) = sb.live(store)                            # the doorbell's process ends (a restart, TaskStop) unheard
+    sb.update(store, w["id"], claim={**w["claim"], "pid": _gone_pid(), "witness": None})
+    with inbox.transaction(tmp_path) as st:          # the item's own copy of the claim
+        st["items"][str(n)]["claim"].update(pid=_gone_pid(), witness=None)
+    out = inbox.settle_claims(state_dir=tmp_path, now=T0 + 10 * MIN)
+    assert out["lapsed"] == [n]
     state = inbox.load(tmp_path)
     item = state["items"][str(n)]
-    assert item["state"] == "held" and "claim" not in item and "claim" not in state["watches"][COND]
+    assert item["state"] == "held" and not item.get("claim") and not state["watches"][COND].get("claim")
     assert item["summary"].endswith("· its fork's receipt [ap:RCPT01] (that doorbell ended before this stop)")
     assert [i["n"] for i in inbox.waiting(state)] == [n] and state["watches"][COND]["claim_lapsed"]["fork"] == "cc-lift"
 
@@ -1300,22 +1146,22 @@ def test_a_claimant_gone_before_taking_its_stop_returns_it_through_the_bell(tmp_
 def test_a_gone_claim_before_the_stop_never_holds_it_back(tmp_path):
     covering(tmp_path)
     watched(tmp_path)
-    bell_up(tmp_path)
+    keeper_up()
     inbox.claim(COND, fork="cc-lift", call=CALL, receipt="[ap:RCPT01]", pid=_gone_pid(), now=T0 + MIN,
                 state_dir=tmp_path)
-    code, printed = ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), program_facts=_finish)
+    got = ring_stop(tmp_path, facts_=_finish())
     state = inbox.load(tmp_path)
     (item,) = state["items"].values()
-    assert item["state"] == "held" and "claim" not in item and inbox.waiting(state) == [item]
+    assert got["to"] == "inbox" and item["state"] == "held" and not item.get("claim")
+    assert state["watches"][COND]["state"] == "rang" and inbox.waiting(state) == [item]
     assert "its fork's receipt [ap:RCPT01]" in item["summary"]
-    assert code == 2 and any("held for the batch" in p for p in printed)   # held, and the bell keeps watching
 
 
 def test_a_stop_rung_before_the_claim_is_claimed_unless_a_batch_has_taken_it(tmp_path):
     covering(tmp_path)
     watched(tmp_path)
-    ring_bell(tmp_path, Waits(**{COND: [(0, stop_output(COND, "Done."))]}), tick=True, program_facts=_finish)
-    bell_up(tmp_path)
+    keeper_up()
+    ring_stop(tmp_path, facts_=_finish())
     got = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 3 * MIN, state_dir=tmp_path)
     assert got["item"] == 1 and inbox.claimed(COND, state_dir=tmp_path)["state"] == "ready"
     released = inbox.release(COND, state_dir=tmp_path)
@@ -1341,7 +1187,7 @@ def test_an_inbox_successor_takes_over_claimed_and_delivering_stops_and_prune_ke
     inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 40 * MIN, state_dir=tmp_path, launcher=launch,
                 alive=alive)
     state = inbox.load(tmp_path)
-    assert state["current"] == TWO and state["items"][str(n)]["state"] == "delivering"
+    assert inbox.seats().holder("inbox").session == TWO and state["items"][str(n)]["state"] == "delivering"
     inbox.prune(state, T0 + 30 * 86400)
     assert str(n) in state["items"]                       # a stop a fork's doorbell holds is never pruned
     inbox.settle_claims(state_dir=tmp_path, now=T0 + 41 * MIN, receipt=reader("lost"), alive=gone)
@@ -1364,25 +1210,28 @@ def test_prune_is_the_role_queues_own_rule_and_keeps_a_sending_item_and_any_batc
     assert sorted(state["batches"]) == ["B0001", "B0002", "B0003"]   # every batch still out with the primary
 
 
-def test_a_program_moving_on_supersedes_a_claimed_stop_the_claimant_keeps_waiting(tmp_path):
+def test_a_program_moving_on_supersedes_a_claimed_stop_with_its_newer_ring(tmp_path):
     n = claimed_stop(tmp_path)["n"]
-    w = inbox.load(tmp_path)["watches"][COND]
-    assert inbox._reopen(w, T0 + 20 * MIN, tmp_path) == n
-    assert item_of(tmp_path, n)["state"] == "done" and inbox.claimed(COND, state_dir=tmp_path)["state"] == "waiting"
+    got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
+                    output=stop_output(COND, "A new Result: [ap:RESQ02]."), now=T0 + 20 * MIN)
+    assert got["n"] == 2
+    assert item_of(tmp_path, n)["state"] == "done" and "superseded by 📥2" in item_of(tmp_path, n)["note"]
+    look = inbox.claimed(COND, state_dir=tmp_path)      # the claimant's next stop is already its own
+    assert look["state"] == "ready" and look["item"]["n"] == 2
 
 
-def test_a_conductor_start_registers_its_program_while_the_inbox_covers_and_prints_todays_bytes_otherwise(
+def test_a_conductor_start_registers_its_program_and_the_watch_line_only_when_the_keeper_runs(
         world, tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     import oc_launch
-    from engine.seats import health as seats_health
     monkeypatch.setattr(inbox, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(seats_health, "_alive", alive)
     args = SimpleNamespace(self_resume=False, quick=True)
-    assert oc_launch.inbox_watch(COND, "[ap:PROGQ1]", args) is None and capsys.readouterr() == ("", "")
-    covering(tmp_path)
+    assert oc_launch.inbox_watch(COND, "[ap:PROGQ1]", args) is None
+    said = capsys.readouterr()
+    assert said.out == "" and "the caller arms its own doorbell too" in said.err     # registered, but no keeper
+    keeper_up()
     said = oc_launch.inbox_watch(COND, "[ap:PROGQ1]", args)
-    assert said.startswith("📥 Inbox-001 watches [ap:PROGQ1] (Conductor ses_cond") and "arm no doorbell" in said
+    assert said.startswith("📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond") and "arm no doorbell" in said
     w = inbox.load(tmp_path)["watches"][COND]
     assert (w["program"], w["conductor"], w["by"], w["state"]) == ("[ap:PROGQ1]", True, "oc.sh quick", "open")
     resumed = oc_launch.inbox_watch(COND2, "[ap:PROGQ1]", SimpleNamespace(self_resume=True, quick=False))

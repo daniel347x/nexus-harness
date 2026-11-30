@@ -665,16 +665,24 @@ def test_auto_with_a_full_program_rings_at_its_launch_whatever_the_line_says(wor
     assert "a full program's doorbell rings at its launch only" in out and "RING line" not in out
 
 
-def covering_inbox(cid, program, monkeypatch=None, *, primary=(True, "")):
-    """Inbox-001 covering with a live bell of this code, its watch on the quick Conductor `cid` (as its launch
-    registered it); with `monkeypatch`, every piece of the receipt answers (claim_identity, the primary)."""
+def keeper_up(ia, now=None):
+    """The engine's keeper's last pass on the inbox's store: one heartbeat row (engine.seats.health.keeper reads it;
+    without it a claim is refused and no watch is looked at)."""
     import os
+    moment = time.time() if now is None else now
+    with ia.seats().store.write("engine") as tx:
+        tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid) VALUES (1, 1, ?, ?, ?) "
+                   "ON CONFLICT(id) DO UPDATE SET started_at=excluded.started_at, ended_at=excluded.ended_at",
+                   (moment, moment, os.getpid()))
+
+
+def covering_inbox(cid, program, monkeypatch=None, *, primary=(True, "")):
+    """Inbox-001 covering, the engine's keeper alive, its watch on the quick Conductor `cid` (as its launch
+    registered it); with `monkeypatch`, every piece of the receipt answers (claim_identity, the primary)."""
     import oc_inbox_agent as ia
     ia.start("[ap:INBX01]", launcher=lambda *a: "ses_inbox1", check_host=False)
     ia.beat("ses_inbox1")
-    with ia.transaction() as st:
-        st["sessions"]["ses_inbox1"]["bell"] = {"pid": os.getpid(), "witness": ia._witness(os.getpid()),
-                                                "receipts": ia.RECEIPTS}
+    keeper_up(ia)
     assert ia.watch(cid, program=program, conductor=True, by="oc.sh quick",
                     alive=lambda s: (True, "alive"))["registered"]
     if monkeypatch is not None:
@@ -687,13 +695,19 @@ CALL = {"runtime": "claude", "manager": CALLER.conversation, "task_id": "bforkli
 
 
 def inbox_rings(ia, cid, kind="done"):
-    """The inbox's bell ringing the watched Conductor's stop, as one lap does (the bell is the one detector)."""
+    """The keeper's Switchboard step ringing the watched Conductor's stop, as one pass does (the keeper is the one
+    detector): the ring, then the row marked as that step's `_classify` marks it."""
+    from engine.switchboard import watches as sb
     w = ia.load()["watches"][cid]
     found = {"kind": "quick", "state": kind, "result": "[ap:LEG2]", "question": "Which schema?" if kind == "halted"
              else None, "landed": "Result", "card": None, "why": []}
-    facts = ia.ring_facts(w, 0, f"✅ {cid} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n",
-                          facts_reader=lambda p, **_: found)
-    return ia.ring(w, facts, 0, now=time.time(), band_reader=lambda: ("cold", "test"), mark="m1")[0]
+    ring_kind = "halt" if kind == "halted" else "result"
+    got = ia.ring(w, {"kind": ring_kind, "cause": "manager", "facts": found, "reasons": []}, now=time.time(),
+                  band_reader=lambda: ("cold", "test"),
+                  words=lambda target: (0, f"✅ {cid} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n"))
+    sb.update(ia.seats().store, w["id"], state="rang", last_item=got["n"], rang_at=time.time(),
+              rings=int(w.get("rings") or 0) + 1, kind="finished" if ring_kind == "result" else ring_kind)
+    return got["n"]
 
 
 def receipt(verdict):
@@ -751,7 +765,7 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
     assert out.endswith("🏁 its program stopped (📥1): [ap:ROOT21] finished, Result ready: [ap:LEG2]\n")
     item = ia.load()["items"]["1"]
     assert item["state"] == "delivering" and item["delivery"]["call"] == CALL and "printed_at" not in item["delivery"]
-    assert ia.waiting(ia.load()) == [] and "claim" not in ia.load()["watches"][cid]
+    assert ia.waiting(ia.load()) == [] and not ia.load()["watches"][cid].get("claim")
     assert ia.settle_claims(receipt=receipt("received"), alive=lambda e: False)["returned"] == [1]   # not printed
     assert ia.load()["items"]["1"]["state"] == "held"
 
@@ -804,8 +818,8 @@ def test_auto_now_leaves_the_program_with_the_inbox(world, monkeypatch, capsys):
     code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, final=ring_report("RING: NOW · a question for Dan"))
     out = capsys.readouterr().out
     assert code == 0 and [w[0] for w in waits.calls] == [FORK]
-    assert f"📥 Inbox-001 already watches [ap:ROOT23] (Conductor {cid})" in out and "🛎️" not in out
-    assert "claim" not in ia.load()["watches"][cid]
+    assert f"📥 The engine already watches [ap:ROOT23] (Conductor {cid})" in out and "🛎️" not in out
+    assert not ia.load()["watches"][cid].get("claim")
 
 
 @pytest.mark.parametrize("why", ["it is not a background task of this Manager (its output is not the Manager's task file)",
@@ -821,20 +835,25 @@ def test_auto_at_end_rings_now_exactly_as_today_when_any_piece_of_the_receipt_is
     out = capsys.readouterr().out
     assert code == 0 and "the inbox agent watches its program" in code.headline and len(waits.calls) == 1
     assert f"(this doorbell rings now: {why}; the inbox's batch carries its program's stop)" in out
-    assert "claim" not in ia.load()["watches"][cid]
+    assert not ia.load()["watches"][cid].get("claim")
 
 
-def test_a_refused_claim_rings_at_the_launch_and_leaves_the_stop_to_the_inbox(world, monkeypatch, capsys):
+def test_a_claim_that_cannot_be_recorded_rings_at_the_launch_and_leaves_the_stop_to_the_inbox(
+        world, monkeypatch, capsys):
+    """A claim the inbox cannot write (an unreadable record): the doorbell rings now, and its watch keeps the stop."""
     row, st = conductor(25)
     add(world, (row, st))
     cid = row["execution_id"]
     ia = covering_inbox(cid, "[ap:ROOT25]", monkeypatch)
-    with ia.transaction() as state:                  # the bell running is older code: no RECEIPTS capability
-        state["sessions"]["ses_inbox1"]["bell"].pop("receipts")
+
+    def unreadable(*_a, **_k):
+        raise RuntimeError("the inbox record is unreadable")
+    monkeypatch.setattr(ia, "claim", unreadable)
     code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program")
     out = capsys.readouterr().out
     assert code == 0 and "the inbox agent watches its program" in code.headline and len(waits.calls) == 1
-    assert "(its stop could not be claimed from the inbox: the inbox's bell does not hold claimed stops yet" in out
+    assert "(its stop could not be claimed from the inbox: the inbox record is unreadable)" in out
+    assert not ia.load()["watches"][cid].get("claim")
 
 
 def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkeypatch, capsys):
@@ -847,12 +866,12 @@ def test_at_max_the_claim_is_let_go_and_the_batch_carries_the_stop(world, monkey
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", max_s=12,
                   sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0])
     assert code == 2 and "arm nothing" in code.headline and t[0] == 12
-    assert "claim" not in ia.load()["watches"][cid]
+    assert not ia.load()["watches"][cid].get("claim")
     n = inbox_rings(ia, cid)                                       # its stop, after the call: the batch's
     assert [i["n"] for i in ia.waiting(ia.load())] == [n]
 
 
-def test_a_handover_lets_go_of_a_claimed_stop_and_wakes_the_inbox_to_arm_its_tick(world, monkeypatch, capsys):
+def test_a_handover_lets_go_of_a_claimed_stop_and_the_batch_carries_it(world, monkeypatch, capsys):
     row, st = conductor(27)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -865,7 +884,7 @@ def test_a_handover_lets_go_of_a_claimed_stop_and_wakes_the_inbox_to_arm_its_tic
         world["registry"].handed.add(FORK)
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", sleep=sleep)
     assert code == oc_backend.EXIT_HANDED_OVER and "HANDED OVER" in capsys.readouterr().out
-    assert woke == [("📥1", "a program's stop this doorbell let go")]
+    assert woke == []                    # nothing to arm: the engine's keeper advances the batch every pass
     assert [i["n"] for i in ia.waiting(ia.load())] == [1]
 
 
@@ -884,7 +903,7 @@ def test_a_manager_no_longer_the_primary_lets_its_stop_go_to_the_batch(world, mo
     assert code == 0 and "its stop goes to the current primary in the inbox's batch" in code.headline
     assert "but this Manager is no longer the current primary (Manager-Session-220 is)" in out
     assert ia.load()["items"]["1"]["state"] == "held" and [i["n"] for i in ia.waiting(ia.load())] == [1]
-    assert woke == ["📥1"]
+    assert woke == []                    # the keeper advances the batch: the doorbell wakes no one
 
 
 def test_a_newer_claim_takes_the_stop_and_the_older_doorbell_stops(world, monkeypatch, capsys):
@@ -919,7 +938,7 @@ def test_a_halt_stays_the_inbox_s_while_the_claimant_waits_for_the_end(world, mo
     assert item["state"] == "held" and "claim" not in item and ia.waiting(state) == [item]   # the halt bar's
 
 
-def test_at_max_with_no_inbox_covering_any_more_the_call_names_the_conductors_re_arm(world, monkeypatch, capsys):
+def test_at_max_with_the_keeper_gone_the_call_names_the_conductors_re_arm(world, monkeypatch, capsys):
     row, st = conductor(35)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -929,6 +948,7 @@ def test_at_max_with_no_inbox_covering_any_more_the_call_names_the_conductors_re
     def sleep(s):
         if t[0] == 0:
             ia.stop("ses_inbox1")                      # the inbox stands down with no successor
+            keeper_up(ia, now=time.time() - 3600)      # and the engine's keeper stops passing: nothing looks at it
         t[0] += s
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program", max_s=6, sleep=sleep, clock=lambda: t[0])
     out = capsys.readouterr().out
@@ -948,8 +968,8 @@ def test_a_stop_it_cannot_take_is_left_to_the_inbox_never_retried_in_a_loop(worl
     code, _ = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell="program",
                   sleep=lambda s: rung or rung.append(inbox_rings(ia, cid)))
     assert code == 0 and "its stop is the inbox's" in code.headline and len(refused) == 1
-    assert "its stop is already Inbox-001's (📥1, claimed)" in capsys.readouterr().out
-    assert [i["n"] for i in ia.waiting(ia.load())] == [1] and woke == ["📥1"]   # released: the batch carries it
+    assert "its stop is already the engine's (📥1, claimed)" in capsys.readouterr().out
+    assert [i["n"] for i in ia.waiting(ia.load())] == [1] and woke == []   # released: the batch carries it
 
 
 def test_the_older_names_are_the_one_bell():

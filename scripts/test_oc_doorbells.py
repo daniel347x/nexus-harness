@@ -268,11 +268,12 @@ def test_any_fork_doorbell_defaults_to_auto_which_may_wait_for_its_quick_program
 
 def test_a_watch_whose_stop_a_fork_doorbell_claimed_says_so():
     s = session(FORK, kind="fork", forked_from=M)
-    inbox = {"session": "ses_inbox1", "title": "Inbox-001", "bell": {"pid": 4242, "live": True},
+    inbox = {"keeper": {"live": True, "pid": 4242, "why": ""},
              "watches": [{"key": COND, "program": "[ap:PROGQ1]", "target": COND, "state": "open", "waiting": True,
                           "claimed_by": LIFT}]}
     output = db.render([M], scopes(record()), [], [], [s], [], 165, [], inbox=inbox)
-    assert f"  [ap:PROGQ1] · {COND} · open · a wait holds it · its stop goes to fork {LIFT}'s doorbell" in output
+    assert (f"  [ap:PROGQ1] · {COND} · open · the keeper looks at it · its stop goes to fork {LIFT}'s doorbell"
+            in output)
 
 
 def test_started_both_backends_and_successors_excludes_program_workers_and_helpers():
@@ -353,23 +354,24 @@ def test_another_managers_doorbell_counts_as_watched_without_showing_it_as_ours(
     assert f"watched · {OTHER}/other-task" in output and "re-arm:" not in output
 
 
-def test_the_inbox_agents_waits_are_listed_never_registered_and_what_it_watches_counts_as_watched():
+def test_the_engines_watches_are_listed_never_registered_and_what_it_watches_counts_as_watched():
     import time
     s = session(FORK, kind="fork", forked_from=M)
     item = {"session": s, "kind": "fork", "via": M}
     rang = 1_795_000_000
-    inbox = {"session": "ses_inbox1", "title": "Inbox-001", "bell": {"pid": 4242, "live": True},
+    inbox = {"keeper": {"live": True, "pid": 4242, "why": ""},
              "watches": [{"key": FORK, "program": "[ap:PROGQ1]", "target": FORK, "state": "open", "waiting": True},
                          {"key": "PROGF1", "program": "[ap:PROGF1]", "target": "ses_full1", "state": "rang",
                           "waiting": False, "rang_at": rang, "kind": "finished"}]}
     output = db.render([M], scopes(record()), [], [item], [s], [], 165, [], inbox=inbox)
-    assert output.startswith("0 doorbells live · 0 started sessions unwatched · the inbox agent watches 2")
-    assert "The inbox agent's waits (Inbox-001; a stop rides its next batch to the Manager):" in output
-    assert "  bell · live · pid 4242" in output and "  [ap:PROGQ1] · " + FORK in output
+    assert output.startswith("0 doorbells live · 0 started sessions unwatched · the engine watches 2")
+    assert ("The engine's watches (for the Manager on duty: a change of state reaches it, the inbox's batch while "
+            "it covers, else the primary at once):") in output
+    assert "  keeper · live · pid 4242" in output and "  [ap:PROGQ1] · " + FORK in output
     assert (f"  [ap:PROGF1] · ses_full1 · rang · rang {time.strftime('%H:%M', time.gmtime(rang))} UTC (finished)"
             in output)
-    assert "watched · inbox/Inbox-001" in output and "re-arm:" not in output
-    quiet = {"session": None, "title": None, "bell": {"pid": None, "live": False}, "watches": []}
+    assert "watched · engine/watch" in output and "re-arm:" not in output
+    quiet = {"keeper": {"live": False, "pid": None, "why": ""}, "watches": []}
     assert db.render([M], scopes(record()), [], [], [], [], 165, inbox=quiet) == \
         db.render([M], scopes(record()), [], [], [], [], 165)
 
