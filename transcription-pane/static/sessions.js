@@ -5119,8 +5119,13 @@
         session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
         (isOpenCode(session) && !!session.managerClaim);
     }
-    function chooseTarget({target}) {
-      if(!isOpenCode(target.session) && ref(target.session.targetRef))useTarget(target.session.targetRef,true);
+    function chooseTarget({target,intent}) {
+      if(isOpenCode(target.session)) {
+        // Attachment idles the presenter, not a deliberate Manager choice's existing validation.
+        // Validate the mounted session, which need not be the fresh object made by openOpenCode.
+        if(selection.attached(target.viewId) && viewIdOfSession(state.session,state.scope,state.leaf)===target.viewId)
+          void validateOpenCodeManager(state.session,state.generation,{autoTarget:true,intent});
+      } else if(ref(target.session.targetRef))useTarget(target.session.targetRef,true);
     }
     function settleTarget({target}) {
       if(!isOpenCode(target.session) && state.session===target.session && !target.session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
@@ -5129,15 +5134,18 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop open adapter: preserve History conversion and the view-only identity mark, then route the canonical view and shell scope through the one selection owner. Auto-targeting Managers use its synchronous target handoff; read-only opens never do. Same-view reselect attaches the loaded model, while explicit Reload opens anew. No browsing wakes a process.,
+    //   comment=The desktop open adapter: reject a superseded supplied intent before any shell change, preserve History conversion and the view-only mark, and give cached recorded facts the target's current canonical view identity. Auto-targeting Managers use the owner's target handoff; read-only opens never do. Same-view reselect keeps the loaded model and a deliberate OpenCode Manager choice still validates its Send handoff without presenting again; explicit Reload opens anew. No browsing wakes a process.,
     // ]
     function browse(session, scope=null, leaf=null, {readOnly=false,intent=null,reload=false}={}) {
+      if(intent && !selection.current(intent))return Promise.resolve({outcome:'superseded',intent});
       if(archived(session) && session.backend!=='history')session=historySession(session);
       const identity=identityOf(session);
       if(readOnly)state.viewOnly=identity;else if(state.viewOnly && state.viewOnly!==identity)state.viewOnly=null;
       const viewOnly=state.viewOnly===identity;
       const s=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
       const target={...bindingIdentity(session,s,leaf),viewId:viewIdOfSession(session,s,leaf),session,shellScope:s,facts:session};
+      // Cached descriptors retain recorded facts across scope changes, not the old scope's view identity.
+      target.facts={...session,descriptor:{...describe(session,target),viewId:target.viewId,sessionKey:target.sessionKey}};
       return !viewOnly && autoTargets(session,s) ? selection.chooseManager(target,{intent,reload}) :
         selection.chooseView(target,{readOnly:viewOnly,intent,reload});
     }
@@ -5161,7 +5169,7 @@
     //   id=opc-pane@presentView,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
+    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path under this open's intent. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
     // ]
     async function presentView(session,scope,leaf,{readOnly,intent}) {
       const childGeneration=state.childGeneration;
@@ -5199,7 +5207,7 @@
       state.leaf=leaf;
       // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
       // an empty or still-loading conversation is still usable as a target.
-      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly}) : null;
+      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
       await model.open({binding:viewBinding(),viewId:identityOf(session)});
       if(!selection.current(intent))return {outcome:'superseded'};
       selection.attach(viewIdOfSession(session,scope,leaf),model);
@@ -5295,16 +5303,16 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of a selected OpenCode Manager by its full sid, beside the history read: a genuine root Manager gets its witness, model and per-Manager context, then the parent editor is auto-targeted (not when browse opened it view-only: autoTarget false); any other answer or a failure leaves the conversation exactly view-only and the editor's target untouched. Never launches, resumes, sends or controls anything.,
+    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. Other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
     // ]
-    async function validateOpenCodeManager(session,generation,{autoTarget=true}={}) {
+    async function validateOpenCodeManager(session,generation,{autoTarget=true,intent=null}={}) {
       try {
         const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
-        if(generation!==state.generation || state.session!==session)return false;
+        if(generation!==state.generation || state.session!==session || (intent && !selection.current(intent)))return false;
         if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
         return applyOpenCodeManager(session,data,{autoTarget});
       } catch(e) {
-        if(generation===state.generation && state.session===session) {
+        if(generation===state.generation && state.session===session && (!intent || selection.current(intent))) {
           session.managerError=String(e.message || e).slice(0,200);
           const authority=e.code===409 && (e.status==='not-manager' || e.status==='identity');
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
