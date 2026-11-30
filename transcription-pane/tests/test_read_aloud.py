@@ -1326,7 +1326,7 @@ class ExplicitVoiceTests(unittest.TestCase):
 
         threads = [threading.Thread(target=lambda: replies.append(store.audio(saved["id"], 0)), name="legacy-base"),
                    threading.Thread(target=lambda: replies.append(store.audio(saved["id"], 0, voice_id="voice-fixture")), name="explicit-base")]
-        with mock.patch.object(store, "_audio_path", side_effect=watched_path):
+        with patch.object(store, "_audio_path", side_effect=watched_path):
             threads[0].start()
             try:
                 self.assertTrue(started.wait(5))
@@ -1358,7 +1358,7 @@ class ExplicitVoiceTests(unittest.TestCase):
 
         flight.acquire()
         thread = threading.Thread(target=lambda: outcome.append(store.audio(saved["id"], 0, voice_id="voice-fixture")))
-        with mock.patch.object(store, "_audio_path", side_effect=watched_path):
+        with patch.object(store, "_audio_path", side_effect=watched_path):
             thread.start()
             try:
                 self.assertTrue(entered.wait(5))
