@@ -22,7 +22,7 @@
       'm.html',cssPath,'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js',appPath,'tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','status-toast.css','status-toast.js'].map(read));
-    const reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const reader=await read('conversation-reader.js'),selection=await read('conversation-selection.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
     window.caretFixture={errors:[]};
     const mock=`
       const fixture=parent.caretFixture;
@@ -40,7 +40,7 @@
     // page scrollbar overlays the page (no width); a desktop one would come and go with the shell's locked document.
     const safari='#m-draft{overflow-anchor:none}html{scrollbar-width:none}';
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+safari+'</style><style>'+statusToastCss+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,statusToast,reader,app].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,statusToast,reader,selection,app].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await sleep(300);
     const w=frame.contentWindow,d=w.document,box=d.getElementById('m-draft'),strip=d.getElementById('m-thumb');
     // Forty paragraphs, then the one Dan appends to.

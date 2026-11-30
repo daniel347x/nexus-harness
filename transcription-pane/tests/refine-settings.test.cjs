@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 
 const staticDir = path.join(__dirname, '..', 'static');
 const sources = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js']
@@ -227,7 +228,7 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
     } };
   vm.createContext(phoneCtx);
   vm.runInContext(__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js')
-    + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
+    + '\n' + __u23Selection + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
   const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
     resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));
   // (m.js's own resolverStorage is internal; the same keys through the same resolver give the same answer.)

@@ -139,7 +139,7 @@
   const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
     const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
   try {
-    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?row+await r.text()+
+    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+row+await r.text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''):'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');

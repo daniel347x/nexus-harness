@@ -28,7 +28,7 @@
     const libs=['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js',
       'read-aloud-doc.js','read-aloud.js','refine-view.js','edit-records.js','note-editor.js','reply.js','marks.js','item-stars.js','seen-latest.js','quota-halt.js','manager-order.js',
-      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation-reader.js'];
+      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation-reader.js','conversation-selection.js'];
     const [html,app,...rest]=await Promise.all(['m.html',Q.get('app')||'m.js',...styles,...libs].map(read));
     const css=rest.slice(0,styles.length),scripts=rest.slice(styles.length);
     record('the fixture loaded the actual m.html, its styles and '+(Q.get('app')||'m.js')+' with marks.js, item-stars.js, reply.js and read-aloud.js at '+innerWidth+'×'+innerHeight,

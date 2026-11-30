@@ -4,6 +4,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+// conversation-selection.js: not executed here (source-text assertions only)
 const path = require('node:path');
 const vm = require('node:vm');
 

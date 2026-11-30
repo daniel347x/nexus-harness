@@ -72,7 +72,7 @@
       const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
       const r=await fetch(new URL(name,base)),bytes=r.ok?row+await r.text():'';
       const presenter=r.ok && (name==='conversation.js'||name==='sessions.css')?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'';
-      if(name!=='conversation.js')return bytes+presenter;
+      if(name!=='conversation.js')return ((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+bytes+presenter;
       const rounds=await fetch(new URL('conversation-rounds.js',base));
       if(rounds.status===404){window.u26RoundsModule='absent';return bytes+presenter;}
       if(!rounds.ok)throw Error('Rounds loader response: '+rounds.status);

@@ -19,6 +19,7 @@ const scripts = [
   ['tool-preview-core.js', fs.readFileSync(path.join(__dirname,
     '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8')],
   ['conversation-presenter.js', read('conversation-presenter.js')],
+  ['conversation-selection.js', read('conversation-selection.js')],
   ['sessions.js', read('sessions.js')]
 ];
 const envelope = fields => ({schemaVersion: 1, backend: 'claude', ...fields});

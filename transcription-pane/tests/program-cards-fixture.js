@@ -34,7 +34,7 @@
     const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+
       (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-    const [html,css,conversationReader,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-reader.js','conversation.js','sessions.js','manager-order.js','m-programs.css','glare.css',
+    const [html,css,conversationReader,selection,model,viewer,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','conversation-reader.js','conversation.js','conversation-selection.js','sessions.js','manager-order.js','m-programs.css','glare.css',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
     const mock=`
@@ -86,7 +86,7 @@
     const ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+css+(phone?phoneCss+glare:'')+'</style></head>')
-      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,conversationReader,model,viewer.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,conversationReader,selection,model,viewer.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
         'window.api=opcClaudeHistory.create(document);api.state.inventory=fixture.rows;api.state.inventoryAt=Date.now();api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'</script>').join('')+'</body>');
     await ready;await sleep(30);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,style=n=>w.getComputedStyle(n);

@@ -239,7 +239,7 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
     Date, performance, queueMicrotask, setTimeout: clock.setTimeout, clearTimeout() {}, setInterval() {}};
   vm.createContext(ctx);
   if (fs.existsSync(path.join(root, 'conversation-presenter.js'))) ctx.document = dom.doc;
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
     vm.runInContext(source(name), ctx, {filename: name});
   const modelAPI = ctx.opcConversation, projection = ctx.opcConversationRow, seenAPI = ctx.opcSeenLatest;
   let model, realTracker, pulses = 0;
@@ -676,7 +676,7 @@ async function inertPresenterFixture({direct = false} = {}) {
     getComputedStyle: dom.win.getComputedStyle, localStorage: H.makeStorage()};
   ctx.window = ctx; ctx.parent = ctx;
   vm.createContext(ctx);
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js'])
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'marks.js', 'item-stars.js'])
     vm.runInContext(source(name), ctx, {filename: name});
   for (const name of ['tool-record-text.js', 'tool-preview-core.js'])
     vm.runInContext(fs.readFileSync(path.join(__dirname,
