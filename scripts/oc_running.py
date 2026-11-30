@@ -362,12 +362,14 @@ def live_children(inventory, active_ids):
 
 def session_role(inventory, sid, session):
     """The shared seat-role classifier for the lean rows and the running JSON: conductor when the session
-    owns registry bindings (or is a root conductor agent), else metadata kind, else worker/session, with
+    owns registry bindings (or is a root conductor agent that is not a fork: a Conductor's fork keeps its
+    base's agent, so its `kind: fork` label is read first), else metadata kind, else worker/session, with
     quick workers/helpers named. Manager conversations render their own role in the JSON envelope."""
     owners = inventory.owners
     s = session if isinstance(session, dict) else {}
     md = metadata(s)
-    role = "conductor" if sid in owners.bindings or (s.get("agent") == "conductor" and not s.get("parentID")) else md.get("kind") or ("worker" if s.get("parentID") else "session")
+    root_conductor = s.get("agent") == "conductor" and not s.get("parentID") and md.get("kind") != "fork"
+    role = "conductor" if sid in owners.bindings or root_conductor else md.get("kind") or ("worker" if s.get("parentID") else "session")
     if md.get("quick") and role in ("seat", "helper"):
         role = "quick-helper" if role == "helper" else "quick-worker"
     return role

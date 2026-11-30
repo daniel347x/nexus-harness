@@ -54,6 +54,26 @@ class Grouping(unittest.TestCase):
         self.assertTrue(e.label.startswith("Program [ap:PROG01]"))
         self.assertEqual({s["id"] for s in view.workers(e, "c")}, {"seat", "helper"})
 
+    def test_a_conductor_fork_is_a_member_beneath_its_base_never_a_conductor(self):
+        """A Conductor's fork keeps its base's agent `conductor` (a native fork): its `kind: fork` label is read
+        first, so the boom, oc.sh view and the usage ledger's conductors set keep the base alone (contract [ap:CCKOJZ]
+        §9.4, U2)."""
+        base = session("c", "[ap:PROG01]-007 · Real name", updated=1, agent="conductor",
+                       md={"kind": "conductor", "program": "[ap:PROG01]", "conductor_n": 7})
+        fork = session("f", "[ap:PROG01]-007 ▸ 🍴 Conductor fork · [ap:RET001]", updated=50, agent="conductor",
+                       md={"kind": "fork", "fork_source": "conductor", "forked_from": "c", "conductor_sid": "c",
+                           "conductor_id": "c", "conductor_n": 7, "program": "[ap:PROG01]", "program_core": "PROG01",
+                           "returns": "[ap:RET001]"})
+        helper = session("h", updated=60, md={"kind": "helper", "parent_seat": "f", "program": "[ap:PROG01]",
+                                              "conductor_sid": "c", "conductor_n": 7})
+        view = ViewEntries([base, fork, helper])
+        self.assertEqual(len(view.recent), 1)
+        e = view.recent[0]
+        self.assertEqual(e.key, ("program", "[ap:PROG01]"))
+        self.assertEqual([s["id"] for s in e.conductors], ["c"])
+        self.assertEqual(e.numbers, {"c": 7})
+        self.assertEqual({s["id"] for s in view.workers(e, "c")}, {"f", "h"})
+
     def test_manager_five_native_jobs_and_helpers_are_six_entries(self):
         m = session("m", "Manager-Session-169", updated=10, agent="manager")
         leads = [session(f"job{i}", f"Job {i}", i, parent="m", agent="manager-quick") for i in range(5)]

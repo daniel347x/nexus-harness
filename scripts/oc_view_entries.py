@@ -122,7 +122,8 @@ class ViewEntries:
             for s in e.members:
                 md = metadata(s)
                 match = CONDUCTOR_RE.match(str(s.get("title") or "")) if not s.get("parentID") else None
-                if s["id"] in bindings or (not s.get("parentID") and md.get("kind") not in ("seat", "helper", "warm")
+                # The label first: a Conductor's fork (kind fork) keeps its base's agent, never its role.
+                if s["id"] in bindings or (not s.get("parentID") and md.get("kind") not in ("seat", "helper", "warm", "fork")
                                            and (match or s.get("agent") == "conductor")):
                     e.conductors.append(s)
                     n = numbered.get(s["id"]) or (match.group(2) if match else None)

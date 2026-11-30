@@ -16,6 +16,7 @@ public helpers (`manager_fork_prompt`, `launch_doctrine`, `wait_any`, `fork_wait
 """
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1077,3 +1078,465 @@ def test_an_unavailable_claude_host_still_fails_a_claude_forklifts_lookup(monkey
     assert found == [] and unknown and "Claude host unavailable" in unknown
     with pytest.raises(oc_backend.SeatError):
         oc_seat.launched_conductors("cc-7c1f0e2a-9b3d-4e5f-6001-122334455aab")
+
+
+# ------------------------------------------------------------------------------------ a Conductor's fork --self (U2)
+# Contract [ap:CCKOJZ] §9.2-§9.6 with rulings R1-R12 on OpenCode: oc_manager_fork.start_conductor, the Manager door's
+# parts widened. Dark (R3): oc_seat reaches it only once CONDUCTOR_FORK_OPENCODE_RELEASED, which these tests bypass by
+# calling the door directly or by setting the flag in their own fixture.
+
+PROG = "[ap:PROGRM]"
+RET, RET2 = "[ap:RET001]", "[ap:RET002]"
+CONDUCTOR_MD = {"stamp_v": 1, "row": "CONDUCTOR", "row_by": "default", "leg": 1, "socket": None,
+                "launcher": "oc_launch", "program": PROG, "kind": "conductor", "conductor_n": 7, "quick_program": True,
+                "manager_session": "227", "launched_by": "ses_the_launching_fork"}   # oc_launch's, as copied
+
+
+@pytest.fixture
+def conducting(native, monkeypatch):
+    """`native`'s server, fork, send and lock fakes, around an OpenCode Conductor (-007 of PROG) its registry binds."""
+    native["session"].update({"agent": "conductor", "title": f"{PROG}-007 · the program",
+                              "metadata": dict(CONDUCTOR_MD)})
+    native.update(bound=(ME, 7), registry=[], roots=[], quick=False, doors=[])
+
+    async def current_conductor(program, **kw):
+        native["registry"].append(program)
+        if isinstance(native["bound"], Exception):
+            raise native["bound"]
+        return native["bound"]
+    monkeypatch.setattr(oc_seat, "current_conductor", current_conductor)
+
+    def root_is_quick(program):
+        native["roots"].append(program)
+        if isinstance(native["quick"], Exception):
+            raise native["quick"]
+        return native["quick"]
+    monkeypatch.setattr(oc_seat, "root_is_quick", root_is_quick)
+    monkeypatch.setattr(oc_seat, "stamp_sender", lambda: (ME, "conductor"))
+    monkeypatch.setattr(forks, "call_proof", lambda session, title, **kw: (native["doors"].append(kw.get("door")),
+                                                                         native["proof"])[1])
+
+    def forbidden(*a, **k):
+        pytest.fail("a Conductor's door wrote Workflowy, used a socket, a fork packet or a result AP")
+    for name in ("Workflowy", "guard_socket", "fork_receipt", "SocketRunNumber"):
+        monkeypatch.setattr(oc_seat, name, forbidden)
+    for name in ("begin", "gather", "save_when_ready"):
+        monkeypatch.setattr(forks.oc_fork_packet, name, forbidden)
+    return native
+
+
+def fork_self(state, *returns, note=None, **kw):
+    kw.setdefault("environ", {"OPENCODE_SESSION_ID": ME})
+    return forks.start_conductor(returns=list(returns), note=note, **kw)
+
+
+def conductor_metadata(**over):
+    """§9.4 on OpenCode (R5, R6, R9): the same keys as the Claude fork's labels plus conductor_sid, the Manager door's
+    native start keys, every launch-stamp key, and the base's misleading keys cleared over its copied metadata."""
+    meta = {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
+            "launcher": "oc_seat.fork_self_conductor", "program": PROG,
+            "kind": "fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
+            "conductor_n": 7, "program_core": "PROGRM", "returns": f"{RET} {RET2}", "fork_point": "call",
+            "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "variant": "high",
+            "model_ref": "openrouter/deepseek-v4.1-flash-1017#high",
+            "context_target": oc_common.profile_target(oc_common.context_profile("deepseek-v4.1-flash-1017"),
+                                                       1_000_000, role="conductor"),
+            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None}
+    meta.update(over)
+    return meta
+
+
+def test_a_conductor_forks_itself_natively_with_section_9_4s_metadata_title_and_first_message(conducting, capsys,
+                                                                                              monkeypatch, tmp_path):
+    fork = fork_self(conducting, RET, RET2)
+    meta = conductor_metadata()
+    assert fork == oc_seat.ConductorFork(NEW, CALL, True)
+    assert conducting["forks"] == [{"source": ME, "title": f"{PROG}-007 ▸ 🍴 Conductor fork · {RET}, {RET2}",
+                                    "metadata": meta, "before": NEXT}]
+    assert meta["context_target"] == 0.70                       # R6: the Conductor profile's own target
+    assert conducting["events"] == ["fork", "send", "patch"]    # no receipt, no set_model, no packet
+    assert conducting["models"] == [] and conducting["session"]["model"] == MODEL   # the base's model, never switched
+    # §9.6 as written (R7, R12), alone: no packet, no result page, no launch doctrine, no foreground addition.
+    assert conducting["sends"] == [{"sid": NEW, "stamp": oc_seat.send_stamp_for("launch", leg=1),
+                                    "prompt": oc_seat.conductor_fork_prompt(
+                                        sid=NEW, base=ME, n=7, program=PROG, returns=[RET, RET2], note=None,
+                                        quick=False, runtime="opencode")}]
+    assert conducting["sends"][0]["stamp"] == {"v": 1, "kind": "launch", "sender": ME, "sender_kind": "conductor",
+                                               "leg": 1}
+    assert conducting["api"].requests == [("PATCH", f"/api/session/{NEW}", {"metadata": {
+        **meta, "fork_launch_pending": False, "fork_prompt": FIRST}})]
+    door = conducting["doors"][0]                                # the proof is U1's Conductor door, its exact words
+    assert (door.who, door.needle) == ("Conductor", "--self")
+    assert door.matches(oc_seat._shell_words(f'oc_seat.sh fork --self --return "{RET}" --return "{RET2}"'))
+    assert conducting["registry"] == [PROG] and conducting["roots"] == [PROG]
+    out = capsys.readouterr().out
+    assert (f"🍴 CONDUCTOR FORK {NEW} · fork of {ME} (Conductor -007 of {PROG}) · "
+            f"openrouter/deepseek-v4.1-flash-1017#high · returns: {RET}, {RET2}\n") in out
+    assert f"   first message {FIRST} · context 200,000/1,000,000 · boundary before {NEXT}\n" in out
+    assert "beside" not in out and "foreground" not in out
+    # The label every reader keys on: wait --fork routes it to the Conductor fork's bell, never a Manager's.
+    assert oc_backend.conductor_fork(meta)
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=20: {"id": NEW, "metadata": meta})
+    assert oc_seat.conductor_fork_of(NEW, claude=False) is True
+    assert claims_file(conducting, tmp_path) == {CALL: {"state": "sent", "id": NEW, "entry": ENTRY, "message": FIRST}}
+
+
+def test_a_note_only_conductor_fork_and_one_with_returns_and_a_note(conducting, capsys):
+    """R5 with R9: a --note-only fork is titled `· note`, labelled returns "" and announced `returns: none · note`; with
+    returns and a note the title lists the returns only."""
+    fork_self(conducting, note="the Manager asks whether U2 may start")
+    first = conducting["forks"][-1]
+    assert (first["title"], first["metadata"]["returns"]) == (f"{PROG}-007 ▸ 🍴 Conductor fork · note", "")
+    assert "Returns: none. Note: the Manager asks whether U2 may start. Do what" in conducting["sends"][-1]["prompt"]
+    assert f"{ME} (Conductor -007 of {PROG}) · openrouter/deepseek-v4.1-flash-1017#high · returns: none · note\n" in \
+        capsys.readouterr().out
+    conducting["proof"] = (ENTRY, "tool_second", True, NEXT)
+    fork_self(conducting, RET, note=f"fork {NEW} died on this return")
+    both = conducting["forks"][-1]
+    assert (both["title"], both["metadata"]["returns"]) == (f"{PROG}-007 ▸ 🍴 Conductor fork · {RET}", RET)
+    assert f"· returns: {RET} · note\n" in capsys.readouterr().out
+
+
+def test_the_forks_target_is_its_bases_stamped_one_and_a_variant_changes_only_its_level(conducting):
+    """R6: a base's own stamped target wins over the profile's Conductor target; --variant is set_model on the fork."""
+    conducting["session"]["metadata"]["context_target"] = 0.6
+    fork_self(conducting, RET, variant="max")
+    meta = conducting["forks"][0]["metadata"]
+    assert (meta["context_target"], meta["variant"], meta["model_ref"]) == (
+        0.6, "max", "openrouter/deepseek-v4.1-flash-1017#max")
+    assert conducting["models"] == [(NEW, {**MODEL, "variant": "max"})] and conducting["session"]["model"] == MODEL
+    assert conducting["events"] == ["fork", "set_model", "send", "patch"]
+
+
+def test_the_first_message_follows_the_roots_policy_profile_never_the_quick_program_label(conducting):
+    fork_self(conducting, RET)                                   # label quick_program True, the root says full
+    assert "📥 When a worker returns [ap:IFLO88]" in conducting["sends"][-1]["prompt"]
+    conducting["quick"] = True
+    conducting["proof"] = (ENTRY, "tool_second", True, NEXT)
+    fork_self(conducting, RET)
+    assert conducting["sends"][-1]["prompt"] == oc_seat.conductor_fork_prompt(
+        sid=NEW, base=ME, n=7, program=PROG, returns=[RET], note=None, quick=True, runtime="opencode")
+    assert "⚡ QUICK PROGRAM [ap:XUWU84]" in conducting["sends"][-1]["prompt"]
+
+
+def test_a_legacy_conductor_with_no_kind_is_admitted_on_its_agent(conducting):
+    md = {k: v for k, v in CONDUCTOR_MD.items() if k != "kind"}
+    conducting["session"]["metadata"] = md
+    assert fork_self(conducting, RET) == oc_seat.ConductorFork(NEW, CALL, True)
+
+
+@pytest.mark.parametrize("session,words", [
+    ({"agent": "manager", "metadata": None, "title": "Manager-Session-227"},
+     "is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title \"‹what›\"`"),
+    ({"metadata": {**CONDUCTOR_MD, "kind": "fork", "fork_source": "conductor", "forked_from": "ses_base"}},
+     "is a fork, and a fork never forks: write the in_flight rows and the next_step; the base runs them"),
+    ({"agent": "manager", "metadata": {"kind": "fork", "fork_source": "manager", "forked_from": "ses_m", "quick": True}},
+     "is a fork, and a fork never forks"),
+    ({"metadata": dict(CONDUCTOR_MD), "fork": {"sessionID": "ses_base"}}, "is a fork, and a fork never forks"),
+    ({"agent": "quick-ds41-flash", "metadata": {"kind": "seat", "program": PROG, "conductor_n": 7}},
+     "is a seat session; a worker or lead seat starts helpers with `oc.sh seat quick … --parent-seat`"),
+    ({"agent": "quick-ds41-flash", "metadata": {"kind": "helper", "parent_seat": "ses_lead"}}, "is a helper session"),
+    ({"agent": "build", "metadata": None}, "is a build session"),
+    ({"parentID": "ses_parent"}, "is a native sub-session of ses_parent; a subagent's call never forks its Conductor"),
+])
+def test_anyone_but_a_conductor_is_refused_in_plain_words(conducting, tmp_path, session, words):
+    conducting["session"].update(session)
+    with pytest.raises(SystemExit) as refused:
+        fork_self(conducting, RET)
+    text = str(refused.value)
+    assert text.startswith(f"❌ fork --self is a Conductor's own: {ME} ") and words in text, text
+    assert text.endswith("Nothing started.")
+    assert conducting["forks"] == conducting["events"] == conducting["registry"] == conducting["doors"] == []
+    assert claims_file(conducting, tmp_path) is None
+
+
+def test_every_other_conductor_refusal_says_nothing_started_and_names_the_fallback(conducting, tmp_path):
+    def refused(match, **kw):
+        with pytest.raises(SystemExit, match=match + ".*Nothing started. Handle the return yourself, as before the "
+                                                     "Conductor fork"):
+            fork_self(conducting, RET, **kw)
+        assert conducting["forks"] == [] and claims_file(conducting, tmp_path) is None
+    refused("could not be read", environ={})
+    conducting["bound"] = ("ses_another", 8)
+    refused(f"{ME} is not the live Conductor \\[ap:PROGRM\\]'s registry binds \\(its live row is ses_another, -008\\)")
+    conducting["bound"] = None
+    refused("it has no live row\\)")
+    conducting["bound"] = RuntimeError("daemon down")
+    refused("the registry of \\[ap:PROGRM\\] could not be read \\(daemon down\\)")
+    conducting["bound"] = (ME, 7)
+    for md in ({**CONDUCTOR_MD, "conductor_n": "7"}, {**CONDUCTOR_MD, "program": None}):
+        conducting["session"]["metadata"] = md
+        refused("metadata carries no program and conductor_n")
+    assert conducting["doors"] == []                             # every refusal above came before the proof
+    conducting["session"]["metadata"] = dict(CONDUCTOR_MD)
+    conducting["quick"] = RuntimeError("root gone")              # after the proof and the room, as on Claude Code
+    refused("the root note of \\[ap:PROGRM\\] could not be read for its policy.profile \\(root gone\\)")
+
+
+def test_one_call_makes_one_conductor_fork_and_no_live_fork_cap_applies(conducting, tmp_path):
+    fork_self(conducting, RET)
+    with pytest.raises(SystemExit, match=f"this call already made a fork: {NEW} \\(tool call {CALL}\\); one call makes "
+                                         "one fork. Nothing started"):
+        fork_self(conducting, RET)
+    claims = tmp_path / "manager-forks" / (ME + ".json")
+    claims.unlink()                                              # the server's own stamp refuses it as well
+    conducting["sessions"] = [{"id": "ses_made", "metadata": {"forked_from": ME, "fork_call": CALL}}]
+    with pytest.raises(SystemExit, match="this call already made a fork: ses_made"):
+        fork_self(conducting, RET)
+    busy = [{"id": f"ses_live_{i}", "metadata": {"kind": "fork", "fork_source": "conductor", "forked_from": ME,
+                                                 "returns": RET, "fork_call": f"tool_{i}"},
+             "time": {"created": NOW_MS}} for i in range(13)]
+    conducting["sessions"], conducting["active"] = busy, {s["id"] for s in busy}
+    conducting["proof"] = (ENTRY, "tool_new", True, NEXT)
+    assert fork_self(conducting, RET2).eid == NEW                # thirteen live: the doctrine, not a refusal (§14)
+    assert len(conducting["forks"]) == 2
+
+
+def test_a_live_fork_of_this_base_prints_beside_and_tells_the_new_fork(conducting, capsys):
+    since_ms = NOW_MS - 120_000
+    beside = {"id": "ses_beside", "metadata": {"kind": "fork", "fork_source": "conductor", "forked_from": ME,
+                                               "returns": f"{RET2} [ap:RET003]", "fork_call": "tool_old"},
+              "time": {"created": since_ms}}
+    noted = {"id": "ses_noted", "metadata": {**beside["metadata"], "returns": "", "fork_call": "tool_older"},
+             "time": {"created": since_ms}}
+    ended = {**beside, "id": "ses_ended", "metadata": {**beside["metadata"], "fork_call": "tool_oldest"}}
+    other = {**beside, "id": "ses_otherbase", "metadata": {**beside["metadata"], "forked_from": "ses_someone"}}
+    conducting["sessions"] = [beside, noted, ended, other]
+    conducting["active"] = {"ses_beside", "ses_noted", "ses_otherbase"}
+    fork_self(conducting, RET)
+    since = time.strftime("%H:%MZ", time.gmtime(since_ms / 1000))
+    out = capsys.readouterr().out
+    assert f"⚠️ beside: ses_beside on {RET2}, [ap:RET003], since {since}\n" in out
+    assert f"⚠️ beside: ses_noted on a note, since {since}\n" in out
+    assert "ses_ended" not in out and "ses_otherbase" not in out
+    assert out.index(f"🍴 CONDUCTOR FORK {NEW}") < out.index("⚠️ beside: ses_beside")
+    assert conducting["sends"][0]["prompt"].endswith(
+        f"\nBeside you: ses_beside is handling {RET2}, [ap:RET003] since {since}; ses_noted is handling a note since "
+        f"{since}. Read ConductorState again just before each edit.")
+
+
+def test_unknown_live_forks_are_one_line_and_the_fork_goes_on(conducting, monkeypatch, capsys):
+    monkeypatch.setattr(forks, "oc_status", lambda: (False, {}))
+    assert fork_self(conducting, RET).eid == NEW
+    out = capsys.readouterr().out
+    assert ("⚠️  this Conductor's live forks could not be listed (❓ OpenCode live-fork status is unknown.); forking "
+            "anyway\n") in out
+    assert not conducting["sends"][0]["prompt"].count("Beside you")
+
+
+def test_past_the_room_an_opencode_conductor_is_told_to_hand_off_unless_it_insists(conducting, tmp_path, capsys):
+    conducting["context"] = (0.70, 700_000, 1_000_000)
+    with pytest.raises(SystemExit) as refused:
+        fork_self(conducting, RET)
+    assert str(refused.value) == ("❌ the Conductor is at 70% of its window, past the 65% fork limit: hand off: your "
+                                  "successor forks with a fresh window, or, in an emergency, run the same call again "
+                                  "with `--allow-high-context`. Nothing started.")
+    assert conducting["forks"] == [] and claims_file(conducting, tmp_path) is None
+    fork_self(conducting, RET, allow_high_context=True)
+    assert "⚠️ forking at 70% of the Conductor's window, past the 65% limit (--allow-high-context)" in \
+        capsys.readouterr().out
+    conducting["context"] = (None, 0, 1_000_000)
+    conducting["proof"] = (ENTRY, "tool_second", True, NEXT)
+    fork_self(conducting, RET)                                   # unknown is not a refusal: one line, then on
+    assert "⚠️ the Conductor's context reading is unknown (no measured model call); forking anyway" in \
+        capsys.readouterr().out
+
+
+def test_a_foreground_conductor_call_is_told_to_run_in_the_background_and_its_message_is_unchanged(conducting, capsys):
+    conducting["proof"] = (ENTRY, CALL, False, ENTRY)
+    fork = fork_self(conducting, RET)
+    assert fork.background is False and conducting["forks"][0]["before"] == ENTRY
+    assert conducting["forks"][0]["metadata"]["fork_mode"] == "foreground"
+    assert conducting["sends"][0]["prompt"] == oc_seat.conductor_fork_prompt(
+        sid=NEW, base=ME, n=7, program=PROG, returns=[RET], note=None, quick=False, runtime="opencode")   # R7
+    assert ("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
+            "background (the `shell` tool's `background: true`) so that its end wakes you\n") in capsys.readouterr().out
+
+
+def test_the_launch_guards_refuse_a_conductor_fork_with_its_fallback(conducting, tmp_path, monkeypatch, capsys):
+    import gpt62_launch_guard as guard
+    monkeypatch.setattr(guard, "WARNING_ONLY", False)
+    conducting["session"]["model"] = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "max"}
+    with pytest.raises(SystemExit, match="GPT-6.2 launch openai/gpt-6.2-sol#max.*Use openai/gpt-6.1-sol#max.*Nothing "
+                                         "started. Handle the return yourself") as refused:
+        fork_self(conducting, RET)
+    assert refused.value.code != 0 and conducting["forks"] == []
+    conducting["session"]["model"] = {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"}
+    monkeypatch.setattr(oc_kimi_seats, "LOCK_PATH", tmp_path / "kimi.lock")
+    monkeypatch.setattr(oc_kimi_seats, "read_count", lambda: {"known": True, "seats": [
+        {"id": f"ses_seat_{i}", "program": PROG, "role": "worker"} for i in range(4)]})
+    with pytest.raises(SystemExit, match="the Kimi Code plan has no open seat for the fork \\(above\\). Nothing "
+                                         "started. Handle the return yourself") as refused:
+        fork_self(conducting, RET)
+    assert not isinstance(refused.value, oc_kimi_seats.SeatLimit)   # §9.2's exit codes: refused is 1
+    assert conducting["forks"] == [] and not (claims_file(conducting, tmp_path) or {}).get(CALL)
+    assert "Kimi Code launch refused: 4 open seats, limit 4" in capsys.readouterr().out
+
+
+def test_the_conductor_call_proof_keys_on_self_and_the_exact_return_and_note_words(monkeypatch):
+    """call_proof with U1's door: the shellID join is unchanged; the words are `fork --self` and exactly these --return
+    and --note words, refused in the Conductor's words (its fallback), never the Manager's."""
+    call = f'bash /mnt/e/x/oc_seat.sh fork --self --return "{RET}" --return "{RET2}"'
+
+    def prove_door(command, door, page=None, budget=1.0):
+        page = page or [text_msg(NEXT), tool_msg("msg_ours", shell_id="sh_ours", tid=CALL, command=call)]
+        clock = Clock()
+        monkeypatch.setattr(forks, "oc_get", lambda path, timeout=60: [manager_shell(pid=500, command=command)])
+        monkeypatch.setattr(forks.os, "getpid", lambda: 501)
+        monkeypatch.setattr(forks, "oc_recent_messages", Script(page))
+        monkeypatch.setattr(oc_doorbell, "_parent", lambda p: {501: 500, 500: 400, 400: 100, 100: 1}.get(p))
+        return forks.call_proof({"id": ME, "location": {"directory": "/mnt/e/repo"}}, None, budget=budget, clock=clock,
+                                sleep=clock.sleep, seat=oc_seat, door=door)
+    door = oc_seat.conductor_fork_door([RET, RET2], None)
+    assert prove_door(call, door) == ("msg_ours", CALL, True, NEXT)
+    fallback = "Nothing started. Handle the return yourself, as before the Conductor fork"
+    for command in (f'bash x/oc_seat.sh fork --self --return "{RET2}" --return "{RET}"',      # order
+                    f'bash x/oc_seat.sh fork --self --return "{RET}"',                        # one missing
+                    f'bash x/oc_seat.sh fork --self --return "{RET}" --return "{RET2}" --note "x"',
+                    f'oc.sh seat quick --fork-self --title "{RET}"'):                          # a Manager's call
+        with pytest.raises(SystemExit, match="the calling shell does not hold `fork --self` and exactly these --return "
+                                             f"and --note words. {fallback}"):
+            prove_door(command, door)
+    noted = oc_seat.conductor_fork_door([], "a chat message")
+    note_call = 'bash x/oc_seat.sh fork --self --note "a chat message"'
+    page = [text_msg(NEXT), tool_msg("msg_n", shell_id="sh_ours", tid=CALL, command=note_call)]
+    assert prove_door(note_call, noted, page) == ("msg_n", CALL, True, NEXT)
+    never = [tool_msg("msg_ours", shell_id="sh_ours", tid=CALL, command=call, completed=False)]
+    with pytest.raises(SystemExit, match=f"has not settled this background call and its next history boundary. "
+                                         f"{fallback}"):
+        prove_door(call, door, never, budget=0.2)
+    monkeypatch.setattr(oc_doorbell, "_parent", lambda p: None)
+    with pytest.raises(SystemExit, match=f"the calling OpenCode shell is not in this session's native process tree. "
+                                         f"{fallback}"):
+        forks.call_proof({"id": ME}, None, budget=0.1, seat=oc_seat, door=door)
+
+
+# ------------------------------------------------------------------------------------ oc_seat: the wiring, the bell, forks
+
+
+def test_the_released_door_is_wired_into_start_conductor_fork_and_its_call(monkeypatch):
+    """Item 5: with CONDUCTOR_FORK_OPENCODE_RELEASED set (the release's one line; False today, U1's refusal test),
+    start_conductor_fork hands an OpenCode Conductor's call to oc_manager_fork.start_conductor, the CLI module itself
+    as `seat`, and cmd_fork_self waits on the native fork's own bell."""
+    seen, bells = [], []
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", True)
+    monkeypatch.setattr(forks, "start_conductor", lambda **kw: seen.append(kw) or oc_seat.ConductorFork(NEW, CALL, True))
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: pytest.fail("an OpenCode Conductor's call read the host"))
+    env = {"OPENCODE_SESSION_ID": ME}
+    assert oc_seat.start_conductor_fork(returns=[RET], note="n", variant="max", allow_high_context=True,
+                                        environ=env) == oc_seat.ConductorFork(NEW, CALL, True)
+    assert seen == [{"returns": [RET], "note": "n", "variant": "max", "allow_high_context": True, "environ": env,
+                     "seat": oc_seat}]
+    monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env, pid=None: "opencode")
+    both = {"OPENCODE_SESSION_ID": ME, "CC_CONTEXT_EXECUTION_ID": "cc-x", "CC_CONTEXT_BINDING": "b"}
+    oc_seat.start_conductor_fork(returns=[RET], note=None, environ=both)   # the nearer runtime is OpenCode's
+    assert seen[-1]["environ"] is both and seen[-1]["variant"] is None and seen[-1]["allow_high_context"] is False
+    monkeypatch.setattr(oc_seat, "conductor_fork_wait", lambda fork, *, max_s: bells.append((fork, max_s)) or 0)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", ME)
+    monkeypatch.delenv("CC_CONTEXT_EXECUTION_ID", raising=False)
+    args = SimpleNamespace(fork_self=True, returns=[RET], note=None, max=60, variant=None, allow_high_context=False)
+    assert oc_seat.cmd_fork_self(args) == 0 and bells == [(NEW, 60)]
+
+
+ACCOUNT = "The worker landed its RESULT [ap:RET001]: green.\n- Decided: routine, no DECISION.\nRun now: nothing"
+
+
+def native_wait(code, text="", *, raises=None):
+    """wait_any as do_wait behaves on a native fork: its own lines printed as they come, the final text collected."""
+    def wait(sid, max_s, superseded=None, tail=None, result_text=None):
+        assert (sid, tail) == (NEW, oc_seat.FORK_RESULT_TAIL)
+        print(f"⚙️  {NEW} running a shell")
+        if raises:
+            raise raises
+        if text:
+            print(f"✅ {NEW} idle · fork · 2 turn(s) · $0.0123 · outcome completed")
+            print("   excludes $1.2000 copied history (40 turn(s)); charged in the source session(s)")
+            print("    turn  0: read= 400,512  write=  1,024  out=   310  $0.0100")
+            print("    turn  1: read= 401,900  write=    800  out=   920  $0.0023")
+            print("-" * 96)
+            print(text)
+            result_text.append(text)
+        return code
+    return wait
+
+
+def test_an_opencode_conductor_forks_bell_prints_the_account_alone_then_its_idle_and_first_turn_lines(
+        monkeypatch, capsys):
+    """Warning 5: do_wait's lines are held, as the Claude wait's are, and the account stands alone; do_wait computes no
+    HIT/MISS line for a fork, so its idle summary and first new turn's cache read/write stand in for the cache line."""
+    monkeypatch.setattr(oc_seat, "wait_any", native_wait(oc_backend.EXIT_DONE, ACCOUNT))
+    code = oc_seat.conductor_fork_wait(NEW, max_s=3000)
+    assert code == 0 and isinstance(code, oc_doorbell.Outcome)
+    assert capsys.readouterr().out.splitlines() == [
+        "── account ──", *ACCOUNT.splitlines(), f"   ✅ {NEW} idle · fork · 2 turn(s) · $0.0123 · outcome completed",
+        "   turn  0: read= 400,512  write=  1,024  out=   310  $0.0100"]
+
+
+@pytest.mark.parametrize("code,exit_code", [(oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION),
+                                            (oc_backend.EXIT_RUNNING, oc_backend.EXIT_RUNNING),
+                                            (oc_backend.EXIT_UNKNOWN, oc_backend.EXIT_UNKNOWN)])
+def test_with_no_account_an_opencode_forks_held_lines_are_printed_with_its_re_arm(monkeypatch, capsys, code,
+                                                                                  exit_code):
+    monkeypatch.setattr(oc_seat, "wait_any", native_wait(code))
+    got = oc_seat.conductor_fork_wait(NEW, max_s=60)
+    out = capsys.readouterr().out
+    assert int(got) == exit_code and f"⚙️  {NEW} running a shell" in out and "── account ──" not in out
+    if exit_code == oc_backend.EXIT_ATTENTION:
+        assert f"⚠️ needs attention: Conductor fork {NEW} ended without its account." in out
+    else:
+        assert f"wait --fork {NEW} --max 3000" in out
+
+
+def test_a_wait_that_raises_still_prints_its_held_lines(monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "wait_any", native_wait(0, raises=SystemExit(f"❌ {NEW}: gone")))
+    with pytest.raises(SystemExit, match="gone"):
+        oc_seat.conductor_fork_wait(NEW, max_s=60)
+    assert f"⚙️  {NEW} running a shell" in capsys.readouterr().out
+
+
+def test_forks_lists_a_programs_opencode_conductor_forks_once_released(monkeypatch, capsys):
+    import oc_claude_view
+    claude = {"cc-a": {"execution_id": "cc-a", "forked_from": "cc-base", "owner": "gone", "state": "exited",
+                       "first_launched_at": NOW_MS / 1000 - 900,
+                       "labels": {"fork_source": "conductor", "returns": RET, "conductor_n": 6, "conductor_id": "cc-base"}}}
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(oc_claude_view, "observer_call", lambda host: "call")
+    monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): claude)
+    fork_md = {"kind": "fork", "fork_source": "conductor", "forked_from": ME, "conductor_id": ME, "conductor_n": 7,
+               "program_core": "PROGRM"}
+    rows = [{"id": "ses_live", "metadata": {**fork_md, "returns": RET2}, "time": {"created": NOW_MS - 60_000}},
+            {"id": "ses_done", "metadata": {**fork_md, "returns": ""}, "time": {"created": NOW_MS - 600_000}},
+            {"id": "ses_elsewhere", "metadata": {**fork_md, "program_core": "OTHER1"}, "time": {"created": NOW_MS}},
+            {"id": "ses_mfork", "metadata": {"kind": "fork", "fork_source": "manager", "forked_from": "ses_m"}},
+            {"id": ME, "metadata": dict(CONDUCTOR_MD, program_core="PROGRM")}]
+    monkeypatch.setattr(forks, "oc_sessions", lambda: rows)
+    monkeypatch.setattr(forks, "oc_status", lambda: (True, {"ses_live": "busy", "ses_elsewhere": "busy"}))
+    monkeypatch.setattr(forks, "oc_inbox", lambda sid: [])
+    day = lambda ms: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(ms / 1000))  # noqa: E731
+    oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=False))
+    assert capsys.readouterr().out == f"🍴 cc-a · base cc-base (Conductor -006) · returns: {RET} · started " \
+                                      f"{day(NOW_MS - 900_000)} · exited\n"          # dark: Claude's only, as today
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", True)
+    oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=False))
+    assert capsys.readouterr().out.splitlines() == [
+        f"🍴 cc-a · base cc-base (Conductor -006) · returns: {RET} · started {day(NOW_MS - 900_000)} · exited",
+        f"🍴 ses_done · base {ME} (Conductor -007) · returns: a note · started {day(NOW_MS - 600_000)} · ended",
+        f"🍴 ses_live · base {ME} (Conductor -007) · returns: {RET2} · started {day(NOW_MS - 60_000)} · live"]
+    oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=True))
+    assert capsys.readouterr().out.splitlines() == [
+        f"🍴 ses_live · base {ME} (Conductor -007) · returns: {RET2} · started {day(NOW_MS - 60_000)} · live"]
+
+
+def test_forks_says_so_when_opencode_does_not_answer(monkeypatch):
+    import oc_claude_view
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", True)
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(oc_claude_view, "observer_call", lambda host: "call")
+    monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): {})
+
+    def down():
+        raise OSError("connection refused")
+    monkeypatch.setattr(forks, "oc_sessions", down)
+    with pytest.raises(SystemExit, match="forks: OpenCode does not answer \\(connection refused\\): the Conductor forks "
+                                         "of \\[ap:PROGRM\\] are unknown"):
+        oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=True))

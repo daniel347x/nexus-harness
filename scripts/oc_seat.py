@@ -3465,7 +3465,7 @@ class ConductorFork(NamedTuple):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, oc_claude.start with fork_self_binding). Refused in plain words, Nothing started: OpenCode until CONDUCTOR_FORK_OPENCODE_RELEASED, no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
+#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, oc_claude.start with fork_self_binding). An OpenCode Conductor's call is wired to oc_manager_fork.start_conductor and still dark: refused while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refused in plain words, Nothing started: no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -3481,8 +3481,9 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         if not CONDUCTOR_FORK_OPENCODE_RELEASED:    # R3: refused here, nothing in oc_manager_fork is called
             raise SystemExit("❌ fork --self: the Conductor fork is not released on OpenCode yet; read the return "
                              "yourself, as before. Nothing started.")
-        raise SystemExit("❌ fork --self: the OpenCode door is released but not wired into oc_seat yet (U2 wires it "
-                         "here). Read the return yourself. Nothing started.")
+        from oc_manager_fork import start_conductor     # U2's door: the Manager's native door, widened
+        return start_conductor(returns=returns, note=note, variant=variant, allow_high_context=allow_high_context,
+                               environ=env, seat=sys.modules[__name__])
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
         raise SystemExit("❌ fork --self runs only inside a Claude Code Conductor's own turn (no native calling-session "
@@ -3614,12 +3615,13 @@ def _fork_end_lines(fork: str) -> list[str]:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, the HIT/MISS cache line and its final context, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm. No Manager bell, no launched-program logic.,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic.,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
     printed · 2 still running at `max_s` · 4 needs attention (no account: `oc.sh seat info`, then a fresh fork with the
-    same returns and a note) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows."""
+    same returns and a note) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows (on
+    OpenCode do_wait's prints are held for that, and printed at once if the wait raises)."""
     rearm = f"--fork {fork} --max {FORK_WAIT_MAX}"
     final: list[str] = []
     lines: list[str] = []
@@ -3627,13 +3629,26 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     if claude:
         with claude_hints():
             code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
-    else:   # an OpenCode Conductor fork (U2's, released later): today's wait, its lines printed as they come
-        code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
+    else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
+        import contextlib
+        import io
+        held = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(held):
+                code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
+        except BaseException:
+            print(held.getvalue(), end="", flush=True)
+            raise
+        lines = held.getvalue().splitlines()
     report = final[-1].strip() if final else ""
     if code == oc_backend.EXIT_DONE and report:
         print("── account ──", flush=True)
         print(report, flush=True)
-        for line in _fork_end_lines(fork) if claude else []:
+        # On OpenCode do_wait computes no HIT/MISS line for a fork (fork_cache_account is a seat's) and no final
+        # context: its idle summary and the first new turn's cache read/write stand in for them.
+        for line in _fork_end_lines(fork) if claude else [
+                f"   {line.strip()}" for line in lines if line.startswith(f"✅ {fork} idle")
+                or line.startswith("    turn  0:")]:
             print(line, flush=True)
         return oc_doorbell.Outcome(0, f"🍴 Conductor fork {fork} ended: its account is above")
     for line in lines:
@@ -3699,7 +3714,7 @@ def cmd_fork_self(a) -> int:
 #   id=oc-seat@cmd_forks,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) among its Claude members at any age, asked not scanned (oc_claude_view.program_members): id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
+#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) among its Claude members at any age, asked not scanned (oc_claude_view.program_members), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions with that metadata (oc_manager_fork.program_forks): id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
 # ]
 def cmd_forks(a) -> int:
     """List the Conductor forks of one program, oldest first (contract [ap:CCKOJZ] §9.2's companion read)."""
@@ -3715,8 +3730,18 @@ def cmd_forks(a) -> int:
     except Exception as e:  # noqa: BLE001 — a host that does not answer lists nothing, loudly
         raise SystemExit(f"❌ forks: the Claude host does not answer ({(str(e) or type(e).__name__).splitlines()[0][:160]}"
                          f"): the Conductor forks of [ap:{core}] are unknown") from None
+    if CONDUCTOR_FORK_OPENCODE_RELEASED:   # U2's OpenCode leg, dark with its door: native forks, `live` by status
+        from oc_manager_fork import program_forks
+        try:
+            rows += program_forks(core)
+        except Exception as e:  # noqa: BLE001 — OpenCode that does not answer lists nothing, loudly
+            raise SystemExit(f"❌ forks: OpenCode does not answer ({(str(e) or type(e).__name__).splitlines()[0][:160]}"
+                             f"): the Conductor forks of [ap:{core}] are unknown") from None
+
+    def busy(r: dict) -> bool:
+        return r["live"] if "live" in r else oc_backend.seat_busy(r)
     if getattr(a, "live", False):
-        rows = [r for r in rows if oc_backend.seat_busy(r)]
+        rows = [r for r in rows if busy(r)]
     if not rows:
         print(f"no {'live ' if getattr(a, 'live', False) else ''}Conductor forks of [ap:{core}]", flush=True)
         return 0
@@ -3727,7 +3752,7 @@ def cmd_forks(a) -> int:
         print(f"🍴 {r.get('execution_id')} · base {labels.get('conductor_id') or r.get('forked_from') or '?'}"
               + (f" (Conductor -{n:03d})" if type(n) is int else "")
               + f" · returns: {_fork_returns(r)} · started {started} · "
-              + ("live" if oc_backend.seat_busy(r) else str(r.get("state") or "ended")), flush=True)
+              + ("live" if busy(r) else str(r.get("state") or "ended")), flush=True)
     return 0
 
 
