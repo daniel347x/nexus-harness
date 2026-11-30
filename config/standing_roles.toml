@@ -1,0 +1,47 @@
+# The standing roles: who the engine keeps on duty (spec [ap:D0GOY0] §11.1; loaded by scripts/engine/seats/roles.py).
+#
+# A held role is started and numbered by the engine (Inbox-037, Allocator-059): its tenure titles, the Dock its
+# session pages go in, its launch template page, its ladder key (oc_seat_posture.standing_seat), its usage row
+# (oc_stamp.ROWS), its context target and a new holder's first-wake grace. An adopted or elected role's holder is
+# read, not started. Duties are of the closed kinds in scripts/engine/seats/duties.py (wake · nudge · batch).
+#
+# A new standing seat is one more [role.‹name›] entry, its rung list in the ladders page and its row code in
+# oc_stamp.ROWS, plus its template and job pages; code only for a new kind of duty (§11.2).
+# The launch template pages arrive with S-A: until then `template` is declared empty.
+
+[role.inbox]
+title = "Inbox"
+dock = "5d596123"
+template = ""
+ladder = "inbox_agent"
+row = "MGR_TOOL.inbox"
+target = 0.3
+grace = "30m"
+duties = [
+  { name = "batch", kind = "batch" },                       # §13.3: the keeper sends the role's batch
+  { name = "undisposed", kind = "nudge", after = "20m" },   # an item left new 20 min re-nudges the holder
+]
+
+[role.allocator]
+title = "Allocator"
+dock = "[ap:5HJ140]"
+template = ""
+ladder = "allocator_agent"
+row = "MGR_TOOL.allocator"
+target = 0.3
+grace = "65m"
+duties = [
+  { name = "wake", kind = "wake", every = "50m", text = "Allocator wake due: run one wake." },
+]
+
+[role.primary]
+adopt = "manager-sessions"   # the newest Manager-Session-NNN Dock and the conversation that carries its number
+
+[role.watch]
+elect = "mgr-watch"          # the newest open #mgr-watch page, else the inbox's holder
+duties = [
+  { name = "check-in", kind = "wake", every = "50m", text = "Check-in due: run the check, then `oc.sh standing done watch check-in`." },
+]
+
+[address.manager]
+rule = "inbox-if-covering-else-primary"   # the Manager on duty: the inbox while it covers, else the primary

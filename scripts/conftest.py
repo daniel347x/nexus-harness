@@ -66,6 +66,14 @@ def _private_standing_agent_state(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_engine_store(tmp_path, monkeypatch):
+    """No test may open the live engine store or read another declarations file: Store.open() finds its folder here
+    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise."""
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_seat_posture(monkeypatch):
     """No quick launch under test reads the live allocator posture or ladders (oc_seat_posture); its own tests opt in."""
     monkeypatch.setenv("OC_SEAT_POSTURE", "off")

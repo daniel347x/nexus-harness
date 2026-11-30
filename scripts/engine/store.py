@@ -1,0 +1,404 @@
+"""The engine's one store (spec [ap:D0GOY0] §3): one SQLite file holding every engine module's tables.
+
+What a caller learns:
+
+- ``Store.open(path=None)``: the live file, ``$XDG_STATE_HOME/opencode-companion/engine/engine.sqlite3`` on the WSL
+  disk (``OC_ENGINE_DIR`` names another folder, for tests and tools). Never under ``/mnt/``: working SQLite files and
+  their locks stay on the WSL disk (``docs/session-history.md``); backups reach the Manager Library.
+- ``Store.memory()``: the same store in memory, for tests.
+- ``store.schema(name, steps)``: bring one module's tables up to date, additively. ``name`` is the module
+  (``seats``) or one part of it (``seats.tenures``); each name keeps its own version, so parts built side by side never
+  share a counter. A step is one SQL statement or a sequence of them, applied once, in order, and never edited after
+  it ships (append a step instead).
+- ``with store.write(module) as tx:`` one transaction (``BEGIN IMMEDIATE``, so writers across processes queue
+  behind the busy timeout). ``tx.execute(sql, args)`` may write only tables named with the module's prefix:
+  ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard). Anything else is refused with ``WriteRefused`` and the
+  transaction rolls back. A write of the same module nests into the open transaction; another module's is refused.
+- ``store.read(sql, args)``: rows; a read never writes.
+- ``with store.once(key) as act:`` the once-only act: ``act.intend(intent)`` records the intent durably before the
+  act, ``act.done(outcome, evidence)`` the outcome after it, ``act.release()`` frees a key on which nothing was done.
+  A key already acted on is refused (``act.outcome`` says how it went). ``store.intents_pending()`` lists intents
+  with no outcome (a crash between intent and outcome), for reconciliation.
+- ``store.backup(dest)``: SQLite's online copy.
+
+What it hides: the path and its private folder, WAL and ``synchronous=FULL`` (the host store's house pattern), the busy
+timeout that lets CLI verbs, the keeper and readers share one file, the prefix rule's enforcement (an SQLite authorizer,
+so no SQL is parsed here), the version table ``engine_schema`` and the once-only table ``engine_once``.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Iterator, Sequence
+
+MODULES = ("engine", "seats", "meta", "sb")   # each writes only tables named "<module>_…" ("sb" is the Switchboard)
+STORE_DIR_ENV = "OC_ENGINE_DIR"
+FILE_NAME = "engine.sqlite3"
+BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
+
+# The engine's own tables (module "engine"). The keeper (S-B) and the journal (S-C) append their steps here.
+ENGINE_SCHEMA: tuple = (
+    # 1 · the once-only acts: the intent is committed before the act, the outcome after it (§3, P11)
+    ("CREATE TABLE engine_once(key TEXT PRIMARY KEY, intent TEXT NOT NULL, intent_at REAL NOT NULL, "
+     "outcome TEXT, outcome_at REAL, evidence TEXT)",
+     "CREATE INDEX engine_once_pending ON engine_once(intent_at) WHERE outcome IS NULL"),
+)
+
+_NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
+_TRUSTED, _READ_ONLY = object(), object()
+_READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
+_READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+                 "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
+                 "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
+# action → which callback arguments name what it writes (each must carry the module's prefix)
+_WRITES = {
+    sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),
+    sqlite3.SQLITE_CREATE_TABLE: (0,), sqlite3.SQLITE_CREATE_VIEW: (0,),
+    sqlite3.SQLITE_CREATE_INDEX: (0, 1), sqlite3.SQLITE_CREATE_TRIGGER: (0, 1),
+    sqlite3.SQLITE_REINDEX: (0,),   # SQLite asks it of every index a CREATE INDEX builds
+    sqlite3.SQLITE_ALTER_TABLE: (1,),
+}
+
+
+class StoreError(Exception):
+    """A store operation refused or failed, said plainly."""
+
+
+class WriteRefused(StoreError):
+    """A write outside the writing module's own tables, or any write through ``read``: nothing was written."""
+
+
+class OnceRefused(StoreError):
+    """A second act on a once-only key: it was already acted on, or another process holds its intent."""
+
+
+@dataclass(frozen=True)
+class Pending:
+    """An intent recorded with no outcome yet: its act may or may not have happened, so it is reconciled, never
+    simply repeated."""
+    key: str
+    intent: dict
+    intent_at: float
+
+
+def default_path() -> Path:
+    """The live store's file: ``$OC_ENGINE_DIR/engine.sqlite3`` when set, else under ``$XDG_STATE_HOME``."""
+    folder = os.environ.get(STORE_DIR_ENV)
+    if folder:
+        return Path(folder) / FILE_NAME
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "opencode-companion" / "engine" / FILE_NAME
+
+
+def _module_of(name: str) -> str:
+    m = _NAME.match(name or "")
+    if not m or m["module"] not in MODULES:
+        raise StoreError(f"{name!r} is not an engine module (one of {', '.join(MODULES)}, optionally `.part`)")
+    return m["module"]
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+# @beacon[
+#   id=engine@Store,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; backup() is the online copy.,
+# ]
+class Store:
+    """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts."""
+
+    def __init__(self, db: sqlite3.Connection, path: Path | None):
+        self.db = db
+        self.path = path
+        self.db.row_factory = sqlite3.Row
+        self._mode: Any = _TRUSTED
+        self._denied: str | None = None
+        self._tx: Tx | None = None
+        self._versions: dict[str, int] = {}
+        self.db.set_authorizer(self._authorize)
+        self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
+                  "updated_at REAL NOT NULL)")
+        self._mode = _READ_ONLY
+        self.schema("engine", ENGINE_SCHEMA)
+
+    # ------------------------------------------------------------------ opening
+
+    @classmethod
+    def open(cls, path: str | os.PathLike | None = None) -> "Store":
+        """The file store: WAL, ``synchronous=FULL`` and a busy timeout, in a private folder on the WSL disk."""
+        path = Path(path) if path else default_path()
+        resolved = path.expanduser().resolve()
+        if resolved.as_posix().startswith("/mnt/"):
+            raise StoreError(f"the engine's store stays on the WSL disk, never under /mnt/ ({resolved}): SQLite's "
+                             "locks are unreliable on the Windows drive; its backups reach the Manager Library")
+        resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(resolved.parent, 0o700)
+        db = sqlite3.connect(resolved, isolation_level=None, timeout=BUSY_SECONDS, cached_statements=0)
+        try:
+            db.execute(f"PRAGMA busy_timeout={int(BUSY_SECONDS * 1000)}")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            os.chmod(resolved, 0o600)
+            return cls(db, resolved)
+        except BaseException:
+            db.close()
+            raise
+
+    @classmethod
+    def memory(cls) -> "Store":
+        """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
+        return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0), None)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ schema
+
+    def schema(self, name: str, steps: Sequence) -> int:
+        """Bring ``name``'s tables to version ``len(steps)``: apply the steps not yet applied, in order, in one
+        transaction, under the module's prefix rule. → the version. Additive: a store a newer build migrated further
+        is left as it is (its extra tables and columns do not disturb older code)."""
+        module = _module_of(name)
+        wanted = len(steps)
+        if self._versions.get(name, -1) >= wanted:
+            return self._versions[name]
+        with self.write(module) as tx:
+            row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
+            version = row[0] if row else 0
+            for step in steps[version:]:
+                for statement in ([step] if isinstance(step, str) else step):
+                    tx.execute(statement)
+            if version < wanted:
+                self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
+                          "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
+                          (name, wanted, time.time()))
+        self._versions[name] = max(version, wanted)
+        return self._versions[name]
+
+    # ------------------------------------------------------------------ write and read
+
+    @contextmanager
+    def write(self, module: str) -> Iterator["Tx"]:
+        """One transaction for ``module``; it commits when the block ends and rolls back on any exception."""
+        if module not in MODULES:
+            raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
+        if self._tx is not None:
+            if self._tx.module != module:
+                raise StoreError(f"a {module} write inside the open {self._tx.module} transaction: one module's "
+                                 "transaction at a time")
+            yield self._tx   # the same module nests into the open transaction
+            return
+        self._run("BEGIN IMMEDIATE")
+        tx = self._tx = Tx(self, module)
+        try:
+            yield tx
+        except BaseException:
+            self._tx = None
+            self._rollback()
+            raise
+        self._tx = None
+        try:
+            self._run("COMMIT")
+        except BaseException:
+            self._rollback()
+            raise
+
+    def read(self, sql: str, args: Sequence = ()) -> list[sqlite3.Row]:
+        """Rows of one statement; any write through it is refused."""
+        return self._execute(_READ_ONLY, sql, args, "read() never writes").fetchall()
+
+    # ------------------------------------------------------------------ once-only acts
+
+    @contextmanager
+    def once(self, key: str) -> Iterator["Act"]:
+        """The once-only act for ``key``: its recorded intent and outcome, and the three ways to change them."""
+        if not isinstance(key, str) or not key.strip():
+            raise StoreError("a once-only key is a non-empty string")
+        if self._tx is not None:
+            raise StoreError("once() inside an open write transaction: an intent commits on its own, before the act")
+        yield Act(self, key, self._once_row(key))
+
+    def intents_pending(self) -> list[Pending]:
+        """Every intent with no outcome, oldest first: an act that may or may not have happened."""
+        rows = self._run("SELECT key, intent, intent_at FROM engine_once WHERE outcome IS NULL "
+                         "ORDER BY intent_at, key").fetchall()
+        return [Pending(r["key"], json.loads(r["intent"]), r["intent_at"]) for r in rows]
+
+    # ------------------------------------------------------------------ backup
+
+    def backup(self, dest: str | os.PathLike) -> Path:
+        """SQLite's online copy into ``dest`` (written beside it, then renamed into place); never the live file."""
+        if self._tx is not None:
+            raise StoreError("backup() inside an open write transaction")
+        dest = Path(dest).expanduser()
+        if self.path is not None and dest.resolve() == self.path:
+            raise StoreError("a backup never overwrites the live store")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        partial = dest.with_name(f"{dest.name}.partial-{os.getpid()}")
+        target = sqlite3.connect(partial)
+        try:
+            self.db.backup(target)
+        finally:
+            target.close()
+        os.replace(partial, dest)
+        return dest
+
+    # ------------------------------------------------------------------ hidden machinery
+
+    def _authorize(self, action, arg1, arg2, db_name, source):
+        mode = self._mode
+        if mode is _TRUSTED or action in _READS:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA:
+            if arg1 in _READ_PRAGMAS and arg2 is None:
+                return sqlite3.SQLITE_OK
+            return self._deny(f"PRAGMA {arg1} belongs to the store")
+        if mode is _READ_ONLY:
+            return self._deny("a read never writes")
+        names = _WRITES.get(action)
+        if names is None:
+            return self._deny("only inserts, updates, deletes and additive DDL on the module's own tables")
+        if db_name not in (None, "main"):
+            return self._deny(f"the store has one database (not {db_name})")
+        args = (arg1, arg2)
+        for i in names:
+            name = args[i] or ""
+            if name.startswith("sqlite_"):
+                continue   # SQLite's own names (sqlite_master, sqlite_sequence, autoindexes); no user object has one
+            if not name.startswith(mode):
+                return self._deny(f"module {mode[:-1]!r} may write only {mode}* tables, not {name}")
+        return sqlite3.SQLITE_OK
+
+    def _deny(self, why: str) -> int:
+        self._denied = why
+        return sqlite3.SQLITE_DENY
+
+    def _execute(self, mode, sql: str, args: Sequence, refused: str, many: bool = False):
+        """Every statement runs here, under ``mode``'s rule; SQLite's own errors (a duplicate key …) pass unchanged."""
+        previous, self._mode, self._denied = self._mode, mode, None
+        try:
+            return self.db.executemany(sql, args) if many else self.db.execute(sql, args)
+        except sqlite3.DatabaseError:
+            if self._denied:
+                raise WriteRefused(f"{refused}: {self._denied}") from None
+            raise
+        finally:
+            self._mode = previous
+
+    def _run(self, sql: str, args: Sequence = ()):
+        """The store's own statements (its tables, transaction control): trusted."""
+        return self._execute(_TRUSTED, sql, args, "the store")
+
+    def _rollback(self) -> None:
+        if self.db.in_transaction:
+            self._run("ROLLBACK")
+
+    def _once_row(self, key: str) -> sqlite3.Row | None:
+        return self._run("SELECT * FROM engine_once WHERE key=?", (key,)).fetchone()
+
+    @contextmanager
+    def _own(self) -> Iterator[None]:
+        """One short trusted transaction of the store's own (an intent, an outcome, a release)."""
+        if self._tx is not None:
+            raise StoreError("a once-only record inside an open write transaction")
+        self._run("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._rollback()
+            raise
+        self._run("COMMIT")
+
+
+class Tx:
+    """One module's open transaction: ``execute``/``executemany`` under the module's prefix rule."""
+
+    def __init__(self, store: Store, module: str):
+        self.store = store
+        self.module = module
+        self.prefix = module + "_"
+
+    def execute(self, sql: str, args: Sequence = ()) -> sqlite3.Cursor:
+        self._open()
+        return self.store._execute(self.prefix, sql, args, f"{self.module} write refused")
+
+    def executemany(self, sql: str, rows: Sequence[Sequence]) -> sqlite3.Cursor:
+        self._open()
+        return self.store._execute(self.prefix, sql, rows, f"{self.module} write refused", many=True)
+
+    def _open(self) -> None:
+        if self.store._tx is not self:
+            raise StoreError("this transaction has ended")
+
+
+class Act:
+    """One once-only key as recorded: ``intent`` (dict or None), ``outcome`` (str or None) and ``evidence``."""
+
+    def __init__(self, store: Store, key: str, row: sqlite3.Row | None):
+        self.store = store
+        self.key = key
+        self._load(row)
+
+    def _load(self, row: sqlite3.Row | None) -> None:
+        self.intent: dict | None = json.loads(row["intent"]) if row else None
+        self.intent_at: float | None = row["intent_at"] if row else None
+        self.outcome: str | None = row["outcome"] if row else None
+        self.outcome_at: float | None = row["outcome_at"] if row else None
+        self.evidence: dict | None = json.loads(row["evidence"]) if row and row["evidence"] else None
+
+    def intend(self, intent: dict) -> dict:
+        """Record the intent, committed before this returns: from here a crash leaves it pending, never lost."""
+        if self.outcome is not None:
+            raise OnceRefused(f"{self.key} was already acted on ({self.outcome}); it is never acted on again")
+        if self.intent is not None:
+            raise OnceRefused(f"{self.key} already holds an intent: reconcile it, never replace it")
+        text, at = _dump(intent), time.time()
+        try:
+            with self.store._own():
+                self.store._run("INSERT INTO engine_once(key, intent, intent_at) VALUES (?,?,?)", (self.key, text, at))
+        except sqlite3.IntegrityError:
+            self._load(self.store._once_row(self.key))
+            raise OnceRefused(f"{self.key}: another process recorded its intent first") from None
+        self.intent, self.intent_at = json.loads(text), at
+        return self.intent
+
+    def done(self, outcome: str, evidence: dict | None = None) -> str:
+        """Record the outcome after the act; the first outcome recorded for a key wins. → the recorded outcome."""
+        if not isinstance(outcome, str) or not outcome:
+            raise StoreError("an outcome is a non-empty string")
+        if self.intent is None:
+            raise StoreError(f"{self.key}: done() before intend(); the intent is recorded before the act")
+        with self.store._own():
+            changed = self.store._run(
+                "UPDATE engine_once SET outcome=?, outcome_at=?, evidence=? WHERE key=? AND outcome IS NULL",
+                (outcome, time.time(), _dump(evidence) if evidence is not None else None, self.key)).rowcount
+        row = self.store._once_row(self.key)
+        if not changed and row is None:
+            raise OnceRefused(f"{self.key} was released while this act ran; nothing recorded")
+        self._load(row)
+        return self.outcome
+
+    def release(self) -> None:
+        """Free a key on which nothing was done, so it may be acted on again. An act with an outcome never is."""
+        if self.outcome is not None:
+            raise OnceRefused(f"{self.key} was acted on ({self.outcome}); it is never released")
+        with self.store._own():
+            self.store._run("DELETE FROM engine_once WHERE key=? AND outcome IS NULL", (self.key,))
+        self._load(self.store._once_row(self.key))
+        if self.outcome is not None:
+            raise OnceRefused(f"{self.key} was acted on by another process ({self.outcome}); not released")

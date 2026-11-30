@@ -1,0 +1,332 @@
+"""The engine's one door (spec [ap:D0GOY0] §4): the message id recorded before the send, a retry reconciling that id
+and never sending twice, labels and stamps from oc_steer's one composer, and the two real adapters reached through
+oc_steer's exact-receipt sends (run here against a fake host and a fake OpenCode)."""
+from __future__ import annotations
+
+import itertools
+
+import pytest
+
+import oc_backend
+import oc_claude
+import oc_client
+import oc_steer
+from engine.door import ClaudeAdapter, Door, Native, OpenCodeAdapter, Receipt
+from engine.store import FILE_NAME, Store
+
+CLAUDE, OPENCODE = "cc-11111111-2222-3333-4444-555555555555", "ses_fakeopencode0001"
+
+
+class Crash(BaseException):
+    """A process dying mid-send: nothing after it runs (not an Exception, so the Door cannot catch it)."""
+
+
+class FakeBackend:
+    """One backend that admits a message id once, as the host and OpenCode do, and can misbehave on cue."""
+
+    def __init__(self, backend: str, *, state: str = "delivered"):
+        self.backend = backend
+        self.state = state
+        self.admitted: dict[str, dict] = {}   # message id → {session, message, stamp, when, state}
+        self.sends: list[str] = []            # every send call's message id
+        self.ids = itertools.count(1)
+        self.script: list[str] = []           # what the next sends do: admit · refuse · lost · fail · crash · crash-after
+        self.on_send = None
+        self.look_fails = False
+        self.body: str | None = None          # a different body the backend claims to hold
+
+    def mint(self) -> str:
+        return f"{self.backend}-msg-{next(self.ids)}"
+
+    def send(self, session, message, *, message_id, stamp, when):
+        self.sends.append(message_id)
+        if self.on_send:
+            self.on_send(session, message_id)
+        step = self.script.pop(0) if self.script else "admit"
+        if step == "refuse":
+            return Native("refused", "busy: its own turn is open")
+        if step == "fail":
+            raise ConnectionError("reply lost before admission")
+        if step == "crash":
+            raise Crash()
+        self.admitted.setdefault(message_id, {"session": session, "message": message, "stamp": stamp, "when": when,
+                                              "state": self.state})
+        if step == "lost":
+            raise TimeoutError("the reply was lost after admission")
+        if step == "crash-after":
+            raise Crash()
+        return self.look(session, message_id)
+
+    def look(self, session, message_id):
+        if self.look_fails:
+            raise ConnectionError("backend unreadable")
+        got = self.admitted.get(message_id)
+        if not got:
+            return None
+        return Native(got["state"], f"fake {got['state']}", self.body if self.body is not None else got["message"])
+
+
+def door_with(store=None, **backends) -> tuple[Door, FakeBackend, FakeBackend]:
+    claude, opencode = FakeBackend("claude", **backends), FakeBackend("opencode", **backends)
+    return Door(store or Store.memory(), {"claude": claude, "opencode": opencode}), claude, opencode
+
+
+def test_the_message_id_and_recipient_are_recorded_before_the_send(tmp_path):
+    path = tmp_path / "engine" / FILE_NAME
+    door, claude, _ = door_with(Store.open(path))
+    seen = []
+
+    def witness(session, message_id):   # another process's view of the store, at the moment of the send
+        pending = {p.key: p.intent for p in Store.open(path).intents_pending()}
+        seen.append((pending["wake:allocator:1"]["session"], pending["wake:allocator:1"]["message_id"]))
+        assert (session, message_id) == seen[-1]
+
+    claude.on_send = witness
+    receipt = door.send(CLAUDE, "Allocator wake due: run one wake.", key="wake:allocator:1", label="Seat allocator")
+    assert seen == [(CLAUDE, receipt.message_id)]
+    assert receipt == Receipt("wake:allocator:1", "delivered", CLAUDE, "claude-msg-1", "fake delivered")
+    assert Store.open(path).intents_pending() == []
+
+
+def test_a_repeat_of_an_acted_key_returns_its_receipt_and_never_sends_again():
+    door, claude, _ = door_with()
+    first = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    again = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert again == first and claude.sends == ["claude-msg-1"] and len(claude.admitted) == 1
+
+
+def test_a_lost_reply_is_reconciled_by_the_exact_id_never_a_second_message():
+    door, claude, _ = door_with()
+    claude.script = ["lost"]
+    receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
+    assert door.send(CLAUDE, "hello", key="k", label="Seat allocator") == receipt
+    assert claude.sends == ["claude-msg-1"]
+
+
+def test_a_crash_between_intent_and_send_retries_the_same_id(tmp_path):
+    path = tmp_path / "engine" / FILE_NAME
+    door, claude, _ = door_with(Store.open(path))
+    claude.script = ["crash"]
+    with pytest.raises(Crash):
+        door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert [p.intent["message_id"] for p in Store.open(path).intents_pending()] == ["claude-msg-1"]
+    assert door.receipt("k").state == "pending"   # intent kept, no trace yet: never a new message
+
+    later, claude_later, _ = door_with(Store.open(path))   # a new process, a new door
+    receipt = later.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
+    assert claude_later.sends == ["claude-msg-1"]   # the recorded id, not a fresh one
+    assert Store.open(path).intents_pending() == []
+
+
+def test_a_crash_after_the_backend_admitted_is_reconciled_without_a_second_send(tmp_path):
+    path = tmp_path / "engine" / FILE_NAME
+    door, claude, _ = door_with(Store.open(path))
+    claude.script = ["crash-after"]
+    with pytest.raises(Crash):
+        door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert len(claude.admitted) == 1
+    later = Door(Store.open(path), {"claude": claude, "opencode": FakeBackend("opencode")})
+    receipt = later.receipt("k")   # the keeper's reconciliation reads the session's own record
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
+    assert later.send(CLAUDE, "hello", key="k", label="Seat allocator") == receipt
+    assert claude.sends == ["claude-msg-1"]
+
+
+def test_a_refusal_sends_nothing_and_frees_the_key():
+    door, claude, _ = door_with()
+    claude.script = ["refuse"]
+    refused = door.send(CLAUDE, "hello", key="k", label="Seat allocator", when="idle")
+    assert (refused.state, refused.message_id) == ("refused", None) and "busy" in refused.detail
+    assert claude.admitted == {} and door.receipt("k") is None
+    receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator", when="idle")
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-2")
+    assert claude.admitted["claude-msg-2"]["when"] == "idle"
+
+
+def test_after_an_unknown_outcome_a_refusal_keeps_the_intent_and_its_id():
+    door, claude, _ = door_with()
+    claude.script, claude.look_fails = ["fail"], True
+    unknown = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert (unknown.state, unknown.message_id) == ("pending", "claude-msg-1") and "unknown" in unknown.detail
+    claude.look_fails, claude.script = False, ["refuse"]
+    kept = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert (kept.state, kept.message_id) == ("pending", "claude-msg-1")   # never released: it may still land
+    receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
+    assert claude.sends == ["claude-msg-1"] * 3 and list(claude.admitted) == ["claude-msg-1"]
+
+
+def test_receipt_refreshes_an_admitted_message_and_knows_nothing_of_an_unused_key():
+    door, _, opencode = door_with(state="pending")
+    pending = door.send(OPENCODE, "hello", key="k", label="Seat allocator")
+    assert (pending.state, pending.detail) == ("pending", "fake pending")
+    opencode.admitted[pending.message_id]["state"] = "delivered"
+    assert door.receipt("k").state == "delivered"
+    del opencode.admitted[pending.message_id]
+    assert door.receipt("k").state == "uncertain"   # admitted, then gone from the session: never replayed
+    assert door.receipt("never-used") is None
+
+
+def test_a_different_body_under_the_message_id_is_never_acknowledged():
+    door, claude, _ = door_with()
+    claude.body = "someone else's words"
+    receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    assert receipt.state == "uncertain" and "different body" in receipt.detail
+    assert door.send(CLAUDE, "hello", key="k", label="Seat allocator").state == "uncertain"
+    assert claude.sends == ["claude-msg-1"]
+
+
+def test_the_label_and_the_stamp_are_the_one_composers():
+    door, claude, opencode = door_with()
+    door.send(CLAUDE, "Allocator wake due: run one wake.", key="a", label="Seat allocator")
+    sent = claude.admitted["claude-msg-1"]
+    assert sent["message"] == oc_steer.compose("Allocator wake due: run one wake.", False, None,
+                                               sender="Seat allocator")
+    assert sent["message"] == "Seat allocator writes: Allocator wake due: run one wake. (from Seat allocator, not Dan)"
+    assert (sent["stamp"]["kind"], sent["stamp"]["sender_kind"]) == ("steer", "allocator")
+
+    relay = {"rules": True, "nnn": "341", "via": "Inbox-037", "who": {"conversation": "ses_inbox", "kind": "inbox"}}
+    door.send(OPENCODE, '"Go ahead."', key="b", label=relay)
+    sent = opencode.admitted["opencode-msg-1"]
+    assert sent["message"] == 'Dan rules: "Go ahead." (relayed by Manager-Session-341 via Inbox-037)'
+    assert (sent["stamp"]["kind"], sent["stamp"]["sender"], sent["stamp"]["sender_kind"]) == (
+        "relay", "ses_inbox", "inbox")
+
+    door.send(OPENCODE, "Check-in due.", key="c", label="Inbox-037")
+    assert opencode.admitted["opencode-msg-2"]["stamp"]["sender_kind"] == "script"   # the engine speaks as a script
+
+    with pytest.raises(ValueError, match="has no colour"):
+        door.send(CLAUDE, "x", key="d", label={"colour": "red"})
+    with pytest.raises(ValueError, match="names its sender"):
+        door.send(CLAUDE, "x", key="d", label=" ")
+
+
+def test_one_key_names_one_message_to_one_session():
+    door, claude, _ = door_with()
+    claude.script = ["fail"]
+    door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    with pytest.raises(ValueError, match="different message or recipient"):
+        door.send(CLAUDE, "goodbye", key="k", label="Seat allocator")
+    with pytest.raises(ValueError, match="different message or recipient"):
+        door.send(OPENCODE, "hello", key="k", label="Seat allocator")
+
+
+def test_the_session_id_chooses_the_adapter():
+    door, claude, opencode = door_with()
+    door.send(CLAUDE, "a", key="1", label="Seat allocator")
+    door.send(OPENCODE, "b", key="2", label="Seat allocator")
+    assert (claude.sends, opencode.sends) == (["claude-msg-1"], ["opencode-msg-1"])
+    with pytest.raises(ValueError, match="not an exact session id"):
+        door.send("Inbox-037", "c", key="3", label="Seat allocator")
+    with pytest.raises(ValueError, match="when is one of"):
+        door.send(CLAUDE, "c", key="3", label="Seat allocator", when="later")
+
+
+# ---------------------------------------------------------------------------- the real adapters, on fake backends
+
+class FakeHost:
+    """The Claude host's IPC as the adapter calls it: state, receipt, send and steer."""
+
+    def __init__(self, record: dict | None = None, *, health: dict | None = None):
+        self.health = health if health is not None else {"send_stamp": True, "send_only_if_idle": True}
+        self.record = record or {"execution_id": CLAUDE, "owner": "host", "state": "ready", "role": "Inbox",
+                                 "generation": 3, "last_input_uuid": "u0", "native_session_state": "idle"}
+        self.receipts: dict[str, dict] = {}
+        self.calls: list[tuple[str, dict]] = []
+        self.refuse_busy = False
+
+    def call(self, method, *, wait=None, **params):
+        self.calls.append((method, params))
+        if method == "state":
+            return dict(self.record)
+        if method == "receipt":
+            return self.receipts.get(params["message_uuid"])
+        if method == "recoveries":
+            return []
+        if method in ("send", "steer"):
+            if self.refuse_busy:
+                raise oc_backend.SeatBusy("busy", "own_turn")
+            mid = params["mid"]
+            self.receipts.setdefault(mid, {"message_uuid": mid, "submitted": params["submitted"],
+                                           "acknowledged": method == "send", "delivered": method == "steer"})
+            return self.receipts[mid]
+        raise AssertionError(f"unexpected host call {method}")
+
+
+@pytest.fixture
+def host(monkeypatch):
+    fake = FakeHost()
+    monkeypatch.setattr(oc_claude, "connect", lambda **kw: fake)
+    return fake
+
+
+def test_the_claude_adapter_sends_through_claude_send_with_the_pinned_uuid(host):
+    door = Door(Store.memory(), {"claude": ClaudeAdapter(), "opencode": FakeBackend("opencode")})
+    receipt = door.send(CLAUDE, "Check-in due.", key="k", label="Inbox-037", when="idle")
+    assert receipt.state == "delivered"
+    send = next(params for method, params in host.calls if method == "send")
+    assert send["mid"] == receipt.message_id and send["execution_id"] == CLAUDE and send["generation"] == 3
+    assert send["only_if_idle"] is True and send["stamp"]["kind"] == "steer"
+    assert send["submitted"] == "Inbox-037 writes: Check-in due. (from Inbox-037, not Dan)"
+    assert door.send(CLAUDE, "Check-in due.", key="k", label="Inbox-037", when="idle") == receipt
+    assert [m for m, _ in host.calls].count("send") == 1
+
+
+def test_the_claude_adapter_steers_mid_turn_and_refuses_idle_sends_into_a_turn(host, monkeypatch):
+    monkeypatch.setattr(oc_steer, "claude_gate", lambda record, recovery, **kw: ("steer", "mid-turn"))
+    door = Door(Store.memory(), {"claude": ClaudeAdapter(), "opencode": FakeBackend("opencode")})
+    refused = door.send(CLAUDE, "batch", key="idle", label="Inbox-037", when="idle")
+    assert refused.state == "refused" and "never sent into a turn in progress" in refused.detail
+    steered = door.send(CLAUDE, "nudge", key="now", label="Inbox-037", when="now")
+    assert steered.state == "delivered"
+    assert [m for m, _ in host.calls if m in ("send", "steer")] == ["steer"]
+    monkeypatch.setattr(oc_steer, "claude_gate", lambda record, recovery, **kw: ("refuse", "launch_failed"))
+    assert door.send(CLAUDE, "x", key="gate", label="Inbox-037").detail == "refuse: launch_failed"
+
+
+def test_the_claude_adapter_reads_a_busy_host_and_an_unreachable_host_as_nothing_sent(host, monkeypatch):
+    door = Door(Store.memory(), {"claude": ClaudeAdapter(), "opencode": FakeBackend("opencode")})
+    host.refuse_busy = True
+    busy = door.send(CLAUDE, "x", key="busy", label="Inbox-037", when="idle")
+    assert busy.state == "refused" and "own_turn" in busy.detail and door.receipt("busy") is None
+
+    def unreachable(**kw):
+        raise oc_backend.SeatError("no Claude host", oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_claude, "connect", unreachable)
+    down = door.send(CLAUDE, "x", key="down", label="Inbox-037")
+    assert down.state == "refused" and "could not be read before the send" in down.detail
+
+
+def test_the_claude_adapter_reads_an_uncertain_receipt_as_uncertain(host):
+    door = Door(Store.memory(), {"claude": ClaudeAdapter(), "opencode": FakeBackend("opencode")})
+    adapter = door._adapter(CLAUDE)
+    host.receipts["u1"] = {"message_uuid": "u1", "submitted": "x", "status": "uncertain"}
+    assert adapter.look(CLAUDE, "u1").state == "uncertain"
+    host.receipts["u2"] = {"message_uuid": "u2", "submitted": "x", "status": "admitted"}
+    assert adapter.look(CLAUDE, "u2").state == "pending"
+    assert adapter.look(CLAUDE, "u3") is None
+
+
+def test_the_opencode_adapter_prompts_with_the_pinned_id_and_reads_its_evidence(monkeypatch):
+    prompts, held = [], {}
+
+    def prompt(sid, text, delivery=None, resume=None, *, id=None, metadata=None):
+        prompts.append({"sid": sid, "delivery": delivery, "id": id, "metadata": metadata})
+        if sid.endswith("gone"):
+            return 404, {"message": "no such session"}
+        held.setdefault(id, {"id": id, "payload": {"text": text}})
+        return 200, held[id]
+
+    monkeypatch.setattr(oc_client, "oc_prompt", prompt)
+    monkeypatch.setattr(oc_client, "prompt_evidence",
+                        lambda sid, mid: ("pending", held[mid]) if mid in held else ("missing", None))
+    door = Door(Store.memory(), {"claude": FakeBackend("claude"), "opencode": OpenCodeAdapter()})
+    queued = door.send(OPENCODE, "batch", key="idle", label="Inbox-037", when="idle")
+    steered = door.send(OPENCODE, "nudge", key="now", label="Inbox-037")
+    assert (queued.state, steered.state) == ("pending", "pending")
+    assert [(p["delivery"], p["id"]) for p in prompts] == [("queue", queued.message_id), ("steer", steered.message_id)]
+    assert queued.message_id.startswith("msg_") and prompts[0]["metadata"]["stamp"]["kind"] == "steer"
+    gone = door.send("ses_gone", "x", key="gone", label="Inbox-037")
+    assert gone.state == "refused" and "404" in gone.detail and door.receipt("gone") is None

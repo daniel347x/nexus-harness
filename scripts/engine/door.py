@@ -1,0 +1,345 @@
+"""The engine's one door into a session (spec [ap:D0GOY0] §4): every message the engine sends goes through here.
+
+What a caller learns:
+
+- ``door.send(session, text, *, key, label, when="now")`` → a ``Receipt``. ``session`` is an exact ``cc-…`` (Claude)
+  or ``ses_…`` (OpenCode) id; whom to send to is the caller's question (Seats and Meta resolve addresses), never the
+  Door's. ``key`` makes the send once-only: the same key never produces a second message, however often it is sent
+  and whatever crashed in between. ``label`` is who speaks: a sender of the label grammar (``"Seat allocator"``,
+  ``"Inbox-037"`` …), composed as that sender's own message, or a mapping of ``oc_steer.compose``'s voice
+  (``sender``, ``rules``, ``nnn``, ``under``, ``reply``, ``via``, ``adds``, ``reminder``, ``worker_reminder``) plus
+  ``who``, the send stamp's identity (default: the engine, a script). ``when="now"`` lands at the session's next tool
+  step; ``when="idle"`` never enters a turn in progress (OpenCode holds it until the turn ends; a busy Claude session
+  refuses it, nothing sent, and the caller sends the same key again later).
+- ``door.receipt(key)`` → the key's ``Receipt`` (reconciled with the session's own record when the act had no final
+  outcome), or ``None`` when nothing was ever intended under it.
+
+A receipt's ``state``:
+  delivered  the session has the message.
+  pending    the message is with the session, not yet taken (or the Door still holds its intent and reconciles that
+             exact message id): never resend it; ask ``receipt(key)`` later.
+  uncertain  the session's record contradicts the intent, or the host could not confirm delivery: never replayed.
+  refused    nothing was sent (the session refused it before anything was written): the key is free again.
+
+What it hides: the two adapters (Claude through the host: exact UUIDs, the Send gate, resume of an ended session, idle
+admission; OpenCode: a caller-chosen ``msg_`` id and its exact evidence), both reached through ``oc_steer``'s own
+exact-receipt sends, so labels and send stamps stay that one composer's (``oc_steer.compose``, ``steer_stamp``); the
+message id and recipient written through ``store.once(key)`` before the send; reconciliation by that exact id, so a
+retry never sends a second message.
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+import io
+from typing import Any, Mapping, Protocol
+import uuid
+
+from .store import Store
+
+STATES = ("delivered", "pending", "uncertain", "refused")
+WHEN = ("now", "idle")
+ENGINE_WHO = {"conversation": "engine", "kind": "script"}   # the send stamp's sender of the engine's own messages
+VOICE = ("sender", "rules", "nnn", "under", "reply", "via", "adds", "reminder", "worker_reminder", "who")
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What became of one keyed send."""
+    key: str
+    state: str
+    session: str
+    message_id: str | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class Native:
+    """What an adapter saw of one message id on its backend: a state of ``STATES`` and, when readable, the body the
+    backend holds for that id (compared with the intent's; a different body is never acknowledged)."""
+    state: str
+    detail: str
+    text: str | None = None
+
+
+class Adapter(Protocol):
+    """One backend behind the Door (an internal seam: Claude, OpenCode, and the tests' fakes)."""
+    backend: str
+
+    def mint(self) -> str:
+        """A fresh native message id, chosen before the send."""
+
+    def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        """Send ``message`` under ``message_id``. Returns what is known; raises when the outcome is unknown."""
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        """The backend's record of ``message_id`` (``None``: no trace of it). Raises when it cannot be read."""
+
+
+# @beacon[
+#   id=engine@Door,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The engine's one door into a session (spec D0GOY0 §4): send(session, text, key, label, when) composes the label with oc_steer.compose and steer_stamp, records the message id and recipient through store.once(key) before the send, sends through the Claude or OpenCode adapter (oc_steer's exact-receipt sends), and reconciles a retry or receipt(key) by that exact id: never a second message. Receipt states delivered · pending · uncertain · refused (nothing sent; the key is free again).,
+# ]
+class Door:
+    """The one way the engine's modules send into a session, once per key."""
+
+    def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None):
+        self.store = store
+        self._adapters = dict(adapters) if adapters is not None else None
+
+    def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now") -> Receipt:
+        """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it."""
+        if when not in WHEN:
+            raise ValueError(f"when is one of {WHEN}, not {when!r}")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("a message has text")
+        adapter = self._adapter(session)
+        message, who = _compose(text, label)
+        with self.store.once(key) as act:
+            if act.outcome is not None:
+                return _receipt(act, act.outcome, (act.evidence or {}).get("detail", ""))
+            intent = act.intent
+            retry = intent is not None
+            if retry:
+                if (intent.get("session"), intent.get("message")) != (session, message):
+                    raise ValueError(f"key {key!r} already carries a different message or recipient "
+                                     f"({intent.get('session')}); a key names one message to one session")
+                seen = _quietly(adapter.look, session, intent["message_id"])
+                if isinstance(seen, Native):
+                    return self._settle(act, seen, retry=True)
+            else:
+                stamp = _stamp(message, who)
+                intent = act.intend({"session": session, "backend": adapter.backend, "message_id": adapter.mint(),
+                                     "message": message, "stamp": stamp, "when": when})
+            try:
+                native = adapter.send(session, intent["message"], message_id=intent["message_id"],
+                                      stamp=intent.get("stamp"), when=when)
+            except Exception as error:  # noqa: BLE001 — the outcome is unknown: look by the exact id, never resend
+                seen = _quietly(adapter.look, session, intent["message_id"])
+                if isinstance(seen, Native):
+                    return self._settle(act, seen, retry=True)
+                return Receipt(key, "pending", session, intent["message_id"],
+                               f"the send's outcome is unknown ({_one_line(error)}); its intent and message id are "
+                               "kept, and the next send or receipt of this key reconciles that id: never a second "
+                               "message")
+            return self._settle(act, native, retry=retry)
+
+    def receipt(self, key: str) -> Receipt | None:
+        """The key's receipt: its recorded outcome, refreshed from the session when it is not final."""
+        with self.store.once(key) as act:
+            intent = act.intent
+            if intent is None:
+                return None
+            if act.outcome in ("delivered", "uncertain"):
+                return _receipt(act, act.outcome, (act.evidence or {}).get("detail", ""))
+            adapter = self._adapter(intent["session"])
+            seen = _quietly(adapter.look, intent["session"], intent["message_id"])
+            if act.outcome is None:
+                if isinstance(seen, Native):
+                    return self._settle(act, seen, retry=True)
+                why = "no trace of it yet" if seen is None else f"its record could not be read ({seen})"
+                return _receipt(act, "pending", f"intent kept, {why}; the same message id is reconciled, never "
+                                                "resent as a new message")
+            if isinstance(seen, Native):   # an admitted message, read again: delivered now, or still pending
+                seen = _checked(seen, intent)
+                return _receipt(act, seen.state, seen.detail)
+            if seen is None:
+                return _receipt(act, "uncertain", "it was admitted, and the session no longer shows it: effects "
+                                                  "unknown, never replayed")
+            return _receipt(act, act.outcome, f"{(act.evidence or {}).get('detail', '')} (not re-read: {seen})")
+
+    # ------------------------------------------------------------------ hidden
+
+    def _adapter(self, session: str) -> Adapter:
+        if not isinstance(session, str):
+            raise ValueError("a session is its exact id")
+        backend = "claude" if session.startswith("cc-") else "opencode" if session.startswith("ses_") else None
+        if backend is None:
+            raise ValueError(f"{session!r} is not an exact session id (cc-… for Claude, ses_… for OpenCode)")
+        if self._adapters is None:
+            self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
+        return self._adapters[backend]
+
+    def _settle(self, act, native: Native, *, retry: bool) -> Receipt:
+        """Record what the backend said. A refusal frees the key only on its first attempt: once an attempt's outcome
+        was unknown, that intent is kept until the session's own record settles it."""
+        native = _checked(native, act.intent)
+        if native.state == "refused":
+            if not retry:
+                session = act.intent["session"]
+                act.release()
+                return Receipt(act.key, "refused", session, None, native.detail)
+            return _receipt(act, "pending", f"not admitted yet ({native.detail}); this message id is tried again, "
+                                            "never a new one")
+        act.done(native.state, {"detail": native.detail})
+        return _receipt(act, act.outcome, (act.evidence or {}).get("detail", native.detail))
+
+
+def _receipt(act, state: str, detail: str) -> Receipt:
+    intent = act.intent or {}
+    return Receipt(act.key, state, intent.get("session", ""), intent.get("message_id"), detail)
+
+
+def _checked(native: Native, intent: dict | None) -> Native:
+    """A body the backend holds for this id that is not the intent's is never acknowledged."""
+    if native.state not in STATES:
+        return Native("uncertain", f"unknown native state {native.state!r}: {native.detail}")
+    message = (intent or {}).get("message")
+    if native.text is not None and message is not None and native.text != message and native.state != "refused":
+        return Native("uncertain", "the session holds a different body under this message id: never acknowledged, "
+                                   "never replayed")
+    return native
+
+
+def _quietly(look, session: str, message_id: str) -> Native | None | str:
+    """A look that may fail: the Native, None (no trace), or the failure's one line."""
+    try:
+        return look(session, message_id)
+    except Exception as error:  # noqa: BLE001
+        return _one_line(error)
+
+
+def _one_line(error: BaseException) -> str:
+    text = " ".join(str(error).split())
+    return f"{type(error).__name__}: {text[:240]}" if text else type(error).__name__
+
+
+def _compose(text: str, label: str | Mapping[str, Any]) -> tuple[str, dict]:
+    """The message in the label grammar, by the one composer, and the identity its send stamp names."""
+    import oc_steer
+    if isinstance(label, str):
+        if not label.strip():
+            raise ValueError("a label names its sender")
+        return oc_steer.compose(text, False, None, sender=label), dict(ENGINE_WHO)
+    if not isinstance(label, Mapping):
+        raise ValueError("a label is a sender (str) or oc_steer.compose's voice (a mapping)")
+    unknown = sorted(set(label) - set(VOICE))
+    if unknown:
+        raise ValueError(f"a label's voice has no {', '.join(unknown)} (it takes {', '.join(VOICE)})")
+    voice = dict(label)
+    who = voice.pop("who", None) or dict(ENGINE_WHO)
+    rules, nnn = bool(voice.pop("rules", False)), voice.pop("nnn", None)
+    return oc_steer.compose(text, rules, nnn, **voice), who
+
+
+def _stamp(message: str, who: dict) -> dict | None:
+    """The send stamp ``oc_steer.steer_stamp`` writes for this message; its printed warnings are kept out of the way."""
+    import oc_steer
+    with contextlib.redirect_stdout(io.StringIO()):
+        return oc_steer.steer_stamp(message, who)
+
+
+# ---------------------------------------------------------------------------------------------- the two adapters
+
+class ClaudeAdapter:
+    """Claude Code through the host: the Send gate (``oc_steer.claude_gate``), then ``oc_steer.claude_send`` (open or
+    resume) or ``oc_claude.steer`` (mid-turn), each with the Door's pre-chosen message UUID; the receipt by that UUID."""
+    backend = "claude"
+    STEER_WATCH = 5.0   # seconds a mid-turn steer's delivery is watched before it is reported pending (observation only)
+
+    def mint(self) -> str:
+        return str(uuid.uuid4())
+
+    def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        import oc_backend
+        import oc_claude
+        import oc_steer
+        out = io.StringIO()
+        try:   # everything before the Send only reads: a failure here means nothing was sent
+            host = oc_claude.connect(require_seats=False, wait=False)
+            record = host.call("state", execution_id=session, wait=False)
+            verdict, reason = oc_steer.claude_gate(
+                record, oc_steer.claude_recovery(host, session, record, wait=False),
+                steers=oc_claude.host_steers(host), records_escalations=oc_claude.host_records_escalations(host),
+                manager=True, stuck=oc_claude.undelivered(host, session, record, wait=False))
+        except Exception as error:  # noqa: BLE001
+            return Native("refused", f"the Claude host could not be read before the send: {_one_line(error)}")
+        if verdict in ("refuse", "wait"):
+            return Native("refused", f"{verdict}: {reason}")
+        if verdict == "steer" and when == "idle":
+            return Native("refused", f"busy ({reason}): never sent into a turn in progress")
+        stamp = stamp if oc_claude.host_send_stamps(host) else None
+        try:
+            with contextlib.redirect_stdout(out):
+                if verdict == "steer":
+                    receipt = oc_claude.steer(host, session, record["generation"], message, budget=self.STEER_WATCH,
+                                              out=out.write, stamp=stamp, message_uuid=message_id)
+                else:
+                    receipt = oc_steer.claude_send(host, session, verdict, record, message, out=out.write,
+                                                   stamp=stamp, only_if_idle=when == "idle", message_uuid=message_id)
+        except oc_backend.SeatBusy as busy:
+            return Native("refused", f"busy ({busy.reason}): nothing was delivered")
+        except oc_backend.SeatError as error:
+            if error.exit_code == oc_backend.EXIT_UNKNOWN:
+                raise   # the host may have it: the Door looks by the UUID
+            seen = self.look(session, message_id)
+            return seen if seen is not None else Native("refused", f"the host refused it: {_one_line(error)}")
+        return _claude_native(receipt)
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        import oc_claude
+        host = oc_claude.connect(require_seats=False, wait=False)
+        receipt = host.call("receipt", execution_id=session, message_uuid=message_id, wait=False)
+        return _claude_native(receipt) if receipt else None
+
+
+def _claude_native(receipt: dict) -> Native:
+    """A host receipt read the way the host's own notices read theirs (watch_coordination's reconcile)."""
+    released = any(receipt.get(k) for k in ("superseded_by_recovery", "released_by_reconnect",
+                                             "released_by_operator", "released_as_stale"))
+    text = receipt.get("submitted") if isinstance(receipt.get("submitted"), str) else None
+    if any(receipt.get(k) for k in ("acknowledged", "delivered", "started", "completed")):
+        return Native("delivered", "Claude received it", text)
+    if released or receipt.get("status") in ("uncertain", "cancelled", "withheld"):
+        return Native("uncertain", f"the host cannot confirm delivery ({receipt.get('status') or 'released'}); "
+                                   "never replayed", text)
+    return Native("pending", "accepted and durable on the host, not yet acknowledged by Claude", text)
+
+
+class OpenCodeAdapter:
+    """OpenCode: ``oc_client.oc_prompt`` with the Door's pre-chosen ``msg_`` id and the send stamp in its metadata
+    (``steer`` for now, ``queue`` for idle), then ``oc_client.prompt_evidence`` by that exact id."""
+    backend = "opencode"
+
+    def mint(self) -> str:
+        import time
+        from oc_client import new_message_id
+        return new_message_id(time.time() * 1000)
+
+    def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        from oc_client import oc_prompt
+        code, item = oc_prompt(session, message, delivery="queue" if when == "idle" else "steer", id=message_id,
+                               metadata={"stamp": stamp} if stamp else None)
+        if 400 <= code < 500:
+            return Native("refused", f"OpenCode refused the prompt ({code}: {str(item)[:200]})")
+        if code != 200:
+            raise RuntimeError(f"OpenCode answered {code} to the prompt: {str(item)[:200]}")
+        seen = self.look(session, message_id)
+        if seen is None:
+            return Native("uncertain", "admitted, and absent from the session's inbox and history: effects unknown, "
+                                       "never replayed")
+        return seen
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        from oc_client import prompt_evidence
+        state, item = prompt_evidence(session, message_id)
+        if state == "missing":
+            return None
+        if state == "delivered":
+            return Native("delivered", "in the session's history", _opencode_text(item))
+        return Native("pending", "in the session's inbox, taken at its next step boundary", _opencode_text(item))
+
+
+def _opencode_text(item: dict | None) -> str | None:
+    """The body OpenCode holds under the id, read as ``oc_ask`` reads a question back (``oc_client.msg_text``: an
+    inbox payload or a history message's text), else its text parts (watch_coordination's reading); None when unread."""
+    if not isinstance(item, dict):
+        return None
+    from oc_client import msg_text
+    text = msg_text(item)
+    if text:
+        return text
+    parts = [p.get("text", "") for p in item.get("content") or [] if isinstance(p, dict) and p.get("type") == "text"]
+    return "".join(parts) if parts else None
