@@ -1,0 +1,128 @@
+<!doctype html><meta charset="utf-8"><title>U31 note editor context acceptance, actual editor and inert APIs</title>
+<link rel="stylesheet" href="../static/note-editor.css">
+<style>pre{white-space:pre-wrap}</style><pre id="results">running…</pre>
+<script src="u31-context-browser.js"></script>
+<script>
+(async()=>{
+  const T=u31Test,{check,scenario,until}=T;
+  const fx={contexts:[],refines:[],writers:[],renders:[],saves:[],fallbacks:[],version:1,unavailable:false,failure:false,hold:false,pending:null};
+  const realFetch=globalThis.fetch,M='<<<NOTE-BLOCK>>>';
+  try {
+    T.install(await T.sources(['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js',
+      'edit-records.js','note-editor.js']));
+    localStorage.clear();localStorage.setItem('refine_provider','openrouter');
+    localStorage.setItem('refine_openrouter_api_key','offline-fixture-not-a-key');
+    const len=s=>new TextEncoder().encode(s).length;
+    globalThis.fetch=async(url,options={})=>{
+      const u=new URL(String(url),location.href),q=u.searchParams;
+      if(u.pathname==='/api/item-stars/note-context') {
+        fx.contexts.push(u);
+        if(fx.failure)return T.json({schemaVersion:1,error:'fixture read failed'},502);
+        const key=q.get('key'),session=key.startsWith('session:'),history='[USER]\nHistory '+key+' version '+fx.version+' 😀',
+          after=session?'':'[ASSISTANT]\nAfter the item';
+        return T.json({schemaVersion:1,key,kind:session?'session':'message',item:session?'':'A message from the assistant:\nThe noted item.',
+          history:fx.unavailable?'':history,historyBoundaries:fx.unavailable?[]:[{id:'u1',end:history.length}],
+          historyTurns:fx.unavailable?0:1,historyBytes:fx.unavailable?0:len(history),
+          after:fx.unavailable?'':after,afterTurns:fx.unavailable||session?0:1,afterBytes:fx.unavailable?0:len(after),
+          users:fx.unavailable?0:1,historyMode:q.get('historyMode'),readAt:10,availability:'full',completeness:'full',
+          conversation:fx.unavailable?null:{backend:'opencode',seq:session?null:7},
+          unavailable:fx.unavailable?'fixture conversation unavailable':null});
+      }
+      if(u.host==='openrouter.ai') {
+        fx.refines.push(JSON.parse(options.body));
+        if(fx.hold)await new Promise((resolve,reject)=>{
+          fx.pending=resolve;options.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});
+        });
+        return T.json({choices:[{finish_reason:'stop',message:{content:'Cleaned note.'}}]});
+      }
+      if(u.pathname==='/api/note-writer') {
+        fx.writers.push(JSON.parse(options.body));
+        return T.json({schemaVersion:1,text:M+'\nA written note.',model:'fixture',effort:'medium',seconds:0});
+      }
+      if(u.pathname==='/api/glimpse/render') {
+        const body=JSON.parse(options.body);fx.renders.push(body);
+        return T.json({schemaVersion:1,markdown:'# A View subject\n\nIts own words.'});
+      }
+      throw new Error('No real network permitted: '+url);
+    };
+    const E=opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea'),
+      button=s=>editor()?.querySelector(s),status=()=>button('.opc-note-status')?.textContent||'';
+    const type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
+    const key=id=>'item:opencode:ses_u31note001@msg_'+id;
+    function open(id,text='raw note',session=false,extra={}) {
+      const k=session?'session:opencode:ses_u31note001':key(id);
+      E.open({key:k,title:'U31 note '+id,text,context:session?{session:k,title:'The noted session'}:{item:k,ref:'r_'+id},
+        ...(session?{}:{message:{text:'The item stays in view.'}}),save:async value=>{fx.saves.push({key:k,text:value});return true;},...extra});
+      return k;
+    }
+    async function refine() {
+      const n=fx.refines.length;button('.opc-note-refine').click();
+      await until(()=>fx.refines.length===n+1&&!box()?.readOnly,'note Refine result');
+      return fx.refines.at(-1);
+    }
+    async function write() {
+      const n=fx.writers.length;button('.opc-note-write').click();
+      await until(()=>fx.writers.length===n+1&&button('.opc-note-picker-cancel'),'note writer picker');
+      const body=fx.writers.at(-1);button('.opc-note-picker-cancel').click();return body;
+    }
+    for(const sheet of [false,true]) {
+      const layout=sheet?'sheet':'panel';
+      E.configure({sheet});
+      await scenario('unavailable first item read is retried by the next Refine / '+layout,async()=>{
+        fx.unavailable=true;fx.failure=false;open('unavailable_'+layout);const n=fx.contexts.length;
+        await refine();const disclosed=/unavailable/.test(status());
+        fx.unavailable=false;const body=await refine();
+        check('unavailable first item read is retried by the next Refine / '+layout,
+          disclosed&&fx.contexts.length===n+2&&JSON.stringify(body).includes('version 1')&&JSON.stringify(body).includes('<chat-history>'));
+      });E.close();fx.unavailable=false;
+      await scenario('new chat reaches the next job in the same window / '+layout,async()=>{
+        fx.version=1;open('growth_'+layout);const n=fx.contexts.length;
+        await refine();fx.version=2;const body=await refine();
+        check('new chat reaches the next job in the same window / '+layout,fx.contexts.length===n+2&&
+          JSON.stringify(body).includes('version 2')&&box().value==='Cleaned note.'&&!button('.opc-note-undo').hidden);
+      });E.close();
+    }
+    E.configure({sheet:false});
+    await scenario('the note writer reads fresh context too',async()=>{
+      fx.version=1;open('writer');const n=fx.contexts.length;await refine();
+      fx.version=2;const first=await write();fx.version=3;const second=await write();
+      check('the note writer reads fresh context too',fx.contexts.length===n+3&&
+        first.user.includes('version 2')&&second.user.includes('version 3'));
+    });E.close();
+    await scenario('a session note gets its selected whole history',async()=>{
+      fx.version=4;localStorage.setItem('refine_history_mode','whole');
+      open('session','session raw words',true);const n=fx.contexts.length,body=await refine(),u=fx.contexts.at(-1);
+      check('a session note gets its selected whole history',fx.contexts.length===n+1&&
+        u.searchParams.get('key')==='session:opencode:ses_u31note001'&&u.searchParams.get('historyMode')==='whole'&&
+        u.searchParams.get('budgetBytes')==='51200'&&JSON.stringify(body).includes('version 4')&&
+        JSON.stringify(body).includes('NOTE MODE')&&!JSON.stringify(body).includes('<noted-item>'));
+    });E.close();
+    for(const fault of ['failure','unavailable'])await scenario('failed item context keeps the disclosed item-alone fallback / '+fault,async()=>{
+      fx.failure=fault==='failure';fx.unavailable=fault==='unavailable';open('fallback_'+fault);
+      const body=await refine(),user=T.userText(body);
+      fx.fallbacks.push({fault,status:status(),box:box().value,hasHistory:user.includes('<chat-history>'),user:user.slice(0,1000)});
+      check('failed item context keeps the disclosed item-alone fallback / '+fault,/unavailable/.test(status())&&
+        !user.includes('<chat-history>')&&user.includes('<transcription>')&&box().value==='Cleaned note.');
+      E.close();fx.failure=false;fx.unavailable=false;
+    });
+    await scenario('View writer subject memo is unchanged',async()=>{
+      const renders={title:'A View note',renders:[{label:'the root',request:{kind:'parcel',value:{node:'fixture-view'}}}]};
+      open('view','a View hint',false,{key:'view:u31',context:{view:renders},message:null});
+      const n=fx.renders.length,c=fx.contexts.length,first=await write(),second=await write();
+      check('View writer subject memo is unchanged',fx.renders.length===n+1&&fx.contexts.length===c&&
+        first.user.includes('A View subject')&&second.user.includes('A View subject'));
+    });E.close();
+    await scenario('background note jobs retain their own item identity',async()=>{
+      fx.hold=true;const firstKey=open('background_A','words for A'),n=fx.saves.length;
+      button('.opc-note-ras').click();button('.opc-note-ras-refine').click();
+      await until(()=>fx.pending,'background Refine provider');
+      open('background_B','words for B');type('new words for B');
+      fx.hold=false;fx.pending();
+      await until(()=>fx.saves.length===n+1,'background note save');
+      check('background note jobs retain their own item identity',fx.saves.at(-1).key===firstKey&&
+        fx.saves.at(-1).text==='Cleaned note.'&&box().value==='new words for B');
+    });E.close();
+  }catch(error){T.check('note fixture setup: '+error.message,false);}
+  finally{globalThis.fetch=realFetch;T.done({contextReads:fx.contexts.map(u=>u.href),fallbacks:fx.fallbacks});}
+})();
+</script>

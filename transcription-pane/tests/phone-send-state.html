@@ -21,6 +21,9 @@
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'ss'};await until(()=>window.deviceApplied==='ss','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,css,draftsCss,toastCss,...scripts]=await Promise.all(['m.html', 'm.css', 'drafts.css', 'status-toast.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'edit-records.js', 'drafts.js', 'conversation-reader.js', 'm.js'].map(read));
+    // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    if (contextService) scripts[5] += '\n' + contextService;
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const fx=window.ssFixture={errors:[],requests:[],unknown:[],calls:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:false,claudeBusy:false,
       claudeRefuse:false,claudeLose:false,intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocHold:false,toasts:[],states:[],
@@ -72,7 +75,7 @@
         else if(u.pathname==='/api/claude/state')data=env({...byRef(q.executionId),liveState:{native_session_state:fx.claudeBusy?'running':'idle',primary_turn_open:fx.claudeBusy,
           settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
         else if(u.pathname==='/api/claude/context'){const m=byRef(q.targetRef),text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
-          data=env({status:'stored',source:'host',targetRef:m.targetRef,targetRevision:Number(q.targetRevision),executionId:m.executionId,generation:1,
+          data=env({status:'stored',source:'host',targetRef:m.targetRef,sessionRef:m.sessionRef,targetRevision:Number(q.targetRevision),executionId:m.executionId,generation:1,
             leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:null,
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]});}
         else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);

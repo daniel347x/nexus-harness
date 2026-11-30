@@ -198,6 +198,9 @@ test('the provider/model table is one explicit tested table: Opus 5.5 defaults, 
 // settings on the actual surfaces, each booted from its real source with a shared storage.
 const { pane } = require('./pane-fixture.cjs');
 const readSource = (name) => fs.readFileSync(path.join(staticDir, name), 'utf8');
+// The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
+const CONTEXT_SERVICE = (() => { const file = path.join(staticDir, 'context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
+const SETTINGS_SOURCE = readSource('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '');
 function plainStorage(saved) { return storage(saved); }
 
 test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same effective settings for the same persisted values', async () => {
@@ -221,12 +224,14 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
     fetch: async (url, options) => {
       if (url.startsWith('/api/claude/context?')) {
         const target = { source: 'host', role: 'Manager', executionId: 'cc-x', generation: 1, targetRef: 't' };
-        return { ok: true, text: async () => JSON.stringify({ ...target, schemaVersion: 1, backend: 'claude', status: 'stored', targetRevision: 0, historyMode: 'whole', text: '[USER] Q' }) };
+        const text = '[USER] Q';
+        return { ok: true, text: async () => JSON.stringify({ ...target, schemaVersion: 1, backend: 'claude', status: 'stored', targetRevision: 0, historyMode: 'whole',
+          leafRef: 'leaf-frozen', fileEpoch: 'epoch-frozen', contextIdentity: 'context-frozen', leafUuid: null, text, bytes: new TextEncoder().encode(text).length }) };
       }
       throw new Error('unexpected phone fetch ' + url);
     } };
   vm.createContext(phoneCtx);
-  vm.runInContext(__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js')
+  vm.runInContext(__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE
     + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
   const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
     resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));
@@ -234,12 +239,12 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
 
   // Note/Reply and Read Aloud: the engines' delegates over the same storage.
   const engineCtx = vm.createContext({ TextEncoder, console, localStorage: plainStorage(saved) });
-  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-settings.js') + '\n' + readSource('note-editor.js'), engineCtx);
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('note-editor.js'), engineCtx);
   const note = vm.runInContext('opcNoteEditor.engine.refineSettings()', engineCtx);
   const raCtx = vm.createContext({ btoa, localStorage: plainStorage(saved), crypto: globalThis.crypto, TextEncoder,
     AbortController, URLSearchParams, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
     fetch: async () => { throw new Error('no fetch'); } });
-  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + readSource('refine-settings.js') + '\n' + readSource('read-aloud.js'), raCtx);
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('read-aloud.js'), raCtx);
   const player = vm.runInContext('opcReadAloud.ownSettings()', raCtx);
 
   const fields = (s) => [s.provider, s.model, s.thinking, s.outputTokens, s.historyMode];

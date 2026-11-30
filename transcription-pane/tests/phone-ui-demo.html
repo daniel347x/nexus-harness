@@ -18,6 +18,8 @@
     read('refine-core.js'),read('refine-settings.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
     read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('refine-view.js'),read('glare.css'),read('glare.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css')]);
   const reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
+  const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
   const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
     .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
   const now=Math.floor(Date.now()/1000);
@@ -155,7 +157,10 @@
           liveState:{...(launched.includes(t)||${JSON.stringify(shot)}==='tune'?{native_session_state:'idle',primary_turn_open:false}:{native_session_state:'running',primary_turn_open:true}),
             controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});}
       else if(u.pathname==='/api/claude/context'){const prose=events.filter(e=>e.text).map(e=>(e.kind==='user'?'[USER]':'[ASSISTANT]')+'\\n'+e.text);
-        data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,turns:prose.length,text:prose.join('\\n\\n---\\n\\n')});}
+        const text=prose.join('\\n\\n---\\n\\n');
+        data=env({status:'stored',targetRef:q.targetRef,sessionRef:A.sessionRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,
+          leafRef:'leaf-frozen',fileEpoch:'epoch-frozen',contextIdentity:'context-frozen',leafUuid:null,
+          turns:prose.length,text,bytes:new TextEncoder().encode(text).length});}
       else throw new Error('offline fixture: '+url);
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
@@ -235,7 +240,7 @@
   // &w=744&h=1133: another device's CSS viewport (an iPad Mini held upright) instead of the iPhone's 390x844.
   const sized=new URLSearchParams(location.search);
   if(sized.get('w'))frame.style.width=Number(sized.get('w'))+'px';if(sized.get('h'))frame.style.height=Number(sized.get('h'))+'px';
-  frame.srcdoc=inline(html,[css,diffCss,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,reader,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css,diffCss,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,reader,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};

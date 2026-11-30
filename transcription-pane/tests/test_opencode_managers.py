@@ -37,6 +37,8 @@ for entry in (ROOT / "scripts", ROOT / "transcription-pane", pathlib.Path(__file
         sys.path.insert(0, str(entry))
 
 import oc_client  # noqa: E402
+import conversation_rows  # noqa: E402
+import opencode_conversation  # noqa: E402
 import opencode_managers as om  # noqa: E402
 import server as pane  # noqa: E402
 
@@ -87,7 +89,10 @@ def user_message(mid, text=None, **extra):
 
 
 def assistant_message(mid, *parts, **extra):
-    message = {"id": mid, "type": "assistant", "sessionID": SID, "content": list(parts)}
+    # A settled assistant message as the native builder defines it (`opencode_conversation.settled`:
+    # a finish reason, or a completed/streamed time). U31's one prose rule excludes a still-streaming
+    # one, so the context, history and Read Aloud before-cut fixtures must describe settled messages.
+    message = {"id": mid, "type": "assistant", "sessionID": SID, "content": list(parts), "finish": "stop"}
     message.update(extra)
     return message
 
@@ -1093,6 +1098,116 @@ class ContextTests(ManagerTest):
         self.assertEqual((reply["text"], reply["historyBoundaries"], reply["users"]), ("", [], 0))
         self.assertEqual(reply["bytes"], 0)
 
+    def test_u31_p2_session_context_without_manager_record(self):
+        """P2-A: the plain-session form of the one loop, for a session with no Manager record and no witness."""
+        plain = "ses_plain000123"
+        self.assertNotIn(plain, self.proto.sessions)  # no Manager inventory record to validate against
+        family = "👩🏽‍💻"
+        self.proto.paged_messages = {  # two native pages, newest first
+            None: {"data": [user_message("msg_3", "again"),
+                            assistant_message("msg_2", text_part("done " + family))], "next": "cursor-1"},
+            "cursor-1": {"data": [user_message("msg_1", "hi " + family)], "next": None},
+        }
+        text, boundaries, users = self.manager.history(plain, "whole", 51200)
+        self.assertEqual(boundaries[-1]["end"], len(text.encode("utf-16-le")) // 2)
+        self.assertGreater(boundaries[-1]["end"], len(text))  # UTF-16 units, not code points
+
+        def arm(mode, **extra):
+            reply = self.manager.session_context(plain, mode, **extra)
+            self.assertEqual((reply["schemaVersion"], reply["backend"]), (1, "opencode"))
+            self.assertEqual((reply["sessionId"], reply["historyMode"], reply["users"]),
+                             (plain, mode, users))
+            self.assertEqual((reply["text"], reply["historyBoundaries"], reply["bytes"]),
+                             (text, boundaries, len(text.encode("utf-8"))))
+            self.assertNotIn("target", reply)
+            self.assertNotIn("contextHash", reply)
+
+        arm("whole")  # unguarded: the missing plain-session form itself fails this test at the base
+        with self.subTest(mode="budgeted"):
+            arm("budgeted", budgetBytes=5120)
+        self.assertEqual([path for path in self.proto.gets if plain in path], [])
+
+    def test_u31_p4_opencode_event_page_admission_parity(self):
+        """P4-C: a message's block exists exactly when one real message_rows user/assistant row passes."""
+        family = "👩🏽‍💻"
+        self.proto.history[SID] = [
+            user_message("msg_1", "question " + family),
+            {"id": "msg_syn", "type": "synthetic", "text": "synthetic secret"},
+            {"id": "msg_sys", "type": "system", "text": "system notice"},
+            assistant_message("msg_2", text_part("first " + family), text_part("second")),
+            assistant_message("msg_tools", text_part("visible"),
+                              {"type": "reasoning", "text": "reasoning secret"},
+                              {"type": "tool", "id": "prt_1", "name": "shell",
+                               "state": {"status": "completed", "input": {"command": "secret"},
+                                         "output": "secret"}}),
+            assistant_message("msg_reasoning", {"type": "reasoning", "text": "only reasoning"}),
+            # The assistant message without its settled facts: prose(message) is non-blank, the real
+            # event builder marks its text part partial, so the one rule refuses it.
+            assistant_message("msg_partial", text_part("still writing"), finish=None),
+            user_message("msg_payload", payload={"text": "payload user text"}),
+            assistant_message("msg_settled", text_part("done")),
+            {"id": "msg_unknown", "type": "mystery", "text": "unknown material"},
+        ]
+        text, boundaries, _users = self.manager.history(SID, "whole", 51200)
+        expected_ids, expected_blocks = [], []
+        for message in self.proto.history[SID]:
+            if not om.prose(message).strip():
+                continue  # the comparison population: the source's own extraction first (T2)
+            rows = opencode_conversation.message_rows(
+                SID, opencode_conversation.Message.read(json.dumps(message, ensure_ascii=False)))
+            if not any(conversation_rows.context_prose(row) for row in rows
+                       if row["kind"] in ("user", "assistant")):
+                continue
+            expected_ids.append(message["id"])
+            expected_blocks.append(("[USER]" if message["type"] == "user" else "[ASSISTANT]")
+                                   + "\n" + om.prose(message))
+        self.assertEqual([boundary["id"] for boundary in boundaries], expected_ids)
+        self.assertEqual(text, "\n\n---\n\n".join(expected_blocks))
+        for absent in ("synthetic secret", "system notice", "reasoning secret", "only reasoning",
+                       "still writing", "unknown material", "secret"):
+            self.assertNotIn(absent, text)
+
+    def test_u31_p4_opencode_history_goldens_preserved(self):
+        """P4-E: settled assistant prose keeps its message ids, joined parts, text, bytes and UTF-16 ends."""
+        family = "👩🏽‍💻"
+        newest = "n" * 6_000 + "TAIL" + family
+        self.proto.history[SID] = [
+            user_message("msg_1", "first " + family),
+            assistant_message("msg_2", text_part("first answer " + family), text_part("more detail")),
+            {"id": "msg_syn", "type": "synthetic", "text": "synthetic secret"},
+            user_message("msg_3", payload={"text": "payload " + family}),
+            assistant_message("msg_4", text_part(newest)),
+        ]
+        whole = self.manager.context(**self.context_args(historyMode="whole"))
+        expected = "\n\n---\n\n".join([
+            "[USER]\nfirst " + family,
+            "[ASSISTANT]\nfirst answer " + family + "\nmore detail",
+            "[USER]\npayload " + family,
+            "[ASSISTANT]\n" + newest])
+        self.assertEqual(whole["text"], expected)
+        self.assertEqual([boundary["id"] for boundary in whole["historyBoundaries"]],
+                         ["msg_1", "msg_2", "msg_3", "msg_4"])
+        self.assertEqual(whole["users"], 2)
+        self.assertEqual(whole["bytes"], len(expected.encode("utf-8")))
+        self.assertEqual(whole["historyBoundaries"][-1]["end"], len(expected.encode("utf-16-le")) // 2)
+        self.assertNotIn("synthetic secret", whole["text"])
+        budgeted = self.manager.context(**self.context_args(historyMode="budgeted", budgetBytes=5120))
+        self.assertLessEqual(budgeted["bytes"], 5120)
+        self.assertEqual(budgeted["text"],
+                         "[ASSISTANT]\n…" + newest.encode("utf-8")[-5_105:].decode("utf-8", "ignore"))
+        self.assertEqual([boundary["id"] for boundary in budgeted["historyBoundaries"]], ["msg_4"])
+        # Several native pages: the same order and the same per-message ids.
+        self.proto.paged_messages = {
+            None: {"data": [assistant_message("msg_b", text_part("b")),
+                            user_message("msg_a", "a")], "next": "cursor-1"},
+            "cursor-1": {"data": [assistant_message("msg_0", text_part("zero"))], "next": None},
+        }
+        reply = self.manager.context(**self.context_args(historyMode="whole"))
+        self.assertEqual(reply["text"],
+                         "[ASSISTANT]\nzero\n\n---\n\n[USER]\na\n\n---\n\n[ASSISTANT]\nb")
+        self.assertEqual([boundary["id"] for boundary in reply["historyBoundaries"]],
+                         ["msg_0", "msg_a", "msg_b"])
+
 
 # --------------------------------------------------------------------------- occupancy
 class OccupancyTests(ManagerTest):
@@ -1384,6 +1499,72 @@ class RouteTest(ManagerTest):
         self.assertEqual(code, 200)
         self.assertLessEqual(reply["bytes"], 5120)
         self.assertTrue(reply["text"].startswith("[ASSISTANT]\n…"))
+
+    def test_u31_p2_plain_context_route(self):
+        """P2-B: the plain form answers from the real history loop, without a Manager record or witness."""
+        family = "👩🏽‍💻"
+        self.proto.history[SID] = [user_message("msg_1", "one " + family),
+                                   assistant_message("msg_2", text_part("two " + family))]
+        text, boundaries, users = self.manager.history(SID, "whole", 51200)
+        code, reply, _ = self.request("GET", f"/api/opencode/context?id={SID}")
+        self.assertEqual(code, 200, reply)
+        self.assertEqual((reply["sessionId"], reply["text"], reply["historyBoundaries"], reply["users"]),
+                         (SID, text, boundaries, users))
+        self.assertNotIn("target", reply)
+        self.assertNotIn("contextHash", reply)
+        budgeted, budgeted_boundaries, _users = self.manager.history(SID, "budgeted", 5120)
+        code, reply, _ = self.request(
+            "GET", f"/api/opencode/context?id={SID}&historyMode=budgeted&budgetBytes=5120")
+        self.assertEqual(code, 200, reply)
+        self.assertEqual((reply["historyMode"], reply["text"], reply["historyBoundaries"]),
+                         ("budgeted", budgeted, budgeted_boundaries))
+        self.assertEqual([path for path in self.proto.gets if SID in path], [])
+
+    def test_u31_p2_manager_context_form_is_preserved(self):
+        """P2-C: the Manager form (id + witness) answers exactly as before, its contextHash included."""
+        self.proto.history[SID] = [user_message("msg_1", "one"),
+                                   assistant_message("msg_2", text_part("two"))]
+        witness = self.target()["witness"]
+        for mode, extra in (("whole", ""), ("budgeted", "&budgetBytes=5120")):
+            with self.subTest(mode=mode):
+                code, reply, _ = self.request(
+                    "GET", f"/api/opencode/context?id={SID}&witness={witness}&historyMode={mode}{extra}")
+                self.assertEqual(code, 200, reply)
+                self.assertEqual(reply["target"], target_of(self.proto.sessions[SID]))
+                self.assertEqual(reply["contextHash"],
+                                 hashlib.sha256(reply["text"].encode("utf-8")).hexdigest())
+                self.assertEqual(reply["bytes"], len(reply["text"].encode("utf-8")))
+                self.assertEqual(reply["historyMode"], mode)
+
+    def test_u31_p2_plain_form_rejects_extra_query_keys(self):
+        """P2-D: an unknown plain-form key keeps the route's existing finite-query refusal."""
+        self.proto.history[SID] = [user_message("msg_1", "one")]
+        for query in (f"id={SID}&extra=1",
+                      f"id={SID}&historyMode=whole&budgetBytes=5120&extra=1",
+                      f"id={SID}&witness=&historyMode=whole"):
+            with self.subTest(query=query):
+                code, reply, _ = self.request("GET", "/api/opencode/context?" + query)
+                self.assertEqual((code, reply["status"]), (400, "schema"), reply)
+
+    def test_u31_p2_plain_budget_and_mode_validation(self):
+        """P2-E: the plain form inherits history's own validation; Whole ignores an explicit budget."""
+        self.proto.history[SID] = [assistant_message("msg_1", text_part("x" * 6000))]
+        valid = ("historyMode=budgeted&budgetBytes=5120", "historyMode=budgeted&budgetBytes=409600",
+                 "historyMode=whole&budgetBytes=1", "historyMode=whole")
+
+        def accepted(query):
+            code, reply, _ = self.request("GET", f"/api/opencode/context?id={SID}&{query}")
+            self.assertEqual(code, 200, reply)
+
+        accepted(valid[0])  # unguarded: the missing plain form itself fails this test at the base
+        for query in valid[1:]:
+            with self.subTest(valid=query):
+                accepted(query)
+        for query in ("historyMode=budgeted&budgetBytes=5119", "historyMode=budgeted&budgetBytes=409601",
+                      "budgetBytes=abc", "budgetBytes=-1", "budgetBytes=5120.0", "historyMode=recent"):
+            with self.subTest(invalid=query):
+                code, reply, _ = self.request("GET", f"/api/opencode/context?id={SID}&{query}")
+                self.assertEqual((code, reply["status"]), (400, "schema"), reply)
 
     def test_intent_route_has_no_body_cap_and_retains_the_full_original_durably(self):
         original = "  " + ("Long dictated line 汉字 👩🏽‍💻 e\u0301\n" * 8_000) + "END"

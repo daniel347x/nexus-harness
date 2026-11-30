@@ -8,6 +8,18 @@
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
 <script src="../static/refine-settings.js"></script>
+<script>
+/* U31 T6: the real context-service.js bytes when this checkout has them, nothing before the module exists. Test-only bootstrap, never a fake service. */
+globalThis.opcContextBootstrap = (async () => {
+  try {
+    const response = await fetch(new URL('../static/context-service.js', location.href), {cache: 'no-store'});
+    if (!response.ok) return;
+    const script = document.createElement('script');
+    script.textContent = await response.text();
+    document.head.append(script);
+  } catch (_) {}
+})();
+</script>
 <script src="../static/edit-records.js"></script>
 <script src="../static/note-editor.js"></script>
 <script src="conversation-harness.cjs"></script>
@@ -17,6 +29,8 @@
 // refine-defaults.js prompt and the real Markdown renderer. fetch is stubbed: GET /api/item-stars/note-context answers the
 // note's context, POST /api/note-writer (the one sealed Claude Code call) waits for each check to answer it.
 (async()=>{
+  // U31 T6: the optional context service (loaded conditionally just above) is in place before the page acts.
+  await globalThis.opcContextBootstrap;
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
@@ -122,9 +136,11 @@
     check('Cancel on the picker changes nothing: the note keeps its text, no Undo appears: '+status(),box().value==='pricing'&&!$('.opc-note-picker')&&$('.opc-note-undo').hidden&&
       /blocks were closed; your note is unchanged/.test(status())&&!box().readOnly&&!$('.opc-note-save').disabled);
     // Escape closes only the picker.
+    // U31-P10 (T6(c)): the window no longer memoizes its conversation, so a second run in it reads its context again.
+    const readsBeforeSecondRun=reads.length;
     tap($('.opc-note-write'));await writesReach(3);reply(M+'\nOne.\n'+M+'\nTwo.');await sleep(20);
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
-    check('Escape closes the picker first, the window stays with its text; a second run in the same window reads its context no more',!!editor()&&!$('.opc-note-picker')&&box().value==='pricing'&&reads.length===2);
+    record('U31-P10 Escape closes the picker first, the window stays with its text; a second run in the same window reads its context again',!!editor()&&!$('.opc-note-picker')&&box().value==='pricing'&&reads.length===readsBeforeSecondRun+1);
     // ---- a reply without the delimiter is one block, checked; OK puts it in exactly
     tap($('.opc-note-write'));await writesReach(4);reply('Pricing is waiting on the vendor quote.\n\n- ask again Monday');await sleep(20);
     check('a reply with no marker line: ONE block, already checked (OK · 1 of 1)',$$('.opc-note-block').length===1&&$$('.opc-note-block input')[0].checked&&$('.opc-note-picker-ok').textContent==='OK · 1 of 1');

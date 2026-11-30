@@ -71,6 +71,53 @@ class Elision(unittest.TestCase):
         self.assertLessEqual(len(head.encode()), 20 * KB)
         self.assertNotIn('�', head + tail)
 
+    def test_u31_p1_message_and_call_cuts_are_preserved(self):
+        """P1-G: the existing message/tool cuts, proportions, marked omission and byte safety, unchanged."""
+        self.assertEqual(note_context.elide_middle('m' * (32 * KB), note_context.MESSAGE),
+                         ('m' * (32 * KB), False))
+        cut, was_cut = note_context.elide_middle('m' * (32 * KB + 1), note_context.MESSAGE)
+        head, marker, tail = cut.split('\n')
+        self.assertEqual((len(head.encode()), len(tail.encode()), was_cut), (20 * KB, 8 * KB, True))
+        self.assertEqual(marker, '[… 4 KB omitted from the middle …]')
+        self.assertEqual(note_context.elide_middle('i' * (8 * KB), note_context.INPUT),
+                         ('i' * (8 * KB), False))
+        cut, _ = note_context.elide_middle('i' * (8 * KB + 1), note_context.INPUT)
+        head, marker, tail = cut.split('\n')
+        self.assertEqual((len(head.encode()), len(tail.encode()), marker),
+                         (6 * KB, 2 * KB, '[… 1 bytes omitted from the middle …]'))
+        self.assertEqual(note_context.elide_middle('o' * (16 * KB), note_context.OUTPUT),
+                         ('o' * (16 * KB), False))
+        cut, _ = note_context.elide_middle('o' * (16 * KB + 1), note_context.OUTPUT)
+        head, marker, tail = cut.split('\n')
+        self.assertEqual((len(head.encode()), len(tail.encode()), marker),
+                         (10 * KB, 6 * KB, '[… 1 bytes omitted from the middle …]'))
+        # A cut that falls inside a character drops it, never mangles the bytes around it.
+        euros = '€' * (4 * KB)  # three bytes each: head and tail each end mid-character
+        cut, _ = note_context.elide_middle(euros, note_context.INPUT)
+        head, marker, tail = cut.split('\n')
+        self.assertLessEqual(len(head.encode()), 6 * KB)
+        self.assertLessEqual(len(tail.encode()), 2 * KB)
+        self.assertNotIn('\ufffd', cut)
+        self.assertTrue(euros.startswith(head) and euros.endswith(tail))
+        self.assertGreater(len(marker), len('…'))
+        # The item helpers keep the same rules on a message and on a call's input and output.
+        whole_message = note_context.item_text({}, {'kind': 'message', 'role': 'user', 'text': 'm' * (32 * KB)})
+        self.assertFalse(whole_message[1])
+        over = note_context.item_text({}, {'kind': 'message', 'role': 'user', 'text': 'm' * (32 * KB + 1)})
+        self.assertTrue(over[1])
+        self.assertTrue(over[0].startswith('A message from the user:\n' + 'm' * (20 * KB) + '\n[… 4 KB omitted'))
+        call, cut = note_context.item_text({}, {'kind': 'call', 'name': 'Bash', 'input': 'i' * (8 * KB + 1),
+                                                'output': 'o' * (16 * KB + 1)})
+        lines = call.split('\n')
+        self.assertEqual(lines[:3], ['A tool call: Bash', '', 'Input:'])
+        self.assertEqual(len(lines[3].encode()), 6 * KB)
+        self.assertEqual(lines[4], '[… 1 bytes omitted from the middle …]')
+        self.assertEqual(lines[5], 'i' * (2 * KB))
+        self.assertEqual(lines[7], 'Output:')
+        self.assertEqual(len(lines[8].encode()), 10 * KB)
+        self.assertEqual(lines[10], 'o' * (6 * KB))
+        self.assertTrue(cut)
+
     def test_a_reply_reads_a_message_whole_however_long_and_only_a_message(self):
         text = 'u' * (100 * KB)
         whole, cut = note_context.item_text({}, {'kind': 'message', 'role': 'user', 'text': text}, whole=True)
@@ -393,6 +440,168 @@ class Route(unittest.TestCase):
         blocks = data['history'].split('\n\n---\n\n')
         self.assertTrue(blocks[-1].startswith('[ASSISTANT]\n399:'))
         self.assertIn('…', blocks[0])  # the oldest partial turn keeps its tail
+
+    def test_u31_p1_partial_and_meta_neighbours_are_skipped(self):
+        """P1-B: still-streaming and metadata rows never become a note's prose, and never end its walk."""
+        key = 'item:' + OC + '@msg_4'
+        self.rows = [
+            {'seq': 0, 'kind': 'user', 'text': 'BEFORE-ONE', 'uuid': 'msg_0', 'calls': []},
+            # The row nearest the subject is still streaming: at the base its body takes the whole
+            # 80% before-share and stops the walk, so the eligible older row never arrives.
+            {'seq': 1, 'kind': 'assistant', 'text': 'PARTIAL-BEFORE-' + 'p' * (40 * KB), 'uuid': 'msg_1',
+             'partial': True, 'calls': []},
+            {'seq': 2, 'kind': 'user', 'text': 'META-BEFORE', 'uuid': 'msg_2', 'isMeta': True, 'calls': []},
+            {'seq': 3, 'kind': 'assistant', 'text': 'BEFORE-TWO', 'uuid': 'msg_3', 'calls': []},
+            {'seq': 4, 'kind': 'user', 'text': 'SUBJECT', 'uuid': 'msg_4', 'star': {'key': key}, 'calls': []},
+            {'seq': 5, 'kind': 'assistant', 'text': 'PARTIAL-AFTER', 'uuid': 'msg_5', 'partial': True, 'calls': []},
+            {'seq': 6, 'kind': 'user', 'text': 'META-AFTER', 'uuid': 'msg_6', 'isMeta': True, 'calls': []},
+            {'seq': 7, 'kind': 'assistant', 'text': 'AFTER-ONE', 'uuid': 'msg_7', 'calls': []},
+        ]
+        self.star(key, {'kind': 'message', 'role': 'user', 'text': 'SUBJECT'}, seq=4)
+
+        def arm(mode, budget):
+            code, data = self.request({'key': key, 'historyMode': mode, 'budgetBytes': budget})
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data['history'], '[USER]\nBEFORE-ONE\n\n---\n\n[ASSISTANT]\nBEFORE-TWO')
+            self.assertEqual(data['after'], '[ASSISTANT]\nAFTER-ONE')
+            self.assertEqual((data['historyTurns'], data['afterTurns']), (2, 1))
+            for excluded in ('PARTIAL-BEFORE', 'META-BEFORE', 'PARTIAL-AFTER', 'META-AFTER'):
+                self.assertNotIn(excluded, data['history'] + data['after'])
+
+        arm('whole', 51200)  # unguarded: the still-streaming body itself fails this test at the base
+        with self.subTest(mode='budgeted'):
+            arm('budgeted', 5 * KB)
+        # The same rule across a fixture page boundary (the fake reader pages 100 rows at a time).
+        key = 'item:' + OC + '@msg_104'
+        self.rows = []
+        for number in range(105):
+            row = {'seq': number, 'kind': 'user' if number % 2 == 0 else 'assistant',
+                   'text': str(number) + ':' + 'w' * 20, 'uuid': 'msg_' + str(number), 'calls': []}
+            if number == 99:
+                row.update(text='PARTIAL-PAGE-BOUNDARY', partial=True)
+            if number == 100:
+                row.update(text='META-PAGE-BOUNDARY', isMeta=True)
+            if number == 104:
+                row['star'] = {'key': key}
+            self.rows.append(row)
+        self.star(key, {'kind': 'message', 'role': 'user', 'text': 'SUBJECT'}, seq=104)
+        code, data = self.request({'key': key, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertNotIn('PARTIAL-PAGE-BOUNDARY', data['history'])
+        self.assertNotIn('META-PAGE-BOUNDARY', data['history'])
+        blocks = data['history'].split('\n\n---\n\n')
+        self.assertEqual(data['historyTurns'], 102)  # 104 earlier rows, less the excluded pair
+        self.assertEqual(blocks[0][:7], '[USER]\n')
+        self.assertTrue(blocks[-1].startswith('[ASSISTANT]\n103:'))
+
+    def test_u31_p1_whole_history_and_subject_budget_are_preserved(self):
+        """P1-C: Whole keeps every eligible earlier turn, and the subject never counts against the history budget."""
+        key = self.conversation(400, 300, turn_bytes=1000)
+        subject = 'H' * (24 * KB) + '\nMARKED-MIDDLE\n' + 'T' * (40 * KB)
+        self.star(key, {'kind': 'message', 'role': 'user', 'text': subject}, seq=300)
+        code, data = self.request({'key': key, 'historyMode': 'whole', 'budgetBytes': 20 * KB})
+        self.assertEqual(code, 200, data)
+        self.assertGreater(data['historyBytes'], 300 * 1000)  # a whole read ignores the selected budget
+        self.assertEqual((data['historyTurns'], data['users']), (300, 150))
+        blocks = data['history'].split('\n\n---\n\n')
+        self.assertEqual(blocks[0][:7], '[USER]\n')
+        self.assertTrue(blocks[0].startswith('[USER]\n0:'))
+        self.assertTrue(blocks[-1].startswith('[ASSISTANT]\n299:'))
+        self.assertTrue(data['itemCut'])  # an ordinary note still cuts the noted message
+        self.assertNotIn('MARKED-MIDDLE', data['item'])
+        self.assertLessEqual(data['itemBytes'], 32 * KB + 200)
+        # A whole-subject Reply: the turn whole, the same history, the budget still shaping only the history.
+        code, data = self.request({'key': key, 'subject': 'whole', 'historyMode': 'budgeted',
+                                   'budgetBytes': 5 * KB})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data['item'], 'A message from the user:\n' + subject)
+        self.assertFalse(data['itemCut'])
+        self.assertGreater(data['itemBytes'], 64 * KB)
+        self.assertLessEqual(data['historyBytes'], int(5 * KB * 0.8))
+        self.assertIn('…', data['history'])
+
+    def test_u31_p1_budgeted_before_tail_and_after_head_are_preserved(self):
+        """P1-D: before is 80% newest-first with the oldest block's tail crop; after is 20%, at most 10 KiB, head-cropped."""
+        key = self.conversation(400, 300, turn_bytes=1000)
+        self.rows[296]['text'] = '296:' + 'w' * 880 + '👩🏽‍💻' * 25
+        self.rows[301]['text'] = '301:' + '🌈' * 30 + '-' + 'w' * 300
+        self.star(key, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=300)
+        separator = '\n\n---\n\n'
+        for budget in (20 * KB, 400 * KB):
+            with self.subTest(budget=budget):
+                code, data = self.request({'key': key, 'historyMode': 'budgeted', 'budgetBytes': budget})
+                self.assertEqual(code, 200, data)
+                self.assertLessEqual(data['historyBytes'], int(budget * 0.8))
+                blocks = data['history'].split(separator)
+                self.assertTrue(blocks[-1].startswith('[ASSISTANT]\n299:'))
+                self.assertNotIn('\ufffd', data['history'] + data['after'])
+                if budget == 20 * KB:
+                    self.assertGreater(data['historyBytes'], int(budget * 0.8) - 2100)
+                    self.assertIn('…', blocks[0])  # the oldest included turn keeps its tail
+                    self.assertIn('👩🏽‍💻', data['history'])
+                else:
+                    self.assertTrue(blocks[0].startswith('[USER]\n0:'))  # 300 KiB fits in the 320 KiB share
+                self.assertLessEqual(data['afterBytes'], min(int(budget * 0.2), 10 * KB))
+                self.assertTrue(data['after'].startswith('[ASSISTANT]\n301:'))
+                self.assertTrue(data['after'].endswith('…'))
+                end = 0
+                for index, block in enumerate(blocks):
+                    end += ((len(separator.encode('utf-16-le')) // 2) if index else 0)
+                    end += len(block.encode('utf-16-le')) // 2
+                    self.assertEqual(data['historyBoundaries'][index]['end'], end)
+                self.assertEqual(data['historyBoundaries'][-1]['end'],
+                                 len(data['history'].encode('utf-16-le')) // 2)
+                self.assertNotEqual(data['historyBoundaries'][-1]['end'], len(data['history']))
+
+    def test_u31_p1_session_uses_the_whole_budget_and_utf16_ends(self):
+        """P1-E: a session note's whole budget, with UTF-16 ends over non-BMP prose and no tools or thinking."""
+        self.rows = [
+            {'seq': 0, 'kind': 'user', 'text': '😀 one', 'uuid': 'msg_0', 'calls': []},
+            {'seq': 1, 'kind': 'assistant', 'text': '🌈 two', 'uuid': 'msg_1', 'calls': []},
+            {'seq': 2, 'kind': 'assistant', 'text': '', 'uuid': 'msg_2',
+             'calls': [{'id': 'prt_call', 'name': 'bash', 'input': 'TOOL INPUT', 'output': 'TOOL OUTPUT'}]},
+            {'seq': 3, 'kind': 'tool', 'text': 'TOOL ROW', 'uuid': 'msg_3'},
+            {'seq': 4, 'kind': 'assistant', 'text': '', 'uuid': 'msg_4', 'thinking': ['THINK-SECRET']},
+            {'seq': 5, 'kind': 'user', 'text': '👩🏽‍💻 three', 'uuid': 'msg_5', 'calls': []},
+        ]
+        key = 'session:' + OC
+        expected = '[USER]\n😀 one\n\n---\n\n[ASSISTANT]\n🌈 two\n\n---\n\n[USER]\n👩🏽‍💻 three'
+        for mode, budget in (('whole', 51200), ('budgeted', 20 * KB)):
+            with self.subTest(mode=mode):
+                code, data = self.request({'key': key, 'historyMode': mode, 'budgetBytes': budget})
+                self.assertEqual(code, 200, data)
+                self.assertEqual(data['history'], expected)
+                self.assertEqual((data['kind'], data['after'], data['historyTurns'], data['users']),
+                                 ('session', '', 3, 2))
+                self.assertEqual(data['historyBytes'], len(expected.encode('utf-8')))
+                # The whole budget belongs to history (the main Refine's rule, not the item's 80%).
+                self.assertLessEqual(data['historyBytes'], budget)
+                self.assertEqual(data['historyBoundaries'][-1]['end'],
+                                 len(expected.encode('utf-16-le')) // 2)
+                self.assertGreater(data['historyBoundaries'][-1]['end'], len(expected))
+                for absent in ('TOOL', 'THINK-SECRET'):
+                    self.assertNotIn(absent, data['history'])
+
+    def test_u31_p1_whole_surroundings_keeps_the_whole_tail(self):
+        """P1-F: a whole-surroundings Reply reads both ends of its own conversation, past the 10 KiB cut."""
+        import item_keys
+
+        key = self.conversation(660, 130, turn_bytes=1000)
+        self.rows[0]['text'] = 'First decision in this conversation.'
+        self.rows[659]['text'] = 'Last decision, pages after the subject.'
+        self.rows[300].update(kind='thinking', text='Hidden thinking is not prose.')
+        query = {'key': key, 'ref': item_keys.make_ref('opencode', [SID], 130), 'subject': 'whole',
+                 'historyMode': 'whole', 'budgetBytes': 5 * KB}
+        code, ordinary = self.request(query)
+        self.assertEqual(code, 200, ordinary)
+        self.assertNotIn('Last decision', ordinary['after'])
+        code, full = self.request({**query, 'surroundings': 'whole'})
+        self.assertEqual(code, 200, full)
+        self.assertEqual((full['item'], full['history']), (ordinary['item'], ordinary['history']))
+        self.assertTrue(full['history'].startswith('[USER]\nFirst decision in this conversation.'))
+        self.assertTrue(full['after'].endswith('[ASSISTANT]\nLast decision, pages after the subject.'))
+        self.assertGreater(full['afterBytes'], 10 * KB)  # the whole tail, not the ordinary cap
+        self.assertNotIn('Hidden thinking', full['after'])
 
     def test_a_session_note_falls_back_to_history_then_to_unavailable(self):
         key = self.session_rows(12)

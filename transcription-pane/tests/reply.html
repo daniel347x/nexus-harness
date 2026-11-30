@@ -4,12 +4,28 @@
 <div id="row" class="dr-row"></div><pre id="results">running…</pre>
 <script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
 <script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script>
-<script src="../static/refine-settings.js"></script><script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script src="../static/refine-settings.js"></script>
+<script>
+/* U31 T6: the real context-service.js bytes when this checkout has them, nothing before the module exists. Test-only bootstrap, never a fake service. */
+globalThis.opcContextBootstrap = (async () => {
+  try {
+    const response = await fetch(new URL('../static/context-service.js', location.href), {cache: 'no-store'});
+    if (!response.ok) return;
+    const script = document.createElement('script');
+    script.textContent = await response.text();
+    document.head.append(script);
+  } catch (_) {}
+})();
+</script>
+<script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
 <script>
 // reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
 // provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
 (async()=>{
+  // U31 T6: the optional context service (loaded conditionally just above) is in place before the page acts.
+  await globalThis.opcContextBootstrap;
   const checks=[],contextRequests=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const record=(name,ok)=>checks.push({name,passed:!!ok}); // Retain every authorized red-first check and still reach the following cases.
   const R=globalThis.opcReply,layer=()=>document.querySelector('.opc-reply'),$=s=>layer()?.querySelector(s),$$=s=>[...(layer()?.querySelectorAll(s)||[])],box=()=>$('textarea'),status=()=>$('.opc-note-status')?.textContent||'';
   const type=t=>{box().value=t;box().dispatchEvent(new Event('input',{bubbles:true}));},tap=n=>{n.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));n.click();};
   const chooseRas=(mode='break')=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-'+(mode==='whole'?'refine':'break')));};
@@ -64,10 +80,12 @@
     const replyRaw=key=>{const live=R.reply(key);if(live)return JSON.stringify(live);const prefix='pane_replies_v1:',direct=localStorage.getItem(prefix+key);if(direct)return direct;let best=null,at=-1;for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(!k?.startsWith(prefix)||!k.includes('~'))continue;let rec;try{rec=JSON.parse(localStorage.getItem(k));}catch(_){continue;}const body=rec?.meta?.reply?.key===key?rec.meta.reply:rec?.key===key&&rec.instruction?rec:null;if(!body||(rec.at||body.at||0)<at)continue;at=rec.at||body.at||0;best=JSON.stringify(body);}return best;};
     check('the words are kept on this device',JSON.parse(replyRaw(key)).instruction.text.endsWith('Sloppy words.')&&R.waiting(key)&&document.querySelector('.opc-reply-chip'));
     // ---- Phase 2: the blocks
+    // U31-P11 (T6(c)): the writer reads the turn's context for its own job; it no longer reuses the instruction Refine's read.
+    const readsBeforeWrite=reads.length;
     type('pricing and the retry');tap($('.opc-note-save'));await reach(writes,1);
     const w=writes[0].body;
-    check('✍️ Short: the sealed call with the reply prompt and the short addition; his instruction as the existing text; the holding box stays his; Stop Claude on the stub',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
-      w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&!box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===1&&
+    record('U31-P11 ✍️ Short: the sealed call with the reply prompt and the short addition; his instruction as the existing text; the holding box stays his; Stop Claude on the stub; its own context read',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
+      w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&!box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===readsBeforeWrite+1&&
       w.system.endsWith(REPLY_WRITER_SYSTEM_ADDITION+NOTE_WRITER_SHORT_ADDITION)&&w.user.endsWith('\n\n'+NOTE_WRITER_SHORT_REMINDER)&&$('.opc-reply-full').hidden&&/^Claude is writing short blocks/.test(status())&&
       JSON.stringify({system:w.system,user:w.user})===JSON.stringify(R.blocksRequest(key,ctx,'pricing and the retry','short')));
     blocks(M+'\n**Retry** fixed.\n'+M+'\nPricing open.\n'+M+'\nDeploy Friday.');await sleep(10);
@@ -79,9 +97,11 @@
       $('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-note-ras').disabled&&$('.opc-msg-text').textContent.includes('The retry bug is fixed.')&&document.activeElement===box());
     type('ship it');
     check('words tick the pill: Send · 1, the chip marked',$('.opc-note-save').textContent==='Send · 1'&&pills[0].dataset.mark==='goes'&&$('.opc-reply-tick input').checked);
+    // U31-P11 (T6(c)): each pill's own Refine job reads the turn's context afresh; no shared page copy.
+    const readsBeforePill=reads.length;
     tap($('.opc-note-refine'));await reach(models,2);
     all=JSON.stringify(models[1].body.messages);
-    check('a pill\'s Refine: the summary as read-only context, what he says, the turn, no second context read',all.includes('<replying-to>\\n**Retry** fixed.\\n</replying-to>')&&all.includes('<replied-turn>')&&all.includes('<transcription>\\nship it\\n</transcription>')&&reads.length===1);
+    record('U31-P11 a pill\'s Refine: the summary as read-only context, what he says, the turn, its own context read',all.includes('<replying-to>\\n**Retry** fixed.\\n</replying-to>')&&all.includes('<replied-turn>')&&all.includes('<transcription>\\nship it\\n</transcription>')&&reads.length===readsBeforePill+1);
     tap(pills[1]);await sleep(2);
     check('he moves to the next pill while the first refines: its chip pulses, the box and card are the second\'s',box().value===''&&$('.opc-reply-summary').textContent.includes('Pricing open.')&&pills[0].dataset.mark==='refining');
     type('ten percent');cleaned(1,'Ship it.');await sleep(10);
@@ -113,8 +133,11 @@
     check('RA&S then sends both as one message, a --- line between; the last pills gone, the view closed, nothing left behind',sent.length===2&&m2.split('\n\n---\n\n').length===2&&!layer()&&!R.waiting(key)&&R.keys().length===0&&replyRaw(key)===null&&!document.querySelector('.opc-reply-chip'));
     check('from another Manager, the header names where the turn came from',m2.includes('This answers the reply from Manager of ')&&m2.includes('in another conversation, “Manager-Session-244” (session `'+SID+'`)'));
     // ---- blank, failures, what stays
-    open();context=()=>json(404,{error:'no saved item for that key'});tap($('.opc-note-save'));await reach(writes,3);
-    check('blank is allowed, and an old server (404) falls back on the row\'s own text',writes[2].body.user.includes('with no instruction from him')&&writes[2].body.user.includes('The retry bug is fixed. Pricing is open.')&&reads.length===1);
+    open();context=()=>json(404,{error:'no saved item for that key'});
+    // U31-P11 (T6(c)): the writer's own read meets the old server and falls back on the row's text; no page copy stands in for it.
+    const readsBeforeFallback=reads.length;
+    tap($('.opc-note-save'));await reach(writes,3);
+    record('U31-P11 blank is allowed, and an old server (404) falls back on the row\'s own text after the writer\'s own read',writes[2].body.user.includes('with no instruction from him')&&writes[2].body.user.includes('The retry bug is fixed. Pricing is open.')&&reads.length===readsBeforeFallback+1);
     writes[2].resolve(json(409,{schemaVersion:1,status:'switching',error:'a Claude account switch is in progress'}));await sleep(10);
     check('a failed block write says why and keeps the box',/couldn’t write the blocks: a Claude account switch/.test(status())&&!!layer()&&$('.opc-note-status').dataset.error==='true');
     type('kept');document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));

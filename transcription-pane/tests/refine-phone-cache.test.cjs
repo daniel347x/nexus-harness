@@ -5,39 +5,51 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const { messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
+const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
+const contextAsset = path.join(__dirname,'../static/context-service.js');
+const contextSource = fs.existsSync(contextAsset) ? fs.readFileSync(contextAsset,'utf8') : '';
 
-function phoneFixture({hold=false}={}) {
+function phoneFixture({hold=false,drafts=false,opencode=false}={}) {
   const elements = new Map(), store = new Map([['refine_anthropic_api_key', 'offline-not-a-key']]);
-  const requests = [], bodies = [], urls = [];
+  const requests = [], bodies = [], urls = [], timers=new Map(), timerReads=[],coreCalls=[];
   const el = id => {
-    if (!elements.has(id)) elements.set(id, { value:'', dataset:{}, style:{}, textContent:'', hidden:false,
+    if (!elements.has(id)) elements.set(id, { value:'', dataset:{}, style:{setProperty(){},removeProperty(){}}, textContent:'', hidden:false,
       selectionStart:0, selectionEnd:0, classList:{add(){},remove(){}}, setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
       setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;}, querySelector(){return null;},
-      replaceChildren(){}, append(){}, addEventListener(){}, removeEventListener(){} });
+      replaceChildren(){}, append(){}, addEventListener(){}, removeEventListener(){},focus(){},blur(){} });
     return elements.get(id);
   };
   const pin = {leafRef:'leaf-ref-frozen', fileEpoch:'file-epoch-frozen', contextIdentity:'context-identity-frozen'};
   const target = {source:'host',role:'Manager',scope:'main',uuid:'11111111-1111-4111-8111-111111111111',
     executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,targetRef:'offline-target',backend:'claude'};
-  let text='[USER]\nQuestion 😀\n\n---\n\n[ASSISTANT]\nAnswer', boundaries, eventsMode='match', leafUuid=null, releaseProvider=null;
-  const json = (data, status=200) => ({ok:status<400, status, text:async()=>JSON.stringify(data)});
+  const ocTarget={backend:'opencode',sessionId:'ses_u31phone001',witness:'a'.repeat(64),role:'Manager',
+    capabilities:{send:true},title:'OpenCode Manager'};
+  let text='[USER]\nQuestion 😀\n\n---\n\n[ASSISTANT]\nAnswer', boundaries, eventsMode='match', leafUuid=null, releaseProvider=null,
+    releasePin=null,contextError=null,contextUnavailable=false,timerId=0,ocReads=0;
+  const json = (data, status=200) => ({ok:status<400, status, text:async()=>JSON.stringify(data),json:async()=>data});
   const provider = () => streamResponse(messageEvents({stop_reason:'end_turn',content:[{type:'text',text:'clean'}],
     usage:{cache_read_input_tokens:31000,cache_creation_input_tokens:1400,cache_creation:{ephemeral_1h_input_tokens:1400}}}));
-  const ctx = {TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
-    document:{getElementById:el,addEventListener(){},removeEventListener(){},hidden:false},
+  const ctx = {URL,TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
+    document:{getElementById:el,addEventListener(){},removeEventListener(){},hidden:false,
+      body:{classList:{add(){},remove(){}}}},
     navigator:{},window:{matchMedia:()=>({matches:true})},
-    localStorage:{getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value)},
-    setTimeout:()=>1,clearTimeout(){},setInterval(){throw new Error('phone provider has no deadline');},
+    localStorage:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+      getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value),removeItem:key=>store.delete(key)},
+    setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,ms});return id;},
+    clearTimeout(id){timers.delete(id);},setInterval(){throw new Error('phone provider has no deadline');},
     fetch:async(url,options)=>{
       urls.push(String(url));
       if(url.startsWith('/api/claude/context?')) {
         const query=new URL(url,'http://fixture').searchParams; requests.push(query);
+        timerReads.push({kind:'context',budgets:[...timers.values()].map(t=>t.ms)});
+        if(contextError) return json({schemaVersion:1,backend:'claude',status:'read-failure',error:contextError},502);
         return json({...target,...pin,schemaVersion:1,backend:'claude',status:'stored',targetRevision:0,
-          historyMode:query.get('historyMode'),text,historyBoundaries:boundaries,leafUuid});
+          historyMode:query.get('historyMode'),text,bytes:Buffer.byteLength(text),historyBoundaries:boundaries,leafUuid,
+          ...(contextUnavailable?{status:'unavailable'}:{})});
       }
       if(url.startsWith('/api/claude/events?')) {
+        timerReads.push({kind:'pin',budgets:[...timers.values()].map(t=>t.ms)});
         const query=new URL(url,'http://fixture').searchParams;
         assert.equal(query.get('targetRef'),target.targetRef);
         assert.equal(query.get('leafRef'),pin.leafRef);
@@ -52,23 +64,40 @@ function phoneFixture({hold=false}={}) {
         if(eventsMode==='hang') return new Promise((_,reject)=>{ options.signal?.addEventListener('abort',()=>reject(Object.assign(new DOMException('Aborted','AbortError'))),{once:true}); });
         if(eventsMode==='later-outage') return new Promise(resolve=>{ releaseProvider=()=>resolve(json({error:'bad gateway'},502)); });
         const info={...target,...pin,leafUuid,schemaVersion:1,backend:'claude'};
+        if(eventsMode==='held-success') return new Promise(resolve=>{
+          releasePin=()=>{eventsMode='match';resolve(json({...info,status:'complete',events:[],targetInfo:info}));};
+        });
         return json({...info,status:'complete',events:[],targetInfo:info});
+      }
+      if(url.startsWith('/api/opencode/context?')) {
+        const q=new URL(url,'http://fixture').searchParams,history='[USER]\nOpenCode history '+(++ocReads);
+        return json({schemaVersion:1,backend:'opencode',target:ocTarget,historyMode:q.get('historyMode'),text:history,
+          bytes:Buffer.byteLength(history),historyBoundaries:[{id:'u1',end:history.length}],users:1,contextHash:'hash '+ocReads});
       }
       assert.equal(url,'https://api.anthropic.com/v1/messages'); bodies.push(JSON.parse(options.body));
       if(!hold) return provider();
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
-  ctx.phone.state.target=target;ctx.phone.state.selected=target.executionId;
+  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+contextSource+
+    (drafts?'\n'+read('edit-records.js')+'\n'+read('drafts.js'):'')+(opencode?'\n'+read('opencode-manager.js'):'')+
+    '\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
+  const realCore=ctx.opcRefineCore;
+  ctx.opcRefineCore={...realCore,callWithRetry:options=>{coreCalls.push(options);return realCore.callWithRetry(options);}};
+  if(drafts) ctx.phone.drafts().load();
+  ctx.phone.state.target=opencode?ocTarget:target;ctx.phone.state.selected=opencode?ocTarget.sessionId:target.executionId;
   const words = () => ({draft:el('m-draft').value, original:el('m-original').value, stored:store.get('pane_m_v1:original')});
-  return {ctx,el,store,requests,bodies,urls,pin,target,words,
+  return {ctx,el,store,requests,bodies,urls,pin,target:opencode?ocTarget:target,words,timerReads,coreCalls,
     setHistory(value,ends){text=value;boundaries=ends;},
+    failContext(message){contextError=message;},
+    unavailableContext(){contextUnavailable=true;},
     setEvents(mode){eventsMode=mode;},
     setLeafUuid(value){leafUuid=value;},
+    releasePin(){const go=releasePin;releasePin=null;go();},
     release(){ const go=releaseProvider; releaseProvider=null; go(); },
     async untilProvider(){ for(let i=0;i<50;i++){ if(bodies.length) return; await new Promise(r=>setTimeout(r,10)); } throw new Error('provider was not called'); },
-    async run(value='raw words'){ el('m-draft').value=value; el('m-draft').setSelectionRange(0,0); return ctx.phone.refine(); },
+    async run(value='raw words'){ el('m-draft').value=value; el('m-draft').setSelectionRange(0,0);
+      if(drafts)ctx.phone.drafts().setText(ctx.phone.drafts().activeId(),value);return ctx.phone.refine(); },
     async refine(value='raw words'){
       const outcome=await this.run(value);
       assert.equal(el('m-draft').value,'clean',el('m-status').textContent);
@@ -342,4 +371,96 @@ test('U32: a stored dictionary value never blocks phone Refine, and no note says
   assert.equal(f.el('m-draft').value,'clean');
   assert.equal(lines.some(line=>/dictionary/i.test(line)),false,lines.join('\n'));
   assert.equal(JSON.stringify(f.bodies[0]).includes('dictionaryTerms'),false);
+});
+
+for(const mode of ['append','changed','generation']) test(`U31-P9 host append rewrite and generation decisions / ${mode}`,async()=>{
+  const f=phoneFixture({hold:true,drafts:true}),raw='phone original words',id=f.ctx.phone.drafts().activeId();
+  const job=f.run(raw);await f.untilProvider();
+  if(mode==='append')f.setLeafUuid('33333333-3333-4333-8333-333333333333');else f.setEvents(mode);
+  f.release();await job;
+  const d=f.ctx.phone.drafts().get(id);
+  if(mode==='append') {
+    assert.equal(d.text,'clean');assert.equal(d.alt?.text,raw);assert.equal(d.alt?.kind,'original');
+  } else {
+    assert.equal(d.text,raw);assert.equal(d.alt?.text,'clean');assert.equal(d.alt?.kind,'refined');
+  }
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/send')),false);
+});
+for(const mode of ['whole','budgeted']) test(`U31-P9 desktop and phone use the same host prose / ${mode}`,async()=>{
+  const f=phoneFixture(),text='[USER]\nSame conversation 😀\n\n---\n\n[ASSISTANT]\nSame answer 🌈';
+  f.target.targetRef='T'.repeat(32);
+  Object.assign(f.pin,{leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),contextIdentity:'C'.repeat(32)});
+  const ends=[{id:'u1',end:text.indexOf('\n\n---')},{id:'a1',end:text.length}];
+  f.store.set('refine_history_mode',mode);f.setHistory(text,ends);await f.refine();
+  const d=pane(),t={...f.target,schemaVersion:1,title:'Manager',storeRef:'S'.repeat(32),
+    sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),...f.pin,leafUuid:null};
+  d.api.state.backend='claude';d.api.state.claudeTarget=t;d.storage.set('refine_history_mode',mode);
+  const calls=[];
+  d.ctx.fetch=async url=>{calls.push(String(url));const q=new URL(String(url),'http://fixture').searchParams;
+    return {ok:true,status:200,text:async()=>JSON.stringify({...t,status:'stored',targetRevision:0,text,
+      bytes:Buffer.byteLength(text),turns:2,users:1,readAt:10,historyMode:q.get('historyMode'),historyBoundaries:ends})};};
+  const ctx=await d.api.buildContext(d.api.freezeRefineTarget());
+  const user=contentText(f.bodies[0].messages[0].content);
+  assert.equal(user.match(/<chat-history>\n([\s\S]*?)\n<\/chat-history>/)?.[1],ctx.text);
+  const q=new URL(calls[0],'http://fixture').searchParams;
+  assert.equal(q.get('historyMode'),f.requests[0].get('historyMode'));
+  assert.equal(q.get('budgetBytes'),f.requests[0].get('budgetBytes'));
+  assert.equal(JSON.stringify(ctx.historyBoundaries),JSON.stringify(ends));
+});
+test('U31-P9 repeated phone jobs read new chat',async()=>{
+  const f=phoneFixture();await f.refine('first words');
+  f.setHistory('[USER]\nNew chat arrived',[{id:'new',end:24}]);await f.refine('second words');
+  assert.equal(f.requests.length,2);
+  assert.match(contentText(f.bodies[1].messages[0].content),/New chat arrived/);
+  assert.equal(f.words().original,'second words');
+});
+test('U31-P9 history choice comes from the resolver policy',async()=>{
+  const f=phoneFixture();f.store.set('refine_history_mode','budgeted');f.store.set('pane_context_kb','80');
+  await f.refine();assert.equal(f.requests[0].get('historyMode'),'budgeted');assert.equal(f.requests[0].get('budgetBytes'),'81920');
+  f.store.set('refine_history_mode','invalid');await f.refine();
+  assert.equal(f.requests[1].get('historyMode'),'whole');assert.equal(f.requests[1].has('budgetBytes'),false);
+});
+test('U31-P9 context and pin retain their existing request budgets',async()=>{
+  const f=phoneFixture();await f.refine();
+  assert.ok(f.timerReads.find(r=>r.kind==='context').budgets.includes(12000));
+  const pins=f.timerReads.filter(r=>r.kind==='pin');
+  assert.equal(pins.length,2);
+  assert.ok(pins.every(r=>!r.budgets.includes(12000)),'The pin reads do not acquire a context observer timer');
+});
+test('U31-P9 non-host jobs are refused before a read',async()=>{
+  const f=phoneFixture();f.target.source='native';
+  assert.equal(await f.run('native words'),'refused');
+  assert.equal(f.requests.length,0);assert.equal(f.bodies.length,0);assert.equal(f.words().draft,'native words');
+});
+for(const fault of ['failure','unavailable']) test(`U31-P9 required context failure never becomes none / ${fault}`,async()=>{
+  const f=phoneFixture(),raw='required context words';
+  if(fault==='failure')f.failContext('offline');else f.unavailableContext();
+  assert.notEqual(await f.run(raw),'applied');
+  assert.equal(f.bodies.length,0);kept(f,raw);
+});
+test('U31-P9 explicit none keeps its no-read path',async()=>{
+  const f=phoneFixture();f.store.set('pane_m_v1:no_context','true');await f.refine('no context words');
+  assert.equal(f.requests.length,0);assert.equal(f.urls.some(u=>u.startsWith('/api/claude/events')),false);
+  assert.equal(f.bodies.length,1);assert.equal(f.words().original,'no context words');
+});
+test('U31-P9 Cancel after a successful late pin read is observed',async()=>{
+  const f=phoneFixture(),raw='words before Cancel';f.setEvents('held-success');
+  const job=f.run(raw);
+  for(let i=0;i<200&&!f.urls.some(u=>u.startsWith('/api/claude/events?'));i++)await new Promise(r=>setImmediate(r));
+  assert.ok(f.urls.some(u=>u.startsWith('/api/claude/events?')));
+  assert.equal(await f.ctx.phone.refine(),'cancelled');
+  f.releasePin();assert.equal(await job,'cancelled');
+  assert.equal(f.coreCalls.length,0,'A successful late pin must observe Cancel before invoking Refine');
+  assert.equal(f.bodies.length,0);kept(f,raw);
+});
+test('U31-P9 OpenCode keeps its existing phone target witness',async()=>{
+  const f=phoneFixture({opencode:true});
+  await f.refine('first OpenCode words');await f.refine('second OpenCode words');
+  assert.equal(f.urls.filter(u=>u.startsWith('/api/opencode/context?')).length,2);
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/events')||u.startsWith('/api/opencode/manager?')),false);
+  const held=phoneFixture({opencode:true,hold:true}),raw='changed OpenCode target';
+  const job=held.run(raw);await held.untilProvider();
+  held.ctx.phone.state.target={...held.target,witness:'b'.repeat(64)};held.release();await job;
+  assert.equal(held.words().draft,raw);
+  assert.equal(held.urls.some(u=>u.startsWith('/api/claude/events')||u.startsWith('/api/opencode/manager?')),false);
 });

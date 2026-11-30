@@ -1,0 +1,137 @@
+<!doctype html><meta charset="utf-8"><title>U31 desktop Refine context acceptance, actual page and inert IO</title>
+<style>iframe{width:1000px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<div id="frames"></div><pre id="results">running…</pre>
+<script src="u31-context-browser.js"></script>
+<script>
+(async()=>{
+  const T=u31Test,{check,scenario,until}=T,diagnostics=[];
+  try {
+    const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js',
+      'browser-storage.js','edit-records.js','drafts.js','opencode-manager.js','conversation-reader.js'];
+    const [html,app,modules]=await Promise.all([T.read('index.html'),T.read('app.js'),T.sources(names)]);
+    const mock=`
+      window.fixture={requests:[],reads:[],posts:[],version:1,pin:'match',hold:false,pending:null,contextHold:false,contextPending:null,fail:false};
+      const f=fixture,store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture-not-a-key']]);
+      const R=c=>c.repeat(32),A='11111111-1111-4111-8111-111111111111',B='22222222-2222-4222-8222-222222222222';
+      const target=(uuid,letter)=>({schemaVersion:1,backend:'claude',source:'host',scope:'main',role:'Manager',uuid,
+        executionId:'cc-'+uuid,generation:1,title:'Manager '+letter,targetRef:R(letter),storeRef:R('S'),sessionRef:R('J'),
+        scopeRef:R('M'),leafRef:R('L'),fileEpoch:R('E'),leafUuid:null,capabilities:{nativeInput:true,controls:true}});
+      f.A=target(A,'A');f.B=target(B,'B');f.store=store;
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});
+      Object.defineProperty(navigator,'sendBeacon',{value:()=>true});
+      const json=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      const len=text=>new TextEncoder().encode(text).length,find=ref=>ref===f.B.targetRef?f.B:f.A;
+      window.fetch=async(url,options={})=>{
+        const u=new URL(String(url),document.baseURI),q=u.searchParams;f.reads.push(String(url));
+        if(u.host==='openrouter.ai') {
+          f.requests.push(JSON.parse(options.body));
+          if(f.hold)await new Promise((resolve,reject)=>{f.pending=resolve;options.signal?.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
+          return json({choices:[{finish_reason:'stop',message:{content:'Cleaned words.'}}]});
+        }
+        if(u.pathname==='/api/claude/context') {
+          if(f.fail)return json({schemaVersion:1,backend:'claude',status:'read-failure',error:'fixture source unavailable'},502);
+          const t=find(q.get('targetRef')),text='[USER]\\nConversation of '+t.title+' turn '+f.version+' 😀';
+          const data={...t,status:'stored',targetRevision:Number(q.get('targetRevision')),contextIdentity:R('C'),
+            historyMode:q.get('historyMode'),text,bytes:len(text),turns:1,users:1,readAt:10,historyBoundaries:[{id:'u'+f.version,end:text.length}]};
+          if(f.contextHold)await new Promise(resolve=>{f.contextPending=resolve;});
+          return json(data);
+        }
+        if(u.pathname==='/api/claude/events') {
+          if(f.pin==='rewrite'||f.pin==='generation')return json({schemaVersion:1,backend:'claude',
+            status:f.pin==='rewrite'?'changed-context':'stale-generation',error:'frozen context changed'},409);
+          const t=find(q.get('targetRef')),info={...t,contextIdentity:R('C'),
+            ...(f.pin==='append'?{leafUuid:B}:{})};
+          return json({...info,status:'complete',events:[],targetInfo:info});
+        }
+        if(u.pathname==='/api/claude/target') {
+          const t=find(q.get('targetRef')),info={...t,leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,status:'authority'};
+          return json({...t,status:'authority',targetInfo:info});
+        }
+        if(u.pathname==='/api/opencode/context') {
+          const text='[USER]\\nPlain server prose';
+          return json({schemaVersion:1,backend:'opencode',sessionId:q.get('id'),historyMode:q.get('historyMode'),text,
+            bytes:len(text),users:1,historyBoundaries:[{id:'u1',end:text.length}]});
+        }
+        if(u.pathname.startsWith('/oc/api/session/'))return json({data:[{id:'u1',type:'user',text:'Plain server prose'}]});
+        if(u.pathname==='/api/claude/sessions')return json({schemaVersion:1,backend:'claude',sessions:[],hasMore:false});
+        throw new Error('No real network permitted: '+url);
+      };
+    `;
+    async function page(withDrafts=false) {
+      const frame=document.createElement('iframe');document.getElementById('frames').append(frame);
+      const bootstrap=app.replace(/main\(\);\s*$/,'')+`
+        fixture.api={state,refine,readOriginals,acceptClaudeTarget,revokeManagerAuthority,switchDraft,draftChanged};
+        fixture.enableDrafts=()=>{drafts=opcDrafts.create({prefix:'pane_drafts_v1',page:state.pageEpoch});shownDraft=drafts.load($('transcript').value).id;};
+        fixture.draft=id=>drafts.get(id);fixture.active=()=>drafts.activeId();
+        wire();state.backend='claude';state.claudeTarget=fixture.A;
+      `;
+      const loaded=new Promise(resolve=>frame.onload=resolve);
+      frame.srcdoc=html.replace('<head>','<head><base href="'+T.base.href+'">')
+        .replace(/<script\b[^>]*src="[^"]+"[^>]*><\/script>/g,'')
+        .replace('</body>',()=>[mock,...modules.filter((_source,index)=>withDrafts||!['edit-records.js','drafts.js'].includes(names[index])),bootstrap]
+          .filter(Boolean).map(s=>'<script>'+T.safe(s)+'<\/script>').join('')+'</body>');
+      await loaded;
+      const w=frame.contentWindow,d=w.document,f=w.fixture,box=d.getElementById('transcript');
+      if(!f?.api)throw new Error('The actual desktop fixture did not initialize');
+      return {frame:{remove(){
+        diagnostics.push({status:d.getElementById('status')?.textContent,box:box.value,
+          backend:f.api.state.backend,reads:[...f.reads],providerCalls:f.requests.length});
+        frame.remove();
+      }},w,d,f,box,api:f.api};
+    }
+    await scenario('two jobs after new chat send the new turn',async()=>{
+      const p=await page();try {
+        p.box.value='first raw words';await p.api.refine();
+        p.f.version=2;p.box.value='second raw words';await p.api.refine();
+        check('two jobs after new chat send the new turn',p.f.reads.filter(u=>u.startsWith('/api/claude/context?')).length===2&&
+          JSON.stringify(p.f.requests[1]).includes('turn 2')&&p.api.readOriginals()[0].text==='second raw words');
+      }finally{p.frame.remove();}
+    });
+    await scenario('append during inference applies without losing the original',async()=>{
+      const p=await page();try {
+        p.f.hold=true;p.box.value='append original';const job=p.api.refine();
+        await until(()=>p.f.pending,'held provider');p.f.pin='append';p.f.pending();await job;
+        check('append during inference applies without losing the original',p.box.value==='Cleaned words.'&&p.api.readOriginals()[0].text==='append original');
+      }finally{p.frame.remove();}
+    });
+    for(const fault of ['rewrite','generation'])await scenario('prefix rewrite or new generation keeps the words / '+fault,async()=>{
+      const p=await page();try {
+        p.f.hold=true;p.box.value='kept '+fault;const job=p.api.refine();
+        await until(()=>p.f.pending,'held provider');p.f.pin=fault;p.f.pending();await job;
+        check('prefix rewrite or new generation keeps the words / '+fault,p.box.value==='kept '+fault&&
+          p.api.readOriginals()[0].text==='kept '+fault&&!p.f.reads.some(u=>u.startsWith('/api/claude/send')));
+      }finally{p.frame.remove();}
+    });
+    for(const mode of ['whole','budgeted'])await scenario('legacy plain route and explicit history choices / '+mode,async()=>{
+      const p=await page();try {
+        p.api.state.backend='opencode';p.api.state.target={id:'ses_u31plain001'};
+        p.f.store.set('refine_history_mode',mode);p.box.value='legacy words';await p.api.refine();
+        const reads=p.f.reads.filter(u=>u.startsWith('/api/opencode/context?')),q=reads[0]&&new URL(reads[0],location.href).searchParams;
+        check('legacy plain route and explicit history choices / '+mode,reads.length===1&&q.get('id')==='ses_u31plain001'&&
+          !q.has('witness')&&q.get('historyMode')===mode&&q.has('budgetBytes')===(mode==='budgeted')&&
+          !p.f.reads.some(u=>u.startsWith('/oc/api/session/'))&&JSON.stringify(p.f.requests[0]).includes('Plain server prose'));
+      }finally{p.frame.remove();}
+    });
+    await scenario('background origin and required-read failure stay honest',async()=>{
+      const p=await page(true);try {
+        p.f.contextHold=true;p.f.enableDrafts();p.box.value='words for A';p.api.draftChanged();
+        const first=p.f.active(),job=p.api.refine();
+        await until(()=>p.f.contextPending,'held context read');p.api.revokeManagerAuthority();
+        await p.api.acceptClaudeTarget(p.f.B.targetRef,p.api.state.targetRevision,()=>true);
+        p.api.switchDraft(null);p.box.value='words for B';p.api.draftChanged();
+        p.f.contextPending();await job;
+        check('background origin and required-read failure stay honest / origin',p.box.value==='words for B'&&
+          p.f.draft(first).text==='Cleaned words.'&&JSON.stringify(p.f.requests[0]).includes('Manager A'));
+      }finally{p.frame.remove();}
+      const failure=await page();try {
+        failure.f.fail=true;failure.box.value='failure original';await failure.api.refine();
+        check('background origin and required-read failure stay honest / required failure',failure.f.requests.length===0&&
+          failure.box.value==='failure original'&&failure.api.readOriginals()[0].text==='failure original');
+      }finally{failure.frame.remove();}
+    });
+  }catch(error){check('desktop fixture setup: '+error.message,false);}
+  finally{T.done({diagnostics});}
+})();
+</script>

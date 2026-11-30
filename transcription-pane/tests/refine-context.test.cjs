@@ -151,10 +151,13 @@ test('exact ASCII byte bounds at the draft ceiling include the crop marker', asy
 
 test('real OpenCode history reader keeps tools out of chat history; the draft stays out of the cached conversation', async () => {
   const f = fixture(); f.api.state.target = { id: 'ses_offline' };
+  // The retired client message route and U31's plain-session context route answer the same conversation, so this fixture is green at either revision.
+  const history = '[USER]\nReal user prose.\n\n---\n\n[ASSISTANT]\nReal assistant prose.';
   vm.runInContext(`oc = async () => ({data:[
     {type:'assistant',content:[{type:'text',text:'Real assistant prose.'},{type:'tool',input:'EXCLUDED_TOOL_INPUT'}]},
     {type:'user',text:'Real user prose.'}
   ]});`, f.ctx);
+  f.plainContext('ses_offline', history);
   select(f, 'Widget before.', 'selected', 'Widget after.');
   await f.api.refine();
   assert.equal(block(request(f), 'chat-history'), '[USER]\nReal user prose.\n\n---\n\n[ASSISTANT]\nReal assistant prose.');

@@ -1232,6 +1232,55 @@ class NativeContextCutTests(unittest.TestCase):
         self.assertNotIn("turn-6", cut["text"])
         self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
 
+    def test_u31_p4_native_before_cut_preserved(self):
+        """P4-F: the existing before-cut matrix over the real native reader, unchanged."""
+        def prose(number):
+            return "turn-" + str(number) + " prose"
+
+        def fresh(rows):
+            self.write_rows(rows)
+            self.reader = ClaudeReader([{"id": "test", "root": str(self.root), "native": False}])
+            return self.page()
+
+        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
+                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
+                      for number in range(1, 7)])
+        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(4))
+        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2),
+                                                      "[USER]\n" + prose(3)]))
+        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]],
+                         [uid(1), uid(2), uid(3)])
+        self.assertEqual((cut["turns"], cut["users"]), (3, 2))
+        for newer in (4, 5, 6):
+            self.assertNotIn(prose(newer), cut["text"])
+        # The oldest record before is an empty history.
+        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(1))["text"], "")
+        # An unknown before keeps its existing missing response.
+        for before in (uid(99), "not-a-uuid", ""):
+            with self.subTest(before=before):
+                with self.assertRaises(ReaderError) as error:
+                    self.reader.context(page["targetRef"], 1, historyMode="whole", before=before)
+                self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
+        # A clicked record that is not prose still cuts the history.
+        page = fresh([record(1, content=prose(1)),
+                      record(2, 1, kind="assistant", content=[{"type": "text", "text": prose(2)}]),
+                      record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "TOOL"}]),
+                      record(4, 3, kind="assistant", content=[{"type": "text", "text": prose(4)}])])
+        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(3))
+        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2)]))
+        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2)])
+        self.assertNotIn("TOOL", cut["text"])
+        self.assertNotIn(prose(4), cut["text"])
+        # The cut composes with the budgeted mode.
+        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
+                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
+                      for number in range(1, 7)])
+        cut = self.reader.context(page["targetRef"], 1, 5 * 1024, "budgeted", before=uid(6))
+        self.assertEqual(cut["historyMode"], "budgeted")
+        self.assertLessEqual(cut["bytes"], 5 * 1024)
+        self.assertNotIn(prose(6), cut["text"])
+        self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
+
 
 class HostContextCutTests(unittest.TestCase):
     """ClaudeFacade.context(..., before=uuid): the same cut on a host-run Manager."""
@@ -1269,6 +1318,22 @@ class HostContextCutTests(unittest.TestCase):
     def test_an_unknown_before_is_a_missing_409(self):
         self.add_message("host only")
         page = self.page()
+        with self.assertRaises(ReaderError) as error:
+            self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
+        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
+
+    def test_u31_p4_host_before_cut_preserved(self):
+        """P4-F: the existing host before cut over the real facade, unchanged."""
+        for number in range(1, 7):
+            self.add_message("host-" + str(number))
+        page = self.page()
+        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before="u3")
+        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nhost-1", "[ASSISTANT]\nhost-2"]))
+        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], ["u1", "a2"])
+        for newer in ("host-3", "host-4", "host-5", "host-6"):
+            self.assertNotIn(newer, cut["text"])
+        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole",
+                                             before="u1")["text"], "")
         with self.assertRaises(ReaderError) as error:
             self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
         self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
@@ -1315,6 +1380,35 @@ class OpenCodeContextCutTests(unittest.TestCase):
         with self.assertRaises(ReaderError) as error:
             self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
         self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
+
+    def test_u31_p4_opencode_before_cut_preserved(self):
+        """P4-F: the existing OpenCode before cut over real settled assistants, any slot of a message cutting it."""
+        self.assertTrue(all(message.get("finish") for message in self.proto.history[SID]
+                            if message["type"] == "assistant"),
+                        "the before-cut fixtures describe settled assistant messages")
+        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_3", "m"))
+        self.assertEqual(text, SEPARATOR.join(["[USER]\nfirst question", "[ASSISTANT]\nfirst answer"]))
+        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2"])
+        self.assertEqual(users, 1)
+        self.assertNotIn("second question", text)
+        self.assertNotIn("second answer", text)
+        self.assertEqual(self.manager.history(SID, "whole", 51200, before=row_ref("msg_1", "m")),
+                         ("", [], 0))
+        with self.assertRaises(ReaderError) as error:
+            self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
+        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
+        # Any slot of a multipart message cuts that whole message, not only its main slot.
+        self.proto.history[SID][1] = assistant_message("msg_2", text_part("first answer"),
+                                                       text_part("more detail"))
+        for slot in ("m", "state", "r", "p0", "p1"):
+            with self.subTest(slot=slot):
+                _text, boundaries, _users = self.manager.history(SID, "whole", 51200,
+                                                                 before=row_ref("msg_2", slot))
+                self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1"])
+        # The cut composes with the budgeted mode.
+        text, boundaries, _users = self.manager.history(SID, "budgeted", 5120, before=row_ref("msg_4", "m"))
+        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2", "msg_3"])
+        self.assertNotIn("second answer", text)
 
 
 class FakeReader:

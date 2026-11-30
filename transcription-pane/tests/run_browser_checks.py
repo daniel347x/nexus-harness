@@ -48,6 +48,7 @@ SUITES += ('u25-p55-piece-check',)
 # The Starred hide/show witness counts geometry reads of note bodies inside closed folds on the real desktop panes and
 # the actual /m page; its access count is the assertion (timings are evidence only), so it runs by default.
 SUITES += ('starred-hide-witness',)
+SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -66,6 +67,7 @@ CDP_SUITES += ('item-stars',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
+CDP_SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
