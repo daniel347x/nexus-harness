@@ -1331,19 +1331,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone ★ list's read-only jump under one press intent: discover copies, check the intent after every await, then resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then a listed Manager, live OpenCode, a live Claude conversation by its exact binding read, then History. A live Claude open carries the binding's recorded role (an unknown role stays non-Manager) and program (else the star's saved one); a live OpenCode open carries the star's saved program and no invented role; a History open carries the resolver's recorded role and known program. A superseded intent tries no further reader and shows no notice. It never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
+  //   comment=The phone ★ list's read-only jump under one press intent: discover copies, check the intent after every await including rejected reads and listed-Manager misses, then resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then a listed Manager, live OpenCode, a live Claude conversation by its exact binding read, then History. A live Claude open carries the binding's recorded role (an unknown role stays non-Manager) and program (else the star's saved one); a live OpenCode open carries the star's saved program and no invented role; a History open carries the resolver's recorded role and known program. A superseded intent tries no further reader and shows no notice. It never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
   // ]
   async function phoneShowItem(key, entry) {
     const intent=selection.begin('show');
     let where;
     try { where=await opcItemStars.resolve(key); }
-    catch (e) { showPhoneView('chat'); notice('Cannot find that starred item: '+e.message,true,'read-status'); return false; }
+    catch (e) {
+      if (!selection.current(intent)) return false;
+      showPhoneView('chat'); notice('Cannot find that starred item: '+e.message,true,'read-status'); return false;
+    }
     if (!selection.current(intent)) return false;
     const title=entry?.label?.title || null, label=entry?.label?.role || null, attempted=new Set();let missing=false,failure=null;
     const show=async(session,reader)=>{
       const address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
       let found;
-      try { found=await opcItemStars.resolve(key,reader); } catch(e) { failure=e.message;return false; }
+      try { found=await opcItemStars.resolve(key,reader); }
+      catch(e) { if (!selection.current(intent)) return false; failure=e.message;return false; }
       if (!selection.current(intent)) return false;
       if (!Number.isSafeInteger(found.seq)) {
         if(found.available && found.complete)missing=true;
@@ -1367,12 +1371,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (live?.backend === 'opencode') {
       const row=state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === live.id);
       if (row && await manager(row))return true;
+      if (!selection.current(intent)) return false;
       if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode',program:savedProgram}))return true;
       if (!selection.current(intent)) return false;
     }
     if (live?.backend === 'claude') {
       const listed=!live.agentId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === live.executionId);
       if (listed && await manager(listed))return true;
+      if (!selection.current(intent)) return false;
       const r=await selection.resolveExact({projection: live.executionId ? 'host' : 'native',
         sessionKey: 'claude:cc-' + live.uuid + (live.agentId ? '/agent-' + live.agentId : ''), scope: 'main'}, {intent});
       if (!selection.current(intent)) return false;
