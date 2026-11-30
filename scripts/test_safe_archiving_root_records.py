@@ -99,3 +99,59 @@ def test_apply_at_the_root_freezes_the_completed_decision_and_none_of_the_unfini
     daemon = Daemon()
     run(monkeypatch, rows, work_days(3), apply=True, daemon=daemon)
     assert frozen_by(daemon) == [(["[ap:DONE01]"], "sweep_S4")]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Revision ([ap:Z02BI6]): a typed record that says outright it is not finished is no completed S4 record
+# ---------------------------------------------------------------------------------------------------------------
+
+# Each record's own completion field says it is unfinished: a Verdict's `verdict:` is not settled, or the record's
+# own `status:` (its publication state) is DRAFT or PARTIAL. Its other fields (a decision's outcome, a stage) are
+# business payload, never read as its state.
+EXPLICITLY_UNFINISHED = [
+    pytest.param(gate_record(artifact="Verdict", verdict="PENDING"), id="a-typed-verdict-pending"),
+    pytest.param("```yaml\ngate_record:\n  artifact: Verdict\n  target: '[ap:SPEC01] rev 1'\n"
+                 "  verdict: ‹GO | AMEND | NO-GO›\n```\n", id="a-typed-verdict-carrying-the-instruction-placeholder"),
+    pytest.param(gate_record(artifact="Handoff", status="DRAFT"), id="a-typed-handoff-marked-draft"),
+    pytest.param(gate_record(artifact="Handoff", status="PARTIAL"), id="a-typed-handoff-marked-partial"),
+    pytest.param(gate_record(artifact="Decision", status="DRAFT", decision="ACCEPT Leg 4"),
+                 id="a-typed-decision-whose-own-status-is-draft"),
+    pytest.param(gate_record(artifact="Verdict", verdict="GO", status="DRAFT"), id="a-settled-value-in-a-draft-verdict"),
+]
+
+
+@pytest.mark.parametrize("where", ["root", "filed"])
+@pytest.mark.parametrize("title", ["[ap:PROBE1] 📄 the record", "[ap:PROBE1] ⚖️ DECISION · accept Leg 4"],
+                         ids=["plain-title", "decision-title"])
+@pytest.mark.parametrize("note", EXPLICITLY_UNFINISHED)
+def test_s4_never_takes_a_typed_record_that_says_it_is_unfinished(note, title, where):
+    """S4 takes completed decisions, settled verdicts and completed handoffs: a typed record whose own verdict is
+    unsettled or whose own status is DRAFT or PARTIAL is none of them, at the root or filed, and neither the
+    `⚖️ DECISION · …` title shape nor any other fallback makes the same record complete."""
+    assert rule_of(title, note, where) is None
+
+
+@pytest.mark.parametrize("where", ["root", "filed"])
+@pytest.mark.parametrize("note", [
+    pytest.param(gate_record(artifact="Decision", status="accepted"), id="a-decision-accepted"),
+    pytest.param(gate_record(artifact="Decision", decision="HOLD Unit B until Dan answers", stage="PARTIAL"),
+                 id="a-decision-whose-outcome-and-stage-are-payload"),
+    pytest.param(gate_record(artifact="Verdict", verdict="NO-GO"), id="a-settled-verdict"),
+    pytest.param(gate_record(artifact="Verdict"), id="a-legacy-verdict-without-a-verdict-field"),
+    pytest.param(gate_record(artifact="Handoff"), id="a-legacy-handoff-without-a-status"),
+    pytest.param(gate_record(artifact="Handoff", status="done"), id="a-handoff-done"),
+])
+def test_completed_and_legacy_typed_records_stay_s4(note, where):
+    """The correction reads only explicit unfinished states: completed records stay S4, a record that omits its
+    status or verdict is a legacy completed record (no new mandatory field), and a decision's outcome or a stage
+    is never read as its publication state."""
+    assert rule_of("[ap:PROBE1] 📄 the record", note, where) == "S4"
+
+
+def test_a_root_audit_dock_whose_only_verdict_record_is_a_draft_stays_open():
+    """The root audit-Dock rule rests on one settled verdict: a verdict record still marked DRAFT settles nothing, so
+    neither the Dock nor the draft is matched."""
+    rows = [program_root(), folder("audit", "[ap:AUDIT1] 📁 Audit 1 · UnitSpec @rev 1", is_dock=True),
+            page("verdict", "[ap:VERDT1] ⚖️ GO · UnitSpec @rev 1", "audit",
+                 gate_record(artifact="Verdict", verdict="GO", status="DRAFT"))]
+    assert {S.handle_of(m["row"]): m["rule"] for m in S.matches(rows, ROOT, window=2)} == {}

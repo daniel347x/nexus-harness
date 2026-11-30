@@ -13,7 +13,8 @@ its matching explicit acceptance at the same revision). S2 records in the prog-s
 Navigator accounts and Conductor Reports, one work day old. S3 a page ending in a real Result, read outside fenced
 examples, not titled as continuing, DISPATCHED, RUNNING, PARTIAL or HELD, untouched for W work days. S4 a completed
 decision, settled verdict or completed handoff anywhere beneath the root (typed, a bare verdict, a `decision:` block,
-a `⚖️ DECISION · …` title; never a typed Result or Consolidation, which S3 and S1 decide), untouched for W work days.
+a `⚖️ DECISION · …` title; never a typed Result or Consolidation, which S3 and S1 decide, nor a record whose own
+status says DRAFT or PARTIAL or whose own verdict is unsettled), untouched for W work days.
 S5 a page directly inside a Working-notes placement, untouched for five complete work days. The sweep never freezes a
 control record, a pinned page, anything at, above or beneath a live or unclear session's socket, or anything in a
 program with no work day since the page's last write. It is the one place that reads headings and gate records, and
@@ -43,6 +44,7 @@ RECORD_KINDS = ("typed_gate_record", "settled_verdict", "decision_block", "decis
 S4_KINDS = (*RECORD_KINDS, "closed_audit_dock")
 RECORD_ARTIFACTS = ("Decision", "Verdict", "Handoff")
 SETTLED_VERDICTS = ("GO", "AMEND", "NO-GO", "REVISE", "UPHOLD")
+UNFINISHED_STATUSES = ("DRAFT", "PARTIAL")  # a record's own publication state, said outright (any case)
 S5_WORK_DAYS = 5  # rev 5 S5 (Idea A, [ap:B3D8BB]): five complete work days of the program, a constant of the rule
 # Write-once records closed by their own tag family at their own record time, at any depth (C-6 §6.5 kind 4 and its
 # proposed siblings). The readers below moved here from the cut (MasterSpec §7.3: the sweep is the one place that
@@ -220,8 +222,26 @@ def bare_verdict(note):
     return None
 
 
+def unfinished_record(gate):
+    """A node's own gate record that says outright it is not finished (revision [ap:Z02BI6]): its own `status:` is
+    DRAFT or PARTIAL, or, for a typed Verdict, its own `verdict:` is present and not settled (PENDING, a placeholder).
+    A record that omits both fields is a legacy completed record; a decision's outcome, a stage or any other payload
+    field is never read as its state."""
+    if not isinstance(gate, dict):
+        return False
+    status = gate.get("status")
+    if isinstance(status, str) and status.strip().upper() in UNFINISHED_STATUSES:
+        return True
+    verdict = gate.get("verdict")
+    return gate.get("artifact") == "Verdict" and "verdict" in gate and not (
+        isinstance(verdict, str) and verdict.strip() in SETTLED_VERDICTS)
+
+
 def verdict_of(row, gate):
-    """The settled verdict a node records: its gate record's `verdict:`, else a bare one; None when unsettled."""
+    """The settled verdict a node records: its gate record's `verdict:`, else a bare one; None when unsettled, or
+    when its own record says it is unfinished (unfinished_record)."""
+    if unfinished_record(gate):
+        return None
     value = (gate or {}).get("verdict")
     if isinstance(value, str) and value in SETTLED_VERDICTS:
         return value
@@ -280,9 +300,10 @@ def s4_record(row, gate):
     """S4's shapes (CF-13, CF-19; DECISION [ap:TZBKKU]) → kind, or None: a typed Decision, Verdict or Handoff, a
     settled bare verdict, a `decision:` block, or a structured `⚖️ DECISION · …` title over prose. A typed Result or
     Consolidation is never S4 (S3 and S1 decide them); neither is a page titled as unfinished, one whose last real
-    heading is a PARTIAL, or a quoted, fenced or labelled template."""
+    heading is a PARTIAL, a quoted, fenced or labelled template, or a record whose own status says DRAFT or PARTIAL
+    or whose own verdict is unsettled (unfinished_record): no title or prose fallback makes that record complete."""
     note = row.get("note")
-    if unfinished_title(title(row)) or final_heading(note) == "partial":
+    if unfinished_title(title(row)) or final_heading(note) == "partial" or unfinished_record(gate):
         return None
     artifact = (gate or {}).get("artifact")
     if artifact in RECORD_ARTIFACTS:
@@ -302,7 +323,7 @@ def s4_record(row, gate):
 #   id=oc-freeze-sweep@close_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The sweep's reader of finished records (one definition site; the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; real Results read outside fenced examples; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, never inside a closure that already covers them); root report and seal blocks; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
+#   comment=The sweep's reader of finished records (one definition site; the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; real Results read outside fenced examples; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, never a record whose own status says DRAFT or PARTIAL or whose own verdict is unsettled, never inside a closure that already covers them); root report and seal blocks; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
 # ]
 def close_evidence(rows, index, members, root_id=None, warnings=None):
     """Record-role evidence, never node-title or written-date proof (the one title shape is CF-19's DECISION).
