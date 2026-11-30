@@ -77,7 +77,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Viewer and Programs adapter: injects desktop transport, exact identity resolution and geometry into the shared model and paints its patches. One conversation-selection owner routes opens and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
+  //   comment=Viewer and Programs adapter: injects desktop transport, selection-owned exact binding renewal and geometry into the shared model and paints its patches. One conversation-selection owner routes opens, starred Shows, reconnects and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -135,7 +135,8 @@
     let pendingReadingWrite=null;
     let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
-    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),resolveBinding:(...a)=>renewIdentity(...a)},limits,clock:{now:()=>Date.now()},
+    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),
+      resolveBinding:(identity,scope)=>selection.renewCurrentBinding(identity,scope,{intent:selection.snapshot().intent})},limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
         selected:key=>views.has(key) && selected(views.get(key).node),
         protected:key=>views.has(key) && protectedRow(views.get(key)),
@@ -5477,86 +5478,60 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and explicitly reloads newest Following through the selection owner instead of attaching the shown view; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
+    //   comment=Deliberate Reconnect allocates its selection intent before acquisition, renews the selected Claude conversation's exact binding and named scope, then reloads newest Following with fresh handles and same-key recorded facts. Only an auto-targeting Manager reads inventory once for its targetRef; neither renewal nor reconnect walks lists for identity. No selection opens the newest Manager; OpenCode and History reopen their same identity directly. Every continuation stops under a newer press; binding failures keep the current view and say why.,
     // ]
     async function reconnect() {
-      if(state.reconnecting)return;state.reconnecting=true;ribbon();
+      if(state.reconnecting)return;
+      const intent=selection.begin('reconnect');
+      state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
-      // CV-215: the conversation this Reconnect stands for. If Dan opens another one while it awaits, it stops.
-      let shown=identityOf(was);
-      const departed=()=>identityOf(state.session)!==shown;
       try {
         if(isOpenCode(was) || archived(was)) {
           const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row,null,null,{reload:true});
-          if(departed())return;
+          await browse(row,null,null,{intent,reload:true});
+          if(!selection.current(intent))return;
           notice('Reconnected: '+sessionName(row)+' · its newest turn');
           return;
         }
-        const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
-        const before=state.inventoryAt;await list(withHistory);
-        if(departed())return;
-        if(state.inventoryAt===before){await list(withHistory);if(departed())return;} // one retry: another tab may hold the scan
-        const row=was?await sameSession(was):newestManager();
-        if(departed())return;
-        if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
+        let row;
+        if(was) {
+          const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
+            {scope:scopeLabel || 'main'},{intent});
+          if(r.superseded)return;
+          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
+          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
+          // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
+          if(autoTargets(was,was.scopes?.find(s=>s.label===scopeLabel) || null)) {
+            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            if(!selection.current(intent))return;
+          }
+          const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+          const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
+          row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+            generation:r.binding.generation ?? was.generation,
+            scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
+            targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
+        } else {
+          const before=state.inventoryAt;await list();
+          if(!selection.current(intent))return;
+          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
+          row=newestManager();
+          if(!selection.current(intent))return;
+          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
+        }
         // The fold's lines from the old handles start again from neutral; the orange subagent line
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
         model.setFollow(true);state.newCount=0;
-        shown=identityOf(row);
-        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null,null,{reload:true});
-        if(departed())return;
+        await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
+        if(!selection.current(intent))return;
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
-      } catch(e) {if(!departed())notice('Reconnect failed: '+e.message,true);}
+      } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
-    }
-    // The same conversation in the freshly read list: its host execution (a newer generation is the
-    // same conversation), its transcript, or a subagent found again under its parent. An OpenCode
-    // conversation is the same ses_, rebuilt without any inventory or subagent read.
-    async function sameSession(was) {
-      if(isOpenCode(was))return openCodeSession(was);
-      if(role(was)!=='subagent')
-        return state.inventory.filter(r=>role(r)!=='subagent' && identityOf(r)===identityOf(was)).sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
-      const parent=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===was.parentUuid).sort((a,b)=>Number(b.source==='host')-Number(a.source==='host'))[0];
-      if(!parent)return null;
-      let cursor=null;
-      for(let i=0;i<64;i++) {
-        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));envelope(data);
-        const hit=listField(data.sessions,'subagents').find(r=>r && identityOf(r)===identityOf(was) && ref(r.sessionRef) && Array.isArray(r.scopes));
-        if(hit)return hit;
-        if(!data.hasMore || !ref(data.nextCursor))break;cursor=data.nextCursor;
-      }
-      return null;
-    }
-    // Exact binding first. For a Claude host/native view, a non-ok answer other than missing keeps the
-    // legacy list re-acquisition reachable (ruling [ap:TQF0XO]; R2 [ap:R9EB5M]); U23/U28 own its removal.
-    // @beacon[
-    //   id=opc-pane@renewIdentity,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Exact binding first; a Claude non-ok answer other than missing keeps the ruled legacy list re-acquisition; never browses, resets, targets or throws.,
-    // ]
-    async function renewIdentity(identity, scope) {
-      const answer = await pageReader.resolveBinding(identity, scope);
-      const was = state.session;
-      if (answer.outcome === 'ok' || answer.outcome === 'missing' || !was || isOpenCode(was) || archived(was) ||
-        conversationKey(was) !== identity.sessionKey) return answer;
-      try {
-        const withHistory = (role(was)==='subagent' ? state.childParent?.source : was.source) !== 'host';
-        const before = state.inventoryAt; await list(withHistory);
-        if (state.inventoryAt === before) return answer;
-        const row = await sameSession(was).catch(() => null);
-        const s = row?.scopes?.find(x => x.label === scope?.scope) || row?.scopes?.find(x => x.label === 'main') || row?.scopes?.[0];
-        if (!row || !s) return answer;
-        return {outcome:'ok', descriptor:null, error:null, binding:{projection:identity.projection, sessionKey:identity.sessionKey,
-          sessionRef:row.sessionRef, scopeRef:s.scopeRef, fileEpoch:null, leaf:null,
-          executionId:row.executionId ?? null, generation:Number.isSafeInteger(row.generation) ? row.generation : null}};
-      } catch { return answer; }
     }
     // With nothing selected: the newest Manager (a live one first).
     function newestManager() {
@@ -5574,7 +5549,7 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Thin delegate: a pending model renewal retries at the existing poll; the model owns the exact identity read, repair, whole-source proof and single commit.,
+    //   comment=Thin delegate: a pending model renewal retries at the existing poll through the selection owner's exact binding read and captured press intent, with no list fallback. The model keeps ownership of repair, whole-source proof and the single commit.,
     // ]
     async function resync() {
       if(!snapshot().renewal || state.reconnecting)return;
