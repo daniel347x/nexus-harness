@@ -2,8 +2,8 @@
 // inert Claude host, OpenCode Manager and provider): the routine Refine and Send notes reach the status line marked quiet (Status
 // messages; since 2026-11-18 no note pops up, quiet or not: status-toast.test.cjs), errors and kept drafts never quiet, and the
 // costly-thinking reminder (xhigh/max) never un-quiets the line it sits beneath; the box wears
-// data-send-state="sending" from the press until the Send's acknowledgement (or a busy Manager's queued steer), then
-// "delivered" until its timer, then nothing, and the draft's colour ring is never touched. On the code before it: no quiet mark
+// data-send-state="sending" from the press until the Send's acknowledgement (or a busy Manager's queued steer; not once the host
+// says it withheld it or cannot tell), then "delivered" until its timer, then nothing, and the draft's colour ring is never touched. On the code before it: no quiet mark
 // and no data-send-state at all.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -123,6 +123,41 @@ test('Claude Manager busy: the queued steer is where it waits, so the box says d
   kept.type('Edited after Send, and more.'); kept.receipt().acknowledged = true; await kept.api.pollClaudeManager();
   assert.equal(kept.cue(), 'delivered');
   assert.match(kept.el('status').textContent, /the retained draft WAS sent/); assert.equal(kept.writes.at(-1).quiet, false);
+});
+
+// Item 108: after a host crash the host answers that a Send it had accepted never reached the Manager (withheld: it wrote
+// nothing to it and never sends it later) or may not have (uncertain: it cannot tell), and the facade passes that on
+// (claude_live.py: a withheld receipt is not accepted). The box stops showing it on its way, the line says so in red, the
+// hold and the draft stay, and nothing is resent; an uncertain one whose echo arrives after all is delivered as ever.
+test('Claude Manager Send the host withheld or cannot vouch for: off the box, said in red, held and never resent', async () => {
+  const cases = {
+    withheld: { answer: { status: 'withheld', withheld: true, accepted: false, uncertain: false },
+      line: /^Not delivered: message [0-9a-f]{8} never reached the Manager \(the host withheld it\) and was not resent · Release held Send…, then send it again · draft retained$/,
+      note: /^not delivered: the host withheld it, so nothing reached the Manager; never resent · Release held Send…, then send it again$/ },
+    uncertain: { answer: { status: 'uncertain', accepted: true, uncertain: true },
+      line: /^May not have reached the Manager: message [0-9a-f]{8} \(the host cannot tell\) was not resent · check the conversation; if it is not there, Release held Send…, then send it again · draft retained$/,
+      note: /^may not have reached the Manager: the host cannot tell; never resent$/ },
+  };
+  for (const [name, { answer, line, note }] of Object.entries(cases)) {
+    const f = claude(); f.type('Hello, Manager.');
+    await f.api.send();
+    assert.equal(f.cue(), 'sending', name + ': accepted, on its way');
+    Object.assign(f.receipt(), answer); await f.api.pollClaudeManager();
+    assert.equal(f.cue(), undefined, name + ': nothing more is on its way, so the box stops showing it');
+    assert.match(f.el('status').textContent, line);
+    assert.match(f.writes.at(-1).kind, /err/, name + ': Status turns red'); assert.equal(f.writes.at(-1).quiet, false);
+    assert.match(f.api.state.claudeSend.note, note);
+    assert.equal(f.api.stuckClaudeSend()?.messageUuid, f.api.state.claudeSend.messageUuid, name + ': the hold stays, its way out beside Send');
+    assert.equal(f.box.value, 'Hello, Manager.', name + ': the draft stays');
+    await f.api.pollClaudeManager(); await f.api.send();
+    assert.equal(f.posts().length, 1, name + ': never resent, and the held conversation posts nothing new');
+    assert.equal(f.cue(), undefined);
+    if (name !== 'uncertain') continue;
+    Object.assign(f.receipt(), { acknowledged: true, status: 'acknowledged', uncertain: false }); await f.api.pollClaudeManager();
+    assert.equal(f.cue(), 'delivered', 'it reached the Manager after all: its echo delivers it as ever');
+    assert.match(f.el('status').textContent, /Manager Send delivered: .* the sent draft was cleared/);
+    assert.equal(f.box.value, '');
+  }
 });
 
 function opencode() {

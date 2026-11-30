@@ -14,6 +14,7 @@ const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
 const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
 const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
 const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
+const TOAST=fs.readFileSync(path.join(__dirname,'../static/status-toast.js'),'utf8');
 const ref=c=>c.repeat(32);
 const uuid='11111111-1111-4111-8111-111111111111';
 const settle=async(until,n=400)=>{for(let i=0;i<n&&!until();i++)await new Promise(r=>setImmediate(r));assert.ok(until(),'never settled');};
@@ -168,7 +169,9 @@ function phoneNode(id){
     getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   return node;
 }
-function phone(){
+// cue: the page's real status-toast.js Send cue on the draft box (its auto-mount skipped: no status DOM here), and a
+// held-Send explanation that answers "I checked — release it".
+function phone({cue=false}={}){
   const elements=new Map(),el=id=>{if(!elements.has(id))elements.set(id,phoneNode(id));return elements.get(id);},timers=[];
   const row={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),title:'Registered Manager',
     lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
@@ -185,6 +188,10 @@ function phone(){
     fetch:server.fetch};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
+  if(cue){
+    ctx.document.getElementById=()=>null;vm.runInContext(TOAST,ctx);ctx.document.getElementById=el;
+    ctx.opcStatusToast.confirmHeldSend=async()=>true;
+  }
   vm.runInContext(SHARED,ctx);
   vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const api=ctx.__phone;
@@ -233,4 +240,66 @@ test('phone: an Interrupt waits and posts once, and a Manager change cancels it'
   q.api.state.selectionRevision++;await interrupt;
   assert.equal(q.server.calls.filter(c=>c.url==='/api/claude/control').length,0);
   assert.match(q.el('m-status').textContent,/Interrupt not submitted/);
+});
+
+// Item 108: the host crashed after accepting a Send and before writing it; the restarted host answers withheld (it wrote
+// nothing to the Manager) or uncertain (it may have), as claude_live.py passes it on, and keeps the input pending.
+const RESOLVED={withheld:{status:'withheld',withheld:true,accepted:false,uncertain:false},uncertain:{status:'uncertain',accepted:true,uncertain:true}};
+
+test('desktop: after a host restart a withheld Send reads not delivered and an uncertain one may not have reached; release, then one new steer',async()=>{
+  for(const [name,words] of [['withheld',/^Not delivered: message [0-9a-f]{8} never reached the Manager/],['uncertain',/^May not have reached the Manager: message [0-9a-f]{8}/]]){
+    const f=desktop();f.box.value='hello';
+    await f.api.sendClaude();
+    const first=f.api.state.claudeSend.messageUuid;
+    Object.assign(f.server.receipts.get(first),RESOLVED[name]);f.server.live={pending_message_uuids:[first]};
+    await f.api.pollClaudeManager();
+    assert.match(f.el('status').textContent,words);assert.match(f.el('status').className,/err/);
+    assert.match(f.el('claude-way-out-text').textContent,new RegExp('^Send waits for message '+first.slice(0,8)+' \\('+(name==='withheld'?'not delivered':'may not have reached the Manager')));
+    assert.equal(f.el('claude-send-release').hidden,false,name+': its way out beside Send, as for any held Send');
+    await f.api.releaseClaudeSend();
+    assert.match(f.heldDialogs.at(-1).reason,name==='withheld'?/^not delivered/:/^may not have reached/);
+    f.box.value='hello again';await f.api.sendClaude();
+    const posts=f.server.calls.filter(c=>c.url==='/api/claude/send');
+    assert.equal(posts.length,2,name+': send it again goes once');
+    assert.equal(posts[1].body.steer,true,'the old input still pending at the host: the new Send is a steer, which it admits');
+    assert.equal(posts.filter(c=>c.body.messageUuid===first).length,1,name+': the first is never resent');
+  }
+});
+
+test('desktop: a Send whose own answer is withheld stops as undelivered, in red, and is never repeated',async()=>{
+  const f=desktop();f.box.value='hello';
+  const fetch=f.ctx.fetch;
+  f.ctx.fetch=async(url,options)=>{
+    const reply=await fetch(url,options);if(url!=='/api/claude/send')return reply;
+    const data=JSON.parse(await reply.text());Object.assign(f.server.receipts.get(data.receipt.message_uuid),RESOLVED.withheld);
+    return f.server.response({...data,receipt:{...data.receipt,...RESOLVED.withheld}});
+  };
+  const result=await f.api.sendClaude();
+  assert.match(result.reason,/did not confirm delivery/);
+  assert.match(f.el('status').textContent,/^Not delivered: message [0-9a-f]{8} never reached the Manager/);assert.match(f.el('status').className,/err/);
+  await f.api.pollClaudeManager();
+  assert.equal(f.server.count('/api/claude/send'),1);
+});
+
+test('phone: after a host restart a withheld Send reads not delivered and an uncertain one may not have reached; red, off the box, held, never resent',async()=>{
+  const words={withheld:/^Not delivered: the host withheld it, so nothing reached the Manager; never resent\. Release held Send…, then send it again\.$/,
+    uncertain:/^May not have reached the Manager: the host cannot tell; never resent\. Check the conversation; if it is not there, Release held Send…, then send it again\.$/};
+  for(const name of ['withheld','uncertain']){
+    const p=phone({cue:true}),buttons=[];p.el('m-release').append=b=>buttons.push(b);
+    p.el('m-draft').value='hello';await p.api.send();
+    assert.equal(p.el('m-draft').dataset.sendState,'sending',name+': accepted, on its way');
+    const [first]=p.server.receipts.keys();
+    Object.assign(p.server.receipts.get(first),RESOLVED[name]);p.server.live={pending_message_uuids:[first]};
+    await p.api.pollReceipts();
+    assert.match(p.el('m-status').textContent,words[name]);
+    assert.equal(p.el('m-status').dataset.error,'true',name+': the ⋯ turns red');assert.equal(p.el('m-status').dataset.toast,undefined);
+    assert.equal(p.el('m-draft').dataset.sendState,undefined,name+': nothing more is on its way, so the box stops showing it');
+    assert.equal(p.el('m-send').disabled,true,name+': the hold stays');
+    assert.match(buttons.at(-1).title,new RegExp('^Message '+first+' · '+(name==='withheld'?'Not delivered':'May not have reached')));
+    await p.api.releaseSend(first);
+    p.el('m-draft').value='hello again';await p.api.send();
+    const posts=p.server.calls.filter(c=>c.url==='/api/claude/send');
+    assert.equal(posts.length,2,name+': send it again goes once');assert.equal(posts[1].body.steer,true);
+    assert.equal(posts.filter(c=>c.body.messageUuid===first).length,1,name+': the first is never resent');
+  }
 });
