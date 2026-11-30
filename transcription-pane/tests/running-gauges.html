@@ -46,10 +46,12 @@
     const strip=w.opcRunningStrip.current,gauges=strip.gauges,G=w.opcRunningGauges,C=w.opcTokensCore;
     const list=el('running-strip-list'),pane=el('running-pane'),box=el('transcript'),key=d.querySelector('#running-strip .rs-key'),card=d.querySelector('#running-strip .rs-card');
     const rows=()=>[...list.children],shown=node=>node.getClientRects().length>0,rect=node=>node.getBoundingClientRect();
+    // An entry is a group: its gauge, name, state, progress, note and span live inside its one entry button (the ⋯ and box are siblings).
+    const ent=r=>r.querySelector('.rs-entry'),gaugeOf=r=>r.querySelector('.rs-gauge');
     const rgb=hex=>'rgb('+[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)).join(', ')+')',LINE='rgb(58, 70, 96)';
     // One column of a canvas, bottom first: each device pixel's colour, or null where nothing is painted.
     const column=(canvas,x)=>{const h=canvas.height,data=canvas.getContext('2d').getImageData(x,0,1,h).data,out=[];for(let y=h-1;y>=0;y--)out.push(data[4*y+3]?'rgb('+data[4*y]+', '+data[4*y+1]+', '+data[4*y+2]+')':null);return out;};   // bottom first
-    const drawnAsModel=(row,count)=>{const canvas=row.firstElementChild,model=gauges.model(row.dataset.key),pitch=canvas.width/count,roles=model.answer.gauges.roles,bad=[];
+    const drawnAsModel=(row,count)=>{const canvas=gaugeOf(row),model=gauges.model(row.dataset.key),pitch=canvas.width/count,roles=model.answer.gauges.roles,bad=[];
       for(let i=0;i<count;i++){const pixels=column(canvas,Math.round(i*pitch)),want=model.bars?G.barPixels(model.bars.stacks[i],model.scale,canvas.height):[];
         const colours=want.flatMap(([role,n])=>Array(n).fill(rgb(G.roleColor(roles[role])))),rest=pixels.slice(colours.length);
         const got=pixels.slice(0,colours.length);
@@ -57,10 +59,10 @@
       return bad;};
     // ================================================================ a gauge at the left of every entry
     const lines=rows();
-    check('eight entries start with their gauge, name, state and progress; the optional note is hidden and the activity span stays last',lines.length===8&&lines.every(r=>r.matches('button.rs-line')&&same([...r.children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-note','rs-span'])&&r.firstElementChild.tagName==='CANVAS'&&r.querySelector('.rs-note').hidden));
+    check('eight entries start with their gauge, name, state and progress; the optional note is hidden and the activity span stays last',lines.length===8&&lines.every(r=>r.matches('div.rs-line')&&r.querySelector('button.rs-entry')&&same([...ent(r).children].map(c=>c.className),['rs-gauge','rs-name','rs-state','rs-progress','rs-note','rs-span'])&&gaugeOf(r)===ent(r).firstElementChild&&gaugeOf(r).tagName==='CANVAS'&&r.querySelector('.rs-note').hidden));
     const SPANS=['27m','3h 31m','2w 3d','6d 23h','<1m','59m',null,'6h 0m'];
     check('the activity span sits between the far-left gauge and the name, smaller and gray, labelled from first to latest activity',
-      lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(r.firstElementChild),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
+      lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),s=rect(span),g=rect(gaugeOf(r)),n=rect(r.querySelector('.rs-name')),style=w.getComputedStyle(span);
         return span.textContent===SPANS[lines.indexOf(r)]&&g.right<=s.left&&s.right<=n.left&&Math.abs(n.left-s.right-6)<0.5&&s.top>=g.top-2&&
           style.fontSize==='10px'&&style.opacity==='1'&&style.color===w.getComputedStyle(r.querySelector('.rs-state')).color&&
           span.title===span.textContent+' from first to latest activity'&&r.getAttribute('aria-label').includes(span.title);}));
@@ -95,7 +97,7 @@
       aligned(lines)&&lines.every(r=>Math.abs(rect(r.querySelector('.rs-span')).width-rect(lines[0].querySelector('.rs-span')).width)<0.01)&&
       lines.filter(r=>!r.querySelector('.rs-span').hidden).every(r=>{const span=r.querySelector('.rs-span'),range=d.createRange();range.selectNodeContents(span);
         return w.getComputedStyle(span).textAlign==='right'&&Math.abs(range.getBoundingClientRect().right-rect(span).right)<0.5&&span.scrollWidth<=span.clientWidth;}));
-    const probe=d.createElement('span');probe.className='rs-span';lines[0].append(probe);
+    const probe=d.createElement('span');probe.className='rs-span';ent(lines[0]).append(probe);
     const candidates=['88w 6d','888w 6d','23h 59m','6d 23h','59m','<1m'];
     check('the fixed box fits the widest practical candidates with unit children in the actual span font, without clipping',
       candidates.every(text=>{probe.replaceChildren();for(const part of text.split(' ')){if(probe.firstChild)probe.append(d.createTextNode(' '));const unit=d.createElement('span');unit.className='rs-u-'+part.slice(-1);unit.textContent=part;probe.append(unit);}
@@ -130,36 +132,36 @@
     const matrix=[...mixedBox.querySelectorAll('.rs-line')];
     check('one gauge track aligns running and finished names, with different span lengths, an unknown span and missing gauges',
       matrix.length===4&&aligned(matrix)&&mixedBox.style.getPropertyValue('--rs-gauge-track')==='68px'&&
-      matrix[1].firstElementChild.className==='rs-name'&&matrix[3].firstElementChild.className==='rs-name'&&
-      matrix.every(r=>r.lastElementChild.className==='rs-span'));
+      ent(matrix[1]).firstElementChild.className==='rs-name'&&ent(matrix[3]).firstElementChild.className==='rs-name'&&
+      matrix.every(r=>ent(r).lastElementChild.className==='rs-span'));
     mixed.stop();mixedBox.remove();
     check('progress sits on its own second line: a percentage bar and label, or the words, without changing the token gauge',
       lines[0].querySelector('.rs-progress-fill').style.width==='40%'&&lines[0].querySelector('.rs-progress-pct').textContent==='~40%'&&
       lines[1].querySelector('.rs-progress-text').textContent===ITEMS[1].progress.text&&!lines[1].querySelector('.rs-progress-bar')&&lines[2].querySelector('.rs-progress').hidden);
     const withProgress=lines.filter(r=>!r.querySelector('.rs-progress').hidden),plain=lines.filter(r=>r.querySelector('.rs-progress').hidden);
     check('a program\'s progress fills the line under its name: below the name and its busy or waiting, starting where the name starts, inside the entry',
-      withProgress.length===2&&withProgress.every(r=>{const n=rect(r.children[1]),s=rect(r.children[2]),p=rect(r.children[3]),line=rect(r);
+      withProgress.length===2&&withProgress.every(r=>{const n=rect(r.querySelector('.rs-name')),s=rect(r.querySelector('.rs-state')),p=rect(r.querySelector('.rs-progress')),line=rect(r);
         return p.top>=n.bottom-0.5&&p.top>=s.bottom-0.5&&Math.abs(p.left-n.left)<0.5&&p.right<=line.right+0.5&&p.bottom<=line.bottom+0.5&&Math.abs(s.top-n.top)<1.5&&s.left>=n.right-0.5;}));
-    check('the gauge sits at the left of its first line: left of the name, inside the row, beside the name, 48 by 14 pixels',lines.every(r=>{const g=rect(r.firstElementChild),n=rect(r.children[1]),line=rect(r);
+    check('the gauge sits at the left of its first line: left of the name, inside the row, beside the name, 48 by 14 pixels',lines.every(r=>{const g=rect(gaugeOf(r)),n=rect(r.querySelector('.rs-name')),line=rect(r);
       return g.width===48&&g.height===14&&g.left>=line.left&&g.right<=n.left&&g.top>=line.top-0.5&&g.top>=n.top-1.5&&g.bottom<=n.bottom+1.5;}));
-    const heights=plain.map(r=>rect(r).height),names=lines.map(r=>rect(r.children[1]).height),two=withProgress.map(r=>rect(r).height);
+    const heights=plain.map(r=>rect(r).height),names=lines.map(r=>rect(r.querySelector('.rs-name')).height),two=withProgress.map(r=>rect(r).height);
     check('an entry without progress is one line, no taller for its gauge, every one the same height; one with progress is two ['+heights[0]+' / '+two[0]+' px]',
       plain.length===6&&heights.every(h=>Math.abs(h-heights[0])<0.01)&&names.every(h=>h<=16.5&&h>=14)&&heights[0]<=22&&two.every(h=>h>=heights[0]+12&&h<=heights[0]+20));
     check('each entry is a small rounded box, apart from the next',lines.every(r=>{const s=w.getComputedStyle(r);return s.borderTopWidth==='1px'&&s.borderTopLeftRadius==='4px';})&&
       lines.slice(1).every((r,i)=>rect(r).top>=rect(lines[i]).bottom+1.5));
     check('one request serves every gauge: the default range, a window, a bucket and gauges',same(state.asked,[{schemaVersion:1,last:86400,bucket:3600,gauges:true}]));
-    check('each gauge says what it found ['+lines.map(r=>r.firstElementChild.dataset.state).join(' ')+']',same(lines.map(r=>r.firstElementChild.dataset.state),['data','data','data','data','data','empty','unmatched','unmatched']));
+    check('each gauge says what it found ['+lines.map(r=>gaugeOf(r).dataset.state).join(' ')+']',same(lines.map(r=>gaugeOf(r).dataset.state),['data','data','data','data','data','empty','unmatched','unmatched']));
     const fullMax=gauges.model('p:FULLAA').bars.max,quickBars=gauges.model('p:QUICKA').bars;
     check('one scale: the largest bar of any entry is the full height',gauges.state.scale===fullMax&&Math.max(...lines.slice(0,5).map(r=>gauges.model(r.dataset.key).bars.max))===fullMax);
     const bad=lines.slice(0,5).map(r=>drawnAsModel(r,24));
     check('every bar of every gauge is drawn pixel for pixel as its stack says, bottom first in the roles\' own colours, and nothing where there are no tokens ['+JSON.stringify(bad)+']',bad.every(list=>!list.length));
     const peakPixels=canvas=>{let best=0;for(let i=0;i<24;i++){const n=column(canvas,i*2).filter(p=>p&&p!==LINE).length;best=Math.max(best,n);}return best;};
-    check('the full program\'s largest bar fills the gauge; the quick program\'s largest is its share of that, to the pixel ['+peakPixels(lines[1].firstElementChild)+' of 14]',
-      peakPixels(lines[0].firstElementChild)===14&&peakPixels(lines[1].firstElementChild)===Math.max(1,Math.round(quickBars.max/fullMax*14)));
-    const quiet=lines[5].firstElementChild,stranger=lines[6].firstElementChild,baseline=canvas=>{const data=canvas.getContext('2d').getImageData(0,canvas.height-1,canvas.width,1).data;let n=0;for(let x=0;x<canvas.width;x++)if(data[4*x+3])n++;return n;};
+    check('the full program\'s largest bar fills the gauge; the quick program\'s largest is its share of that, to the pixel ['+peakPixels(gaugeOf(lines[1]))+' of 14]',
+      peakPixels(gaugeOf(lines[0]))===14&&peakPixels(gaugeOf(lines[1]))===Math.max(1,Math.round(quickBars.max/fullMax*14)));
+    const quiet=gaugeOf(lines[5]),stranger=gaugeOf(lines[6]),baseline=canvas=>{const data=canvas.getContext('2d').getImageData(0,canvas.height-1,canvas.width,1).data;let n=0;for(let x=0;x<canvas.width;x++)if(data[4*x+3])n++;return n;};
     const above=canvas=>{const data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height-1).data;for(let i=3;i<data.length;i+=4)if(data[i])return true;return false;};
     check('no tokens in the range: an empty gauge, its baseline alone, never a bar',!above(quiet)&&baseline(quiet)===quiet.width&&quiet.getAttribute('aria-label')==='Tokens, last 24 h, a bar per 1 h: none in this range');
-    check('an entry the ledger does not hold: a dashed baseline and nothing else',!above(stranger)&&baseline(stranger)>0&&baseline(stranger)<stranger.width&&/not matched in the ledger$/.test(stranger.getAttribute('aria-label'))&&/not in the ledger yet$/.test(lines[7].firstElementChild.getAttribute('aria-label')));
+    check('an entry the ledger does not hold: a dashed baseline and nothing else',!above(stranger)&&baseline(stranger)>0&&baseline(stranger)<stranger.width&&/not matched in the ledger$/.test(stranger.getAttribute('aria-label'))&&/not in the ledger yet$/.test(gaugeOf(lines[7]).getAttribute('aria-label')));
     // ================================================================ the key
     const [swatches,note,select]=key.children,items=[...swatches.querySelectorAll('.rs-key-item')],chip=swatches.querySelector('.rs-key-more'),keyLine=rect(key).height,seen0=items.filter(shown);
     check('the key shows over the list, under the header, on one line: a swatch per seat role that has a pixel in some gauge, the most drawn first, as many as fit and +N for the rest ['+seen0.map(n=>n.dataset.role).join(', ')+' '+(shown(chip)?chip.textContent:'')+']',shown(key)&&rect(key).top>=rect(d.querySelector('.rs-head')).bottom-0.5&&rect(key).bottom<=rect(list).top+0.5&&
@@ -188,11 +190,11 @@
       keyGone&&scrolls&&fitted&&inside&&roomy&&[none,many,narrow,wide,top()].every(y=>Math.abs(y-at)<0.5)&&Math.abs(rect(pane).height-section)<0.5);
     el('editor-main').style.setProperty('--running-split','8.5%');await sleep(20);
     const small=rect(pane).height,first=rows()[0];
-    check('in a section five lines tall the key is still one line and the entries keep the rest: the first entry, two lines with its progress, shows whole ['+Math.round(small)+' px]',small<90&&small>60&&Math.abs(rect(key).height-keyLine)<0.5&&!first.querySelector('.rs-progress').hidden&&rect(first).bottom<=rect(pane).bottom+0.5&&rect(first.firstElementChild).height===14);
+    check('in a section five lines tall the key is still one line and the entries keep the rest: the first entry, two lines with its progress, shows whole ['+Math.round(small)+' px]',small<90&&small>60&&Math.abs(rect(key).height-keyLine)<0.5&&!first.querySelector('.rs-progress').hidden&&rect(first).bottom<=rect(pane).bottom+0.5&&rect(gaugeOf(first)).height===14);
     el('editor-main').style.removeProperty('--running-split');await sleep(20);
     check('no entry and forty of one session asked nothing more: the answer in hand serves whatever is listed',state.asked.length===1&&rows().length===8);
     // ================================================================ hover and click
-    const row=rows()[0],gauge=row.firstElementChild,enter=node=>node.dispatchEvent(new w.PointerEvent('pointerenter')),leave=node=>node.dispatchEvent(new w.PointerEvent('pointerleave'));
+    const row=rows()[0],gauge=gaugeOf(row),enter=node=>node.dispatchEvent(new w.PointerEvent('pointerenter')),leave=node=>node.dispatchEvent(new w.PointerEvent('pointerleave'));
     enter(row);enter(gauge);await sleep(10);
     const said=[...card.children].map(n=>[n.className,n.textContent]);
     check('the pointer on a gauge: its numbers at once, the entry, the range, the total, the largest bar ['+said.slice(0,4).map(l=>l[1]).join(' | ')+']',!card.hidden&&shown(card)&&said[0][1]==='Full one'&&
@@ -208,10 +210,10 @@
     leave(gauge);await sleep(10);
     check('off the gauge, on the line: the entry\'s Programs facts as before',!card.hidden&&card.children[1].textContent==='full program · busy'&&/its Programs facts/.test(card.textContent));
     leave(row);await sleep(10);
-    const strangerRow=rows()[6];enter(strangerRow);enter(strangerRow.firstElementChild);await sleep(10);
+    const strangerRow=rows()[6];enter(strangerRow);enter(gaugeOf(strangerRow));await sleep(10);
     check('an entry the ledger does not hold says so on hover ['+card.children[2]?.textContent+']',/^Not matched: the ledger holds no round trip of its session in the last 3 days\. Nothing is drawn\.$/.test(card.children[2].textContent));
     leave(strangerRow);
-    const fresh=rows()[7];enter(fresh);enter(fresh.firstElementChild);await sleep(10);
+    const fresh=rows()[7];enter(fresh);enter(gaugeOf(fresh));await sleep(10);
     check('and one that started after the ledger\'s edge says that',/^Not in the ledger yet: it started .* after the ledger’s edge/.test(card.children[2].textContent));
     leave(fresh);await sleep(10);
     enter(swatches);await sleep(10);
@@ -225,26 +227,26 @@
     select.value='1h';select.dispatchEvent(new w.Event('change'));await sleep(40);
     const hour=rows();
     check('another range is one more request and the gauges take its bars: twelve of five minutes, four pixels each',same(state.asked.at(-1),{schemaVersion:1,last:3600,bucket:300,gauges:true})&&state.asked.length===2&&
-      w.localStorage.getItem('pane_running_gauge_range_v1')==='1h'&&hour.every(r=>rect(r.firstElementChild).width===48)&&select.title.includes('full bar = '+C.fmtTokens(gauges.state.scale)+' / 5 min.'));
+      w.localStorage.getItem('pane_running_gauge_range_v1')==='1h'&&hour.every(r=>rect(gaugeOf(r)).width===48)&&select.title.includes('full bar = '+C.fmtTokens(gauges.state.scale)+' / 5 min.'));
     const hourBad=hour.slice(0,4).map(r=>drawnAsModel(r,12));
-    check('drawn pixel for pixel in the hour too, with a gap between bars; the forklift had nothing in the last hour ['+JSON.stringify(hourBad)+']',hourBad.every(l=>!l.length)&&column(hour[0].firstElementChild,3).every(p=>p===null||p===LINE)&&
-      hour[4].firstElementChild.dataset.state==='empty'&&!above(hour[4].firstElementChild));
+    check('drawn pixel for pixel in the hour too, with a gap between bars; the forklift had nothing in the last hour ['+JSON.stringify(hourBad)+']',hourBad.every(l=>!l.length)&&column(gaugeOf(hour[0]),3).every(p=>p===null||p===LINE)&&
+      gaugeOf(hour[4]).dataset.state==='empty'&&!above(gaugeOf(hour[4])));
     select.value='24h';select.dispatchEvent(new w.Event('change'));await sleep(40);
     // ================================================================ following the ledger, and quiet when folded
-    const asked=state.asked.length,before=Number(rows()[0].firstElementChild.dataset.tokens);
+    const asked=state.asked.length,before=Number(gaugeOf(rows()[0]).dataset.tokens);
     await gauges.check();await sleep(20);
-    check('a check on the same build reads no gauges again',state.asked.length===asked+1&&same(state.asked.at(-1),C.PROBE)&&Number(rows()[0].firstElementChild.dataset.tokens)===before);
+    check('a check on the same build reads no gauges again',state.asked.length===asked+1&&same(state.asked.at(-1),C.PROBE)&&Number(gaugeOf(rows()[0]).dataset.tokens)===before);
     state.next=true;await gauges.check();await sleep(20);
     check('another build: one re-read, and the gauges are the new numbers, drawn as their stacks say',state.asked.length===asked+3&&state.asked.at(-1).gauges===true&&
-      Number(rows()[0].firstElementChild.dataset.tokens)===before+905200&&rows().slice(0,5).every(r=>!drawnAsModel(r,25).length)&&rect(rows()[0].firstElementChild).width===50);
+      Number(gaugeOf(rows()[0]).dataset.tokens)===before+905200&&rows().slice(0,5).every(r=>!drawnAsModel(r,25).length)&&rect(gaugeOf(rows()[0])).width===50);
     state.fail=true;await gauges.check();await sleep(20);
-    check('a failed check keeps the last good gauges and says so in the key ['+note.title.slice(0,70)+']',note.textContent==='⚠'&&shown(note)&&/^The last read failed: cannot read the usage ledger/.test(note.title)&&rows()[0].firstElementChild.dataset.state==='data'&&!drawnAsModel(rows()[0],25).length);
+    check('a failed check keeps the last good gauges and says so in the key ['+note.title.slice(0,70)+']',note.textContent==='⚠'&&shown(note)&&/^The last read failed: cannot read the usage ledger/.test(note.title)&&gaugeOf(rows()[0]).dataset.state==='data'&&!drawnAsModel(rows()[0],25).length);
     state.fail=false;
     const toggle=d.querySelector('.rs-toggle'),count=state.asked.length;
     toggle.click();await sleep(4000);
     check('folded: the section is its header line, no key, and nothing is asked while it stays so',toggle.getAttribute('aria-expanded')==='false'&&!shown(key)&&!shown(list)&&!shown(el('running-divider'))&&state.asked.length===count);
     toggle.click();await sleep(40);
-    check('unfolded: the gauges and their key are back as they were',shown(key)&&rows().length===8&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
+    check('unfolded: the gauges and their key are back as they were',shown(key)&&rows().length===8&&gaugeOf(rows()[0]).dataset.state==='data'&&Math.abs(top()-at)<0.5);
     // ================================================================ Recently finished: the same gauges at each program's own end
     state.snapshot={schemaVersion:1,source:'live',items:ITEMS.slice(2)};
     state.recent=Object.entries(F).map(([kind,f])=>item('p:'+f.program.slice(4,-1),kind,'Finished '+kind,{program:f.program},{endedAt:f.end,firstAt:f.end-3*86400-7*H,lastAt:f.end,busy:0,progress:{text:'100% · waiting on Dan',at:f.end,by:'Conductor -001'}}));
@@ -252,11 +254,11 @@
     const recent=d.querySelector('.rs-recent'),recentList=recent.querySelector('.rs-recent-list'),ended=()=>[...recentList.children],fixedReads=()=>state.asked.filter(body=>body.from!==undefined);
     const liveScale=G.sharedScale(ITEMS.slice(2).map(it=>G.gaugeBars(G.matchEntry(it,gauges.state.answer),gauges.state.answer)));
     check('finished entries have the same canvas at the left, the same bucket rule and colours, and keep the progress under the name',
-      ended().length===2&&ended().every(r=>r.matches('.rs-line.rs-ended')&&r.firstElementChild.tagName==='CANVAS'&&rect(r.firstElementChild).height===14&&rect(r.firstElementChild).right<=rect(r.children[1]).left&&
+      ended().length===2&&ended().every(r=>r.matches('.rs-line.rs-ended')&&gaugeOf(r).tagName==='CANVAS'&&rect(gaugeOf(r)).height===14&&rect(gaugeOf(r)).right<=rect(r.querySelector('.rs-name')).left&&
         r.querySelector('.rs-progress-fill').style.width==='100%'&&gauges.model(r.dataset.key).answer.bucket.seconds===3600));
     check('finished entries show their first-to-latest span before the name, after the gauge, with progress aligned under the name',
-      ended().every(r=>{const s=r.querySelector('.rs-span'),n=r.querySelector('.rs-name');return s===r.lastElementChild&&s.textContent==='3d 7h'&&shown(s)&&
-        rect(r.firstElementChild).right<=rect(s).left&&rect(s).right<=rect(n).left&&Math.abs(rect(r.querySelector('.rs-progress')).left-rect(n).left)<0.5&&
+      ended().every(r=>{const s=r.querySelector('.rs-span'),n=r.querySelector('.rs-name');return s===ent(r).lastElementChild&&s.textContent==='3d 7h'&&shown(s)&&
+        rect(gaugeOf(r)).right<=rect(s).left&&rect(s).right<=rect(n).left&&Math.abs(rect(r.querySelector('.rs-progress')).left-rect(n).left)<0.5&&
         r.getAttribute('aria-label').includes('3d 7h from first to latest activity');}));
     check('finished entries use the identical unit tones, plain text and title, still within their fixed box',
       ended().every(r=>{const span=r.querySelector('.rs-span');return toned(span)&&span.title===span.textContent+' from first to latest activity'&&span.scrollWidth<=span.clientWidth;}));
@@ -267,7 +269,7 @@
     check('finished bars use their own shared scale, leave running unchanged, and draw pixel for pixel using each window’s own role indexes',
       gauges.state.scale===liveScale&&gauges.state.finished.scale===Math.max(...ended().map(r=>gauges.model(r.dataset.key).bars.max))&&
       ended().every(r=>{const m=gauges.model(r.dataset.key);return m.scale===gauges.state.finished.scale&&!drawnAsModel(r,m.bars.count).length;})&&Math.abs(top()-at)<0.5);
-    const endRow=ended()[0],endGauge=endRow.firstElementChild;enter(endRow);enter(endGauge);await sleep(10);
+    const endRow=ended()[0],endGauge=gaugeOf(endRow);enter(endRow);enter(endGauge);await sleep(10);
     check('a finished gauge has the same numbers card and per-model bars, says its exact end and its separate scale',
       !card.hidden&&/Tokens · last 24 h ending /.test(card.textContent)&&card.querySelectorAll('.rs-card-mbar').length>0&&/One scale for recently finished gauges, separate from running/.test(card.textContent));
     leave(endGauge);await sleep(10);
@@ -276,15 +278,15 @@
     endGauge.click();check('finished gauge click still opens its program',state.opens.at(-1)===endRow.dataset.key&&card.hidden);
     select.value='1h';select.dispatchEvent(new w.Event('change'));await sleep(80);
     check('the key’s range also changes finished gauges to their own final hour, twelve five-minute bars as for running',
-      ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to-m.answer.window.from===3600&&m.bars.count===12&&m.answer.bucket.seconds===300&&rect(r.firstElementChild).width===48&&!drawnAsModel(r,12).length;})&&
+      ended().every(r=>{const m=gauges.model(r.dataset.key);return m.answer.window.to-m.answer.window.from===3600&&m.bars.count===12&&m.answer.bucket.seconds===300&&rect(gaugeOf(r)).width===48&&!drawnAsModel(r,12).length;})&&
       same(fixedReads().slice(-2),state.recent.map(it=>G.finishedRequest('1h',it.endedAt))));
     const foldR=recent.querySelector('.rs-recent-toggle'),beforeFold=fixedReads().length;foldR.click();strip.tick(true);await sleep(30);
     check('folding Recently finished stops its reads without changing the running entries or the strip’s height',recentList.hidden&&fixedReads().length===beforeFold&&gauges.state.scale===G.sharedScale(ITEMS.slice(2).map(it=>G.gaugeBars(G.matchEntry(it,gauges.state.answer),gauges.state.answer)))&&Math.abs(top()-at)<0.5);
     foldR.click();await sleep(50);
     state.oldFixed=true;select.value='7d';select.dispatchEvent(new w.Event('change'));await sleep(80);
     check('a server without historical support leaves finished baselines alone; running and the rest of the strip still work',
-      ended().every(r=>r.firstElementChild.dataset.state==='error'&&!above(r.firstElementChild)&&baseline(r.firstElementChild)===r.firstElementChild.width)&&rows()[0].firstElementChild.dataset.state==='data'&&Math.abs(top()-at)<0.5);
-    enter(ended()[0]);enter(ended()[0].firstElementChild);await sleep(10);
+      ended().every(r=>gaugeOf(r).dataset.state==='error'&&!above(gaugeOf(r))&&baseline(gaugeOf(r))===gaugeOf(r).width)&&gaugeOf(rows()[0]).dataset.state==='data'&&Math.abs(top()-at)<0.5);
+    enter(ended()[0]);enter(gaugeOf(ended()[0]));await sleep(10);
     check('the unsupported finished window says why on its hover instead of showing the current window’s numbers',/historical gauges are not supported/.test(card.textContent));
     // A finished worker tree uses the existing historical matching path; use a window already in this fixture's ledger.
     state.oldFixed=false;state.recent=[item('s:ended-worker','quick-worker','Finished worker',{sessions:['job']},
@@ -293,7 +295,7 @@
     const workerRow=ended()[0],workerModel=gauges.model('s:ended-worker');
     check('a finished worker gets its session-tree gauge through the existing fixed-window matcher, with no new transport',
       workerRow?.dataset.key==='s:ended-worker'&&workerModel?.match.how==='sessions'&&workerModel.item.ledger.sessions[0]==='job'&&
-      workerModel.answer.window.to===state.recent[0].endedAt&&workerRow.firstElementChild.tagName==='CANVAS'&&aligned([...rows().filter(r=>r.matches('.rs-line')),workerRow]));
+      workerModel.answer.window.to===state.recent[0].endedAt&&gaugeOf(workerRow).tagName==='CANVAS'&&aligned([...rows().filter(r=>r.matches('.rs-line')),workerRow]));
     const liveKey=state.snapshot.items[0].key,sourceAPI=el('claude-sessions-frame').contentWindow.opcSidebar;
     sourceAPI.runningEntry=key=>key===liveKey?{starred:true,pinned:true,note:'A real session note with a long first line that must stay cropped at the width of its entry\nThe full second line'}:
       key==='s:ended-worker'?{starred:true,note:'Finished session note'}:null;

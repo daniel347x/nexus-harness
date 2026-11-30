@@ -5510,7 +5510,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRunningPane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the shared phone Running list once from the lazy desktop inventory frame, without changing phone Programs. Entry taps pin full details; hold-menu View session retains openRunning's exact selection and phoneOpenSession Read path. Show in Programs reuses phoneRevealSession, while star/pin/note use the source's existing Programs actions and /m's shared note editor. View/tab hide pauses source strip and gauge reads. No new route projector or store.,
+  //   comment=Mounts the one shared Running component from the lazy desktop inventory frame, without changing phone Programs. Its visible ⋯ and hold menu use that frame's existing star, pin, seal and selection owners, with the phone note editor and selection host passed through. Details, View session and Show in Programs keep their existing paths; hiding pauses reads. No new route, projector or store.,
   // ]
   function mountPhoneRunning() {
     const source=$('running-source');
@@ -5519,7 +5519,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         rootId:'m-running-strip',frame:()=>source,enabled:()=>true,
         visible:()=>state.view==='running' && !document.hidden,touch:true,revealPane:()=>{},
         showEntry:phoneRevealSession,
-        entryAction:(key,action)=>source.contentWindow?.opcSidebar?.runningAction?.(key,action,globalThis.opcNoteEditor),
+        entryAction:(key,action,host)=>source.contentWindow?.opcSidebar?.runningAction?.(key,action,globalThis.opcNoteEditor,host),
         openEntry:key=>source.contentWindow?.opcSidebar?.openRunning?.(key,session=>{
           void phoneOpenSession({schemaVersion:1,type:'open-session',session});
         })

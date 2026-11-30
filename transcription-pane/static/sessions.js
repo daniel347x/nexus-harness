@@ -112,7 +112,7 @@
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
-      select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null},
+      select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null,host:null,bar:null,hostDrawn:new Set()},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -1351,9 +1351,9 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived, and the seal's only Undo: "Unseal and restore ★" when that seal cleared a ★ the program still lacks (sealUnseal); each button holds only its glyph and data-menu-label its words, which the menu prints once), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
+    //   comment=The one seal control for Programs and the shared Running strip: its ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld for a missing or archived seal note), card buttons and status line with Queued / Cancel, Sealing and refusals. Unseal and restore ★ is the seal's Undo when it cleared that star. The optional via records the strip's actual device, including the phone's desktop-inventory frame. Presses stay live-only and use the existing server queue.,
     // ]
-    function sealControl(core,place,program=state.cards.byCore.get(core),inList=false) {
+    function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Presses need the live list and a running server queue; the marker shows either way.
       const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;
       const archivedAt=state.archive?.units.find(u=>u.program===core)?.sealedAt; // 📦 History's own record of the seal (seconds)
@@ -1366,14 +1366,14 @@
         const button=cardButton(glyph,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
         if(place==='menu')button.dataset.menuLabel=words;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
       };
-      const seal=(outcome,clear=false)=>()=>void sealPost({action:'seal',via:SEAL_VIA,items:[{core,outcome,clear_star:clear}]},[core]);
+      const seal=(outcome,clear=false)=>()=>sealPost({action:'seal',via,items:[{core,outcome,clear_star:clear}]},[core]);
       if(place==='menu') {
         if(!live || facts.active)return [];
         if(facts.sealed) {
           if(note?.state==='lost')return [press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
           if(note?.state==='missing' || note?.note_archived)return []; // Ask a Manager, or it can't be unsealed: its line says which
           const star=sealClearedStar(core);
-          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>void sealUnseal(core,star),
+          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>sealUnseal(core,star,via),
             'Reopen this program: it can be resumed again, and its conversations no longer trim'+(star?'. The ★ its seal cleared comes back.':''))];
         }
         if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
@@ -1407,13 +1407,13 @@
         const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen';
         row.append(element('span',active.state==='running'?(reopen?'Unsealing…':'Sealing…'):(reopen?'Unseal queued':'Queued'),'program-seal-state'));
         if(active.message)row.append(element('span',active.message,'program-seal-message'));
-        if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>void sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
+        if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
         line.append(row);
       }
       for(const e of live?facts.problems:[]) {
         const row=element('span',undefined,'program-seal-refusal');
         row.append(element('span',e.message || (e.state==='uncertain'?'Couldn’t confirm the seal.':'The seal was refused.'),'program-seal-message'),
-          press('✕','program-seal-dismiss',()=>void sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
+          press('✕','program-seal-dismiss',()=>sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
         line.append(row);
       }
       return line.children.length?line:null;
@@ -1568,9 +1568,10 @@
     }
     // ⋯ Unseal, the seal's only Undo now that no seal toasts: the unseal through the queue, then, once it is saved, the ★
     // the seal cleared (sealClearedStar, read when the menu was built) restored through the card route.
-    async function sealUnseal(core,star) {
-      const answer=await sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
+    async function sealUnseal(core,star,via=SEAL_VIA) {
+      const answer=await sealPost({action:'unseal',via,cores:[core]},[core]);
       if(answer && star && !Object.hasOwn(state.stars,'program:'+core))await changeProgramCards('restore',[core],[star]);
+      return answer;
     }
     // The queue's pause (an account refusal, two deadlines, the seals Dock unwritable): its own words and Resume.
     function sealPausedBar() {
@@ -1591,11 +1592,13 @@
     //   id=opc-pane@selectMode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selection mode in Programs, desktop and phone, live list only: global ⋯ → ☑ Select programs, or a program's ⋯ → ☑ Select (it starts ticked). Ticks are program cores in state.select.cores, never DOM nodes, so the tree's repaints, a program leaving Favorite programs after Unstar, or a folded section keep them. Each program head draws a tick box (selectBox), each program section's heading Select all N shown (sectionSelect: the rows it draws, not stubs), and paintSelectBar one bar above the list: N selected, how many are not shown here, Actions ▾ (bulkPlan's counted items, bulkRun), Select none, Done (leaves and clears), a bulk seal's Queued / Sealing X of N with Cancel, and a bulk Unstar's Undo. Done or ⋯ → Stop selecting clears the ticks.,
+    //   comment=One program selection for Programs and the shared desktop/phone Running strip, live-only. Ticks stay in state.select.cores across repaints, folds and section moves. An optional host re-homes the same paintSelectBar with counted Actions, Select none, Done, queued seal progress / Cancel and Unstar / Undo; it never copies the selection or the action paths. Programs' own controls return the bar to Programs. Done clears the ticks.,
     // ]
-    function selectMode(on,core=null) {
+    function selectMode(on,core=null,host=null) {
       const select=state.select;
       if(on && (state.archive || !marks))return;
+      if(select.host!==host){closeActionMenu();select.bar?.remove();select.bar=null;}
+      select.host=on?host:null;
       select.on=!!on;
       if(on && core)select.cores.add(core);
       if(!on){select.cores.clear();select.batch=null;select.undo=null;}
@@ -1614,10 +1617,10 @@
       state.select.drawn.add(core);return box;
     }
     // ⋯ → ☑ Select on a program row: selection mode with this program ticked; while selecting, its tick toggles.
-    function selectItem(core) {
+    function selectItem(core,host=null) {
       if(state.archive || !marks)return null;
-      const on=state.select.on && state.select.cores.has(core);
-      const item=cardButton('☑','program-select-item',()=>state.select.on?selectTick([core],!on):selectMode(true,core));
+      const on=state.select.on && state.select.host===host && state.select.cores.has(core);
+      const item=cardButton('☑','program-select-item',()=>state.select.on && state.select.host===host?selectTick([core],!on):selectMode(true,core,host));
       item.dataset.menuLabel=on?'Unselect':'Select';
       item.title=on?'Unselect this program':'Select several programs, starting with this one, then apply one action to all of them';
       return item;
@@ -1658,7 +1661,7 @@
     //   id=opc-pane@bulkRun,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Actions ▾ item for every ticked program it applies to (bulkPlan), through the paths the single ⋯ items use: Unstar through the cards' Clear (changeProgramCards: one POST of exactly the starred cores, its exact Undo kept for the bar), Star as one stars write (marks setMany, in starWrite's order), Pin and Unpin as one showcase write, Seal (stopped) and Seal and accept (completed) as one batch POST /api/program-seal that the server's SealQueue runs one at a time (Queued, Sealing…, refusals on their own rows, Cancel). No confirmation; the ticks stay for the next action. The seal's Undo is each row's ⋯ → 🔓 Unseal.,
+    //   comment=One bulk action owner for Programs and the shared Running strip. Unstar uses the cards' exact Clear / Undo; Star and Pin / Unpin use one existing marks batch each. Seal and Seal and accept use one existing SealQueue batch, with progress and Cancel in the same selection bar and the originating host's device label. No confirmation or second action path; ticks stay for another action and each row's Unseal is the seal's Undo.,
     // ]
     async function bulkRun(what) {
       const select=state.select,targets=bulkPlan()[what];
@@ -1675,7 +1678,7 @@
         } else if(what==='pin' || what==='unpin') {
           await marks.showcase.setMany(Object.fromEntries(targets.map(core=>['program:'+core,what==='pin'?{}:null])));inventory(true);
         } else {
-          const data=await sealPost({action:'seal',via:SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
+          const data=await sealPost({action:'seal',via:select.host?.dataset.sealVia || SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
           const batch=data?.queued?.find(e=>e.batch)?.batch;if(batch)select.batch=batch;
         }
       } finally {select.busy='';paintSelectBar();}
@@ -1683,13 +1686,15 @@
     // The selection bar above the list (beside the seal queue's paused bar), rebuilt only when what it says changes and
     // never under its own open Actions menu, so a tap is never rebuilt away. Also keeps global ⋯'s ☑ item current.
     function paintSelectBar() {
-      const select=state.select,old=$('sessions-select-bar'),anchor=$('sessions-notice'),toggle=$('sessions-select-mode');
+      const select=state.select,old=select.bar || $('sessions-select-bar'),anchor=select.host || $('sessions-notice'),toggle=$('sessions-select-mode');
       if(toggle){toggle.hidden=!!state.archive || !marks;toggle.dataset.menuLabel=select.on?'Stop selecting programs':'Select programs';toggle.setAttribute('aria-pressed',String(select.on));}
-      if(!select.on || state.archive || !anchor){old?.remove();return;}
+      if(!select.on || state.archive || !anchor){old?.remove();select.bar=null;return;}
       const plan=bulkPlan(),entries=(state.seals.data?.queue?.entries || []).filter(e=>!!select.batch && e.batch===select.batch && e.state!=='cancelled');
-      const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,hidden=[...select.cores].filter(core=>!select.drawn.has(core)).length;
+      const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,drawn=select.host?select.hostDrawn:select.drawn;
+      const hidden=[...select.cores].filter(core=>!drawn.has(core)).length;
+      const sourceNotice=$('sessions-notice'),problem=select.host && sourceNotice && !sourceNotice.hidden && sourceNotice.dataset.error==='true'?sourceNotice.textContent:'';
       const kinds=['unstar','star','pin','unpin','seal','accept'];
-      const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy]);
+      const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy,state.seals.data?.queue?.paused,problem]);
       if(old && (old.dataset.signature===signature || state.actionMenu && old.contains(state.actionMenu.home)))return;
       const bar=element('div',undefined,'program-select-bar');bar.id='sessions-select-bar';bar.dataset.signature=signature;
       bar.setAttribute('role','region');bar.setAttribute('aria-label','Selected programs');
@@ -1735,7 +1740,9 @@
         });
         button.disabled=state.cards.undoBusy;row.append(element('span','Unstarred '+undo.length),button);bar.append(row);
       }
-      old?.remove();anchor.after(bar);
+      if(select.host){const paused=sealPausedBar();if(paused)bar.append(paused);}
+      if(problem){const row=element('div',problem,'select-bar-problem');row.setAttribute('role','status');bar.append(row);}
+      old?.remove();if(select.host)anchor.append(bar);else anchor.after(bar);select.bar=bar;
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
@@ -2091,26 +2098,47 @@
     //   id=opc-pane@runningEntry,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Additive Running-entry actions adapter over the already loaded Programs tree and marks. Returns the program or freestanding lead's canonical star/pin key and current marks; session notes belong to that exact lead, never an active child or a program's Conductor. Programs currently have no separate note store. runningAction delegates to toggleStar toggleShowcase or openSessionNote with the phone's editor, leaving runningItems recentItems and the Programs menus unchanged. No server reads poll or store.,
+    //   comment=Running-entry adapter over the loaded Programs tree and marks: canonical star/pin keys, program selection and exact lead notes (programs have no separate note store). runningAction delegates to toggleStar, toggleShowcase, openSessionNote and the existing sealControl / selectItem callbacks. runningControls lends those same seal controls, status lines and selectBox; runningSelection hosts the one paintSelectBar. No server read, poll, store or second action path.,
     // ]
     function runningEntry(key) {
       const tree=state.tree;if(state.archive || !tree || typeof key!=='string')return null;
       const p=tree.programs.find(p=>p.key===key),it=!p && key.startsWith('s:')?tree.byId.get(key.slice(2)):null;
       const row=it?.row || (!p && (state.sidebarRoots || []).find(row=>'r:'+identityOf(row)===key));
       const markKey=p?'program:'+p.core:row && showcaseKey({key,node:it,row});if(!markKey)return null;
-      return {markKey,starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
+      return {markKey,core:p?.core || null,canSelect:!!p && !!marks,selected:!!p && state.select.cores.has(p.core),
+        starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
         canStar:state.starsAvailable===true,canPin:!!marks && !marks.showcase.gone(),
         noteKey:row && state.sessionNotesAvailable===true?markKey:null,note:row?sessionNote(markKey):'',
         title:p?.title || (it?nodeName(it):displayName(row)),revealKey:key.startsWith('r:')?null:key};
     }
-    async function runningAction(key,action,editor=null) {
+    async function runningAction(key,action,editor=null,host=null) {
       const entry=runningEntry(key);if(!entry)throw Error('That entry is not listed any more');
       if(action==='note')return entry.noteKey?openSessionNote(entry.noteKey,entry.title,editor || noteEditor()):false;
+      if(entry.core && (action==='select' || action.startsWith('program-'))) {
+        const controls=runningControls(key,'menu',host),control=controls.find(node=>action==='select'?node.classList.contains('program-select-item'):node.dataset.sealAction===action);
+        if(!control || control.disabled)return false;
+        const answer=await control.onclick();
+        if(action!=='select' && !answer)throw Error('Seal request was not saved');
+        return true;
+      }
       const star=action==='star',before=star?entry.starred:entry.pinned;
       if(star)await toggleStar(entry.markKey);else if(action==='pin')await toggleShowcase(entry.markKey);else return false;
       const after=runningEntry(key);
       if(after && (star?after.starred:after.pinned)===before)throw Error((star?marks?.stars:marks?.showcase)?.error() || 'The change was not saved');
       return true;
+    }
+    // DOM controls are lent, not reimplemented: their original callbacks still belong to Programs.
+    function runningControls(key,place='menu',host=null) {
+      const entry=runningEntry(key);if(!entry?.core)return place==='menu'?[]:null;
+      if(place==='box')return selectBox(entry.core);
+      const controls=sealControl(entry.core,place==='line'?'line':'menu',undefined,false,host?.dataset.sealVia || SEAL_VIA);
+      return place==='line'?controls:[...controls,selectItem(entry.core,host)].filter(Boolean);
+    }
+    function runningSelection(host,keys=[],shown=true) {
+      const select=state.select,on=select.on && select.host===host && !state.archive;
+      if(on && !shown){if(state.actionMenu && select.bar?.contains(state.actionMenu.home))closeActionMenu();return {on};}
+      if(on){select.hostDrawn=new Set(keys.map(key=>runningEntry(key)?.core).filter(Boolean));paintSelectBar();}
+      return {on};
     }
     // @beacon[
     //   id=opc-pane@recentItems,
@@ -2223,14 +2251,14 @@
     function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
     function pressable(node,action) {
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
-      node.onclick=event=>{event?.stopPropagation?.();action();};
+      node.onclick=event=>{event?.stopPropagation?.();return action();};
       node.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault?.();event.stopPropagation?.();action();}};
     }
     // @beacon[
     //   id=opc-pane@overflowMenu,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One shared global/program/session actions menu: moves the original controls into a viewport-fitted body portal while open, preserving their callbacks and identities. Escape/outside/choice closes; arrow keys navigate, touch scrolling stays native and background list replacements wait until it closes.,
+    //   comment=One shared Programs actions menu, including its selection bar hosted in the Running strip. Moves original controls into their owning document's fitted body portal, preserving callbacks and identities. A cross-document host uses that document's outside / Escape / Tab / resize listeners and active element; closing removes those temporary listeners. Touch scrolling and the held-list rule stay unchanged.,
     // ]
     function overflowMenu(controls,label,cls='') {
       const home=element('span',undefined,'sidebar-overflow'+(cls?' '+cls:'')),button=element('span','⋯','sidebar-menu-toggle'),panel=element('div',undefined,'sidebar-menu-panel');
@@ -2244,8 +2272,17 @@
         control.setAttribute('role','menuitem');panel.append(control);
       }
       const show=()=>{if(state.actionMenu?.button===button){closeActionMenu();return;}closeActionMenu();
-        state.actionMenu={home,button,panel};button.setAttribute('aria-expanded','true');panel.hidden=false;doc.body.append(panel);
-        const r=button.getBoundingClientRect(),width=view?.innerWidth || 400,height=view?.innerHeight || 600,p=panel.getBoundingClientRect();
+        const owner=home.ownerDocument || doc,win=owner.defaultView || view;
+        state.actionMenu={home,button,panel};button.setAttribute('aria-expanded','true');panel.hidden=false;owner.body.append(panel);
+        if(owner!==doc) {
+          panel.classList.add('rs-bulk-menu');
+          const outside=event=>{if(!panel.contains(event.target) && !home.contains(event.target))closeActionMenu();};
+          const key=event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeActionMenu(true);}else if(event.key==='Tab')closeActionMenu();};
+          const resize=()=>closeActionMenu();
+          owner.addEventListener('pointerdown',outside,true);owner.addEventListener('keydown',key,true);win?.addEventListener('resize',resize);
+          state.actionMenu.release=()=>{owner.removeEventListener('pointerdown',outside,true);owner.removeEventListener('keydown',key,true);win?.removeEventListener('resize',resize);};
+        }
+        const r=button.getBoundingClientRect(),width=win?.innerWidth || 400,height=win?.innerHeight || 600,p=panel.getBoundingClientRect();
         panel.style.setProperty('left',Math.max(6,Math.min(r.right-p.width,width-p.width-6))+'px');
         panel.style.setProperty('top',Math.max(6,Math.min(r.bottom+4,height-p.height-6))+'px');
       };
@@ -2253,7 +2290,7 @@
       button.addEventListener?.('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();show();panel.children[0]?.focus?.();}});
       panel.addEventListener?.('click',()=>closeActionMenu(true),true);
       panel.addEventListener?.('keydown',event=>{if(event.key==='Enter' || event.key===' ')closeActionMenu(true);},true);
-      panel.addEventListener?.('keydown',event=>{const items=[...panel.children].filter(n=>!n.disabled && !n.hidden),at=items.indexOf(doc.activeElement);
+      panel.addEventListener?.('keydown',event=>{const items=[...panel.children].filter(n=>!n.disabled && !n.hidden),at=items.indexOf((panel.ownerDocument || doc).activeElement);
         if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();event.stopPropagation();
           items[event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus?.();}
       });
@@ -2261,6 +2298,7 @@
     }
     function closeActionMenu(focus=false) {
       const menu=state.actionMenu;if(!menu)return;state.actionMenu=null;
+      menu.release?.();
       menu.panel.hidden=true;menu.home.append(menu.panel);menu.button.setAttribute('aria-expanded','false');if(focus)menu.button.focus?.();
       if(state.inventoryDirty)settleList();
     }
@@ -7256,7 +7294,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
       selectMode,bulkPlan,bulkRun};
   }
@@ -7272,7 +7310,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

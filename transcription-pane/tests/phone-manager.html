@@ -1076,7 +1076,7 @@
       box.value===rsDraft&&phoneFixture.runningLoads.join()==='/sessions?embedded=1'&&phoneFixture.programLoads.length===1&&
       el('running').getBoundingClientRect().height>w.innerHeight-el('top').getBoundingClientRect().bottom-40);
      check('the phone renders the same source keys, finished program and worker, progress and tinted spans with charts',
-      rsRows().every(r=>r.querySelector('.rs-gauge')&&r.lastElementChild.className==='rs-span')&&
+      rsRows().every(r=>r.querySelector('.rs-gauge')&&r.querySelector('.rs-entry').lastElementChild.className==='rs-span')&&
       rsRows().filter(r=>!r.classList.contains('rs-ended')).map(r=>r.dataset.key).join()===phoneFixture.runningHistory.runningItems().items.map(i=>i.key).join()&&
       rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished worker')&&rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished program')&&
        rsBox.querySelector('.rs-u-w')&&rsBox.querySelector('.rs-progress-fill').style.width==='40%');

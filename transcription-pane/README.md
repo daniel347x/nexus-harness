@@ -1130,7 +1130,7 @@ items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`,
 owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
 under Cards below), and **☑ Select**. The same menus work on desktop
 and phone; phone targets are at least 44 px high.
-**☑ Selecting several programs** (live list, desktop and phone Programs alike): global **⋯ → ☑ Select programs**, or a
+**☑ Selecting several programs** (live list, desktop and phone Programs alike; also hosted by the shared Running list below): global **⋯ → ☑ Select programs**, or a
 program's **⋯ → ☑ Select** (it starts ticked). Each program head then draws a tick box, and each program section's
 heading (Favorite programs, 📌 Pinned, Running now, Full and Quick programs, a seal filter) offers **Select all N shown**
 for the program rows it draws, not its stubs. Ticks are program cores, so a repaint, a program moving section or a fold
@@ -2352,6 +2352,20 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
 - **★ / 📌**, beside an entry's activity status, show its current program or freestanding-session star and pin, in both
   lists. An existing session note has one yellow, ellipsized preview line below progress; no note means no extra line.
+- **⋯**, always visible on every Running and Recently finished entry, opens the same menu on the desktop and phone:
+  **Details**, **View session**, **Star / Unstar**, **Pin / Unpin**, **Show in Programs**, and **View note** for an existing
+  session note. Programs also offer their Programs pane's own **Seal**, **Seal and accept** where its record says finished,
+  **Seal again**, **Finish** or **Unseal**, as applicable. The same queue, availability rules and Unseal / restore-star
+  behavior apply; a freestanding worker has no seal. Queued, Cancel, Sealing and refusals use the program's original status
+  line under the entry. A choice, Escape or an outside press closes the menu; arrow keys move through it. The phone's
+  press-and-hold opens this same menu, not another one.
+- **☑ Select** in a program's menu starts bulk selection with that program ticked. Tick other program entries in either
+  list (or tap their main area while selecting), then use **Actions ▾** above the list: **Star**, **Unstar**, **Pin**,
+  **Unpin**, **Seal** or **Seal and accept**, each counting just the programs it applies to. These are the Programs pane's
+  existing selection, checkboxes and action bar, hosted here, not another implementation: Unstar has its exact **Undo**,
+  and a seal batch has its queue progress and **Cancel**. **Select none** keeps the mode; **Done** clears it. Selection
+  survives repaints, folds and an entry moving between Running and Recently finished; a count names selected programs
+  not currently shown. Bulk selection is program-only; freestanding workers keep their individual Star and Pin actions.
 - **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
   one range: a bar per time bucket, stacked by seat role, **every running gauge on one vertical scale** (the largest bar of any running entry
   listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
@@ -2429,7 +2443,11 @@ progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
-The finished gauges and activity spans use the existing routes unchanged: a page reload only, no new pane-server restart.
+The finished gauges, activity spans, entry menus and hosted bulk selection use the existing routes unchanged: a page
+reload only, no new pane-server restart. `node --test transcription-pane/tests/running-menu.test.cjs` checks the adapter's
+delegation, and browser `--suite running-menu` drives both device layouts against the real Programs and marks owners:
+single actions, shared selection, exact mark batches, Clear / Undo, the seal queue's progress / Cancel / refusals, and
+menus in the visible document while their source frame has no size.
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -5078,8 +5096,11 @@ tap it again (▴) to shrink it. Changes to the text never change the height of 
 entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
 in this view, with their drafts and Manager selection kept. Tap an entry for the desktop hover's full Programs details:
 its uncropped name, status, progress, times and active sessions. **View session** there reads the same chosen session in Chat.
-Press and hold an entry for **Details · View session · Star / Unstar · Pin / Unpin · Show in Programs** and,
-when it has a session note, **View note** in the shared Edit Note window. Show in Programs reveals the same entry without
+Every entry has a visible **⋯** (press and hold opens that same menu) for **Details · View session · Star / Unstar ·
+Pin / Unpin · Show in Programs** and, when it has a session note, **View note** in the shared Edit Note window.
+Programs also have their existing Seal / Seal and accept / Unseal controls and **☑ Select** for the shared program
+bulk-selection bar, including Unstar's Undo and queued seal progress / Cancel, as described under *▾ Running*.
+Show in Programs reveals the same entry without
 opening its conversation. A scroll or lift before the hold cancels it; the hold's following tap does not replace the menu.
 Chart and color-key taps still open their own details. Close, a second tap, an outside press or Escape dismisses a pop-up.
 An existing freestanding session note adds one yellow, ellipsized line under its progress, in both Running and Recently

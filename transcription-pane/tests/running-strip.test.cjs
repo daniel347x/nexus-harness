@@ -88,8 +88,10 @@ const program = (key, kind, name, extra = {}) => ({key, kind, name, handle: '[ap
 const live = items => ({schemaVersion: 1, source: 'live', items});
 const SNAP = live([program('p:FULL01', 'full', 'Full one'), program('p:QUIK01', 'quick', 'Quick one', {busy: 1, waiting: 1}),
   {key: 's:cc-9', kind: 'quick-worker', name: 'Strip job', handle: '[ap:SOCKST]', busy: 0, waiting: 1, title: 'Strip job', lines: ['Quick worker · Claude Code · [ap:SOCKST]'], sessions: [], opens: 'it'}]);
-const names = f => f.list.children.map(r => [r.dataset.kind, r.children.find(c => c.className === 'rs-name').textContent, r.children.find(c => c.className === 'rs-state').textContent]);
-const cell = row => row.children.find(c => c.className === 'rs-progress');
+// An rs-line is now a group: its content cells live inside the one entry button (the select box, ⋯ menu and seal are its siblings).
+const entry = row => row.children.find(c => c.className === 'rs-entry');
+const names = f => f.list.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
+const cell = row => entry(row).children.find(c => c.className === 'rs-progress');
 
 test('index.html carries the strip at the top of the dictation pane, right under its title, with its stylesheet and script', () => {
   const at = html.indexOf('<div class="pane-title">Dictation</div>'), strip = html.indexOf('<section id="running-strip"'), target = html.indexOf('<section id="target-row"');
@@ -135,23 +137,23 @@ for (const withGauges of [false, true]) test('activity spans are appended last, 
     finished('p:NONE01', 'full', 'Unknown span', lastAt - 1)]);
   const f = fixture({snapshot: live([running, SNAP.items[2]]), recent, now, withGauges});
   const row = f.list.children[0], span = row.querySelector('.rs-span'), listR = f.list.querySelector('.rs-recent-list'), ended = listR.children[0];
-  assert.equal(span, row.lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
+  assert.equal(span, entry(row).lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
   assert.equal(span.title, '7h 30m from first to latest activity');
   assert.match(row.getAttribute('aria-label'), /, 7h 30m from first to latest activity\. Opens/);
-  assert.deepEqual(row.children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span']);
-  assert.equal(row.firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
-  assert.equal(f.list.children[1].lastChild.hidden, true, 'an unknown running span is hidden');
-  assert.equal(ended.lastChild.className, 'rs-span'); assert.equal(ended.lastChild.textContent, '1d 0h'); assert.equal(ended.lastChild.hidden, false);
+  assert.deepEqual(entry(row).children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span']);
+  assert.equal(entry(row).firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
+  assert.equal(f.list.children[1].querySelector('.rs-span').hidden, true, 'an unknown running span is hidden');
+  assert.equal(entry(ended).lastChild.className, 'rs-span'); assert.equal(entry(ended).lastChild.textContent, '1d 0h'); assert.equal(entry(ended).lastChild.hidden, false);
   assert.match(ended.getAttribute('aria-label'), /, 1d 0h from first to latest activity\. Opens/);
-  assert.equal(ended.lastChild.title, '1d 0h from first to latest activity');
-  assert.equal(listR.children[1].lastChild.hidden, true, 'an unknown finished span is hidden too');
+  assert.equal(entry(ended).lastChild.title, '1d 0h from first to latest activity');
+  assert.equal(listR.children[1].querySelector('.rs-span').hidden, true, 'an unknown finished span is hidden too');
   f.state.snapshot = live([{...running, lastAt: lastAt + 60}, SNAP.items[2]]); f.strip.tick();
   assert.equal(f.list.children[0], row); assert.equal(span.textContent, '7h 31m', 'the existing row follows latest activity');
   f.state.snapshot = live([{...running, lastAt: null}, SNAP.items[2]]); f.strip.tick();
   assert.equal(span.hidden, true); assert.equal(span.textContent, ''); assert.equal(span.title, '');
   assert.doesNotMatch(row.getAttribute('aria-label'), /from first to latest activity/);
   f.state.recent = live([{...recent.items[0], lastAt: null}, recent.items[1]]); f.strip.tick();
-  assert.equal(listR.children[0], ended); assert.equal(ended.lastChild.hidden, true);
+  assert.equal(listR.children[0], ended); assert.equal(entry(ended).lastChild.hidden, true);
   assert.doesNotMatch(ended.getAttribute('aria-label'), /from first to latest activity/);
 });
 
@@ -160,7 +162,7 @@ test('one shared gauge track reserves the widest running or finished gauge, incl
   const recent = live([finished('s:worker-ended', 'quick-worker', 'Ended worker', last, {firstAt: last - 60, lastAt: last})]);
   const f = fixture({snapshot: live(running), recent, now, withGauges: true, missingGauges: [running[1].key]});
   assert.equal(f.box.style['--rs-gauge-track'], '54px', '48 pixels plus its existing 6 pixel gap');
-  assert.equal(f.list.children[1].firstChild.className, 'rs-name', 'no placeholder was inserted in the DOM');
+  assert.equal(entry(f.list.children[1]).firstChild.className, 'rs-name', 'no placeholder was inserted in the DOM');
   f.gauges.slots.get('s:worker-ended').style.width = '62px'; f.strip.tick();
   assert.equal(f.box.style['--rs-gauge-track'], '68px', 'a wider finished canvas owns the same column on every row');
   f.gauges.slots.get('s:worker-ended').style.width = '50px'; f.strip.tick();
@@ -184,7 +186,7 @@ test('each span unit has its own class on running and finished rows, with the sa
   const f = fixture({snapshot: live(running), recent: live(recent), now, stored: {pane_running_recent_count: '30'}});
   const rows = [...f.list.children.filter(row => row.className === 'rs-line'), ...f.list.querySelector('.rs-recent-list').children];
   for (const [i, row] of rows.entries()) {
-    const [, text, units] = cases[i % cases.length], span = row.lastChild;
+    const [, text, units] = cases[i % cases.length], span = row.querySelector('.rs-span');
     assert.equal(span.className, 'rs-span'); assert.equal(span.textContent, text || '');
     assert.deepEqual(span.children.filter(n => n.tag === 'span').map(n => [n.className, n.textContent]), units);
     assert.deepEqual(span.children.filter(n => n.tag === '#text').map(n => n.textContent), units.length === 2 ? [' '] : [], 'exactly one space between parts');
@@ -193,7 +195,7 @@ test('each span unit has its own class on running and finished rows, with the sa
     else { assert.deepEqual(span.children, []); assert.doesNotMatch(row.getAttribute('aria-label'), /from first to latest activity/); }
   }
   f.state.snapshot = live([{...running[0], firstAt: null}]); f.strip.tick();
-  assert.deepEqual(f.list.children[0].lastChild.children, [], 'an update to unknown removes the old tinted children');
+  assert.deepEqual(entry(f.list.children[0]).lastChild.children, [], 'an update to unknown removes the old tinted children');
 });
 
 test('phone mounting can run outside Claude mode and reads no source or tokens while its view or tab is hidden', () => {
@@ -208,7 +210,7 @@ test('phone mounting can run outside Claude mode and reads no source or tokens w
 });
 
 test('phone chart and key taps keep their own cards; an entry tap pins its full details without opening Chat', () => {
-  const f = fixture({snapshot: SNAP, phone: true, mode: false, withGauges: true}), row = f.list.children[0], gauge = row.firstChild;
+  const f = fixture({snapshot: SNAP, phone: true, mode: false, withGauges: true}), row = f.list.children[0], gauge = entry(row).firstChild;
   let stopped = false;
   gauge.onclick({stopPropagation() { stopped = true; }});
   assert.equal(stopped, true); assert.equal(f.card.hidden, false); assert.match(f.card.textContent, /Tokens for p:FULL01/);
@@ -271,28 +273,28 @@ test('phone hold uses the existing gesture timing, keeps its menu through the re
 });
 
 test('phone hold cancels on finger slop, scroll, lift or pointer cancellation; the chart never starts an entry hold', () => {
-  const f = fixture({snapshot: SNAP, phone: true, withGauges: true}), row = f.list.children[0];
+  const f = fixture({snapshot: SNAP, phone: true, withGauges: true}), row = f.list.children[0], gauge = entry(row).firstChild;
   const down = extra => row.listeners.get('pointerdown')(finger(row, extra));
   down(); row.listeners.get('pointermove')(finger(row, {clientX: 31})); f.advance(500); assert.equal(f.card.hidden, true);
   down(); row.listeners.get('pointerup')(finger(row)); f.advance(500); assert.equal(f.card.hidden, true);
   down(); row.listeners.get('pointercancel')(finger(row)); f.advance(500); assert.equal(f.card.hidden, true);
   down(); f.list.listeners.get('scroll')(); f.advance(500); assert.equal(f.card.hidden, true);
-  down({target: row.firstChild}); f.advance(500); assert.equal(f.card.hidden, true);
-  row.firstChild.onclick({stopPropagation() {}}); assert.match(f.card.textContent, /Tokens for/);
+  down({target: gauge}); f.advance(500); assert.equal(f.card.hidden, true);
+  gauge.onclick({stopPropagation() {}}); assert.match(f.card.textContent, /Tokens for/);
   row.listeners.get('contextmenu')({target: row, preventDefault() {}}); assert.equal(f.card.getAttribute('role'), 'menu');
   f.doc.listeners.get('keydown')({key: 'Escape'}); assert.equal(f.card.hidden, true);
 });
 
 for (const phone of [false, true]) test('only existing notes get a one-line preview on running and finished entries ' + (phone ? 'on phone' : 'on desktop'), () => {
-  const now = 100_000_000, key = SNAP.items[2].key, endedKey = 's:ended-worker', entry = note => ({note});
+  const now = 100_000_000, key = SNAP.items[2].key, endedKey = 's:ended-worker', withNote = note => ({note});
   const f = fixture({snapshot: SNAP, recent: live([finished(endedKey, 'quick-worker', 'Finished worker', now / 1000 - 60)]),
-    entries: {[key]: entry('First line\n\nSecond line'), [endedKey]: entry('Finished note')}, now, phone});
+    entries: {[key]: withNote('First line\n\nSecond line'), [endedKey]: withNote('Finished note')}, now, phone});
   const row = f.list.children[2], note = row.querySelector('.rs-note'), ended = f.list.querySelector('.rs-recent-list').children[0];
   assert.equal(note.textContent, 'First line Second line'); assert.equal(note.hidden, false); assert.equal(ended.querySelector('.rs-note').textContent, 'Finished note');
   assert.equal(f.list.children[0].querySelector('.rs-note').hidden, true, 'no program-level note is invented from a Conductor');
   f.state.entries[key].note = 'Edited note'; f.strip.tick(); assert.equal(row.querySelector('.rs-note').textContent, 'Edited note');
   f.state.entries[key].note = ''; f.strip.tick(); assert.equal(note.hidden, true);
-  assert.equal(row.lastChild.className, 'rs-span', 'the span stays last in DOM order');
+  assert.equal(entry(row).lastChild.className, 'rs-span', 'the span stays last in the entry, in DOM order');
 });
 
 test('partial live reads update listed rows but keep absent rows and their data until 30 seconds, then remove them', () => {
@@ -329,7 +331,7 @@ test('returning keys cancel removal and keep their row and place even when live 
   f.state.snapshot = live([SNAP.items[2], SNAP.items[0]]); f.strip.tick(); f.advance(29_000);
   const returned = {...SNAP.items[1], name: 'Quick one, updated', busy: 0};
   f.state.snapshot = live([returned, SNAP.items[2], SNAP.items[0]]); f.strip.tick();
-  assert.deepEqual(f.list.children, rows); assert.equal(rows[1].firstChild.textContent, 'Quick one, updated');
+  assert.deepEqual(f.list.children, rows); assert.equal(entry(rows[1]).firstChild.textContent, 'Quick one, updated');
   const added = program('p:ADDED1', 'full', 'New full program');
   f.state.snapshot = live([added, SNAP.items[2], SNAP.items[0], returned]); f.strip.tick();
   assert.deepEqual(f.list.children.slice(0, 3), rows, 'an addition does not move the existing lines');
@@ -541,7 +543,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   assert.equal(box.className, 'rs-recent'); assert.equal(f.list.children.length, 4, 'the three running entries, then the section');
   assert.equal(f.summary.textContent, '· 3', 'the header still counts what is running');
   assert.equal(toggleR.textContent, '▾ Recently finished'); assert.equal(summaryR.textContent, '· 1 in 1d'); assert.equal(select.value, '1d');
-  const rowsR = () => listR.children.map(r => [r.dataset.kind, r.children.find(c => c.className === 'rs-name').textContent, r.children.find(c => c.className === 'rs-state').textContent]);
+  const rowsR = () => listR.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
   assert.deepEqual(rowsR(), [['quick', 'Done one', '10m ago']], 'Quick one is still running, so it is not repeated here');
   assert.equal(listR.children[0].className, 'rs-line rs-ended');
   assert.equal(cell(listR.children[0]).textContent, '100%waiting on Dan· 10m');
@@ -605,7 +607,7 @@ test('Recently finished gauges sync only the shown rows, keep their slots throug
   const now = 100_000_000, s = now / 1000, one = finished('p:DONE01', 'quick', 'Done one', s - 600), two = finished('p:DONE02', 'full', 'Done two', s - 900);
   const f = fixture({snapshot: live([]), recent: live([one, two]), now, withGauges: true});
   const box = f.list.children[0], list = box.querySelector('.rs-recent-list'), toggle = box.querySelector('.rs-recent-toggle'), count = box.querySelector('.rs-recent-count');
-  assert.equal(list.children[0].firstChild.tag, 'canvas', 'the same gauge slot at the left of the finished row');
+  assert.equal(entry(list.children[0]).firstChild.tag, 'canvas', 'the same gauge slot at the left of the finished row');
   assert.deepEqual(f.gauges.syncs.at(-1), {items: [], visible: true, ended: [one, two]});
   const slot = f.gauges.slots.get(one.key);
   toggle.onclick();
@@ -615,6 +617,6 @@ test('Recently finished gauges sync only the shown rows, keep their slots throug
   assert.deepEqual(f.gauges.syncs.at(-1).ended, [one]); assert.deepEqual(f.gauges.drops, [two.key]);
   f.state.snapshot = live([program(one.key, one.kind, one.name)]); f.strip.tick();
   assert.equal(f.gauges.slots.get(one.key), slot, 'returning to running transfers its slot without dropping it');
-  assert.equal(f.list.children[0].firstChild, slot);
+  assert.equal(entry(f.list.children[0]).firstChild, slot);
   assert.ok(!f.gauges.drops.includes(one.key));
 });

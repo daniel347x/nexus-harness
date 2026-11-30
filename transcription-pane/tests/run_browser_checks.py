@@ -51,6 +51,7 @@ SUITES += ('starred-hide-witness',)
 # The ★ list's tags (item-tags.js over the item-tags marks kind) on a real Starred host of each device: the tag bar, a
 # row's chips, the item's and the manage panel, the filter, tag-all-shown and Undo.
 SUITES += ('starred-tags',)
+SUITES += ('running-menu',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
