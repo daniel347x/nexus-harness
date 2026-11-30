@@ -417,7 +417,7 @@
     Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
     await until(()=>m('managers').children.length>=1,'phone Manager chips');
     const programs=m('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,...(selectionJs?[selectionJs]:[]),conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
     m('view-programs').click();
     let pd;await until(()=>(pd=programs.contentDocument)&&pd.querySelector('#sessions-list .session-group > h3'),'phone Programs list sections');
     // Same fresh-load fold on the phone page; the fixture browses the phone Programs list.

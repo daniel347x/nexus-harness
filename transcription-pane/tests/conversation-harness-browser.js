@@ -251,7 +251,8 @@
           const row=HClone(selected.descriptor);
           if(device==='desktop'){
             const session=selected.source==='opencode'?api.openCodeSession(row):row;
-            await api.browse(session,null,null,{readOnly:true});
+            // This fixture action starts a fresh scripted page/epoch, like Reload; a product reselect now attaches.
+            await api.browse(session,null,null,{readOnly:true,reload:true});
           }else{
             const session={...row,label:row.role,id:row.id,key:selected.sessionKey};
             api.openSession({schemaVersion:1,type:'open-session',session},{readOnly:true});

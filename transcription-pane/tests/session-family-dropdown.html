@@ -169,11 +169,14 @@
     const hostItem=[...hd.querySelectorAll('#sessions-pinned .session-item')].find(item=>item.querySelector('.name-text')?.textContent===a.title);
     const twinLink=hostItem?.querySelector('.session-twin');
     twinLink?.click();await until(()=>state.session?.sessionRef===twin.sessionRef,'Programs native-transcript link');await frames();
-    observations.nativeView={source:state.session.source,checked:entries().filter(n=>n.getAttribute('aria-checked')==='true').length,entries:menuFamily()};
+    // U23 reads the recorded history role, not displayRole manager. Dormant menu children are not available controls.
+    observations.nativeView={source:state.session.source,managerControl:hasControl(),menuOpen:!!menu()?.matches(':popover-open'),
+      checked:hasControl()?entries().filter(n=>n.getAttribute('aria-checked')==='true').length:0,entries:hasControl()?menuFamily():[]};
     await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
-    observations.loadedTwin={menu:menuFamily(),programs:programsFamily(),nativeLinks:hd.querySelectorAll('#sessions-pinned .session-twin').length};
+    observations.loadedTwin={menu:menuFamily(),programs:programsFamily(),nativeLinks:hd.querySelectorAll('#sessions-pinned .session-twin').length,nativeView:observations.nativeView};
     record('loaded native twin: menu identities, labels and order equal Programs; native transcript is only a link',
       !!twinLink&&state.nativeHistoryLoaded&&state.inventory.some(r=>r.hostTwin)&&JSON.stringify(menuFamily())===JSON.stringify(programsFamily())&&
+      observations.nativeView.source==='wsl-history'&&!observations.nativeView.managerControl&&!observations.nativeView.menuOpen&&
       observations.nativeView.checked===0&&observations.nativeView.entries.every(r=>!r.identity.startsWith('native:')),observations.loadedTwin);
     // At the unfixed base there are two primary-labelled entries. Exercise BOTH without letting the first failure skip the second.
     const copies=entries().filter(n=>n.textContent===a.title).length,choices=[];
