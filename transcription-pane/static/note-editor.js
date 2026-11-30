@@ -489,25 +489,25 @@
       invalidFields: r.invalidFields, provenance: r.provenance };
   }
   // A starred item's note: the item and its own conversation (never the current Manager's); a session's note: that
-  // session's whole conversation. Read once per window through GET /api/item-stars/note-context (key item:… or
-  // session:…) with this browser's Refine context choice (whole or budgeted, the one budget). A Reply keeps the subject
-  // whole; for a handoff it asks for the whole surroundings too. Rejects with why; ordinary Refine says so and goes on.
+  // session's whole conversation. Read for every job through the one context service (GET
+  // /api/item-stars/note-context, key item:… or session:…) with this browser's Refine context choice (whole or
+  // budgeted, the one budget). A Reply keeps the subject whole; for a handoff it asks for the whole surroundings
+  // too. Nothing is kept on the window, so a conversation that once answered unavailable, or has grown since, is
+  // read again. Rejects with why; ordinary Refine says so and goes on.
+  let contextServiceInstance = null;
+  function contextService() {
+    return contextServiceInstance || (contextServiceInstance = opcContextService.create());
+  }
   async function noteConversation(open, settings, signal) {
     if (open.context?.view) return viewRenders(open, signal);
     const surroundings = open.context.surroundings;
     const mode = !surroundings && settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     // The budget arrives resolved (5–400 KiB valid, an invalid saved value already substituted
     // and marked by the resolver): no silent clamp here anymore.
-    const budget = settings.budgetKb * 1024, ask = mode + ':' + budget + (surroundings ? ':surroundings' : '');
-    if (open.conversation?.ask === ask) return open.conversation.data;
-    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}),
-      ...(open.context.whole ? { subject: 'whole' } : {}), ...(surroundings ? { surroundings } : {}), historyMode: mode, budgetBytes: String(budget) });
-    const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
-    let data = null;
-    try { data = await response.json(); } catch (_) { data = null; }
-    if (!response.ok || data?.schemaVersion !== 1) throw new Error(data?.error || (response.status === 404 ? 'this pane server is older' : 'HTTP ' + response.status));
-    open.conversation = { ask, data };
-    return data;
+    const choice = {mode, budgetBytes: settings.budgetKb * 1024};
+    if (open.context.session) return contextService().readSessionNoteHistory(open.context.session, choice, {signal});
+    return contextService().readAroundTurn(open.context.item, choice,
+      {ref: open.context.ref || null, whole: !!open.context.whole, surroundings: !!surroundings, signal});
   }
   // @beacon[
   //   id=opc-pane@noteEditorViewRenders,
