@@ -1,5 +1,5 @@
-"""The marks layer's `item-tags` kind: the ★ Starred list's colour-coded tags in one Library document, keyed by the
-list's own permanent item keys, with a scratch Library and WSL lock home only."""
+"""The marks layer's `item-tags` kind: colour-coded tags shared by the ★ list's permanent item keys and saved-view
+root keys in one Library document, with a scratch Library and WSL lock home only."""
 import scratch_settings  # Must precede every project import.
 import http.client
 import json
@@ -24,6 +24,8 @@ SWARM, IDEA, GONE = 'tag:swarm01', 'tag:idea0002', 'tag:gone0003'
 MESSAGE = 'item:claude:cc-3f2b8c14-9d5e-4a61-b7c3-0e8f6a1d2b45@msg_01ABC'
 CALL = 'item:opencode:ses_fixture256abc@msg_2/call_9'
 OTHER = 'item:opencode:ses_fixture256abc@msg_3'
+VIEW, VIEW_SUBTREE, VIEW_DOCK = 'view:node:ap:ROOT01', 'view:subtree:hex:deadbeef', 'view:dock:ap:ABCDEF'
+VIEW_PICK = 'view:pick:estate:bay7'
 ROUTE = '/api/marks/item-tags'
 
 
@@ -64,7 +66,8 @@ class ScratchCase(unittest.TestCase):
 class Declaration(ScratchCase):
     def test_the_kind_its_paths_and_the_loader_entry(self):
         assert marks.KINDS['item-tags'] is marks.ItemTagsKind
-        assert (self.kind.name, self.kind.mark, self.kind.forms) == ('item-tags', 'item_tags', frozenset({'item', 'tag'}))
+        assert (self.kind.name, self.kind.mark, self.kind.forms) == ('item-tags', 'item_tags',
+                                                                    frozenset({'item', 'view', 'tag'}))
         assert self.store.path == Path(self.settings.app_marks_dir) / 'item-tags.json'
         assert self.store.lock_path == Path(self.settings.lock_dir) / 'item-tags.json.lock'
         assert self.store.path.is_relative_to(self.tmp)  # a scratch Library: the production store is never touched
@@ -288,6 +291,148 @@ class Reading(ScratchCase):
             kind.shard_of({'schemaVersion': 1, 'set': {f'tag:many{n:04d}': {'name': 'x'} for n in range(101)}})
 
 
+class Views(ScratchCase):
+    """Saved-view roots carry the same tag assignments and share the item definitions in the same document."""
+
+    def setUp(self):
+        super().setUp()
+        self.write({SWARM: {'name': 'Sample Swarm', 'color': 'blue'}, IDEA: {'name': 'Idea', 'color': 'amber'}})
+
+    def test_the_kind_accepts_every_view_root_form_and_refuses_the_rest_before_publication(self):
+        for key in (VIEW, VIEW_SUBTREE, VIEW_DOCK, VIEW_PICK, 'view:pick:dock:abc', 'view:pick:group:g1',
+                    'view:pick:parcel:p1'):
+            assert marks.entity(key) == 'view', key
+            assert self.kind.shard_of({'schemaVersion': 1, 'set': {key: {'add': ['swarm01']}}}) is None, key
+        assert self.write({VIEW: {'add': ['swarm01']}, VIEW_PICK: {'add': ['idea0002']}}) == {
+            VIEW: {'tags': ['swarm01']}, VIEW_PICK: {'tags': ['idea0002']},
+            SWARM: {'name': 'Sample Swarm', 'color': 'blue', 'created': 1000.0},
+            IDEA: {'name': 'Idea', 'color': 'amber', 'created': 1000.0}}
+        before = self.store.path.read_bytes()
+        for key in ('view:', 'view:node:ROOT01', 'view:node:ap:lower', 'view:node:ap:ROOT01/x',
+                    'view:node:hex:DEADBEEF', 'view:pick:other:x', 'view:pick:dock:',
+                    'view:pick:dock:abcdefghijklmnopq', 'views:node:ap:ROOT01', 'view:node:ap:ROOT01 '):
+            with self.assertRaises(ValueError):
+                marks.entity(key)
+            with self.assertRaises(marks.MarkError) as caught:
+                self.kind.shard_of({'schemaVersion': 1, 'set': {key: {'add': ['swarm01']}}})
+            assert caught.exception.code == 400, key
+        assert self.store.path.read_bytes() == before
+
+    def test_a_read_keeps_canonical_view_entries_and_drops_malformed_ones(self):
+        self.store.path.parent.mkdir(parents=True, exist_ok=True)
+        good = {VIEW: {'tags': ['swarm01']}, VIEW_PICK: {'tags': ['swarm01', 'idea0002']},
+                SWARM: {'name': 'Sample Swarm', 'color': 'blue', 'created': 1.0}}
+        bad = {'view:node:ROOT01': {'tags': ['swarm01']}, 'view:pick:other:x': {'tags': ['swarm01']},
+               VIEW_SUBTREE: {'tags': []}, VIEW_DOCK: {'tags': 'swarm01'}, MESSAGE: {'tags': ['UPPER01']}}
+        self.store.path.write_text(json.dumps({'schemaVersion': 1, 'kind': 'item-tags',
+                                               'entries': {**good, **bad}}))
+        assert self.entries() == good
+
+    def test_an_item_and_views_share_one_tag_and_one_delete_strips_both_forms(self):
+        self.write({MESSAGE: {'add': ['swarm01']}, VIEW: {'add': ['swarm01']},
+                    VIEW_PICK: {'add': ['swarm01', 'idea0002']}})
+        assert self.entries()[MESSAGE] == self.entries()[VIEW] == {'tags': ['swarm01']}
+        published = []
+        real = mark_files.publish
+        with mock.patch.object(mark_files, 'publish', side_effect=lambda *a, **k: (published.append(1), real(*a, **k))[1]):
+            entries = self.write({SWARM: None})
+        assert published == [1]  # the one locked publication strips the id from both assignment forms
+        assert entries[VIEW_PICK] == {'tags': ['idea0002']}  # an unrelated id stays
+        assert MESSAGE not in entries and VIEW not in entries
+        assert entries[IDEA] == {'name': 'Idea', 'color': 'amber', 'created': 1000.0}
+        assert self.entries() == entries
+
+    def test_a_view_assignment_shares_the_item_definition_without_a_second_entry(self):
+        self.write({MESSAGE: {'add': ['swarm01']}, VIEW: {'add': ['swarm01']}})
+        entries = self.entries()
+        assert entries[MESSAGE] == entries[VIEW] == {'tags': ['swarm01']}
+        assert entries[SWARM] == {'name': 'Sample Swarm', 'color': 'blue', 'created': 1000.0}
+        assert set(entries) == {SWARM, IDEA, MESSAGE, VIEW}
+        self.clock.now = 2000.0
+        assert self.write({SWARM: {'name': 'Swarm'}})[SWARM] == {'name': 'Swarm', 'color': 'blue', 'created': 1000.0}
+        assert self.entries()[MESSAGE] == self.entries()[VIEW] == {'tags': ['swarm01']}
+
+    def test_two_devices_tag_one_view_and_keep_each_others_tags(self):
+        phone = marks.ItemTagsKind(MarkDocument('item-tags', 'item_tags', clock=self.clock))
+        self.write({VIEW_PICK: {'add': ['swarm01']}})
+        self.write({VIEW_PICK: {'add': ['idea0002']}}, phone)  # its fresh locked read saw the desktop's tag
+        assert self.entries()[VIEW_PICK] == {'tags': ['swarm01', 'idea0002']}
+        self.write({VIEW_PICK: {'remove': ['swarm01']}})
+        assert self.entries(phone)[VIEW_PICK] == {'tags': ['idea0002']}
+
+    def test_a_view_has_no_tag_count_cap_on_write_or_read(self):
+        ids = [f'tag{n:05d}' for n in range(200)]
+        assert self.write({VIEW: {'add': ids}})[VIEW] == {'tags': ids}
+        assert self.write({VIEW: {'add': ['onemore1']}})[VIEW] == {'tags': ids + ['onemore1']}
+        assert self.entries()[VIEW] == {'tags': ids + ['onemore1']}
+        self.write({VIEW: {'remove': ids}})
+        assert self.entries()[VIEW] == {'tags': ['onemore1']}
+
+
+class SavedViewIndependence(ScratchCase):
+    """A saved view's own document, note evidence and versions never change through its tags, or its star ops through them."""
+
+    def setUp(self):
+        super().setUp()
+        self.views = marks.ViewSavedKind(MarkDocument('view-saved', 'view_saved', clock=self.clock))
+        trail = [{'id': 1, 'root': True, 'kind': 'node', 'handle': '[ap:ROOT01]', 'how': 'node',
+                  'name': 'Root one', 'from': 'outside'},
+                 {'id': 2, 'handle': '[ap:LINKA1]', 'how': 'node', 'name': 'Link A'}]
+        self.saved = self.views.write(None, {'schemaVersion': 1, 'set': {
+            VIEW: {'entries': trail, 'cursor': 0, 'note': '# why', 'device': 'desktop'}}})
+        self.saved = self.views.write(None, {'schemaVersion': 1, 'set': {
+            VIEW: {'text': '# why with detail', 'base': '# why', 'operationId': 'view-tags-fixture-note'}}})
+        self.view_entry = self.saved['entries'][VIEW]
+
+    def view_bytes(self):
+        return Path(self.settings.mark_path('view_saved')).read_bytes()
+
+    def library_files(self):
+        return {path: path.read_bytes() for path in Path(self.settings.library_dir).rglob('*') if path.is_file()}
+
+    def test_tag_operations_leave_the_saved_view_document_and_its_versions_byte_identical(self):
+        before, versions = self.library_files(), self.views.note_versions(VIEW)
+        assert len(versions['versions']) >= 2  # actual retained note versions, not just an empty evidence folder
+        revision = self.views.read(None, None)['revision']
+        self.write({SWARM: {'name': 'Sample Swarm', 'color': 'blue'}})
+        self.write({VIEW: {'add': ['swarm01']}})
+        self.write({VIEW: {'remove': ['swarm01']}})
+        self.write({VIEW: {'add': ['swarm01']}})
+        self.write({SWARM: {'name': 'Swarm'}})
+        self.write({SWARM: {'color': 'pink'}})
+        self.write({SWARM: None})
+        after = self.library_files()
+        view_path = Path(self.settings.mark_path('view_saved'))
+        assert after[view_path] == before[view_path]
+        assert all(after[path] == data for path, data in before.items())  # exact note/version evidence bytes too
+        assert self.views.read(None, revision)['unchanged'] is True
+        assert self.views.read(None, None)['entries'] == self.saved['entries']
+        assert self.views.note_versions(VIEW) == versions
+        assert set(after) - set(before) == {Path(self.settings.mark_path('item_tags'))}
+        assert VIEW not in self.entries()  # deleting the tag stripped the view assignment too
+
+    def test_unstar_undo_and_save_again_keep_independent_tags(self):
+        self.write({SWARM: {'name': 'Sample Swarm'}, IDEA: {'name': 'Idea'}})
+        self.write({VIEW: {'add': ['swarm01']}})
+        tags = self.entries()[VIEW]
+        assert self.views.write(None, {'schemaVersion': 1, 'set': {VIEW: None}})['entries'] == {}
+        assert self.entries()[VIEW] == tags  # an explicit unstar removes the saved view, never its tags
+        back = self.views.write(None, {'schemaVersion': 1, 'set': {VIEW: {**self.view_entry, 'whole': True}}})
+        assert back['entries'][VIEW] == self.view_entry
+        assert self.entries()[VIEW] == tags
+        self.clock.now = 3000.0
+        # A deliberate Save again is a whole write, as the caller sends it; without whole, saved/noted would
+        # select the established legacy note-only precedence and keep the old trail.
+        resaved = self.views.write(None, {'schemaVersion': 1, 'set': {
+            VIEW: {**self.view_entry, 'cursor': 1, 'note': 'later words', 'whole': True}}})
+        assert resaved['entries'][VIEW]['saved'] == 3000.0 and resaved['entries'][VIEW]['note'] == 'later words'
+        assert self.entries()[VIEW] == tags  # Save again keeps the assignment
+        kept = self.view_bytes()
+        self.write({SWARM: None})
+        assert self.view_bytes() == kept  # and deleting the tag never changes the saved view
+        assert VIEW not in self.entries()
+
+
 class RegistryExposure(unittest.TestCase):
     def test_the_registry_makes_the_kind_from_the_loader(self):
         registry = marks.Registry()
@@ -348,6 +493,25 @@ class Route(ScratchCase):
         assert marks.ItemTagsKind().read(None, None)['entries'] == {}
         assert self.request(ROUTE + '?key=' + MESSAGE)[0] == 400   # no per-key query: the kind is read whole
         assert self.request('/api/item-tags')[0] == 404            # and there is no route of its own
+
+    def test_an_older_chat_only_partial_post_preserves_view_entries_and_definitions(self):
+        status, first = self.request(method='POST', data={'schemaVersion': 1, 'set': {
+            SWARM: {'name': 'Sample Swarm', 'color': 'blue'}, IDEA: {'name': 'Idea', 'color': 'amber'},
+            VIEW: {'add': ['swarm01']}, MESSAGE: {'add': ['idea0002']}}})
+        assert status == 200
+        # An older chat-only browser declares item: and tag: keys only. Exactly its commands: one item's add and
+        # one definition's colour. It names no view and never sends a whole document.
+        older = {'schemaVersion': 1, 'set': {MESSAGE: {'add': ['swarm01']}, SWARM: {'color': 'pink'}}}
+        assert all(key.startswith(('item:', 'tag:')) for key in older['set'])
+        status, reply = self.request(method='POST', data=older)
+        assert status == 200
+        assert reply['entries'][VIEW] == {'tags': ['swarm01']}
+        assert reply['entries'][IDEA] == first['entries'][IDEA]
+        assert reply['entries'][SWARM] == {'name': 'Sample Swarm', 'color': 'pink',
+                                           'created': first['entries'][SWARM]['created']}
+        assert reply['entries'][MESSAGE] == {'tags': ['idea0002', 'swarm01']}
+        stored = json.loads(Path(self.settings.mark_path('item_tags')).read_text())['entries']
+        assert stored[VIEW] == {'tags': ['swarm01']} == self.request()[1]['entries'][VIEW]
 
 
 if __name__ == '__main__':

@@ -9,6 +9,7 @@ const marksSource = fs.readFileSync(path.join(__dirname, '../static/marks.js'), 
 const ROUTE = '/api/marks/item-tags';
 const SWARM = 'tag:swarm001', IDEA = 'tag:idea0002';
 const item = n => 'item:opencode:ses_fixture256@msg-' + n;
+const view = 'view:node:ap:ROOT01';
 const plain = value => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function settle(n = 8) { for (let i = 0; i < n; i++) await tick(); }
@@ -20,7 +21,7 @@ function server(entries = {}) {
   const answer = () => ({schemaVersion: 1, kind: 'item-tags', revision: String(revision), entries: plain(doc)});
   function apply(set) {
     const changes = {...set}, gone = Object.keys(changes).filter(key => key.startsWith('tag:') && changes[key] === null).map(key => key.slice(4));
-    for (const [key, value] of Object.entries(doc)) if (key.startsWith('item:') && !(key in changes) && value.tags.some(id => gone.includes(id))) changes[key] = {remove: gone};
+    for (const [key, value] of Object.entries(doc)) if ((key.startsWith('item:') || key.startsWith('view:')) && !(key in changes) && value.tags.some(id => gone.includes(id))) changes[key] = {remove: gone};
     for (const [key, value] of Object.entries(changes)) {
       const old = doc[key];
       if (value === null) { delete doc[key]; continue; }
@@ -41,19 +42,24 @@ function server(entries = {}) {
   }
   return {fetch, requests, doc, posts: () => requests.filter(r => r.method === 'POST'), set fail(v) { fail = v; }, set hold(v) { hold = v; }};
 }
-function load(fake) {
+function load(fake, source = marksSource) {
   const notes = [];
   const ctx = {fetch: fake.fetch, URL, URLSearchParams, document: {visibilityState: 'visible', addEventListener() {}}, console: {warn() {}, error() {}},
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, Promise, JSON, Object, Map, Set, Date, Number, String, Array, WeakMap, encodeURIComponent,
     opcMarksNote: (text, error) => notes.push({text, error})};
   ctx.globalThis = ctx;
-  vm.runInNewContext(marksSource, ctx);
+  vm.runInNewContext(source, ctx);
   return {tags: ctx.opcMarks.kind('item-tags'), notes};
 }
+// An older chat-only declaration: the current ordered client with item-tags' pre-view prefix list. Only its
+// projection differs; every request it makes is the current client's own.
+const olderMarksSource = marksSource.replace(
+  /('item-tags':\s*\{\s*shape:\s*'document',\s*prefix:\s*)\[[^\]]*\]/, "$1['item:', 'tag:']");
+assert.notEqual(olderMarksSource, marksSource, 'the older declaration keeps the current client and its old item-tags prefixes');
 const base = () => ({[SWARM]: {name: 'Sample Swarm', color: 'blue', created: 1000}, [IDEA]: {name: 'Idea', color: 'amber', created: 1000},
   [item(1)]: {tags: ['swarm001']}, [item(2)]: {tags: ['swarm001', 'idea0002']}});
 
-test('the kind is a declaration: the one marks route, item: and tag: keys, read whole', async () => {
+test('the kind is a declaration: the one marks route, item:, view: and tag: keys, read whole', async () => {
   const fake = server(base()), {tags} = load(fake);
   await settle();
   assert.equal(fake.requests[0].url, ROUTE);
@@ -183,4 +189,49 @@ test('a several-key command the store refuses puts every picked list back as it 
   assert.deepEqual(plain(fake.doc), before, 'nothing reached the store');
   assert.equal(notes.length, 1); assert.match(notes[0].text, /^Tag not saved: /);
   assert.match(fake.requests.at(-1).url, /uncached=1/, 'the re-read asks past the stamp');
+});
+
+test('a view\'s add and remove paint at once and post as partial commands; an emptied list leaves no entry', async () => {
+  const fake = server({...base(), [view]: {tags: ['swarm001']}}), {tags} = load(fake);
+  await settle();
+  assert.deepEqual(plain(tags.get(view)), {tags: ['swarm001']}, 'a view entry is projected like any assignment');
+  let release; fake.hold = new Promise(resolve => { release = resolve; });
+  const adding = tags.set(view, {add: ['idea0002']});
+  assert.deepEqual(plain(tags.get(view)), {tags: ['swarm001', 'idea0002']}, 'painted before the reply');
+  const removing = tags.set(view, {remove: ['swarm001']});
+  assert.deepEqual(plain(tags.get(view)), {tags: ['idea0002']}, 'the second command paints over the first');
+  fake.hold = null; release();
+  assert.equal(await adding, true); assert.equal(await removing, true);
+  assert.deepEqual(fake.posts().map(r => r.body.set), [
+    {[view]: {add: ['idea0002']}},
+    {[view]: {remove: ['swarm001']}},
+  ], 'each is a partial view command, never a whole document');
+  assert.equal(await tags.set(view, {remove: ['idea0002']}), true);
+  assert.equal(tags.get(view), null); assert.equal(view in fake.doc, false);
+});
+
+test('removing a tag takes its id off items and views in the one reply', async () => {
+  const fake = server({...base(), [view]: {tags: ['swarm001', 'idea0002']}}), {tags} = load(fake);
+  await settle();
+  assert.equal(await tags.remove(SWARM), true);
+  assert.deepEqual(fake.posts()[0].body, {schemaVersion: 1, set: {[SWARM]: null}});
+  assert.equal(tags.get(SWARM), null);
+  assert.equal(tags.get(item(1)), null, 'its only tag gone: no entry');
+  assert.deepEqual(plain(tags.get(item(2))), {tags: ['idea0002']});
+  assert.deepEqual(plain(tags.get(view)), {tags: ['idea0002']}, 'the view keeps only its unrelated id');
+  assert.deepEqual(plain(fake.doc[view]), {tags: ['idea0002']}, 'the one reply carried the stripped view entry');
+});
+
+test('an older chat-only declaration ignores view entries and its partial save names no view key', async () => {
+  const fake = server({...base(), [view]: {tags: ['swarm001']}});
+  const {tags} = load(fake, olderMarksSource);
+  await settle();
+  assert.equal(tags.get(view), null, 'the older projection drops a view entry it does not declare');
+  assert.deepEqual(plain(tags.keys()), [SWARM, IDEA, item(1), item(2)], 'only its item and tag keys are projected');
+  assert.equal(await tags.set(view, {add: ['idea0002']}), false, 'and it cannot write one');
+  const views = plain(fake.doc[view]);
+  assert.equal(await tags.set(item(1), {add: ['idea0002']}), true);
+  assert.deepEqual(fake.posts().at(-1).body, {schemaVersion: 1, set: {[item(1)]: {add: ['idea0002']}}},
+    'its save rides as one partial item command; test_item_tags.py proves the real server keeps the view entry and definitions');
+  assert.deepEqual(plain(fake.doc[view]), views, 'nothing in its command named the view');
 });
