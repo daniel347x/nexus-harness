@@ -1116,7 +1116,8 @@
       qa('.opc-help-cols span',pageOf('ab-workflowy')).slice(1).map(c=>c.textContent).join('|')===abTab.columns.join('|')&&abmain().scrollTop===0&&
       ['Stage 1 · The cut','Stage 2 · The export','Stage 3 · The delete'].every(n=>qa('.opc-help-jump button',pageOf('ab-workflowy')).some(b=>b.textContent===n))&&
       qa('.opc-help-note[data-mark="not-yet"]',pageOf('ab-workflowy')).length===2&&q('.opc-help-note[data-mark="not-yet"] .opc-help-mark',pageOf('ab-workflowy')).textContent==='Not yet'&&
-      qa('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).length===2);
+      qa('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).length===1&&/The daily run is interim/.test(q('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).textContent)&&
+      qa('.opc-help-note',pageOf('ab-workflowy')).some(n=>!n.dataset.mark&&/^Is it on\?/.test(n.textContent)));
     const abcut=entry('ab-y-cut');q('summary',abcut).click();await sleep(10);
     check('desktop: an Archiving entry opens to its reasons, then the labelled details ending on Where it is written; a colour to each kind of thing (a copy, a guard, old material, a timer, a message, a check) and orange for what is yours; a note marked Yours carries that orange on its edge and its badge',
       abcut.open&&qa('.opc-help-brief .opc-help-block h4',abcut).map(h=>h.textContent).join('|')==='What may move|What it never reads|Which way it goes|Checked again at the last moment|Only a running full program'&&
