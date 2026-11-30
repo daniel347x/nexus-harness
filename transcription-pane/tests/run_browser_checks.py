@@ -54,6 +54,7 @@ SUITES += ('starred-tags',)
 SUITES += ('rounds-tags',)
 MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 SUITES += ('running-menu',)
+SUITES += ('phone-first-dictated-send',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -122,7 +123,8 @@ CDP_OBSERVER_MS['view-table-widths'] = 60000
 # behind Chat for 12 s, then waits out the frame's 15 s list cadence on its return.
 VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-manager': 150000, 'boom-view': 40000, 'tokens-view': 40000,
              'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
-             'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
+              'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
+VIRTUAL_MS['phone-first-dictated-send'] = 60000
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
