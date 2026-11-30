@@ -177,10 +177,14 @@
       tagWrites: () => F.requests.filter(r => r.method !== 'GET' && r.path === '/api/marks/item-tags').length,
       remove: () => frame.remove()};
     await Promise.race([Promise.resolve(api.ready).catch(() => false), sleep(1500)]);
-    // The page's kinds answer before the list first shows, as on a loaded page (the tags kind joins the cadence at load).
-    if (module) await until(() => { try { const k = kind(); return k.gone() || k.listKnown(); } catch (_) { return false; } }, 'the first item-tags read', 400).catch(() => {});
+    // The tags kind is asked only once the list mounts its bar, or as the module loads when a chip is remembered as lit.
+    h.asked = () => F.requests.filter(r => r.path === '/api/marks/item-tags').length;
+    h.askedAtLoad = h.asked();
+    const answered = () => until(() => { try { const k = kind(); return k.gone() || k.listKnown(); } catch (_) { return false; } }, 'the first item-tags read', 400).catch(() => {});
+    if (module && h.askedAtLoad) await answered();
     if (opts.deferOpen) { h.open = () => api.openList({host: hostEl, overlay, scope, here: here || null}); return h; }
     api.openList({host: hostEl, overlay, scope, here: here || null});
+    if (module) await answered();
     await until(() => rows().length > 0 || (!Object.keys(F.S).length && !Object.keys(F.R).length), 'the ★ list rows', 600).catch(() => {});
     await sleep(30);
     return h;
@@ -226,7 +230,7 @@
         h.hostEl.querySelector('.opc-stars-items').getBoundingClientRect(); const laid = t() - start;
         await frames(h.w); timings[name] = {syncMs: Math.round(sync * 10) / 10, layoutMs: Math.round(laid * 10) / 10, framesMs: Math.round((t() - start) * 10) / 10, rows: h.rows().length};
       };
-      const untaggedCount = entries.filter(e => !tags[e.key]).length, first = ids[0], firstCount = entries.filter(e => (tags[e.key] || {tags: []}).tags.includes(first)).length;
+      const untaggedCount = entries.filter(e => !tags[e.key]).length, taggedCount = N - untaggedCount, first = ids[0], firstCount = entries.filter(e => (tags[e.key] || {tags: []}).tags.includes(first)).length;
       for (const phone of [false, true]) {
         const device = phone ? 'phone' : 'desktop';
         // 0 · the same mount without the tags module: what the list cost before tags
@@ -240,7 +244,7 @@
         });
         // 1 · the cold mount of everything, no chip lit
         await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, deferOpen: true}, async h => {
-          await measure(h, device + ' · mount all ' + N, () => h.open(), () => h.rows().length === N);
+          await measure(h, device + ' · mount all ' + N, () => h.open(), () => h.rows().length === N && h.hostEl.querySelectorAll('.opc-stars-tags').length === taggedCount);
           const all = h.rows().length === N && h.count() === N + ' starred';
           const bar = h.barChips(), okBar = bar.length === TAGS + 2 && bar[1].n === String(untaggedCount);
           // 2 · one item's tag changes, no chip lit: its row alone is patched (optimistic, before the reply)
@@ -295,6 +299,13 @@
           {rows: h.rows().length, barHidden: bar && bar.hidden, count: h.count(), gone: h.kind().gone(), kept: h.pref('pane_stars_tags_v1')});
         h.F.errors.length = 0;  // the refused edit says why on the host's status line: that notice is this row's own
       });
+      // No chip remembered: the kind is first asked as the list mounts, so the rows are painted before the 404 lands;
+      // they repaint once and their menus offer no 🏷 Tags.
+      await withMount({tagsStatus: 404, entries: six(), tags: tagged()}, async h => {
+        const li = h.rowOf(K.a); li.querySelector('.opc-stars-entry-more').click(); await sleep(10);
+        check(ROW.older + ' · asked at the list\'s mount', h.askedAtLoad === 0 && h.asked() === 1 && h.kind().gone() && h.rows().length === 6 && h.barNode().hidden &&
+          !h.menuTags(li) && !h.d.querySelector('.opc-stars-tags'), {askedAtLoad: h.askedAtLoad, asked: h.asked(), rows: h.rows().length, menu: !!h.menuTags(li)});
+      });
     });
 
     // ================================================================ the bar and the rows' chips (desktop)
@@ -314,8 +325,9 @@
         const hues = dot(a) === 'rgb(91, 157, 255)' && h.w.getComputedStyle(b.querySelector('.opc-stars-tags .opc-tag-dot')).backgroundColor === 'rgb(255, 215, 94)';
         // The lit chip (All) is filled; an unlit one is an outline.
         const fill = id => h.w.getComputedStyle(h.chip(id)).backgroundColor, filled = fill('') !== fill(SWARM) && fill(SWARM) === 'rgba(0, 0, 0, 0)';
-        check(ROW.bar, placed && JSON.stringify(said) === JSON.stringify(want) && order && rowChips && none && hues && filled && h.count() === '6 starred',
-          {placed, said, order, rowChips, none, hues, filled, dotA: dot(a), fills: [fill(''), fill(SWARM)], count: h.count()});
+        // A page that has not shown the list has asked the kind nothing; the list's mount is what asks.
+        check(ROW.bar, placed && JSON.stringify(said) === JSON.stringify(want) && order && rowChips && none && hues && filled && h.count() === '6 starred' && h.askedAtLoad === 0 && h.asked() >= 1,
+          {placed, said, order, rowChips, none, hues, filled, dotA: dot(a), fills: [fill(''), fill(SWARM)], count: h.count(), askedAtLoad: h.askedAtLoad, asked: h.asked()});
       });
     });
 
@@ -348,8 +360,8 @@
       });
       // The remembered choice comes back with the page: a fresh mount shows only Idea's items.
       await withMount({entries: six(), tags: tagged(), prefs}, async h => {
-        check(ROW.filter + ' · remembered', JSON.stringify(h.keys().sort()) === JSON.stringify([K.b, K.c].sort()) && h.count() === '2 shown' && h.barChips().find(c => c.id === IDEA).lit,
-          {keys: h.keys(), count: h.count(), kept: prefs.pane_stars_tags_v1});
+        check(ROW.filter + ' · remembered', JSON.stringify(h.keys().sort()) === JSON.stringify([K.b, K.c].sort()) && h.count() === '2 shown' && h.barChips().find(c => c.id === IDEA).lit && h.askedAtLoad === 1,
+          {keys: h.keys(), count: h.count(), kept: prefs.pane_stars_tags_v1, askedAtLoad: h.askedAtLoad});
       });
     });
 

@@ -20,7 +20,7 @@
   const tagged = new Map();  // item key → its tag ids, as stored (an id no tag defines is skipped wherever it is read)
   const usage = new Map();   // tag id → how many items carry it, in every scope
   let ordered = [];          // the tags by name: the order of the bar, the panel and each row's chips
-  let kind = null, wasUsable = false;
+  let kind = null, wasUsable = false, wasOffered = false;
   let mount = null;          // the open ★ list: {hooks, node, chips, chipOf}
   let panel = null;          // the one panel of this document, built on first use
   let editing = null;        // the item whose panel is open: it stays listed under any tag filter until the panel closes
@@ -33,8 +33,9 @@
   function remember() {
     try { localStorage.setItem(SELECT_KEY, JSON.stringify([...selection])); } catch (_) { /* a display preference only */ }
   }
-  // The kind joins the page's one marks cadence as this module loads, so its first read has usually landed before the
-  // list is first shown. offered: not an older server; usable: a read has also succeeded (the tags are known).
+  // The kind joins the page's one marks cadence when the ★ list first mounts its bar, so a page that never shows the
+  // list asks nothing; with a chip remembered as lit it joins as this module loads, so the first paint is already the
+  // filtered one. offered: asked for and not an older server; usable: a read has also succeeded (the tags are known).
   function marks() {
     if (!kind && globalThis.opcMarks?.kind) { kind = globalThis.opcMarks.kind(KIND); kind.subscribe(adopt); adopt(); }
     return kind;
@@ -50,7 +51,7 @@
   //   id=opc-pane@opcItemTags.adopt,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Copies the item-tags kind's current document into this module's maps and tells the open ★ list which item keys changed (a tag's own change is every item carrying it) so only those rows repaint. While a chip is lit the list also reconciles its membership; with none lit a tag change cannot move an item so its rows are patched in place and the chips recount from the list's last admitted keys. A lit chip whose tag no longer exists goes out. A first usable answer repaints every shown row once so its menu gains 🏷 Tags.,
+  //   comment=Copies the item-tags kind's current document into this module's maps and tells the open ★ list which item keys changed (a tag's own change is every item carrying it) so only those rows repaint. While a chip is lit the list also reconciles its membership; with none lit a tag change cannot move an item so its rows are patched in place and the chips recount from the list's last admitted keys. A lit chip whose tag no longer exists goes out. When an older server answers 404 every shown row repaints once so its menu loses 🏷 Tags.,
   // ]
   function adopt() {
     if (!kind) return;
@@ -72,18 +73,18 @@
     for (const [id, tag] of nextDefs) defs.set(id, tag);
     for (const [key, ids] of nextTagged) { tagged.set(key, ids); for (const id of ids) if (defs.has(id)) usage.set(id, (usage.get(id) || 0) + 1); }
     ordered = [...defs.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base', numeric: true}) || a.id.localeCompare(b.id));
-    const now = usable(), turned = now !== wasUsable;
-    wasUsable = now;
+    const now = usable(), turned = now !== wasUsable, open = offered(), swung = open !== wasOffered;
+    wasUsable = now; wasOffered = open;
     if (now) {
       let pruned = false;
       for (const id of [...selection]) if (id !== UNTAGGED && !defs.has(id)) { selection.delete(id); pruned = true; }
       if (pruned) remember();
     }
-    if (!changed.size && !changedTags.size && !turned) return;
+    if (!changed.size && !changedTags.size && !turned && !swung) return;
     // The list first: it reads its reading anchor before it writes, so the bar and the panel are written after it and
     // no layout is forced twice.
     recount();
-    if (mount) mount.hooks.repaint(turned ? mount.hooks.shown() : [...changed], turned || filtering());
+    if (mount) mount.hooks.repaint(swung ? mount.hooks.shown() : [...changed], filtering());
     paintBar(); paintPanel();
   }
 
@@ -135,8 +136,9 @@
     manage.title = 'Tags: add, rename, recolour or delete them, and tag everything the list shows';
     manage.addEventListener('click', () => openPanel(null, manage));
     node.append(manage, chips);
+    marks();  // before this mount exists: the list is still being built, and paints itself once it is
     mount = {hooks, node, chips, chipOf: new Map()}; pool = [];
-    marks(); recount(); paintBar();
+    recount(); paintBar();
     const mine = mount;
     return {node, counted, dispose() { if (mount === mine) { closePanel(); mount = null; pool = []; } }};
   }
@@ -471,5 +473,5 @@ button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focu
 
   globalThis.opcItemTags = Object.freeze({bar, admits, signature, chips, edit, clearFilter, offered, usable,
     tagsOf: key => (usable() ? tagsOf(key) : []).map(tag => ({...tag})), all: () => ordered.map(tag => ({...tag})), COLORS: COLORS.map(([name]) => name)});
-  marks();
+  if (selection.size) marks();
 })();
