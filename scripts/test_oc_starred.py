@@ -33,7 +33,8 @@ def env(tmp_path, monkeypatch):
         pins.set('program:' + core)
         parts = replace_parts({}, by='test', at=1, purpose='Why ' + core)
         if state:
-            parts = replace_parts(parts, by='test', at=2, result='What came out', state=state, owed=owed)
+            parts = replace_parts(parts, by='test', at=2, result='What came out', state=state, owed=owed,
+                                  no_report='a test fixture' if state == 'done' else None)
         card = {'schemaVersion': 1, 'core': core, 'root': f'[ap:{core}]', 'title': 'Program ' + core,
                 'card': 'card-uuid', 'kind': 'full', **parts, 'resumed_at': None,
                 'workflowy_modified': 3, 'written_at': 4, 'state_seen': None}

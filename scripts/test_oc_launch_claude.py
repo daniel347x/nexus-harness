@@ -867,7 +867,7 @@ def test_self_resume_keeps_hold_and_card_stamp_while_real_resume_releases_both(e
     now = 1_800_000_000.0
     cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "card-locks", clock=lambda: now)
     parts = pc.replace_parts({}, by="Scratch fixture", at=now - 7200, purpose="Scratch purpose",
-                             result="Completed scratch work", state="done", owed=[])
+                             result="Completed scratch work", state="done", owed=[], no_report="a scratch fixture")
     original = cards._save({"schemaVersion": pc.SCHEMA_VERSION, "core": "PROG01", "root": PROG,
                             "card": "scratch-card", "title": "Scratch program", "kind": "full", **parts,
                             "resumed_at": now - 86400, "written_at": now - 7200})
@@ -908,7 +908,7 @@ def test_keep_hold_resume_keeps_the_hold_and_the_backstop_agrees(env, tmp_path, 
     now = time.time()  # the card's clock; the writer re-dates the hold after this stamp
     cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "card-locks", clock=lambda: now)
     parts = pc.replace_parts({}, by="Scratch fixture", at=now - 7200, purpose="Scratch purpose",
-                             result="Completed scratch work", state="done", owed=[])
+                             result="Completed scratch work", state="done", owed=[], no_report="a scratch fixture")
     cards._save({"schemaVersion": pc.SCHEMA_VERSION, "core": "PROG01", "root": PROG, "card": "scratch-card",
                  "title": "Scratch program", "kind": "full", **parts, "resumed_at": now - 86400,
                  "written_at": now - 7200})
