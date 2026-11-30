@@ -83,6 +83,8 @@
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
     // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
     const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+    // The one selection owner's pure half (conversation-selection.js): every page and sandbox loads it before this shell.
+    const {roleFactsOf,describe}=globalThis.opcConversationSelection;
     const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
     const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
       clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
@@ -1741,7 +1743,7 @@
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
     function managerNames(row) { return isOpenCode(row)?[row.title]:[row?.sessionLabel,row?.title]; }
     function isManagerRow(row) {
-      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
+      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):roleFactsOf(row).isManager && role(row)!=='subagent');
     }
     function managerRows() {
       return [...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])];
@@ -2614,7 +2616,20 @@
         time:Number.isFinite(row.time)?row.time:null};
     }
     function rowUuid(row) { const uuid=model.lookupRow(row?.key)?.event.uuid;return typeof uuid==='string' && uuid?uuid:null; }
-    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude', history:archived(s)}; }
+    // The one binding identity a conversation on screen declares: its viewer projection, C1 session key and scope label,
+    // for the owner's viewId and the server's binding grammar (P4/P6/P8 build their targets from it).
+    // @beacon[
+    //   id=opc-pane@bindingIdentity,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=One binding identity for a conversation (viewBinding, descriptorOf, browse): the projection by archived, OpenCode, host or native; the C1 conversationKey; and the scope label of the given scope, else the session's main scope, else its first, else main. Never an adapter identity, a title or a label.,
+    // ]
+    function bindingIdentity(session, scope = null, leaf = null) {
+      const scopes=session?.scopes, chosen=scope || scopes?.find(s=>s.label==='main') || scopes?.[0];
+      return {projection:archived(session)?'history':isOpenCode(session)?'opencode':session?.source==='host'?'host':'native',
+        sessionKey:conversationKey(session),scope:chosen?.label || 'main',leaf};
+    }
+    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude',history:archived(s),...(s?(s.descriptor || describe(s,bindingIdentity(s))):{})}; }
     // @beacon[
     //   id=opc-pane@callTurn,
     //   slice_labels=opc-pane,
@@ -2644,16 +2659,10 @@
     //   id=opc-pane@managerConversation,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=D1's one condition on the desktop: is this conversation a Manager's? A live OpenCode conversation by its server-validated Manager facts; a 📦 History OpenCode copy by the archived row's recorded kind/role/ocRole (never the cleared Send manager claim, a title or a label); a Claude one by its registry role (realRole manager, a History copy's archived host role included) and never a subagent. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
+    //   comment=D1's one condition on the desktop: is this conversation a Manager's? roleFactsOf's single recorded-role rule decides, on a delivered descriptor's roleFacts or on the session's own recorded role, so a live OpenCode conversation, a 📦 History copy and a Claude row all answer from recorded facts, never a title, label, claim, display hint, Send capability or CSS class, and a recorded child is never the main Manager. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
     // ]
-    function recordedOpenCodeManager(s) {
-      return !!s && (s.kind==='manager' || s.role==='Manager' || s.ocRole==='manager' || s.displayRole==='manager');
-    }
-    function managerConversation(s) {
-      if(!s)return false;
-      if(archived(s) && (s.archivedBackend==='opencode' || String(s.key || '').startsWith('opencode:')))return recordedOpenCodeManager(s);
-      return isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
-    }
+    function recordedOpenCodeManager(s) { return managerConversation(s); }
+    function managerConversation(s) { return !!s && roleFactsOf(s.descriptor ? {roleFacts:s.descriptor.roleFacts} : s).isManager; }
     function starContext() {
       const s=state.session;if(!s)return null;
       const manager=managerConversation(s);
@@ -5156,7 +5165,7 @@
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; until it answers, every capability stays false.,
+    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display and role facts only (title else the id; agent/model/folder/parent else null; the listed row's or the given row's role word and kind, and a known program). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; the claim never becomes an ocRole or a role fact, manager stays null and every capability stays false until that validation answers.,
     // ]
     function openCodeSession(rowOrId) {
       const given=rowOrId && typeof rowOrId==='object'?rowOrId:null,id=given?given.id:rowOrId;
@@ -5165,10 +5174,13 @@
       const fact=key=>[listed?.[key],given?.[key]].find(v=>typeof v==='string' && v) || null;
       const busy=[listed?.busy,given?.busy].find(v=>typeof v==='boolean');
       const claimed=openCodeManagerClaim(given || listed),claim=claimed?'row':typeof rowOrId==='string'?'id':given?.managerClaim || null;
-      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:claimed?'manager':null;
+      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:null;
       return {backend:'opencode',source:'opencode',id,sessionRef:id,scopes:[{label:'main',scopeRef:'main'}],
         capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
         title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
+        program:[listed && sessionProgram(listed),given && sessionProgram(given),given?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || '')) || null,
+        role:[listed?.role,given?.role].find(v=>typeof v==='string' && v) || null,
+        kind:[listed?.kind,given?.kind].find(v=>typeof v==='string' && v) || null,
         manager:null,target:null,managerClaim:claim,managerError:null,managerIdentityChanged:false,ocRole};
     }
     // @beacon[
@@ -5479,10 +5491,10 @@
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
     // cursor or a position (never scope/leaf/target).
     function viewBinding() {
-      const hist=archived(state.session),oc=isOpenCode(state.session);
+      const hist=archived(state.session),oc=isOpenCode(state.session),identity=bindingIdentity(state.session,state.scope,state.leaf);
       return {backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,
-        projection:hist?'history':oc?'opencode':state.session.source==='host'?'host':'native',
-        sessionKey:conversationKey(state.session),scope:state.scope?.label || 'main',
+        projection:identity.projection,
+        sessionKey:identity.sessionKey,scope:identity.scope,
         key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
     }
     function address(cursor) {
