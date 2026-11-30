@@ -2233,7 +2233,8 @@ function documentText(count = 4, chars = 23000) {
   return Array.from({ length: count }, (_, i) => '# Topic ' + (i + 1) + '\n\n' + ('Topic ' + (i + 1) + ' has exact words. ').repeat(Math.ceil(chars / 25)).slice(0, chars) + '\n\n').join('');
 }
 function documentRig(options = {}) {
-  const page = fakePage({ duration: options.seconds || 1800 }), items = options.items || new Map(), urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const page = fakePage({ duration: options.seconds || 1800, phone: options.phone }), items = options.items || new Map(), urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  let voiceSettings = options.settingsView;
   const titleWaits = [], cueWaits = [], audioWaits = [], providerWaits = [], posts = [], warms = [];
   let api, context, serial = 0, interval = 0, providers = 0;
   const json = data => ({ ok: true, status: 200, json: async () => plain(data) });
@@ -2267,7 +2268,12 @@ function documentRig(options = {}) {
       if (options.holdCue) { const gate = held(); cueWaits.push({ ...gate, release: () => gate.resolve(make()) }); return gate.promise; }
       return make();
     }
-    if (path === '/api/read-aloud/settings') return json({ rewrite: null, configured: true });
+    if (path === '/api/read-aloud/settings') {
+      if (body?.voiceId && options.failSettings) return bad('Preference save failed.');
+      if (body && voiceSettings) voiceSettings = { ...voiceSettings, ...body };
+      return json(voiceSettings || { rewrite: null, configured: true });
+    }
+    if (path === '/api/read-aloud/settings/catalog') return options.failCatalog ? bad('Account list is offline.') : json(voiceSettings);
     if (path.startsWith('/api/read-aloud/context?')) return json({ text: '[USER]\nEarlier native context.', bytes: 29, turns: 1, historyBoundaries: [] });
     if (path.startsWith('https://openrouter.ai/')) {
       const number = providers++, content = '## Spoken topic ' + number + '\n\nExact spoken words ' + number + '.';
@@ -2322,6 +2328,51 @@ function documentRig(options = {}) {
 const NATIVE = { backend: 'claude', conversation: 'native-conversation', message: 'native-message', part: 'thinking:2',
   itemKey: 'item:server-stamped@native', readKey: 'round:server-stamped@native', time: 1794050100,
   contextQuery: { backend: 'claude', targetRef: 'captured-native-target', before: 'native-before-cut' } };
+
+const LIVE_VOICES = { ...VIEW, voiceId: 'voice-b', voiceName: 'Beta',
+  voices: [{ id: 'voice-a', name: 'Alpha' }, { id: 'voice-b', name: 'Beta' }, { id: 'voice-c', name: 'Gamma' }] };
+for (const phone of [false, true]) test('player voice: direct picker shares the preference but identifies a saved reading’s captured voice on ' + (phone ? 'phone' : 'desktop'), async () => {
+  const rig = documentRig({ phone, settingsView: LIVE_VOICES }), spec = { ...NATIVE, text: 'Exact saved source.' };
+  const item = rig.save(spec); item.voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await settle();
+    const select = rig.page.body.querySelector('.ra-voice'), status = rig.page.body.querySelector('.ra-voice-status');
+    assert.equal(select.value, 'voice-a', 'the saved preference does not impersonate the audible voice');
+    assert.match(status.textContent, /Playing: Alpha.*Saved for future readings: Beta/);
+    if (phone) {
+      const row = rig.page.body.querySelector('.ra-route');
+      assert.equal(row.children[1], select.parent);
+      assert.equal(row.children[2].tagName, 'DETAILS');
+      assert.match(row.querySelector('.ra-route-note').textContent, /browser|iOS/);
+    } else assert.equal(rig.page.body.querySelector('.ra-route'), null);
+    const host = new rig.page.Node('div'); rig.page.body.append(host);
+    const panel = rig.api.settingsPanel(host, { doc: rig.page.doc, open: true }); await settle();
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-b');
+    select.value = 'voice-c'; select.onchange(); await settle();
+    assert.equal(panel.view.voiceId, 'voice-c');
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-c');
+    assert.equal(rig.posts.length, 0, 'no rewrite or save of the reading');
+    assert.deepEqual(plain(rig.requests.filter(r => r.path === '/api/read-aloud/settings' && r.body).at(-1).body),
+      { schemaVersion: 1, voiceId: 'voice-c', voiceName: 'Gamma' });
+  } finally { rig.close(); }
+});
+
+test('player voice: account refresh and preference save failures retain named choices and report inline', async () => {
+  const rig = documentRig({ settingsView: LIVE_VOICES, failSettings: true, failCatalog: true });
+  const spec = { ...NATIVE, text: 'Saved source.' }; rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await settle();
+    const select = rig.page.body.querySelector('.ra-voice');
+    rig.page.body.querySelector('.ra-voice-refresh').onclick(); await settle();
+    assert.equal(select.children.length, 3);
+    assert.equal(select.value, 'voice-a');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /list unavailable.*kept/);
+    select.value = 'voice-b'; select.onchange(); await settle();
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Preference was not saved/);
+  } finally { rig.close(); }
+});
 
 test('U59 C4/C11: oversized native admission freezes native cut/keys/time and separates internal section movement from outer marks', async () => {
   const rig = documentRig({ savedSections: false }), source = documentText(3), commands = [];

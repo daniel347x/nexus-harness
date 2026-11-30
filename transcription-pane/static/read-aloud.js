@@ -147,7 +147,7 @@
     const released = globalThis.opcDictation?.preparePlayback?.();
     return released?.then ? released.then(ready) : ready();
   }
-  function routeControl(doc) {
+  function routeControl(doc, voiceControl = null) {
     const box = element(doc, 'div', null, 'ra-route');
     const button = element(doc, 'button', '', 'ra-route-toggle', { type: 'button' });
     const note = element(doc, 'span', '', 'ra-route-note', { role: 'status' });
@@ -161,7 +161,12 @@
           sinkInfo || 'Playback requested. iOS chooses the actual output; connected headphones or Bluetooth may take priority.');
     };
     button.onclick = () => chooseAudioRoute(audioRoute() === 'earpiece' ? 'speaker' : 'earpiece');
-    box.append(button, note); paint(); routePainters.add({ node: box, paint });
+    if (voiceControl) {
+      const help = element(doc, 'details', null, 'ra-route-help');
+      help.append(element(doc, 'summary', 'Output details'), note);
+      box.append(button, voiceControl, help);
+    } else box.append(button, note);
+    paint(); routePainters.add({ node: box, paint });
     return box;
   }
   const phoneRoutes = doc => !!doc.getElementById?.('m-mic');
@@ -1072,11 +1077,97 @@
     return bits.join(' · ');
   }
 
+  // All mounted settings surfaces share successful server reads/writes, not another saved preference.
+  let settingsSnapshot = null, settingsWrites = Promise.resolve(), settingsRevision = 0;
+  const settingsListeners = new Set();
+  function publishSettings(got) {
+    settingsSnapshot = got;
+    for (const listener of settingsListeners) {
+      if (listener.node.isConnected === false) settingsListeners.delete(listener);
+      else listener.paint(got);
+    }
+    return got;
+  }
+  function saveReadAloudSettings(payload) {
+    const revision = ++settingsRevision;
+    const work = settingsWrites.catch(() => {}).then(() => api('POST', '/api/read-aloud/settings', { schemaVersion: 1, ...payload }));
+    settingsWrites = work;
+    return work.then(got => { if (revision === settingsRevision) publishSettings(got); return got; });
+  }
+
+  // @beacon[
+  //   id=opc-pane@readAloudPlayerVoice,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Direct player voice picker uses the same account catalogue and serialized private settings writer as the settings panels. Its selection and inline status distinguish the reading voice from the saved future preference; failed catalogue refreshes retain the last good list and current choice.,
+  // ]
+  function playerVoiceControl(view) {
+    const doc = view.doc, box = element(doc, 'div', null, 'ra-player-voice');
+    const select = element(doc, 'select', null, 'ra-voice', { 'aria-label': 'Reading voice' });
+    const refresh = element(doc, 'button', '↻', 'ra-voice-refresh', { type: 'button', 'aria-label': 'Reload account voices', title: 'Reload account voices' });
+    const status = element(doc, 'div', '', 'ra-voice-status', { role: 'status' });
+    box.append(select, refresh, status);
+    let settings = settingsSnapshot, listError = '', saveError = '', saving = 0;
+    const name = voice => voice?.voiceName || voice?.voiceId || 'not yet loaded';
+    function paint(got = settings) {
+      if (got) settings = got;
+      const active = view.player?.voice || view.item?.voice;
+      const chosen = view.voicePending || active || (settings && { voiceId: settings.voiceId, voiceName: settings.voiceName });
+      const voices = (settings?.voices || []).slice();
+      for (const v of [active, chosen]) if (v?.voiceId && !voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: name(v) });
+      select.replaceChildren(...voices.map(v => { const o = element(doc, 'option', v.name || v.id); o.value = v.id; return o; }));
+      select.value = chosen?.voiceId || '';
+      select.disabled = !voices.length;
+      const audible = active ? (view.player?.playing ? 'Playing: ' : 'Reading voice: ') + name(active) + '.' : 'Waiting for the reading.';
+      status.textContent = [audible, view.voicePending ? 'Switching to ' + name(view.voicePending) + '…' : '',
+        view.voiceError || '', saving ? 'Saving preference…' : '', saveError, listError,
+        settings?.voiceId && active?.voiceId && settings.voiceId !== active.voiceId ? 'Saved for future readings: ' + (settings.voiceName || settings.voiceId) + '.' : ''].filter(Boolean).join(' ');
+      status.dataset.kind = saveError || listError || view.voiceError ? 'error' : '';
+    }
+    async function load(refreshList = false) {
+      const revision = settingsRevision;
+      try {
+        let got = await api('GET', '/api/read-aloud/settings');
+        if (refreshList || (got.key?.set && !Array.isArray(got.voices))) {
+          const previous = got;
+          try {
+            got = await api('POST', '/api/read-aloud/settings/catalog', { schemaVersion: 1 });
+            if (!Array.isArray(got.voices)) throw plain('The pane server returned no voice list.');
+          } catch (e) { got = { ...previous, voices: previous.voices || settings?.voices }; throw Object.assign(e, { kept: got }); }
+        }
+        listError = '';
+        if (!view.closed && revision === settingsRevision) publishSettings(got);
+      } catch (e) {
+        if (view.closed) return;
+        if (e.kept) settings = e.kept;
+        listError = 'Voice list unavailable; the current choice and last loaded list are kept. ' + (e.message || String(e));
+      }
+      if (!view.closed) paint();
+    }
+    select.onchange = () => {
+      const voiceId = select.value, pick = (settings?.voices || []).find(v => v.id === voiceId);
+      const voice = { voiceId, voiceName: pick?.name || select.children && Array.from(select.children).find(o => o.value === voiceId)?.textContent || voiceId };
+      const revision = ++saving; saveError = '';
+      if (view.switchVoice) view.switchVoice(voice);
+      else view.voiceError = 'Preference saved for future readings; this reading keeps its captured voice.';
+      paint();
+      void saveReadAloudSettings(voice).then(() => { if (saving === revision) { saving = 0; paint(); } }, e => {
+        if (saving !== revision) return;
+        saving = 0; saveError = 'Preference was not saved: ' + (e.message || String(e)); paint();
+      });
+    };
+    refresh.onclick = () => { void load(true); };
+    const listener = { node: box, paint };
+    settingsListeners.add(listener);
+    paint(); void load();
+    return { box, paint: () => paint(), dispose: () => settingsListeners.delete(listener) };
+  }
+
   // @beacon[
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Voice saves use the existing private server configuration and explain when saved readings retain their captured voice. Rewrite settings local listening preferences prompt reset and warnings keep their existing owners; no speech generation or credential read is introduced.,
+  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown and shared successful settings updates. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech. Rewrite settings local listening preferences prompt reset and warnings keep their existing owners; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     const win = doc.defaultView || globalThis;
@@ -1160,7 +1251,11 @@
     }
     async function call(method, path, payload, done, failed = null) {
       busy = true; paint();
-      try { const got = await api(method, path, payload ? { schemaVersion: 1, ...payload } : (method === 'POST' ? { schemaVersion: 1 } : undefined)); return done(got); }
+      try {
+        const got = method === 'POST' && path === '/api/read-aloud/settings' ? await saveReadAloudSettings(payload) :
+          await api(method, path, payload ? { schemaVersion: 1, ...payload } : (method === 'POST' ? { schemaVersion: 1 } : undefined));
+        return done(got);
+      }
       catch (e) { if (failed) failed(e); else say(e.message || String(e), 'error'); return null; }
       finally { busy = false; paint(); }
     }
@@ -1175,7 +1270,7 @@
       voiceStatus.textContent = 'Reading your account’s voices…'; voiceStatus.dataset.kind = '';
       return call('POST', '/api/read-aloud/settings/catalog', null, got => {
         if (!got || !Array.isArray(got.voices)) throw plain('The pane server returned no voice list.');
-        view = got;
+        view = publishSettings(got);
         voiceStatus.textContent = (got.voices || []).length ? (got.voices || []).length + ' account voices available' :
           'The account returned no voices; your saved choice is kept.';
         voiceStatus.dataset.kind = 'ok';
@@ -1188,7 +1283,7 @@
     function load() {
       const revision = warningRevision;
       return call('GET', '/api/read-aloud/settings', null, got => {
-        view = got;
+        view = publishSettings(got);
         if (revision === warningRevision) observeRewriteWarning(got.rewrite);
         if (!got.configured && got.error) say(got.error);
         if (Array.isArray(got.voices)) voiceStatus.textContent = got.voices.length + ' account voices from the last refresh';
@@ -1222,6 +1317,7 @@
       } catch (e) { say('Could not restore the listening prompt: ' + e.message, 'error'); }
     };
     let loaded = false;
+    settingsListeners.add({ node: box, paint(got) { if (view) { view = got; paint(); } } });
     box.addEventListener('toggle', () => { if (box.open && !loaded) { loaded = true; void load(); } });
     host.append(box);
     if (startOpen) { box.open = true; if (!loaded) { loaded = true; void load(); } }
@@ -1242,7 +1338,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One unlocked sheet and media element for bodies cues playlists and Contents. Capture release and output policy precede speech. Foreground recovery and native Play Pause Stop use the same intended player. Every cue requests the current voice through the server cache; owned preparation and playback URLs are released without changing current body speech or saved readings. Interrupted optional cues cannot hold the body. Visibility never aborts the producer or marks a round. Existing keys preparation marks full words generation failures selection and rewrite warnings retain their owners.,
+  //   comment=One unlocked sheet and media element for bodies cues playlists and Contents with a direct account voice picker beside the phone output switch and in the desktop player. Output details stay reachable in the compact row. Shared settings saves never pretend to change the captured audible voice. Capture release output policy foreground recovery native intents cue ownership and generation-pinned playback retain their existing owners.,
   // ]
   // The optional playlist is the only new public adapter. Legacy next is normalized once; internal section state
   // is display/playback-only and never impersonates its captured native outer round. prepared is private handover state.
@@ -1326,13 +1422,14 @@
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy, retry);
     panel.append(head, contentsBar, sectionRow, nextRow, autoRow, nextNote, settingsHost, statusRow, jobText, controls, readingArea, foot, info);
-    if (phoneRoutes(doc)) controls.after(routeControl(doc));
     overlay.append(panel);
     for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
 
     const view = { spec, doc, audio, overlay, item: null, config: null, player: null, generation: 0, startedAt: Date.now(), readyAt: null,
       rate: 1.35, dragging: false, job: null, detach: null, closed: false, playlist: outer, plan: null, section: null, contents: [], handoff, autoplay: true };
+    const voiceControl = playerVoiceControl(view);
+    controls.after(phoneRoutes(doc) ? routeControl(doc, voiceControl.box) : voiceControl.box);
     handoff?.then?.(() => { view.handoff = null; }, () => { view.handoff = null; });
     const rewriteThinking = () => settingsFor(view.spec).thinking;
     for (const button of [regen, bare, retry]) warnRewrite(button, rewriteThinking);
@@ -1362,6 +1459,7 @@
       if (!textTouched && !selection() && node && typeof node.scrollIntoView === 'function') { try { node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {} }
     };
     view.paint = () => {
+      voiceControl.paint();
       const p = view.player, planned = !!view.plan?.sections.length;
       for (const button of [play, restart]) warnRewrite(button, !p && planned ? rewriteThinking : null);
       warnRewrite(contentsStart, planned ? rewriteThinking : null);
@@ -1861,6 +1959,7 @@
     doc.addEventListener('keydown', onKey, true);
     view.dispose = () => {
       view.closed = true; view.generation++;
+      voiceControl.dispose();
       clearInterval(tick); stopCountdown();
       leadController?.abort(); dropAhead(); doc.removeEventListener('keydown', onKey, true);
       doc.removeEventListener('visibilitychange', recoverPlayback);
