@@ -130,7 +130,7 @@
         if(u.pathname==='/api/claude/events'){
           const key=q.sessionRef;
           if(fx.stale.has(key)){fx.stale.delete(key);return json(env({status:'stale',error:'host handle expired; reselect'}),409);}
-          const t=exec[key],events=q.fromSeq==='0'?first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
+          const t=exec[key],events=q.fromSeq==='0'?first[key]||first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
           const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:fx.mismatch&&t===C?'cc-someone-else':t.executionId,generation:1,
             liveState:t===C?{native_session_state:'running',primary_turn_open:true,...(fx.conductorHalt!==undefined?{quota_halt:fx.conductorHalt}:{})}:{native_session_state:'idle',primary_turn_open:false}}:{};
           return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
