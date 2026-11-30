@@ -950,12 +950,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSelectManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A chip choice goes through the shared selection owner: its synchronous handoff binds identity and one revision before deferred chat and state reads. The existing selected-Manager return leaves only the viewer; deliberate chip rebinds remain at the newest.,
+  //   comment=A chip choice goes through the shared selection owner: its synchronous handoff binds identity and one revision before deferred chat and state reads. The selected-Manager return is itself a press — it begins an intent before it leaves only the viewer, so a held Show is superseded; deliberate chip rebinds remain at the newest.,
   // ]
   async function selectManager(executionId) {
     const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
     // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
-    if (state.viewing && executionId === state.selected) return leaveViewer();
+    if (state.viewing && executionId === state.selected) { selection.begin('view'); return leaveViewer(); }
     const identity=phoneIdentity(row),viewId=globalThis.opcConversationSelection.viewIdOf(identity);
     return selection.chooseManager({...identity,viewId,session:row,facts:row,kind:'manager'});
   }
@@ -1101,12 +1101,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session',program,...facts};
   }
   // Recorded role facts, never a label, title or Send capability. Unknown is not Manager.
-  function recordedManager(s) {
-    if (!s || s.role === 'subagent' || s.kind === 'subagent' || s.displayRole === 'subagent') return false;
-    const oc=s.backend === 'opencode' || s.archivedBackend === 'opencode' || (s.backend === 'history' && String(s.key || '').startsWith('opencode:'));
-    if (oc) return s.kind === 'manager' || s.role === 'Manager' || s.ocRole === 'manager' || s.displayRole === 'manager';
-    return s.displayRole === 'manager' || s.role === 'manager' || s.role === 'Manager';
-  }
+  function recordedManager(s) { return globalThis.opcConversationSelection.roleFactsOf(s).isManager; }
   // @beacon[
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
@@ -1336,23 +1331,26 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A live Claude open carries the row's recorded role and known program (knownProgram, else the star's saved program); a live OpenCode open carries the star's saved program, and no recorded role (none is in hand). A History open carries the resolver's recorded role and known program (a saved program only when the route has none). It never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
+  //   comment=The phone ★ list's read-only jump under one press intent: discover copies, check the intent after every await, then resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then a listed Manager, live OpenCode, a live Claude conversation by its exact binding read, then History. A live Claude open carries the binding's recorded role (an unknown role stays non-Manager) and program (else the star's saved one); a live OpenCode open carries the star's saved program and no invented role; a History open carries the resolver's recorded role and known program. A superseded intent tries no further reader and shows no notice. It never selects a Manager or changes the draft. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no store change.,
   // ]
   async function phoneShowItem(key, entry) {
+    const intent=selection.begin('show');
     let where;
     try { where=await opcItemStars.resolve(key); }
     catch (e) { showPhoneView('chat'); notice('Cannot find that starred item: '+e.message,true,'read-status'); return false; }
+    if (!selection.current(intent)) return false;
     const title=entry?.label?.title || null, label=entry?.label?.role || null, attempted=new Set();let missing=false,failure=null;
     const show=async(session,reader)=>{
       const address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
       let found;
       try { found=await opcItemStars.resolve(key,reader); } catch(e) { failure=e.message;return false; }
+      if (!selection.current(intent)) return false;
       if (!Number.isSafeInteger(found.seq)) {
         if(found.available && found.complete)missing=true;
         else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
         return false;
       }
-      return phoneShowTurn({session,seq:found.seq,key,readOnly:true});
+      return phoneShowTurn({session,seq:found.seq,key,readOnly:true},intent);
     };
     const view=descriptor=>show({kind:'viewer',descriptor},{backend:descriptor.backend,
       address:descriptor.backend === 'history' ? [descriptor.key] : descriptor.backend === 'opencode' ? [descriptor.id || descriptor.sessionRef] : [descriptor.sessionRef,descriptor.scopeRef]});
@@ -1362,6 +1360,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (where.session && where.session === conversationKey() && (!where.trimmed || shown()?.reader.backend === 'history')) {
       if(state.viewing) { if(await view(state.viewing))return true; }
       else if(state.target && await manager(state.target))return true;
+      if (!selection.current(intent)) return false;
     }
     const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
     const live=where.live;
@@ -1369,18 +1368,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const row=state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === live.id);
       if (row && await manager(row))return true;
       if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode',program:savedProgram}))return true;
+      if (!selection.current(intent)) return false;
     }
     if (live?.backend === 'claude') {
       const listed=!live.agentId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === live.executionId);
       if (listed && await manager(listed))return true;
-      for(const source of live.agentId ? ['native'] : ['any','native']) {
-        let row=null;
-        try { row=await findClaudeSession(live.agentId ? {agentId:live.agentId,parentUuid:live.uuid} : {uuid:live.uuid,source,anySource:source === 'any'}); } catch (_) { /* its History copy, below */ }
-        if (row && await view({backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.source === 'host' ? row.executionId : null,
-          uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session',
-          program:knownProgram(row) || savedProgram,role:typeof row.role === 'string' ? row.role : null,
-          displayRole:typeof row.displayRole === 'string' ? row.displayRole : null,roleSource:typeof row.roleSource === 'string' ? row.roleSource : null}))return true;
-      }
+      const r=await selection.resolveExact({projection: live.executionId ? 'host' : 'native',
+        sessionKey: 'claude:cc-' + live.uuid + (live.agentId ? '/agent-' + live.agentId : ''), scope: 'main'}, {intent});
+      if (!selection.current(intent)) return false;
+      if (r && r.outcome === 'ok' && await view({backend:'claude',sessionRef:r.binding.sessionRef,scopeRef:r.binding.scopeRef,
+        executionId:r.binding.executionId ?? null,uuid:live.agentId ? null : live.uuid,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,
+        source:live.executionId ? 'host' : 'native',title:title || r.descriptor.title || live.uuid,label:label || 'Session',
+        program:r.descriptor.program || savedProgram,role:r.descriptor.roleFacts.role === 'unknown' ? null : r.descriptor.roleFacts.role,
+        roleSource:r.descriptor.roleFacts.provenance}))return true;
+      if (!selection.current(intent)) return false;
     }
     if (where.history) {
       const h=where.history, saved=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
@@ -1391,6 +1392,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         roleSource:typeof h.roleSource === 'string' ? h.roleSource : null,kind:typeof h.kind === 'string' ? h.kind : null,
         ocRole:typeof h.ocRole === 'string' ? h.ocRole : null,archivedBackend:h.archivedBackend === 'opencode' || h.archivedBackend === 'claude' ? h.archivedBackend : null}))return true;
     }
+    if (!selection.current(intent)) return false;
     if(state.view !== 'chat')showPhoneView('chat');
     notice(failure ? 'Cannot find that starred item: '+failure : missing ?
       'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' :
@@ -2578,9 +2580,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@managerChat,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=D1's one condition on the phone: is the conversation in Chat a Manager's? The selected target always is (a registered Claude Manager or a validated OpenCode Manager). A viewed session is a Manager only from recorded role facts (the Programs frame's realRole or kind, a 📦 History copy's archived role, or the ★ list's managerView row), never from its label, title or Send capability. Anything else, or a role that cannot be told, is not a Manager: no dots, nothing unread. Stars and notes are unaffected.,
+  //   comment=D1's one condition on the phone, for the viewed session and the selected target alike: is the conversation in Chat a Manager's? opcConversationSelection.roleFactsOf decides from recorded role facts only (the server's recorded role, else the row's recorded role fields: a 📦 History copy's archived role, an OpenCode Manager's kind, the ★ list's managerView row), never the target's mere existence, a label, a Manager-looking title or a Send capability. A recorded worker stays non-Manager whatever displayRole says, and a role that cannot be told is not a Manager: no dots, nothing unread. Stars and notes are unaffected.,
   // ]
-  function managerChat() { return state.viewing ? recordedManager(state.viewing) : !!state.target; }
+  function managerChat() { return globalThis.opcConversationSelection.roleFactsOf(state.viewing || state.target || null).isManager; }
   // The rounds' read state (marks.js round-reads) for the conversation in Chat: only a Manager conversation (managerChat),
   // watched by the first stamped item key on the page; null anywhere else, so nothing there is unread and no dot shows.
   function roundReads(chat) {
