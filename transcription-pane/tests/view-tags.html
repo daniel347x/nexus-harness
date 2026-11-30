@@ -358,6 +358,20 @@
         starBar.node.querySelector('[data-tag="' + turns + '"]').getAttribute('aria-pressed') === 'true' &&
         fx.stores.phone.get('pane_view_tags_v1:phone') === JSON.stringify([beta, '!' + retired]));
       starBar.dispose(); starBar.node.remove(); itemList.remove();
+      fx.tags.entries = {}; fx.tags.rev++; await refresh(desktop);
+      check('An empty vocabulary keeps All, Untagged and the management entrance available on Saved',
+        !!chip(desktop, '') && count(desktop, '-') === '4' && !bar(desktop).hidden &&
+        nodes(desktop).every(node => !!node.querySelector('.opc-tags-entry-more')));
+      const confirmations = fx.confirms.length;
+      await edit(desktop, A);
+      panel(desktop).querySelector('.opc-tags-new-name').value = 'First saved-view tag';
+      panel(desktop).querySelector('form').dispatchEvent(new desktop.w.Event('submit', {bubbles: true, cancelable: true}));
+      await until(() => fx.tags.entries[A]?.tags.length === 1, 'first saved-view tag');
+      check('A first tag created from a saved card is assigned there through the shared kind without a prompt',
+        Object.values(fx.tags.entries).some(value => value.name === 'First saved-view tag') &&
+        Object.keys(fx.posts.at(-1).body.set).includes(A) && fx.posts.at(-1).kind === 'item-tags' &&
+        fx.confirms.length === confirmations);
+      await close(desktop);
       fx.tags.status = 404; await refresh(desktop);
       check('An older server hides only optional tags, not saved views, their notes or the existing actions',
         bar(desktop).hidden && nodes(desktop).length === 4 && nodes(desktop).every(node =>
