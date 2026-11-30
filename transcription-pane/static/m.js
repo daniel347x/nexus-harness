@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. The chat status row discloses clipped text without changing notice timing. Existing paging/target policy stays; Send witnesses actual transport invocation for local non-sends and exposes the existing checked release immediately beside Send through the shared explanatory popup. Running is a lazy full-height view of the shared desktop strip, with a separate desktop-inventory frame and a callback into the existing phone read-only Chat path; it never changes the phone Programs frame or the selected Manager/draft merely by opening.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes chip choices and read-only Shows under the latest press while existing paging and renewal stay in the shell. The chat status row discloses clipped text without changing notice timing. Send witnesses actual transport invocation for local non-sends and exposes the existing checked release beside Send through the shared explanatory popup. Running is a lazy full-height view of the shared desktop strip with a separate desktop-inventory frame; opening it changes no Manager or draft.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -116,6 +116,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
     // slower state cadence (the fast activity read carries busy).
     ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map()};
+  const selection=globalThis.opcConversationSelection.createConversationSelection({
+    resolveBinding:(identity,scope)=>conversationReader().resolveBinding(identity,scope),
+    present:phonePresent,targetOwner:{choose:phoneChoose}});
   // Several drafts (drafts.js): the box shows the active one, each Refine and Send keeps the draft it started on. null on
   // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
   let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page}) : null;
@@ -908,23 +911,33 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     stripLog?.record('conversation-clear');
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
+  function phoneIdentity(s) {
+    let projection,sessionKey;
+    if (s.backend === 'history') { projection='history'; sessionKey=s.key; }
+    else if (backendOf(s) === 'opencode') { projection='opencode'; sessionKey='opencode:'+(s.sessionRef || s.id || mid(s)); }
+    else {
+      projection=s.source === 'host' || s.executionId ? 'host' : 'native';
+      const id=mid(s),uuid=s.uuid || (typeof id === 'string' && id.startsWith('cc-') ? id.slice(3) : null);
+      const parent=s.agentId ? s.parentUuid : uuid;
+      sessionKey=parent ? 'claude:cc-'+parent+(s.agentId ? '/agent-'+s.agentId : '') : null;
+    }
+    return {projection,sessionKey,scope:'main',leaf:null};
+  }
   // @beacon[
-  //   id=opc-pane@phoneSelectManager,
+  //   id=opc-pane@phoneChoose,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A chip tap selects its backend-qualified identity and writes the cross-tab selection marker before awaits; choosing away from a native launch hands its unsent opening back without touching Dan's draft. OpenCode revalidates its id and creation/folder witness, while reload retains the saved witness.,
+  //   comment=The selection owner's synchronous target handoff: retain native launch handback and draft writes, publish its revision and cross-tab marker, then deliberately bind the chosen Manager before any chat or state read.,
   // ]
-  async function selectManager(executionId) {
-    const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
-    // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
-    if (state.viewing && executionId === state.selected) return leaveViewer();
+  function phoneChoose({target,selectionRevision}) {
+    const row=target.session,executionId=mid(row);
     if (state.launch && state.launch.runtime !== 'opencode' && executionId !== 'cc-'+state.launch.uuid) {
       if (state.launch.opening) openingNotSent('cc-'+state.launch.uuid,state.launch.opening,'you chose another Manager first');
       delete state.launch.opening; // a readiness watcher must not hand the same text back again
       forgetNativeLaunch(state.launch); state.launch=null; renderNewManager();
     }
     state.viewing=null;
-    state.selected=executionId; state.selectionRevision++;
+    state.selected=executionId; state.selectionRevision=selectionRevision;
     state.selectionEpoch=(state.selectionEpoch || 0)+1;
     state.selectionMarker=crypto.randomUUID();
     try { write(KEYS.target,executionId); write(KEYS.selectionEpoch,String(state.selectionEpoch)); write(KEYS.selectionMarker,state.selectionMarker); saveDraft(); } catch (e) { notice('Selection/draft only on this page: '+e.message,true); }
@@ -932,7 +945,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     else bindManager(row,true);
     renderList();
     $('managers').querySelector('[aria-pressed="true"]')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
-    await Promise.all([phoneReadChat(),observeState()]);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneSelectManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A chip choice goes through the shared selection owner: its synchronous handoff binds identity and one revision before deferred chat and state reads. The existing selected-Manager return leaves only the viewer; deliberate chip rebinds remain at the newest.,
+  // ]
+  async function selectManager(executionId) {
+    const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
+    // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
+    if (state.viewing && executionId === state.selected) return leaveViewer();
+    const identity=phoneIdentity(row),viewId=globalThis.opcConversationSelection.viewIdOf(identity);
+    return selection.chooseManager({...identity,viewId,session:row,facts:row,kind:'manager'});
   }
   // @beacon[
   //   id=opc-pane@phoneLoadManagers,
@@ -1086,18 +1111,39 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; a 📦 History row opens read-only by its archived key (READERS.history), never matched to a Manager or validated; ✕ or any Manager chip leaves it. readOnly (the ★ list's Show in conversation) always opens the viewed session, a Manager included, and never selects or promotes one: the Send target and the draft stay as they are.,
+  //   comment=Programs Read and conversation Show adapt their descriptor into the one selection owner. A viewed open presents synchronously and refreshes missing role facts without gating it; readOnly Shows never select or promote a Manager and preserve Send and drafts. Programs retains its listed-Manager selection and OpenCode promotion here until P11 changes that policy. History always uses its archived key and reader.,
   // ]
-  function phoneOpenSession(message, {readOnly=false}={}) {
+  function phoneOpenSession(message, {readOnly=false,intent=null}={}) {
     const s=viewerSession(message); if (!s) return;
     const manager=readOnly ? null : s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
       s.executionId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === s.executionId);
     showPhoneView('chat');
     if (manager) { if (state.viewing || mid(manager) !== state.selected) void selectManager(mid(manager)); return; }
-    state.viewing=s; bindViewer(); renderList(); renderState();
-    $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
-    void phoneReadChat();
-    if (s.backend === 'opencode' && !readOnly) void promoteOpenCodeViewer(s);
+    const identity=phoneIdentity(s),viewId=globalThis.opcConversationSelection.viewIdOf(identity);
+    return selection.chooseView({...identity,viewId,session:s,facts:s,promote:!readOnly},{readOnly:true,intent});
+  }
+  // @beacon[
+  //   id=opc-pane@phonePresent,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Presentation adapter for the selection owner: defer Manager reads until its synchronous target handoff binds, present viewed sessions immediately with their existing reader, and apply a refreshed descriptor only to that same viewed object.,
+  // ]
+  function phonePresent(p) {
+    if (p.phase === 'descriptor') {
+      if (state.viewing === p.target.session) {
+        state.viewing.role=p.descriptor.roleFacts.role;
+        state.viewing.roleSource=p.descriptor.roleFacts.provenance;
+        if (p.descriptor.program !== null) state.viewing.program=p.descriptor.program;
+        renderState();
+      }
+    } else if (p.phase === 'open') {
+      if (p.target.kind === 'manager') return Promise.resolve().then(()=>Promise.all([phoneReadChat(),observeState()]));
+      const s=p.target.session;
+      state.viewing=s; bindViewer(); renderList(); renderState();
+      $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+      void phoneReadChat();
+      if (s.backend === 'opencode' && p.target.promote) void promoteOpenCodeViewer(s);
+    }
   }
   // Read › on an OpenCode session the inventory did not list: one GET-only validation decides. A real Manager replaces
   // the read-only view with the selected target (the user's own tap is the selection); a worker, Conductor or subagent
@@ -1175,9 +1221,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View and the rounds sheet keep their positional jump; the ★ list supplies a position freshly resolved by key in the exact Chat reader. Read that window if needed and page to the stamped message or call without a key-search page cap, then center and flash it above the keyboard; tools keep their existing opening behavior. A star never selects a Manager or changes its draft or Send target, and never flashes a neighbour.,
+  //   comment=Every View or rounds Show is read-only under one press intent, shared with the starred-item resolver when supplied. Reject an older cross-frame press before changing the view, and check after every page or viewer return before scrolling or flashing. Exact keyed and positional jumps keep their existing reader and tool behavior without selecting a Manager or changing drafts or Send.,
   // ]
-  async function phoneShowTurn(turn) {
+  async function phoneShowTurn(turn,intent=null) {
+    if (intent) { if (!selection.current(intent)) return false; }
+    else {
+      if (Number.isFinite(turn?.pressedAt) && turn.pressedAt < selection.snapshot().lastPressAt) return false;
+      intent=selection.begin('show');
+    }
     if (!turn?.session || !Number.isSafeInteger(turn.seq)) return false;
     if (state.view !== 'chat') showPhoneView('chat'); else if (state.maximized === 'draft') setMaximized(null);
     const s=turn.session, key=typeof turn.key === 'string' ? turn.key : null;
@@ -1186,11 +1237,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (s.kind === 'manager') {
       const id=s.executionId || s.opencodeSessionId, row=id && state.managers.find(t=>mid(t) === id);
       if (!row) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
-      if (!turn.readOnly) { if (state.viewing || state.selected !== id) await selectManager(id); }
-      else if (state.selected === id) { if (state.viewing) await leaveViewer(); }
-      else if (!(state.viewing && (state.viewing.executionId === id || state.viewing.sessionRef === id))) phoneOpenSession(managerView(row),{readOnly:true});
+      if (state.selected === id) {
+        if (state.viewing) { await leaveViewer(); if (!selection.current(intent)) return false; }
+      }
+      else if (!(state.viewing && (state.viewing.executionId === id || state.viewing.sessionRef === id))) phoneOpenSession(managerView(row),{readOnly:true,intent});
     } else if (!(state.viewing && state.viewing.sessionRef === s.descriptor?.sessionRef)) {
-      phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor},{readOnly:!!turn.readOnly});
+      phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor},{readOnly:true,intent});
       if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
     }
     let chat=shown();
@@ -1198,8 +1250,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!rebindShown()) return false;
       chat=shown(); chat.start=true; chat.from=Math.max(0,turn.seq-20); chat.seek=false; state.follow=false;
       await phoneReadChat();
+      if (!selection.current(intent)) return false;
       // A byte-bounded page can end before the freshly located row; continue rendering until it is reached.
-      while (key && !find(shown()) && shown() === chat && chat.start) if (!await phonePage(1)) break;
+      while (key && !find(shown()) && shown() === chat && chat.start) {
+        const paged=await phonePage(1);
+        if (!selection.current(intent)) return false;
+        if (!paged) break;
+      }
     }
     const row=find(shown());
     if (!row) { notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false; }
