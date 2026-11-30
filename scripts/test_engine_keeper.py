@@ -10,7 +10,7 @@ import pytest
 from engine.door import Door
 from engine.keeper import Keeper
 from engine.seats import clock, health, queue, recover
-from engine.store import Store
+from engine.store import FILE_NAME, Store
 from test_engine_seats import A, B, C, FakeBackend, FakeStarter, wired
 
 T0 = 1_800_000_000.0
@@ -212,10 +212,10 @@ def test_the_installer_writes_a_system_unit_that_runs_the_keeper_and_restarts_it
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / FILE_NAME)
     backend = FakeBackend()
     from engine.seats import Seats
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
     keeper(s).run_pass(T0)
-    reader = Store.open(tmp_path / "engine.sqlite3")
+    reader = Store.open(tmp_path / FILE_NAME)
     assert health.keeper(reader)["pass"] == 1
