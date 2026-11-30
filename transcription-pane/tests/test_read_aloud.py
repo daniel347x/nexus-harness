@@ -97,6 +97,14 @@ class FakeVoice:
         return self.payload, len(text)
 
 
+class VoiceTaggedVoice(FakeVoice):
+    """FakeVoice whose bytes name the requested voice, so a test can prove which voice answered."""
+
+    def synthesize(self, config, voice, text, previous_text="", next_text=""):
+        data, cost = super().synthesize(config, voice, text, previous_text, next_text)
+        return voice["voice_id"].encode() + b"|" + data, cost
+
+
 class Clock:
     """A monotonic stand-in for time.time, so `usedAt` ordering is exact."""
 
@@ -828,6 +836,7 @@ class StoreTests(unittest.TestCase):
         store.get(dict(KEY))
         self.assertEqual(store.audio_bytes, len(PAYLOAD))
         with patch.object(pathlib.Path, "glob", side_effect=AssertionError("a second disk inventory")), \
+                patch.object(pathlib.Path, "rglob", side_effect=AssertionError("a second disk inventory")), \
                 patch.object(store, "_read", wraps=store._read) as read:
             store.audio(saved["id"], 0)
             store.audio(saved["id"], 1)
@@ -1150,6 +1159,305 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.cue("Today, 4:35 PM.")[1], False)
         self.assertEqual(store.cue("Today, 4:35 PM.")[1], True)
         self.assertEqual(store.audio(saved["id"], 0, generation=generation)[1], True)
+
+
+class ExplicitVoiceTests(unittest.TestCase):
+    """ReadAloudStore.audio(..., voice_id=...): one request re-voiced, the saved reading untouched."""
+
+    def setUp(self):
+        self.temp = tempfile.mkdtemp(prefix="ra-voice-")
+        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.root = pathlib.Path(self.temp) / "state"
+        self.voice = VoiceTaggedVoice()
+        self.clock = Clock()
+
+    def store(self, config=None, voice=None):
+        return ra.ReadAloudStore(self.root, config=config or fixed_config(), voice=voice or self.voice,
+                                 clock=self.clock)
+
+    def test_an_explicit_voice_revoices_only_that_request_and_keeps_the_captured_sound(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        before = {k: saved["item"][k] for k in ("createdAt", "sourceHash", "text")}
+        data, cached, seconds = store.audio(saved["id"], 1, voice_id="voice-other")
+        self.assertEqual((data, cached), (b"voice-other|" + PAYLOAD, False))
+        call = self.voice.calls[0]
+        self.assertEqual((call["voice"]["voice_id"], call["voice"]["model_id"], call["voice"]["output_format"]),
+                         ("voice-other", "eleven_multilingual_v2", "mp3_44100_128"))
+        self.assertEqual(call["voice"]["voice_settings"], ra.DEFAULTS["voice_settings"])
+        self.assertEqual(call["text"], PARAGRAPHS[1])
+        self.assertEqual((call["previous"], call["next"]), (PARAGRAPHS[0], PARAGRAPHS[2]))
+        self.assertEqual(seconds, ra.mp3_seconds(len(data), "mp3_44100_128"))
+        audio_dir = self.root / "audio" / saved["id"]
+        self.assertTrue((audio_dir / "v" / ra.synthesis_digest(call["voice"]) / "1.mp3").is_file())
+        self.assertFalse((audio_dir / "1.mp3").exists(), "the saved part is not the override's file")
+        item = store.get(dict(KEY))["item"]
+        self.assertEqual({k: item[k] for k in ("createdAt", "sourceHash", "text")}, before)
+        self.assertEqual(item["voice"]["voiceId"], "voice-fixture")
+        self.assertEqual([chunk["cached"] for chunk in item["chunks"]], [False, False, False])
+        again = store.audio(saved["id"], 1, voice_id="voice-other")
+        self.assertEqual((again[0], again[1]), (data, True))
+        self.assertEqual(len(self.voice.calls), 1)
+        # Choosing the saved voice itself writes the saved part, and an ordinary replay reuses it.
+        captured = store.audio(saved["id"], 1, voice_id="voice-fixture")
+        self.assertEqual(captured[0], b"voice-fixture|" + PAYLOAD)
+        self.assertTrue((audio_dir / "1.mp3").is_file())
+        self.assertEqual(store.audio(saved["id"], 1)[1:], (True, captured[2]))
+        self.assertEqual(len(self.voice.calls), 2)
+        self.assertEqual(store.get(dict(KEY))["item"]["voice"]["voiceId"], "voice-fixture")
+
+    def test_an_explicit_voice_uses_the_items_captured_settings_not_todays_config(self):
+        config = fixed_config(voice_settings={"stability": 0.9, "similarity_boost": 0.75, "speed": 1.2},
+                              output_format="mp3_44100_64")
+        store = self.store(config=config)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        config.data = {**config.data, "voice_id": "voice-today", "model_id": "eleven_v3",
+                       "voice_settings": {"stability": 0.1}, "output_format": "mp3_22050_32"}
+        store.audio(saved["id"], 0, voice_id="voice-other")
+        voice = self.voice.calls[0]["voice"]
+        self.assertEqual((voice["voice_id"], voice["model_id"], voice["output_format"]),
+                         ("voice-other", "eleven_multilingual_v2", "mp3_44100_64"))
+        self.assertEqual(voice["voice_settings"], {"stability": 0.9, "similarity_boost": 0.75, "speed": 1.2})
+        self.assertEqual(store.get(dict(KEY))["item"]["voice"]["voiceId"], "voice-fixture")
+
+    def test_an_explicit_voice_on_a_reading_saved_before_setup_uses_todays_capture_once(self):
+        config = ra.ReadAloudConfig(self.root / "elevenlabs.json")
+        store = ra.ReadAloudStore(self.root, config=config, voice=self.voice, clock=self.clock)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        self.assertIsNone(saved["item"]["voice"])
+        (self.root / "elevenlabs.json").write_text(json.dumps({
+            "api_key": "offline-fixture-not-a-key", "voice_id": "voice-later", "model_id": "eleven_turbo_v2_5",
+            "voice_settings": {"speed": 1}, "output_format": "mp3_44100_64"}), encoding="utf-8")
+        data, cached, seconds = store.audio(saved["id"], 0, voice_id="voice-other")
+        self.assertIs(cached, False)
+        call = self.voice.calls[0]
+        self.assertEqual((call["voice"]["voice_id"], call["voice"]["model_id"], call["voice"]["output_format"]),
+                         ("voice-other", "eleven_turbo_v2_5", "mp3_44100_64"))
+        self.assertEqual(call["voice"]["voice_settings"], {**ra.DEFAULTS["voice_settings"], "speed": 1})
+        self.assertEqual(seconds, ra.mp3_seconds(len(data), "mp3_44100_64"))
+        self.assertIsNone(store.get(dict(KEY))["item"]["voice"])
+        store.audio(saved["id"], 0)  # the ordinary request still fixes the captured voice on its first synthesis
+        self.assertEqual(store.get(dict(KEY))["item"]["voice"]["voiceId"], "voice-later")
+        self.assertEqual(self.voice.calls[1]["voice"]["voice_id"], "voice-later")
+
+    def test_two_voice_choices_synthesize_separately_and_an_older_one_never_returns_the_newer_audio(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = VoiceTaggedVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        replies = {}
+
+        def fetch(label, choice):
+            try:
+                replies[label] = store.audio(saved["id"], 0, voice_id=choice)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                replies[label] = exc
+
+        older = threading.Thread(target=fetch, args=("older", "voice-older"), name="ra-voice-older")
+        older.start()
+        self.assertTrue(started.wait(5), "the older choice never started synthesizing")
+        newer = threading.Thread(target=fetch, args=("newer", "voice-newer"), name="ra-voice-newer")
+        newer.start()
+        deadline = time.time() + 5
+        while len(voice.calls) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(voice.calls), 2, "a distinct voice must not wait on another voice's flight")
+        gate.set()
+        older.join(10)
+        newer.join(10)
+        self.assertFalse(older.is_alive() or newer.is_alive())
+        self.assertEqual(replies["older"][0], b"voice-older|" + PAYLOAD)
+        self.assertEqual(replies["newer"][0], b"voice-newer|" + PAYLOAD)
+        audio_dir = self.root / "audio" / saved["id"]
+        self.assertEqual({p.name for p in (audio_dir / "v").iterdir()},
+                         {ra.synthesis_digest(call["voice"]) for call in voice.calls})
+        self.assertFalse((audio_dir / "0.mp3").exists())
+        # A late request for the older choice hears its own cached variant, never the newer choice's audio.
+        late = store.audio(saved["id"], 0, voice_id="voice-older")
+        self.assertEqual((late[0], late[1]), (b"voice-older|" + PAYLOAD, True))
+        self.assertEqual(len(voice.calls), 2)
+        self.assertEqual(store.get(dict(KEY))["item"]["voice"]["voiceId"], "voice-fixture")
+
+    def test_identical_voice_requests_share_one_flight_and_one_variant(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = VoiceTaggedVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        replies = []
+        threads = [threading.Thread(target=lambda: replies.append(store.audio(saved["id"], 0, voice_id="voice-other")))
+                   for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(started.wait(5), "the shared voice never started synthesizing")
+        threads[1].start()
+        gate.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(sorted(reply[1] for reply in replies), [False, True])
+        self.assertEqual(len(voice.calls), 1)
+        self.assertEqual(len(list((self.root / "audio" / saved["id"] / "v").iterdir())), 1)
+
+    def test_an_explicit_voice_refuses_a_replaced_generation_before_any_synthesis(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        generation = generation_of(saved)
+        self.voice.payload = REPLACEMENT_PAYLOAD
+        replaced = store.save(dict(KEY), SOURCE_HASH, "Replacement words in another generation.")
+        self.assertNotEqual(replaced["item"]["createdAt"], generation["createdAt"])
+        for kwargs in ({"generation": generation}, {"generation": generation, "voice_id": "voice-other"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ra.ReadAloudError) as caught:
+                store.audio(saved["id"], 0, **kwargs)
+            self.assertEqual((caught.exception.code, caught.exception.status), (409, "replaced"))
+        self.assertEqual(self.voice.calls, [])
+        self.assertFalse((self.root / "audio" / saved["id"] / "v").exists())
+
+    def test_choosing_the_captured_voice_shares_the_legacy_base_part_flight(self):
+        gate, started, entered = threading.Event(), threading.Event(), threading.Event()
+        voice = VoiceTaggedVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        replies = []
+        path = store._audio_path
+
+        def watched_path(ident, slot):
+            if threading.current_thread().name == "explicit-base":
+                entered.set()
+            return path(ident, slot)
+
+        threads = [threading.Thread(target=lambda: replies.append(store.audio(saved["id"], 0)), name="legacy-base"),
+                   threading.Thread(target=lambda: replies.append(store.audio(saved["id"], 0, voice_id="voice-fixture")), name="explicit-base")]
+        with mock.patch.object(store, "_audio_path", side_effect=watched_path):
+            threads[0].start()
+            try:
+                self.assertTrue(started.wait(5))
+                threads[1].start()
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(len(store.flights), 1, "the explicit captured voice must use the ordinary part's flight")
+            finally:
+                gate.set()
+                for thread in threads:
+                    if thread.ident is not None:
+                        thread.join(10)
+        self.assertEqual(len(voice.calls), 1)
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(sorted(reply[1] for reply in replies), [False, True])
+
+    def test_an_unset_capture_fixed_while_waiting_cannot_supply_another_voices_cached_base(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        item = store._read(saved["id"])
+        item["voice"] = None
+        store._write(item)
+        flight, entered, outcome = threading.Lock(), threading.Event(), []
+        store.flights[(saved["id"], 0)] = flight
+        path = store._audio_path
+
+        def watched_path(ident, slot):
+            entered.set()
+            return path(ident, slot)
+
+        flight.acquire()
+        thread = threading.Thread(target=lambda: outcome.append(store.audio(saved["id"], 0, voice_id="voice-fixture")))
+        with mock.patch.object(store, "_audio_path", side_effect=watched_path):
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                with store.lock:
+                    item["voice"] = {**ra.voice_of(fixed_config().load()), "voice_id": "voice-other"}
+                    store._write(item)
+                    base = path(saved["id"], 0)
+                    base.parent.mkdir(parents=True, exist_ok=True)
+                    base.write_bytes(b"voice-other|" + PAYLOAD)
+                flight.release()
+                thread.join(10)
+            finally:
+                if flight.locked():
+                    flight.release()
+                thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome[0][0], b"voice-fixture|" + PAYLOAD)
+        self.assertIs(outcome[0][1], False)
+        self.assertEqual(base.read_bytes(), b"voice-other|" + PAYLOAD)
+        self.assertEqual(store.get(dict(KEY))["item"]["voice"]["voiceId"], "voice-other")
+
+    def test_an_explicit_voice_replacement_during_held_synthesis_writes_no_variant(self):
+        gate, started = threading.Event(), threading.Event()
+        voice = VoiceTaggedVoice(gate=gate, started=started)
+        store = self.store(voice=voice)
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        outcome = []
+
+        def fetch():
+            try:
+                outcome.append(store.audio(saved["id"], 0, voice_id="voice-other"))
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                outcome.append(exc)
+
+        thread = threading.Thread(target=fetch, name="ra-voice-held")
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5), "the held switch never started synthesizing")
+            store.save(dict(KEY), SOURCE_HASH, "Replacement words during the switch.")
+        finally:
+            gate.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome[0], ra.ReadAloudError)
+        self.assertEqual((outcome[0].code, outcome[0].status), (409, "replaced"))
+        self.assertEqual(len(voice.calls), 1)
+        self.assertFalse((self.root / "audio" / saved["id"]).exists(), "a refused switch writes no audio")
+        self.assertEqual(store.get(dict(KEY))["item"]["text"], "Replacement words during the switch.")
+
+    def test_a_restart_indexes_variant_parts_and_the_saved_voice_still_serves_another_device(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        base = store.audio(saved["id"], 0)
+        variant = store.audio(saved["id"], 0, voice_id="voice-other")
+        self.assertNotEqual(base[0], variant[0])
+        reopened = self.store()
+        self.assertTrue(reopened.get(dict(KEY))["found"])
+        self.assertEqual(reopened.audio_bytes, len(base[0]) + len(variant[0]))
+        self.assertEqual(len(reopened.items[saved["id"]]["audio"]), 2)
+        self.assertTrue(any(isinstance(slot, tuple) for slot in reopened.items[saved["id"]]["audio"]))
+        self.assertEqual(reopened.audio(saved["id"], 0), (base[0], True, base[2]))
+        self.assertEqual(reopened.audio(saved["id"], 0, voice_id="voice-other"), (variant[0], True, variant[2]))
+        item = reopened.get(dict(KEY))["item"]
+        self.assertEqual(item["voice"]["voiceId"], "voice-fixture")
+        self.assertEqual(item["chunks"][0]["cached"], True)
+
+    def test_audio_rejects_a_bad_voice_id_before_any_synthesis(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        for bad in ("", "bad voice", "../x", "a" * 65, 3, True, ["voice"], {"id": "voice"}):
+            with self.subTest(voice_id=bad), self.assertRaises(ra.ReadAloudError) as caught:
+                store.audio(saved["id"], 0, voice_id=bad)
+            self.assertEqual((caught.exception.code, caught.exception.status), (400, "schema"))
+        self.assertEqual(self.voice.calls, [])
+        self.assertFalse((self.root / "audio").exists())
+
+    def test_variant_bytes_count_against_the_cache_ceiling_and_leave_with_their_item(self):
+        payload = b"m" * (700 * 1024)
+        voice = VoiceTaggedVoice(payload=payload)
+        store = self.store(config=fixed_config(cache_max_mb=1), voice=voice)
+        first = store.save({**KEY, "message": "msg-voice-old"}, SOURCE_HASH, "one short paragraph")
+        second = store.save({**KEY, "message": "msg-voice-new"}, SOURCE_HASH, "one short paragraph")
+        store.audio(first["id"], 0)
+        store.audio(first["id"], 0, voice_id="voice-other")  # one reading's part and its variant: 1.4 MiB
+        self.assertEqual(store.audio_bytes, 2 * len(payload) + len(b"voice-fixture|") + len(b"voice-other|"))
+        self.assertTrue((self.root / "audio" / first["id"] / "v").is_dir())
+        store.audio(second["id"], 0)  # a fresh reading prunes the least recently used reading's whole audio
+        self.assertFalse((self.root / "audio" / first["id"]).exists(), "variants are evicted with their item")
+        self.assertEqual(store.audio_bytes, len(payload) + len(b"voice-fixture|"))
+        self.assertIs(store.get({**KEY, "message": "msg-voice-old"})["found"], True)
+
+    def test_replacing_a_reading_drops_its_variants_and_their_bytes(self):
+        store = self.store()
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        store.audio(saved["id"], 0, voice_id="voice-other")
+        self.assertTrue((self.root / "audio" / saved["id"] / "v").is_dir())
+        store.save(dict(KEY), SOURCE_HASH, "Replacement.")
+        self.assertFalse((self.root / "audio" / saved["id"]).exists())
+        self.assertEqual(store.audio_bytes, 0)
 
 
 class NativeContextCutTests(unittest.TestCase):
@@ -1941,6 +2249,52 @@ class RouteTests(unittest.TestCase):
         code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers={"Content-Type": "text/plain"})
         self.assertEqual((code, data["status"]), (403, "origin"), data)
         self.assertEqual(len(self.voice.calls), 1)
+
+
+    def test_the_audio_route_takes_an_optional_voice_id_and_keeps_legacy_requests_unchanged(self):
+        voice = VoiceTaggedVoice()
+        store = ra.ReadAloudStore(self.root, config=fixed_config(), voice=voice, clock=Clock())
+        self.httpd.read_aloud = store
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "voiceId": "voice-other"}
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((code, data, headers["X-Read-Aloud-Cached"]), (200, b"voice-other|" + PAYLOAD, "0"))
+        self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(b"voice-other|" + PAYLOAD),
+                                                                              "mp3_44100_128")))
+        again = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", b"voice-other|" + PAYLOAD))
+        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        self.assertEqual((legacy[0], legacy[1]["X-Read-Aloud-Cached"], legacy[2]),
+                         (200, "0", b"voice-fixture|" + PAYLOAD))
+        self.assertEqual(len(voice.calls), 2)
+        found = self.request("GET", self.url("/api/read-aloud/item", dict(KEY)))[2]["item"]
+        self.assertEqual((found["voice"]["voiceId"], found["text"]), ("voice-fixture", TEXT))
+        replay = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        self.assertEqual((replay[0], replay[1]["X-Read-Aloud-Cached"], replay[2]), (200, "1", b"voice-fixture|" + PAYLOAD))
+        self.assertEqual(len(voice.calls), 2)
+        pinned = {"schemaVersion": 1, "id": saved["id"], "chunk": 1, "voiceId": "voice-other",
+                  "generation": generation_of(saved)}
+        self.assertEqual(self.request("POST", "/api/read-aloud/audio", pinned)[0], 200)
+        store.save(dict(KEY), SOURCE_HASH, "Replacement words.")
+        code, _, data = self.request("POST", "/api/read-aloud/audio", pinned)
+        self.assertIsInstance(data, dict)
+        self.assertEqual((code, data["status"]), (409, "replaced"), "a pinned switch still refuses a replaced generation")
+
+    def test_the_audio_route_refuses_a_bad_voice_id_and_unknown_fields(self):
+        voice = VoiceTaggedVoice()
+        store = ra.ReadAloudStore(self.root, config=fixed_config(), voice=voice, clock=Clock())
+        self.httpd.read_aloud = store
+        saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
+        base = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
+        for bad in ("", "bad voice", "../x", "a" * 65, 3, True, None, ["voice"], {"id": "voice"}):
+            with self.subTest(voiceId=bad):
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, "voiceId": bad})
+                self.assertEqual((code, data["status"]), (400, "schema"), data)
+        for extra in ({"voice": "voice-other"}, {"generation": [], "voiceId": "voice-other"}):
+            with self.subTest(extra=extra):
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, **extra})
+                self.assertEqual((code, data["status"]), (400, "schema"), data)
+        self.assertEqual(voice.calls, [])
 
 
 if __name__ == "__main__":

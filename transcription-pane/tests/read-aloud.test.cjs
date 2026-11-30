@@ -212,7 +212,7 @@ test('an item key carries the backend, conversation, message and part, defaultin
 
 // The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
 // rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
-function fakePage({ duration = 3, phone = false } = {}) {
+function fakePage({ duration = 3, phone = false, sourceDuration = null } = {}) {
   class Node {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
@@ -246,6 +246,8 @@ function fakePage({ duration = 3, phone = false } = {}) {
   }
   const audios = [];
   class Audio {
+    get src() { return this._src || ''; }
+    set src(value) { this._src = value; const seconds = sourceDuration?.(value); if (seconds > 0) this.duration = seconds; }
     constructor() { this.src = ''; this.readyState = 1; this.duration = duration; this.currentTime = 0; this.paused = true; this.ended = false;
       this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
     play() { (this.plays ||= []).push({ src: this.src, at: this.currentTime });
@@ -2233,7 +2235,9 @@ function documentText(count = 4, chars = 23000) {
   return Array.from({ length: count }, (_, i) => '# Topic ' + (i + 1) + '\n\n' + ('Topic ' + (i + 1) + ' has exact words. ').repeat(Math.ceil(chars / 25)).slice(0, chars) + '\n\n').join('');
 }
 function documentRig(options = {}) {
-  const page = fakePage({ duration: options.seconds || 1800, phone: options.phone }), items = options.items || new Map(), urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const page = fakePage({ duration: options.seconds || 1800, phone: options.phone,
+    sourceDuration: url => options.voiceSeconds?.[urls.get(url)?.request?.voiceId || 'voice-a'] }), items = options.items || new Map();
   let voiceSettings = options.settingsView;
   const titleWaits = [], cueWaits = [], audioWaits = [], providerWaits = [], posts = [], warms = [];
   let api, context, serial = 0, interval = 0, providers = 0;
@@ -2372,6 +2376,180 @@ test('player voice: account refresh and preference save failures retain named ch
     select.value = 'voice-b'; select.onchange(); await settle();
     assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Preference was not saved/);
   } finally { rig.close(); }
+});
+
+function choosePlayerVoice(rig, id) {
+  const select = rig.page.body.querySelector('.ra-voice'); select.value = id; select.onchange();
+}
+function voiceFixture(options = {}) {
+  const rig = documentRig({ seconds: 100, voiceSeconds: { 'voice-a': 100, 'voice-b': 200, 'voice-c': 50 },
+    settingsView: LIVE_VOICES, ...options });
+  const spec = { ...NATIVE, text: 'Exact source, unchanged by a voice audition.' };
+  const item = rig.save(spec, 'First saved block.\n\nSecond saved block.', [
+    { index: 0, text: 'First saved block.', chars: 100, seconds: 100, cached: true },
+    { index: 1, text: 'Second saved block.', chars: 100, seconds: 100, cached: true } ]);
+  item.voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  return { rig, view, spec, item };
+}
+
+test('live voice: saved speech switches at the same block and fractional position using new durations, without a rewrite', async () => {
+  const { rig, view } = voiceFixture();
+  try {
+    await until(() => view.player?.playing); view.player.jump(1); await settle();
+    view.audio.currentTime = 50;
+    const identity = { createdAt: view.item.createdAt, sourceHash: view.item.sourceHash, text: view.item.text };
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.player.index, 1);
+    assert.equal(view.audio.currentTime, 100, 'half of the new 200 second block, not the old 50 seconds');
+    assert.equal(view.player.voice.voiceId, 'voice-b'); assert.equal(view.audio.paused, false);
+    assert.equal(view.item.chunks[1].seconds, 200); assert.equal(view.item.chunks[1].measured, true);
+    assert.equal(view.item.chunks[0].seconds, undefined, 'old-voice measurements do not drive the new timeline');
+    assert.deepEqual({ createdAt: view.item.createdAt, sourceHash: view.item.sourceHash, text: view.item.text }, identity);
+    assert.equal(view.item.voice.voiceId, 'voice-a', 'the captured voice is not rewritten');
+    assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Playing: Beta/);
+    assert.ok(rig.requests.some(r => r.path === '/api/read-aloud/audio' && r.body.voiceId === 'voice-b' && r.body.chunk === 1 && r.body.generation.createdAt === identity.createdAt));
+  } finally { rig.close(); }
+});
+
+test('live voice: newest quick choice wins late synthesis and serialized preference saves', async () => {
+  const { rig, view } = voiceFixture({ holdAudio: body => !!body.voiceId && body.chunk === 0 });
+  const fetch = rig.context.fetch, saves = [];
+  rig.context.fetch = (url, init) => {
+    if (url === '/api/read-aloud/settings' && init?.method === 'POST') {
+      const gate = held(); saves.push({ ...gate, body: JSON.parse(init.body), release: () => gate.resolve(fetch(url, init)) }); return gate.promise;
+    }
+    return fetch(url, init);
+  };
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 40;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    assert.equal(saves.length, 1, 'the second preference write waits for the first, without delaying synthesis');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Switching to Gamma/);
+    const older = rig.audioWaits.find(g => g.body.voiceId === 'voice-b'), newest = rig.audioWaits.find(g => g.body.voiceId === 'voice-c');
+    newest.release(); await settle();
+    const source = view.audio.src, plays = view.audio.plays.length;
+    assert.equal(rig.urls.get(source).request.voiceId, 'voice-c'); assert.equal(view.audio.currentTime, 20);
+    older.release(); saves[0].release(); await settle();
+    assert.equal(saves.length, 2); saves[1].release(); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.audio.plays.length, plays);
+    assert.equal(rig.page.body.querySelector('.ra-voice').value, 'voice-c');
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/settings' && r.body).at(-1).body.voiceId, 'voice-c');
+    assert.ok(![...rig.urls.values()].some(blob => blob.request?.voiceId === 'voice-b'), 'late obsolete bytes never acquire a player URL');
+  } finally { rig.close(); }
+});
+
+test('live voice: a failed synthesis restores the previous voice and place paused, while a failed preference save still permits audition', async () => {
+  const { rig, view } = voiceFixture({ failAudio: body => body.voiceId === 'voice-b', failSettings: true });
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 37;
+    const source = view.audio.src;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.player.voice.voiceId, 'voice-a'); assert.equal(view.audio.src, source);
+    assert.equal(view.audio.currentTime, 37); assert.equal(view.audio.paused, true);
+    assert.equal(rig.page.body.querySelector('.ra-voice').value, 'voice-a');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Could not switch to Beta.*previous voice is paused.*Preference was not saved/);
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    assert.equal(view.player.voice.voiceId, 'voice-c');
+    assert.equal(view.audio.paused, true, 'failure and an explicit paused state do not silently resume');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Preference was not saved/);
+    view.player.resume(); await settle(); assert.equal(view.audio.paused, false);
+  } finally { rig.close(); }
+});
+
+for (const action of ['pause before', 'pause during', 'stop', 'close']) test('live voice: ' + action + ' wins an in-flight switch', async () => {
+  const actions = {};
+  const { rig, view } = voiceFixture({ holdAudio: body => body.voiceId === 'voice-b' && body.chunk === 0,
+    globals: { navigator: { mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } } });
+  try {
+    await until(() => view.player?.playing);
+    if (action === 'pause before') view.player.pause();
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    if (action === 'pause during') actions.pause();
+    if (action === 'stop') actions.stop();
+    if (action === 'close') rig.api.close();
+    const plays = view.audio.plays.length;
+    rig.audioWaits.find(g => g.body.voiceId === 'voice-b').release(); await settle();
+    assert.equal(view.audio.paused, true); assert.equal(view.audio.plays.length, plays);
+    if (action.startsWith('pause')) {
+      assert.equal(view.player.voice.voiceId, 'voice-b'); assert.equal(view.player.playing, false);
+      view.player.resume(); await settle(); assert.equal(view.audio.paused, false);
+    } else assert.equal(rig.api.current, null);
+  } finally { rig.close(); }
+});
+
+for (const kind of ['rounds', 'items']) for (const automatic of [false, true]) test('live voice: explicit audition carries through ' + kind + (automatic ? ' Auto-play' : ' navigation') + ' and warm audio, but not a fresh opening', async () => {
+  const rig = documentRig({ seconds: 100, settingsView: LIVE_VOICES });
+  const first = { ...NATIVE, text: 'First exact source.', message: kind + '-first' };
+  const next = { ...first, text: 'Second exact source.', message: kind + '-second' };
+  for (const spec of [first, next]) rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const commands = [], playlist = { kind,
+    state: () => ({ position: 1, count: 2, next: true, more: 1, upcoming: rig.api.itemKey(next), labels: { next: 'Next', markNext: kind === 'rounds' ? 'Read & next' : null } }),
+    prepare: () => next, leadIn: () => null,
+    go: ({ open, mark }) => { commands.push(mark); open(next); } };
+  const view = rig.api.open({ ...first, playlist, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await rig.tick();
+    choosePlayerVoice(rig, 'voice-b'); await settle(); await rig.tick();
+    assert.ok(rig.warms.some(body => body.voiceId === 'voice-b'), 'one-ahead preparation is voice-pinned after the audition');
+    if (automatic) {
+      press(rig.page.body.querySelector('.ra-auto')); view.audio.paused = true; view.audio.ended = true; view.audio.onended(); await settle();
+      for (let i = 0; i < 5; i++) await rig.countdownTick();
+    } else press(rig.page.body.querySelector(kind === 'rounds' ? '.ra-read-next' : '.ra-next-unread'));
+    await settle();
+    const continued = rig.api.current;
+    assert.notEqual(continued, view); assert.equal(continued.audio, view.audio);
+    assert.equal(continued.player.voice.voiceId, 'voice-b');
+    assert.deepEqual(commands, [kind === 'rounds']);
+    rig.api.close();
+    const fresh = rig.api.open({ ...next, doc: rig.page.doc }); await settle();
+    assert.equal(fresh.player.voice.voiceId, 'voice-a', 'opening a saved reading does not authorize re-voicing');
+    assert.equal(rig.posts.length, 0);
+  } finally { rig.close(); }
+});
+
+test('live voice: network failure is explicit and a late older error cannot replace a newer audition', async () => {
+  const { rig, view } = voiceFixture({ holdAudio: body => body.voiceId === 'voice-b' && body.chunk === 0 });
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 30;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    const source = view.audio.src;
+    rig.audioWaits[0].resolve({ ok: false, status: 502, json: async () => ({ error: 'Late obsolete synthesis failed.' }) }); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.player.voice.voiceId, 'voice-c');
+    assert.doesNotMatch(rig.page.body.querySelector('.ra-voice-status').textContent, /failed/i);
+    const fetch = rig.context.fetch;
+    rig.context.fetch = (url, init) => url === '/api/read-aloud/audio' && JSON.parse(init.body).voiceId === 'voice-b'
+      ? Promise.reject(new TypeError('Inert network failure.')) : fetch(url, init);
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.audio.paused, true);
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Could not switch.*network failure/);
+  } finally { rig.close(); }
+});
+
+test('live voice: new rewrite parts and internal document sections use the explicit session voice without old duration estimates', async () => {
+  const { rig, view } = voiceFixture();
+  try {
+    await until(() => view.player?.playing);
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    const next = { ...view.item, complete: false, chunks: [...view.item.chunks, { index: 2, text: 'New pass.', chars: 100, seconds: 999, measured: true, cached: true }] };
+    view.player.grow(next);
+    assert.equal(view.item.chunks[2].seconds, undefined); assert.equal(view.item.chunks[2].measured, undefined);
+    view.player.jump(2); await settle();
+    assert.equal(rig.urls.get(view.audio.src).request.voiceId, 'voice-b');
+  } finally { rig.close(); }
+  const sections = documentRig({ settingsView: LIVE_VOICES, seconds: 30 });
+  const sectionView = sections.api.open({ ...NATIVE, text: documentText(3), doc: sections.page.doc });
+  try {
+    await until(() => sectionView.player?.playing);
+    choosePlayerVoice(sections, 'voice-c'); await settle();
+    press(sections.page.body.querySelector('.ra-section-next')); await settle();
+    assert.equal(sectionView.section, 1);
+    assert.equal(sectionView.player.voice.voiceId, 'voice-c');
+    assert.equal(sections.urls.get(sectionView.audio.src).request.voiceId, 'voice-c');
+  } finally { sections.close(); }
 });
 
 test('U59 C4/C11: oversized native admission freezes native cut/keys/time and separates internal section movement from outer marks', async () => {

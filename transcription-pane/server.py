@@ -109,7 +109,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/read-aloud/item       save a rewrite {schemaVersion 1, key, sourceHash, text, meta}; replaces old audio. A
                                   long one arrives pass by pass (+ run, segment, done): segment 0 starts an incomplete
                                   item, later segments of that run append their parts, done completes it
-  POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk}: cached, else synthesized once now
+  POST /api/read-aloud/audio      one chunk's MP3 {schemaVersion 1, id, chunk, generation?, voiceId?}: cached, else
+                                  synthesized once now; an optional voiceId re-voices this request only
   POST /api/read-aloud/cue        one short clip {schemaVersion 1, text} (at most 240 characters), cached by text/voice
   GET  /api/read-aloud/settings   the 🔊 Read Aloud settings: masked ElevenLabs key, voice, TTS model, the rewrite's
                                   provider/model override, the cached voice/model lists (no ElevenLabs call)
@@ -169,7 +170,7 @@ from opencode_managers import OpenCodeManagers  # noqa: E402
 from tool_diff import opencode_diff  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
-from read_aloud import ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
+from read_aloud import VOICE_ID, ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
 from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
@@ -4530,7 +4531,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item keeps View keys and optional since deltas; POST audio optionally pins captured createdAt/sourceHash through the existing store while old unpinned callers and MP3 headers remain compatible. POST cue caches short text by synthesis voice; settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
+    #   comment=Read Aloud behind the /m origin guard: GET context uses Refine's before-cut readers (queued Claude reads skip a departed viewer); GET/POST item keeps View keys and optional since deltas; POST audio optionally pins captured createdAt/sourceHash and takes an optional voiceId (VOICE_ID) that re-voices this request only through the existing store while old unpinned callers and MP3 headers remain compatible. POST cue caches short text by synthesis voice; settings/test/catalog keep the ElevenLabs key write-only. No native Send or control is cancelled.,
     # ]
     def _read_aloud_route(self, path, query):
         def fail(code, status, error):
@@ -4618,14 +4619,17 @@ class Handler(BaseHTTPRequestHandler):
                     return fail(400, "schema", "cue needs exactly schemaVersion and text (at most 240 characters)")
                 data, cached, seconds = store.cue(body["text"])
             else:
-                if set(body) - {"schemaVersion", "id", "chunk", "generation"} or not {"id", "chunk"} <= set(body):
-                    return fail(400, "schema", "audio needs schemaVersion, id, chunk and optional generation")
+                if set(body) - {"schemaVersion", "id", "chunk", "generation", "voiceId"} or not {"id", "chunk"} <= set(body):
+                    return fail(400, "schema", "audio needs schemaVersion, id, chunk and optional generation or voiceId")
+                if "voiceId" in body and (not isinstance(body["voiceId"], str) or not VOICE_ID.fullmatch(body["voiceId"])):
+                    return fail(400, "schema", "audio voiceId is an ElevenLabs voice id")
                 if "generation" in body:
                     if not isinstance(body["generation"], dict):
                         return fail(400, "schema", "audio generation needs createdAt and sourceHash")
-                    data, cached, seconds = store.audio(body["id"], body["chunk"], generation=body["generation"])
+                    data, cached, seconds = store.audio(body["id"], body["chunk"], generation=body["generation"],
+                                                        voice_id=body.get("voiceId"))
                 else:
-                    data, cached, seconds = store.audio(body["id"], body["chunk"])
+                    data, cached, seconds = store.audio(body["id"], body["chunk"], voice_id=body.get("voiceId"))
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.send_header("Content-Length", str(len(data)))
