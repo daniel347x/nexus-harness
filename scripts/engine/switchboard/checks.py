@@ -1,0 +1,168 @@
+"""The Switchboard's checks (spec [ap:VXED27] §13): the closed list a rule may require, in code.
+
+Each is a pure function of one ``Ctx`` (Meta's answers, the store, the event that matched, the commitment it serves)
+and returns ``Check(ok, found)``. **Doubt fails**: a check that cannot read what it needs fails (the Conductor is then
+woken, naming it), never passes. ``run(names, ctx)`` runs them in order and stops at the first failure.
+
+What it hides: each check's source (Meta's ``program``/``socket``, the journal, the socket's note, the launcher's
+refusals), read through ``ctx.world`` where a test replaces it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import time
+
+CAP_PER_HOUR = 6    # P12 (§30.4): automatic starts per program per hour: one arranged hand-off every ten minutes,
+                    # sustained, which no program has needed by hand; raised only if S1's ledger read finds a busier hour
+SUSPENDING = ("manager", "dan", "relay", "unknown")   # §23.1: a Manager's word (the inbox's relay of the primary's
+                                                      # line included) or doubt suspends; notice, ask, resume, peer never
+
+
+@dataclass(frozen=True)
+class Check:
+    ok: bool
+    found: str = ""
+
+
+@dataclass
+class Ctx:
+    store: object
+    meta: object
+    now: float
+    event: dict | None = None
+    commitment: dict | None = None
+    program: str | None = None
+    world: dict = field(default_factory=dict)
+
+
+def _note(ctx: Ctx, handle: str) -> str:
+    read = ctx.world.get("note")
+    if read is not None:
+        return read(handle)
+    from oc_inbox_agent import _read_note   # the one Workflowy note read the inbox's verbs use
+    return _read_note(handle)
+
+
+def ended_normally(ctx: Ctx) -> Check:
+    phase = (ctx.event or {}).get("phase")
+    return Check(phase == "done", f"its turn ended {phase or 'unread'}")
+
+
+def report_landed(ctx: Ctx) -> Check:
+    socket = (ctx.commitment or {}).get("author_socket")
+    if not socket:
+        return Check(False, "the commitment names no author socket")
+    status = ctx.meta.socket(socket).status
+    return Check(status in ("done", "continues"), f"{socket} reads {status}")
+
+
+def report_says_clear(ctx: Ctx) -> Check:
+    socket = (ctx.commitment or {}).get("author_socket")
+    lines = [line.strip() for line in _note(ctx, socket).splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    return Check(last.lower().startswith("launch: clear"), f"its last line is {last[:80]!r}" if last else "no last line")
+
+
+def target_prompt_present(ctx: Ctx) -> Check:
+    c = ctx.commitment or {}
+    note = _note(ctx, f"[ap:{c.get('socket')}]")
+    from oc_seat import title_role
+    role = title_role("", note)
+    fingerprint = hashlib.sha256(note.encode("utf-8")).hexdigest()
+    if not role:
+        return Check(False, f"[ap:{c.get('socket')}] holds no prompt (no session_role: or dispatch: block)")
+    if c.get("fingerprint") and fingerprint == c["fingerprint"]:
+        return Check(False, f"[ap:{c.get('socket')}] is unchanged since the commitment")
+    return Check(True, f"a {role} prompt")
+
+
+def socket_never_started(ctx: Ctx) -> Check:
+    socket = f"[ap:{(ctx.commitment or {}).get('socket')}]"
+    sessions = ctx.meta.socket(socket).sessions
+    return Check(not sessions, f"{len(sessions)} session(s) already on {socket}: {sessions[0].id}" if sessions else
+                 f"nobody has started on {socket}")
+
+
+def no_manager_steer_since(ctx: Ctx) -> Check:
+    c = ctx.commitment or {}
+    steers = [e for e in ctx.store.events(kinds=["steer.arrived"], program=c.get("program"), since=c.get("made_at"))
+              if e.get("cause") in SUSPENDING]
+    if steers:
+        e = steers[-1]
+        return Check(False, f"{e.get('cause')} input {e.get('input') or '?'} reached {e.get('session')} at "
+                            f"{time.strftime('%H:%M', time.gmtime(e['at']))} UTC")
+    return Check(True, "no Manager's word since the commitment")
+
+
+def admission(ctx: Ctx) -> Check:
+    read = ctx.world.get("admission")
+    if read is None:   # the launcher's refusals and the allocator's lines are read at S1, with the first real start
+        return Check(False, "admission is not read before stage 2 (S1): the start is not made")
+    ok, found = read(ctx.commitment)
+    return Check(bool(ok), found)
+
+
+def within_cap(ctx: Ctx) -> Check:
+    program = (ctx.commitment or {}).get("program") or ctx.program
+    rows = ctx.store.read("SELECT COUNT(*) AS n FROM sb_actions WHERE kind='start_seat' AND would=0 AND program=? "
+                          "AND intended_at > ?", (program, ctx.now - 3600))
+    n = int(rows[0]["n"]) if rows else 0
+    return Check(n < CAP_PER_HOUR, f"{n} automatic start(s) in the last hour (cap {CAP_PER_HOUR})")
+
+
+# @beacon[
+#   id=engine-sb@no_live_conductor,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=conductor_gone's one check (spec VXED27 §13, §20): the program's Conductor reads None in Meta's index and again after a fresh read, and the program has an open watch or a live commitment; an unreadable source fails it (nothing decided from doubt).,
+# ]
+def no_live_conductor(ctx: Ctx) -> Check:
+    program = ctx.program
+    if not program:
+        return Check(False, "the event names no program")
+    if ctx.meta.program(program).conductor:
+        return Check(False, "its Conductor is live")
+    fresh = ctx.meta.program(program, fresh=True)
+    if fresh.conductor:
+        return Check(False, f"its Conductor {fresh.conductor.get('session')} is live (read now)")
+    silent = [k for k, v in (fresh.coverage or {}).items() if str(v).startswith("silent")]
+    if silent:
+        return Check(False, f"its sources are silent ({', '.join(silent)}): nothing is decided")
+    open_work = ctx.world.get("open_work")
+    if open_work is not None and not open_work(program):
+        return Check(False, "no open watch or live commitment")
+    return Check(True, "no live Conductor")
+
+
+def context_past_target(ctx: Ctx) -> Check:
+    read = ctx.world.get("context")
+    if read is None:   # the watchdog runs for opted-in programs only (S1)
+        return Check(False, "context is not read before stage 2 (S1)")
+    fraction, target = read((ctx.event or {}).get("session"))
+    return Check(fraction is not None and fraction >= target, f"at {fraction} of its window (hand-off {target})")
+
+
+def no_handoff_begun(ctx: Ctx) -> Check:
+    p = ctx.meta.program(ctx.program)
+    current = (p.conductor or {}).get("number") or 0
+    newer = [t for t in p.tenures if int(t.get("number") or 0) > int(current)]
+    return Check(not newer, f"a newer tenure -{int(newer[0]['number']):03d} is reserved" if newer else "no hand-off begun")
+
+
+CHECKS = {f.__name__: f for f in (ended_normally, report_landed, report_says_clear, target_prompt_present,
+                                  socket_never_started, no_manager_steer_since, admission, within_cap,
+                                  no_live_conductor, context_past_target, no_handoff_begun)}
+
+
+def run(names, ctx: Ctx) -> tuple[str | None, Check]:
+    """The checks in order, stopping at the first that fails → (the failing check's name or None, its Check)."""
+    last = Check(True, "")
+    for name in names:
+        try:
+            last = CHECKS[name](ctx)
+        except Exception as error:  # noqa: BLE001 — doubt fails, never passes (D63)
+            last = Check(False, f"could not be read ({type(error).__name__}: {' '.join(str(error).split())[:160]})")
+        if not last.ok:
+            return name, last
+    return None, last

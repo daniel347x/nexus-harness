@@ -39,6 +39,11 @@ SCHEMA = (
      "closed_at REAL, facts TEXT, mark TEXT, body TEXT NOT NULL)",
      "CREATE UNIQUE INDEX sb_watches_live ON sb_watches(key) WHERE state <> 'closed'",
      "CREATE INDEX sb_watches_state ON sb_watches(state, opened_at)"),
+    # 2 · unit 2 (spec [ap:VXED27] §11): the standing rule a watch serves, and its mode (deliver · mirror: stage 1
+    # records what the Switchboard would have done and wakes nobody); unit 1's rows stay owner manager, mode deliver
+    ("ALTER TABLE sb_watches ADD COLUMN rule TEXT",
+     "ALTER TABLE sb_watches ADD COLUMN mode TEXT NOT NULL DEFAULT 'deliver'",
+     "CREATE INDEX sb_watches_owner ON sb_watches(owner, state)"),
 )
 MANAGER = "manager"                  # the owner of unit 1's watches: the Manager on duty, resolved when one rings
 LIVE = ("open", "rang")              # waiting for its target's next turn end · its last turn end rang (a stop is out)
@@ -72,9 +77,10 @@ def _load(text):
 def view(row) -> dict:
     """One row in the shape the inbox's verbs and the fork doorbell read (its body's fields spread in)."""
     body = _load(row["body"]) or {}
+    extra = {k: row[k] for k in ("mode", "rule") if k in row.keys()}
     return {**body, "id": row["id"], "key": row["key"], **{k: row[k] for k in _COLUMNS}, "group": row["grp"],
             "by": row["opened_by"], "added_at": row["opened_at"], "facts": _load(row["facts"]),
-            "mark": _load(row["mark"]) or {}}
+            "mark": _load(row["mark"]) or {}, "mode": extra.get("mode") or "deliver", "rule": extra.get("rule")}
 
 
 def live(store: Store) -> list[dict]:
@@ -131,7 +137,8 @@ def register(store: Store, *, key: str, target: str | None, program: str | None,
     ensure(store)
     now = time.time() if now is None else now
     with store.write("sb") as tx:
-        rows = [view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang')").fetchall()]
+        rows = [view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang') AND owner=?",
+                                            (MANAGER,)).fetchall()]
         same = next((w for w in rows if w["key"] == key or (target and w["target"] == target)
                      or (conductor and w.get("conductor") and program and _core(w["program"]) == _core(program))), None)
         if same is not None:
@@ -149,6 +156,34 @@ def register(store: Store, *, key: str, target: str | None, program: str | None,
                             (key, program, target, socket, owner, by, now, "open",
                              _dump({"conductor": bool(conductor), "rings": 0})))
         return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (cursor.lastrowid,)).fetchone()), False, False
+
+
+# @beacon[
+#   id=engine-sb@open_row,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=One watch of an owner other than the Manager on duty (spec VXED27 §10, §18): a waiter's row (oc_seat's waits open one, mode mirror, and close it when they return) or the Switchboard's watch verb; one live row per owner and target, reused when it is already open. → the row.,
+# ]
+def open_row(store: Store, *, target: str, program: str | None, owner: str, mode: str = "mirror",
+             group: str | None = None, by: str | None = None, now: float | None = None) -> dict:
+    if mode not in ("deliver", "mirror"):
+        raise ValueError(f"a watch's mode is deliver or mirror, not {mode!r}")
+    ensure(store)
+    now = time.time() if now is None else now
+    key = f"{owner}>{target}"
+    with store.write("sb") as tx:
+        found = tx.execute("SELECT * FROM sb_watches WHERE key=? AND state <> 'closed'", (key,)).fetchone()
+        if found is not None:
+            return view(found)
+        rid = tx.execute("INSERT INTO sb_watches(key, program, target, owner, grp, opened_by, opened_at, state, body, "
+                         "mode) VALUES (?,?,?,?,?,?,?,?,?,?)", (key, program, target, owner, group, by, now, "open",
+                                                                _dump({}), mode)).lastrowid
+        return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (rid,)).fetchone())
+
+
+def close_row(store: Store, watch_id: int, *, now: float | None = None) -> dict | None:
+    """Close one row by id (a waiter returned); nothing looks at it any more."""
+    return update(store, watch_id, state="closed", closed_at=time.time() if now is None else now)
 
 
 def close(store: Store, handle, *, now: float | None = None) -> dict:
@@ -263,16 +298,17 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   kind=ast,
 #   comment=The Switchboard's step in the keeper's pass (§15, §21): every live watch is looked at (open every 15 s; a rang one every minute, every ten after an hour); a new input is journalled steer.arrived with its cause; a turn end (done, attention, gone, or idle with a background wait) is decided once, after the handover grace for a Conductor (a self-resumed Conductor is followed, never rung), as one event: changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word with no background wait (seat.stalled), else seat.rested or seat.waiting; a program whose facts already hold its finish only rests after a steer. The delivery table classes each event (Seats' policy): log only is journalled, never rung; anything else rings the Manager on duty with its class through the world's ring (oc_inbox_agent.ring). Unreadable phase decides nothing.,
 # ]
-class Switchboard:
+class Watches:
     """The Manager on duty's watches on one store. ``world`` (tests) replaces the readers and the ring: ``look(target)
     → {phase, input, stamp, stamp_read, reasons, why}``, ``facts(watch) → program/socket facts``, ``conductor_of(program)
     → session | None``, ``classify(event, watch) → the delivery table's Verdict`` (default: Seats' policy on this
     store), ``ring(watch, ring, now=) → {n, to, summary}``, ``settle(now=) → {settled, returned, lapsed}`` (the fork
     doorbells' claims on these rows, oc_inbox_agent.settle_claims)."""
 
-    def __init__(self, store: Store, seats=None):
+    def __init__(self, store: Store, seats=None, meta=None):
         self.store = store
         self.seats = seats
+        self.meta = meta
         self.next_look: dict[int, float] = {}
 
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
@@ -281,7 +317,7 @@ class Switchboard:
         world = {**_WORLD, "classify": self._delivery, **(world or {})}
         report: dict = {"did": [], "errors": []}
         for w in live(self.store):
-            if now < self.next_look.get(w["id"], 0):
+            if w.get("owner") != MANAGER or now < self.next_look.get(w["id"], 0):
                 continue
             try:
                 said = self._one(w, now, world)
@@ -307,6 +343,12 @@ class Switchboard:
         old = now - KEEP_DAYS * 86400
         closed = 0
         for w in live(self.store):
+            if w.get("owner") != MANAGER and w.get("mode") == "mirror":
+                last = float(w.get("opened_at") or 0)   # a waiter's row its waiter never closed (a killed wait)
+                if last < now - 86400:
+                    update(self.store, w["id"], state="closed", closed_at=now)
+                    closed += 1
+                continue
             last = max(float(w.get("opened_at") or 0), float(w.get("rang_at") or 0),
                        float((w.get("mark") or {}).get("at") or 0))
             if last < old:
@@ -341,6 +383,7 @@ class Switchboard:
             why = cause(look.get("stamp")) if look.get("stamp_read", True) else "unknown"
             first = "input" not in mark
             mark.update(input=look["input"], cause=why, at=now)
+            mark.pop("hang_rang", None)
             if first and w.get("migrated") and w["state"] == "rang":   # carried from the bell: that stop already rang
                 mark["classified"] = [look["input"], _turn(phase)]
             elif not first:
@@ -377,6 +420,7 @@ class Switchboard:
         found = changes(w.get("facts"), snap)
         why = mark.get("cause") or "unknown"
         mark["classified"] = [look.get("input"), turn]
+        mark.pop("hang_rang", None)
         ring, said = None, None
         if turn == "gone" and _finished(snap) and "unreadable" not in found:
             event, said = "seat.rested", "its session is gone after its Result"
@@ -409,6 +453,29 @@ class Switchboard:
         self._event(event, w, now, cause=why, changes=found, to=got.get("to"), item=got.get("n"),
                     summary=got.get("summary"), delivery=verdict.cls)
         return f"{w['program'] or w['target']}: rang ({ring}, {SAID[why]}, {verdict.cls}) → {got.get('to') or '?'}"
+
+    # @beacon[
+    #   id=engine-sb@ring_hang,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The hang signal's ring (spec VXED27 §20): a watched target busy with no activity past the measured threshold is journalled seat.stalled with cause hang, once per stall (the mark's hang_rang, cleared by its next input or turn end), classed by the delivery table (batch: a heuristic never goes at once) and rung to the Manager on duty as needing attention, naming the reason; it never acts.,
+    # ]
+    def ring_hang(self, w: dict, found: dict, now: float, world: dict | None = None) -> str:
+        world = {**_WORLD, "classify": self._delivery, **(world or {})}
+        verdict = world["classify"]("seat.stalled", w)
+        mark = {**(w.get("mark") or {}), "hang_rang": now}
+        why = found.get("why") or "busy with no activity"
+        if verdict.cls == LOG_ONLY_CLASS:
+            update(self.store, w["id"], mark=mark)
+            self._event("seat.stalled", w, now, cause="hang", said=why, delivery=LOG_ONLY_CLASS)
+            return f"{w['program'] or w['target']}: hang ({why}): logged, not rung"
+        got = world["ring"](w, {"kind": "attention", "event": "seat.stalled", "class": verdict.cls,
+                                "why_class": verdict.why, "changes": [], "cause": "hang", "facts": w.get("facts") or {},
+                                "reasons": [f"perhaps hung: {why}"], "phase": "running"}, now=now) or {}
+        update(self.store, w["id"], mark=mark, rang_at=now, rings=int(w.get("rings") or 0) + 1, last_item=got.get("n"))
+        self._event("seat.stalled", w, now, cause="hang", said=why, minutes=found.get("minutes"), to=got.get("to"),
+                    item=got.get("n"), delivery=verdict.cls)
+        return f"{w['program'] or w['target']}: hang rung ({why}, {verdict.cls}) → {got.get('to') or '?'}"
 
     def _log(self, w, kind, snap, mark, now, why, said, *, state=None, delivery=None) -> str:
         fields = {"facts": snap if not snap.get("unreadable") else w.get("facts"), "mark": mark}

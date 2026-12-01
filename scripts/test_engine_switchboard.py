@@ -1,0 +1,383 @@
+"""The Switchboard's spine (spec [ap:VXED27] §10–§18, §25 S0): the rules file's refusals; each check passing and
+failing; P11 (a crash between intent and outcome settles a start by the socket's sessions, adopted and never a second,
+and a wake by its message id); P9's refusal with its cancel line, and the commitment's own start passing;
+conductor_gone with the landing held and carried into the next ignition; a digest taken only on a delivered or pending
+receipt; mirror rows and would-have records; the off switch; the mirror node."""
+from __future__ import annotations
+
+from types import SimpleNamespace as NS
+
+import pytest
+
+from engine.door import Door, Native
+from engine.store import Store
+from engine.switchboard import Switchboard, SwitchboardError, actions, checks, commitments, digest, mirror
+from engine.switchboard import rules as R
+from engine.switchboard import watches as W
+
+T0 = 1_900_000_000.0
+P, A, S = "[ap:PROG01]", "[ap:AUTH01]", "[ap:WORK01]"
+AUTHOR, COND = "cc-a0000000-0000-4000-8000-00000000000a", "cc-c0000000-0000-4000-8000-00000000000c"
+
+
+class Meta:
+    """Meta's answers as a test plays them."""
+
+    def __init__(self):
+        self.conductor, self.sockets, self.sessions, self.fresh, self.silent = COND, {}, {}, 0, False
+
+    def program(self, handle, *, shape=False, fresh=False):
+        self.fresh += 1 if fresh else 0
+        return NS(handle=handle, conductor={"session": self.conductor, "number": 2} if self.conductor else None,
+                  tenures=({"number": 1, "session": "cc-old", "state": None},
+                           {"number": 2, "session": COND, "state": None}),
+                  running=(NS(socket=S, line="build", leg=1),), coverage={"claude": "silent" if self.silent else "ok"})
+
+    def socket(self, handle):
+        s = self.sockets.get(handle, {})
+        return NS(handle=handle, status=s.get("status", "dispatched"), heading=s.get("heading"),
+                  sessions=tuple(NS(id=i) for i in s.get("sessions", ())))
+
+    def session(self, sid):
+        if sid not in self.sessions:
+            raise LookupError(sid)
+        return NS(**self.sessions[sid])
+
+
+class Seats:
+    def __init__(self, door=None):
+        self.delivered, self.door = [], door
+
+    def deliver(self, address, text, **kw):
+        self.delivered.append((address, text, kw))
+        return NS(state="delivered", session="cc-manager")
+
+    def resolve(self, address):
+        return NS(holder=NS(session="cc-manager"))
+
+
+class Adapter:
+    backend = "claude"
+
+    def __init__(self, state="delivered"):
+        self.state, self.sent, self.seen = state, [], {}
+
+    def mint(self):
+        return f"u{len(self.sent) + len(self.seen)}"
+
+    def send(self, session, message, *, message_id, stamp, when):
+        self.sent.append((session, message))
+        self.seen[message_id] = Native(self.state, "fake", message)
+        return self.seen[message_id]
+
+    def look(self, session, message_id):
+        return self.seen.get(message_id)
+
+
+def board(**world):
+    store, meta = Store.memory(), Meta()
+    seats = Seats(Door(store, {"claude": Adapter()}))
+    quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},   # unit 1's looks decide nothing
+             "ring": lambda w, ring, now: pytest.fail(f"no Manager-on-duty ring here: {ring}")}
+    sb = Switchboard(store, seats, meta, world={"note": lambda h: NOTES.get(h, ""), "restarts": lambda: [], **quiet,
+                                                **world})
+    sb.step(T0 - 10)                                   # the first pass starts the cursor at the journal's end
+    return sb, store, meta, seats
+
+
+NOTES = {A: "session_role: PROMPT_AUTHOR\n…\n## Result\nThe prompt is written.\nlaunch: clear",
+         S: "session_role: IMPLEMENTER\nBuild it."}
+
+
+def ended(store, session, phase="done", program=P, subject=None, at=T0):
+    return store.event("meta", "seat.ended", at=at, program=program, session=session, subject=subject, phase=phase,
+                       reasons=[])
+
+
+def kinds(store):
+    return [(e["kind"], e.get("action"), e.get("state"), bool(e.get("would"))) for e in store.events()]
+
+
+# ------------------------------------------------------------------ the rules file (P5, P7)
+
+def test_the_shipped_rules_file_loads_and_names_only_what_exists():
+    rules = R.load()
+    assert set(rules.rules) == {"doorbell", "author_to_worker", "conductor_gone", "context_watchdog"}
+    assert rules.rules["context_watchdog"].every == 300.0 and rules.rules["conductor_gone"].hold == "landing"
+    assert rules.text("did_not_start", author=A, target=S, check="admission", found="lines 1") == (
+        f"{A} ended. I did not start {S}, because admission: lines 1. Nothing else was changed.")
+
+
+@pytest.mark.parametrize("bad, says", [
+    ('[rule.x]\nwhen = ["seat.endd"]\ndo = "wake"\n', "when = 'seat.endd' does not exist"),
+    ('[rule.x]\nwhen = ["seat.ended"]\ndo = "wake"\nrequire = ["is_happy"]\n', "require = 'is_happy' does not exist"),
+    ('[rule.x]\nwhen = ["seat.ended"]\ndo = "stop_seat"\n', "do = 'stop_seat' does not exist"),
+    ('[rule.x]\nwhen = ["seat.ended"]\ndo = "wake"\ntext = "nope"\n', "names no [text.*]"),
+    ('[rule.x]\nwhen = ["seat.ended"]\ndo = "wake"\nexpires = "1h"\n', "unknown field(s) expires"),
+    ('[rule.x]\nwhen = ["seat.ended"]\ndo = "wake"\nevery = "soon"\n', "is not a duration"),
+], ids=["kind", "check", "action", "text", "field", "duration"])
+def test_a_rule_naming_what_does_not_exist_refuses_to_load_loudly(tmp_path, bad, says):
+    path = tmp_path / "rules.toml"
+    path.write_text(bad, encoding="utf-8")
+    with pytest.raises(R.RulesError, match=says.replace("[", r"\[").replace("*", r"\*").replace("(", r"\(")
+                       .replace(")", r"\)")):
+        R.load(path)
+
+
+# ------------------------------------------------------------------ the checks: each passing and failing
+
+def ctx(store, meta, **kw):
+    c = {"program": P, "socket": "WORK01", "author_socket": A, "made_at": T0 - 60, "fingerprint": "old",
+         "label": "C-0001", "after": AUTHOR}
+    return checks.Ctx(store, meta, T0, {"phase": "done", "session": AUTHOR}, {**c, **kw.pop("commitment", {})}, P,
+                      {"note": lambda h: NOTES.get(h, ""), "open_work": lambda p: True, **kw})
+
+
+def test_each_check_passes_and_fails():
+    store, meta = Store.memory(), Meta()
+    Switchboard(store, Seats(), meta).status()        # the tables exist
+    meta.sockets[A] = {"status": "done"}
+    c = ctx(store, meta)
+    for name in ("ended_normally", "report_landed", "report_says_clear", "target_prompt_present",
+                 "socket_never_started", "no_manager_steer_since", "within_cap", "no_handoff_begun"):
+        assert checks.CHECKS[name](c).ok, name
+    assert checks.CHECKS["admission"](ctx(store, meta, admission=lambda c: (True, "lines 2"))).ok
+    meta.conductor = None
+    assert checks.CHECKS["no_live_conductor"](c).ok and meta.fresh == 1     # confirmed by a fresh read
+    # … and each fails, saying what it found
+    assert not checks.CHECKS["ended_normally"](checks.Ctx(store, meta, T0, {"phase": "attention"}, c.commitment, P,
+                                                          c.world)).ok
+    meta.sockets[A] = {"status": "running"}
+    assert checks.CHECKS["report_landed"](c).found == f"{A} reads running"
+    NOTES[A] += "\nlaunch: hold · ask the Conductor first"
+    assert not checks.CHECKS["report_says_clear"](c).ok
+    NOTES[A] = NOTES[A].rsplit("\n", 1)[0]
+    assert not checks.CHECKS["target_prompt_present"](ctx(store, meta, note=lambda h: "just notes")).ok
+    meta.sockets[S] = {"sessions": ["ses_x"]}
+    assert "ses_x" in checks.CHECKS["socket_never_started"](c).found
+    store.event("meta", "steer.arrived", at=T0 - 30, program=P, session=COND, cause="relay", input="m2")
+    assert "relay input m2" in checks.CHECKS["no_manager_steer_since"](c).found          # §23.1: a relay suspends
+    assert not checks.CHECKS["admission"](c).ok                                        # unread before S1: doubt fails
+    meta.silent = True
+    assert not checks.CHECKS["no_live_conductor"](c).ok                                # UNKNOWN decides nothing
+    for i in range(checks.CAP_PER_HOUR):
+        row = actions.intend(store, "start_seat", event=i, commitment=i, program=P, now=T0 - 10)
+        assert row
+    assert not checks.CHECKS["within_cap"](c).ok
+    failed, check = checks.run(["ended_normally", "report_landed"], c)
+    assert failed == "report_landed" and not check.ok
+
+
+def test_a_steer_that_is_not_a_managers_word_suspends_nothing():
+    store, meta = Store.memory(), Meta()
+    Switchboard(store, Seats(), meta).status()
+    for cause in ("notice", "ask", "resume", "peer"):
+        store.event("meta", "steer.arrived", at=T0 - 30, program=P, session=COND, cause=cause)
+    assert checks.CHECKS["no_manager_steer_since"](ctx(store, meta)).ok
+
+
+# ------------------------------------------------------------------ P11: intent, act, outcome, and a crash between
+
+def test_a_crash_between_intent_and_outcome_settles_a_start_by_the_sockets_sessions_never_a_second():
+    store = Store.memory()
+    actions.ensure(store)
+    runs = []
+    for on, outcome in ((["ses_started"], "done"), ([], "failed")):
+        row = actions.intend(store, "start_seat", event=len(runs) + 1, commitment=7, program=P, target=S)
+        with store.once(row["key"]) as act:                     # the intent, then the crash
+            act.intend({"socket": S, "command": ["quick"]})
+        said = actions.settle_start(store, row["key"], sessions_on=lambda s: on)
+        assert outcome in said
+        assert store.read("SELECT state FROM sb_actions WHERE id=?", (row["id"],))[0]["state"] == outcome
+        runs.append(said)
+    assert actions.intend(store, "start_seat", event=1, commitment=7, program=P) is None   # one action per cause
+    adopted = actions.intend(store, "start_seat", event=9, commitment=8, program=P, target=S)
+    got = actions.start_seat(store, adopted, {"socket": "WORK01", "label": "C-0008", "command": ["quick"]},
+                             sessions_on=lambda s: ["ses_there"], runner=lambda *a: pytest.fail("a second start"))
+    assert got["state"] == "done" and got["evidence"]["adopted"] == "ses_there"
+
+
+def test_a_crash_between_intent_and_outcome_settles_a_wake_by_its_message_id():
+    store = Store.memory()
+    actions.ensure(store)
+    adapter = Adapter()
+    door = Door(store, {"claude": adapter})
+    row = actions.intend(store, "wake", event=3, rule="doorbell", program=P, target=COND)
+    with store.once(row["key"]) as act:                         # the Door's intent with its exact id, then the crash
+        act.intend({"session": COND, "backend": "claude", "message_id": "u-exact", "message": "m", "stamp": None,
+                    "when": "now"})
+    adapter.seen["u-exact"] = Native("delivered", "it arrived before the crash", "m")
+    door.settle(row["key"], gone=lambda s: False)               # the keeper's first step
+    assert actions.reconcile(store) == [f"{row['key']}: settled done"]
+    assert adapter.sent == [] and ("action.done", "wake", "done", False) in kinds(store)
+
+
+# ------------------------------------------------------------------ P9: one owner per start
+
+def test_p9_refuses_every_other_start_on_an_armed_socket_force_included_and_lets_its_own_through(monkeypatch):
+    import oc_seat
+    store = Store.open()                                       # conftest's private live store (OC_ENGINE_DIR)
+    c = commitments.make(store, program=P, socket=S, watch=None, agent="quick-opus55-max", command=["quick"],
+                         made_by=COND, body={"after": AUTHOR, "author_socket": A})
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket", lambda socket: (True, []))
+    for force in (False, True):
+        with pytest.raises(SystemExit) as refused:
+            oc_seat.guard_socket(S, force)
+        assert str(refused.value) == (f"❌ refusing to start: {S} is armed by C-0001: the Switchboard starts it when "
+                                      f"{A} lands clear. Cancel it first: oc.sh switchboard cancel {c['id']}.")
+    monkeypatch.setenv(commitments.ENV, c["label"])
+    oc_seat.guard_socket(S, False)                              # the commitment's own start passes
+    monkeypatch.delenv(commitments.ENV)
+    oc_seat.guard_socket("[ap:OTHER1]", False)                  # another socket is not armed
+    commitments.cancel(store, c["id"], by=COND, why="done by hand")
+    oc_seat.guard_socket(S, False)
+
+
+def test_the_fork_path_meets_the_same_guard(monkeypatch):
+    import argparse
+    import oc_seat
+    store = Store.open()
+    commitments.make(store, program=P, socket=S, watch=None, agent="a", command=["quick"], made_by=COND)
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket", lambda socket: (True, []))
+    monkeypatch.setattr(oc_seat, "base_session", lambda b: pytest.fail("refused before the fork"))
+    a = argparse.Namespace(base="sb-h", socket=S, parent_seat=None, title=None, no_wait=True, timeout=1, force=True,
+                           row=None)
+    with pytest.raises(SystemExit, match="is armed by C-0001"):
+        oc_seat.cmd_fork(a)
+
+
+def test_a_second_commitment_on_one_socket_is_refused():
+    sb, store, meta, _ = board()
+    meta.sessions[AUTHOR] = {"socket": A, "program": P, "place": "PROGRAM"}
+    first = sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+    assert first["label"] == "C-0001" and first["author_socket"] == A
+    with pytest.raises(SwitchboardError, match="already armed by C-0001"):
+        sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND)
+    sb.cancel(1, by=COND, why="no longer wanted")
+    with pytest.raises(SwitchboardError, match="cancelled: it cannot become armed"):
+        sb.confirm(1, by=COND)
+
+
+# ------------------------------------------------------------------ conductor_gone: told once, the landing held
+
+def test_conductor_gone_tells_the_manager_once_holds_the_landing_and_the_next_ignition_carries_it():
+    sb, store, meta, seats = board()
+    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)   # open work
+    meta.conductor = None                                       # nobody is home
+    meta.sockets[S] = {"status": "done", "heading": "## Result"}
+    ended(store, "ses_worker", subject="WORK01")
+    sb.step(T0)
+    assert len(seats.delivered) == 1
+    address, text, kw = seats.delivered[0]
+    assert address == "manager" and kw["label"] == "Switchboard" and kw["kind"] == "seat.gone"
+    assert f"{S} landed (done: ## Result) in {P} and no Conductor is live" in text
+    assert f'To seat one: oc.sh launch "{P}" --resume' in text and "build" in text
+    ended(store, "ses_helper", subject=None, at=T0 + 5)         # still nobody home: held, never told twice
+    sb.step(T0 + 5)
+    assert len(seats.delivered) == 1
+    message, taken = digest.Digest(store, meta).attach("cc-new", "You are the CONDUCTOR. Read [ap:QE4RXD].",
+                                                       program=P)
+    assert "While nobody was here:" in message and f"{S} landed (done: ## Result)" in message
+    assert "ses_helper ended its turn (done)" in message
+    taken("delivered", "ignition:cc-new")
+    assert digest.Digest(store, meta).attach("cc-new", "next", program=P)[0] == "next"
+
+
+def test_conductor_gone_decides_nothing_while_a_conductor_is_live_or_its_source_is_silent():
+    sb, store, meta, seats = board()
+    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)
+    ended(store, "ses_worker")
+    sb.step(T0)
+    meta.conductor, meta.silent = None, True
+    ended(store, "ses_worker", at=T0 + 5)
+    sb.step(T0 + 5)
+    assert seats.delivered == []
+
+
+# ------------------------------------------------------------------ the digest
+
+def test_a_digest_is_taken_only_on_a_delivered_or_pending_receipt_inside_the_label():
+    import oc_steer
+    store, meta = Store.memory(), Meta()
+    digest.add(store, P, f"{A} landed clear and I started {S} on quick-opus55-max, as you arranged (C-0001).", now=T0)
+    label = oc_steer.compose("Carry on.", False, "343", sender="Manager-Session-343", reply="oc.sh steer --manager")
+    message, taken = digest.Digest(store, meta).attach(COND, label)
+    assert digest.HEADER in message and oc_steer.LABEL_TAIL.search(message)   # still the label grammar
+    assert message.index(digest.HEADER) < message.index("(from Manager-Session-343")
+    taken("refused", "k1")
+    assert digest.queued(store, P)                               # a refused send leaves it queued
+    taken("pending", "k2")
+    assert digest.queued(store, P) == [] and store.read("SELECT taken_key FROM sb_digest")[0]["taken_key"] == "k2"
+    assert digest.Digest(store, meta).attach("cc-someone-else", "hi") == ("hi", digest._nothing)
+
+
+def test_the_door_carries_the_digest_through_its_hook_and_marks_it_taken():
+    store, meta = Store.memory(), Meta()
+    adapter = Adapter()
+    door = Door(store, {"claude": adapter}, attach=digest.Digest(store, meta).attach)
+    digest.add(store, P, "a start made for you", now=T0)
+    got = door.send(COND, "your worker landed", key="k-door", label="Switchboard")
+    assert got.state == "delivered" and "a start made for you" in adapter.sent[0][1] and digest.queued(store) == []
+    again = door.send(COND, "your worker landed", key="k-door", label="Switchboard")   # a retry: the same message
+    assert again.state == "delivered" and len(adapter.sent) == 1
+
+
+# ------------------------------------------------------------------ stage 1: mirror rows, would-have, the switch
+
+def test_a_mirrored_wait_records_what_it_would_have_done_and_wakes_nobody():
+    sb, store, meta, seats = board()
+    row = sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0)
+    assert row["mode"] == "mirror"
+    ended(store, "ses_worker", subject="WORK01")
+    sb.step(T0 + 1)
+    assert seats.delivered == [] and ("action.done", "wake", "would", True) in kinds(store)
+    W.close_row(store, row["id"], now=T0 + 2)
+    m = sb.status(P, since=T0 - 60, mirror=True)["mirror"]
+    assert (m["waits"], m["would_have_woken"], m["matched"]) == (1, 1, 1)
+    sb.step(T0 + 3)                                               # never twice for one cause
+    assert [k for k in kinds(store) if k[1] == "wake"] == [("action.done", "wake", "would", True)]
+
+
+def test_the_off_switch_stops_starts_and_conductor_wakes_never_the_managers_alerts():
+    runs = []
+    sb, store, meta, seats = board(admission=lambda c: (True, "lines 2"), sessions_on=lambda s: [],
+                                   runner=lambda argv, env: runs.append((argv, env)) or (0, "started ses_new"))
+    meta.sockets[A] = {"status": "done"}
+    meta.sessions[AUTHOR] = {"socket": A, "program": P, "place": "PROGRAM"}
+    with store.write("sb") as tx:                                 # S1 opts a program in; here by hand
+        tx.execute("INSERT INTO sb_switch(scope, opted_in) VALUES ('PROG01', 1)")
+    sb.off(by="Dan", why="testing the switch")
+    written, NOTES[S] = NOTES[S], ""                              # the author writes the worker's prompt after the
+    c = sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)   # commitment is made
+    NOTES[S] = written
+    ended(store, AUTHOR, subject="AUTH01")
+    sb.step(T0 + 1)
+    assert runs == [] and ("action.done", "start_seat", "would", True) in kinds(store)
+    sb.on(by="Dan", why="back on")
+    with pytest.raises(SwitchboardError, match="S1 builds it"):
+        sb.on(by="Dan", why="opt in", program=P)
+    c2 = commitments.get(store, c["id"])
+    assert c2["state"] == "armed"                                  # nothing fired while off
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 10)
+    sb.step(T0 + 11)
+    assert len(runs) == 1 and runs[0][1] == {"OC_SB_COMMITMENT": "C-0001"} and runs[0][0][:3] == [
+        "quick", "--agent", "quick-opus55-max"]
+    assert commitments.get(store, c["id"])["state"] == "fired" and "started" in digest.queued(store, P)[0]["text"]
+
+
+def test_the_mirror_node_is_written_at_the_first_commitment_and_only_when_something_changes():
+    store = Store.memory()
+    commitments.ensure(store)
+    actions.ensure(store)
+    calls = []
+    door = NS(create=lambda parent, name, note: calls.append(("create", parent, name, note)) or "node-1",
+              rewrite=lambda node, note: calls.append(("rewrite", node, note)))
+    assert mirror.write(store, P, door=door) is None and calls == []   # nothing armed: no node
+    commitments.make(store, program=P, socket=S, watch=None, agent="a", command=["quick"], made_by=COND, now=T0)
+    assert "1 armed" in mirror.write(store, P, door=door)
+    assert calls[0][:3] == ("create", P, "📟 Switchboard · PROG01") and "C-0001 · armed" in calls[0][3]
+    assert mirror.write(store, P, door=door) is None                  # unchanged: not written again
+    row = actions.intend(store, "start_seat", event=1, commitment=1, program=P, target=S)
+    actions.finish(store, row, "done", evidence={"why": "started ses_new"})
+    mirror.write(store, P, door=door)
+    assert calls[-1][0] == "rewrite" and "start_seat done" in calls[-1][2]

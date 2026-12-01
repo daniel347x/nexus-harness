@@ -1,0 +1,58 @@
+# The Switchboard's rules (spec [ap:VXED27] §12): fixed recipes, read only by scripts/engine/switchboard/rules.py and
+# changed only by a reviewed commit. Event kinds (the journal's closed list, engine/store.py EVENT_KINDS), checks
+# (engine/switchboard/checks.py CHECKS) and actions (engine/switchboard/actions.py ACTIONS) are closed lists in code:
+# a rule naming one that does not exist refuses to load, loudly (P7). Every text opens by saying it is from the
+# Switchboard and not from Dan; its blanks ‹…› are filled from the event.
+
+[rule.doorbell]                      # a watch owned by a Conductor seat or a session (stage 2 delivers; stage 1 mirrors)
+when    = ["seat.ended"]
+watch   = true                       # fires only for a session some watch row targets
+do      = "wake"                     # the owner, resolved now
+text    = "landed"                   # with the digest
+
+[rule.author_to_worker]              # P18: the prompt author's landing starts the worker it wrote for
+when    = ["seat.ended"]
+needs   = "commitment"
+require = ["ended_normally", "report_landed", "report_says_clear", "target_prompt_present",
+           "socket_never_started", "no_manager_steer_since", "admission", "within_cap"]
+do      = "start_seat"
+on_fail = "wake_owner"
+fail_text = "did_not_start"          # naming the check and what it found
+tell    = "digest"
+text    = "started_for_you"
+
+[rule.conductor_gone]                # D0 §22.3: every program, every stage; never stopped by the off switch (§30.5)
+when    = ["seat.ended", "conductor.gone"]
+require = ["no_live_conductor"]
+do      = "wake"                     # the Manager on duty, classed by the delivery table
+text    = "nobody_home"
+hold    = "landing"                  # the landing is kept for the next Conductor's first message (§17)
+
+[rule.context_watchdog]              # P18; no model in it
+when    = ["timer.fired"]
+every   = "5m"                       # for each live Conductor of an opted-in program
+require = ["context_past_target", "no_handoff_begun"]
+do      = "wake"                     # that Conductor
+text    = "hand_off_now"
+escalate = "manager"                 # on the second consecutive firing for the same tenure
+
+[text.landed]
+text = "From the Switchboard, not Dan: ‹socket› landed: ‹title›. ‹state›."
+
+[text.started_for_you]
+text = "‹time› ‹author› landed clear and I started ‹target› on ‹agent›, as you arranged (‹commitment›)."
+
+[text.did_not_start]
+text = "‹author› ended. I did not start ‹target›, because ‹check›: ‹found›. Nothing else was changed."
+
+[text.suspended]
+text = "‹commitment› is suspended because a Manager's message arrived. Confirm it (oc.sh switchboard confirm ‹n›) or cancel it."
+
+[text.nobody_home]
+text = "From the Switchboard, not Dan: ‹what› in ‹program› and no Conductor is live (‹cause›). In flight: ‹flight›. To seat one: ‹command›."
+
+[text.hand_off_now]
+text = "From the context watchdog, not Dan: you are at ‹percent›% of your window; your hand-off target is ‹target›%. Hand off now."
+
+[text.hang]
+text = "‹who› has been busy with no activity for ‹minutes› minutes (‹why›): perhaps hung. Nothing was changed."

@@ -12,7 +12,7 @@ import time
 import pytest
 
 from engine.store import Store
-from engine.switchboard import Switchboard, cause
+from engine.switchboard import cause
 from engine.switchboard import watches as W
 
 T0 = 1_000_000.0
@@ -158,7 +158,7 @@ def test_c0lkac_a_relay_after_the_finish_rang_does_not_ring_again_though_owed_sh
     """C0LKAC, B0137: the Result rang; the inbox relayed the primary's answer; the Conductor took it, shrank its
     Owed and stopped. The relay changed nothing the facts hold (an Owed that only shrank is no news): logged only."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("done", result="[ap:DPRWZI]", state="done", landed="Result", heading="40:## Result",
                        owed=["the Manager's answer on the backup", "Dan's go on the timer"]), T0)
@@ -173,7 +173,7 @@ def test_c0lkac_a_relay_after_the_finish_rang_does_not_ring_again_though_owed_sh
 def test_92x9py_and_eyktcp_a_question_answered_does_not_ring(program):
     """B0139: a quick worker's `oc.sh ask` woke two Conductors with no Result yet; each answered and stopped."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("waiting"), T0)                                  # launched a worker and waits on it
     run(sb, world.turn("running", "2:ask", CLAUDE["worker question"]), T0 + 600)
@@ -185,7 +185,7 @@ def test_92x9py_and_eyktcp_a_question_answered_does_not_ring(program):
 def test_bjnc65_the_inbox_relay_waking_a_resting_conductor_does_not_ring():
     """B0124: the inbox's own relay woke a Conductor resting after its finish; it acknowledged and stopped."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0)
     run(sb, world.turn("running", "2:relay", CLAUDE["inbox relay"]), T0 + 600)
@@ -195,7 +195,7 @@ def test_bjnc65_the_inbox_relay_waking_a_resting_conductor_does_not_ring():
 
 def test_a_changed_owed_rings_once():
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result", owed=["a"]), T0)
     run(sb, world.turn("running", "2:steer", CLAUDE["fork's steer"]), T0 + 600)
@@ -223,7 +223,7 @@ def test_after_a_relay_a_stop_with_new_information_still_rings_and_one_without_i
     a stop that brings anything the facts hold rings (its cause the relay); one that brings nothing (an edit under the
     same heading, new last words) is logged only."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0)
     run(sb, world.turn("running", "2:relay", CLAUDE["inbox relay"]), T0 + 600)
@@ -244,7 +244,7 @@ def test_after_a_relay_a_stop_with_new_information_still_rings_and_one_without_i
 
 def test_an_input_of_unknown_cause_rings_and_unreadable_facts_ring():
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("waiting"), T0)
     run(sb, world.turn("running", "2:typed", None), T0 + 600)           # an input with no stamp
@@ -259,7 +259,7 @@ def test_a_running_or_unreadable_target_decides_nothing_and_its_turn_end_is_clas
     """What the bell's re-arm guarded: a target still running, or one whose phase cannot be read, makes no ring and
     no journal row; once its turn end can be read it is classified, and only once."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("running"), T0)
     run(sb, world.turn("unknown", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0 + 600)
@@ -272,7 +272,7 @@ def test_a_running_or_unreadable_target_decides_nothing_and_its_turn_end_is_clas
 @pytest.mark.parametrize("target", [COND, "ses_dd30f9d92ffek3uCv4qcgVhdMy"], ids=["claude", "opencode"])
 def test_a_stall_after_a_managers_steer_with_no_background_wait_rings_once(target):
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store, target=target)
     run(sb, world.turn("waiting"), T0)
     run(sb, world.turn("running", "2:steer", OPENCODE["Manager's steer"]), T0 + 600)
@@ -315,7 +315,7 @@ def test_a_self_resumed_conductor_is_followed_never_rung_even_when_the_registry_
     """The program's registry is read after the handover grace, never at the stop: a successor's row that lands
     within the grace is followed, with no ring."""
     store, world = Store.memory(), World()
-    sb = Switchboard(store)
+    sb = W.Watches(store)
     watched(store)
     sb.step(T0, world=world.turn("done").world())               # the stop: the registry still names the old Conductor
     world.conductor = "cc-c01ac000-0000-4000-8000-000000000002"  # its successor's row lands within the grace
@@ -358,7 +358,7 @@ def test_the_fork_doorbells_claim_still_takes_a_stop(tmp_path, monkeypatch):
     world = World()
     words = lambda target: (0, f"✅ {COND} idle · conductor\n{'-' * 96}\nDone: Result in [ap:LEG2].\n")  # noqa: E731
     real = {**world.world(), "ring": lambda w, ring, now: ia.ring(w, ring, now=now, words=words)}
-    sb = Switchboard(ia.seats().store)
+    sb = W.Watches(ia.seats().store)
     world.turn("done", result="[ap:LEG2]", state="done", landed="Result", heading="3:## Result")
     for at in (time.time(), time.time() + W.HANDOVER_GRACE + 1):
         sb.next_look.clear()

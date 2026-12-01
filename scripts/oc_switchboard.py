@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""oc.sh switchboard: the Switchboard's verbs (spec [ap:VXED27] §10), a thin argparse over ``engine.switchboard``.
+
+    oc.sh switchboard watch --session S [--program P] [--owner ADDR] [--with S2 … --all]
+    oc.sh switchboard commit --program P --after S --start "[ap:SOCKET]" --agent A [--command quick|dispatch]
+    oc.sh switchboard confirm N · cancel N --why "…" · resume N --ruling "[ap:DECISION]"
+    oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
+    oc.sh switchboard off --why "…" [--program P] · on --why "…"
+
+``off`` stops every start and every Conductor wake the rules make (the Manager on duty's rings and conductor_gone's
+alert go on); looking and recording go on. Opting a program into stage 2 (``on --program``) is S1's. Exit 0 done ·
+1 refused (nothing changed).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+
+def _since(text: str | None) -> float | None:
+    if not text:
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd])", text.strip())
+    if not m:
+        raise SystemExit(f"--since takes a span like 90m, 2h or 1d, not {text!r}")
+    return time.time() - float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def _caller() -> str | None:
+    return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID")
+
+
+def _print_status(out: dict) -> None:
+    sw = out["switch"]
+    print(f"📟 Switchboard · {'OFF' if sw['off'] else 'on'}" + (f" ({sw['why']}, by {sw['by']})" if sw["off"] else ""))
+    print(f"Commitments live ({len(out['commitments'])}):")
+    for c in out["commitments"]:
+        print(f"  {c['label']} · {c['state']} · {c['program']} · start [ap:{c['socket']}] on {c.get('agent')} after "
+              f"{c.get('after')}" + (f" · {c['reason']}" if c.get("reason") else ""))
+    print(f"Watches ({len(out['watches'])}):")
+    for w in out["watches"]:
+        print(f"  {w['id']} · {w.get('mode')} · {w.get('target')} for {w.get('owner')} · {w.get('program') or '-'} · "
+              f"{w['state']}")
+    if out.get("digest"):
+        print(f"Digest queued ({len(out['digest'])}): " + "; ".join(r["text"][:80] for r in out["digest"][:5]))
+    if "mirror" in out:
+        m = out["mirror"]
+        print(f"Stage 1 (mirror): {m['waits']} wait(s) mirrored · would have woken {m['would_have_woken']} · "
+              f"{m['matched']} within a minute of the wait's own return")
+    print(f"Journal ({len(out['events'])} event(s)):")
+    for e in out["events"][-40:]:
+        print(f"  {time.strftime('%H:%M:%S', time.gmtime(e['at']))} {e['kind']} · {e.get('program') or '-'} · "
+              f"{e.get('session') or e.get('subject') or '-'}"
+              + (f" · {e.get('state') or e.get('cause') or e.get('phase') or ''}"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="oc.sh switchboard", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="verb", required=True)
+    w = sub.add_parser("watch")
+    w.add_argument("--session", required=True)
+    w.add_argument("--program")
+    w.add_argument("--owner")
+    w.add_argument("--with", dest="others", nargs="*", default=[])
+    w.add_argument("--all", action="store_true")
+    c = sub.add_parser("commit")
+    c.add_argument("--program", required=True)
+    c.add_argument("--after", required=True)
+    c.add_argument("--start", required=True)
+    c.add_argument("--agent", required=True)
+    c.add_argument("--command", default="quick", choices=("quick", "dispatch"))
+    for name in ("confirm", "cancel", "resume"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+        if name == "cancel":
+            p.add_argument("--why", required=True)
+        if name == "resume":
+            p.add_argument("--ruling", required=True)
+    s = sub.add_parser("status")
+    s.add_argument("--program")
+    s.add_argument("--since")
+    s.add_argument("--mirror", action="store_true")
+    s.add_argument("--json", action="store_true")
+    for name in ("off", "on"):
+        p = sub.add_parser(name)
+        p.add_argument("--why", required=True)
+        p.add_argument("--program")
+    a = ap.parse_args(argv)
+
+    from engine.switchboard import Switchboard, SwitchboardError
+    sb = Switchboard.open()
+    by = _caller() or "terminal"
+    try:
+        if a.verb == "watch":
+            group = f"group:{a.session}" if a.others and a.all else None
+            for target in [a.session, *a.others]:
+                row = sb.watch(target, owner=a.owner, program=a.program, group=group, by=by)
+                print(f"👁 watch {row['id']} · {row['target']} for {row['owner']} · {row['mode']}"
+                      + (" (stage 1: recorded, nobody is woken)" if row["mode"] == "mirror" else ""))
+        elif a.verb == "commit":
+            got = sb.commit(a.program, after=a.after, start=a.start, agent=a.agent, command=a.command, by=by)
+            print(f"🔗 {got['label']} armed: start [ap:{got['socket']}] on {got['agent']} when {a.after} lands clear")
+        elif a.verb in ("confirm", "cancel", "resume"):
+            fn = getattr(sb, a.verb)
+            kw = {"why": a.why} if a.verb == "cancel" else {"ruling": a.ruling} if a.verb == "resume" else {}
+            got = fn(a.id, by=by, **kw)
+            print(f"🔗 {got['label']} is {got['state']}")
+        elif a.verb == "status":
+            out = sb.status(a.program, since=_since(a.since), mirror=a.mirror)
+            if a.json:
+                print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+            else:
+                _print_status(out)
+        else:
+            got = getattr(sb, a.verb)(by=by, why=a.why, program=a.program)
+            print(f"📟 Switchboard {'OFF' if got['off'] else 'on'}" + (f" for {a.program}" if a.program else ""))
+    except SwitchboardError as refused:
+        print(f"REFUSED: {refused}. Nothing changed.")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

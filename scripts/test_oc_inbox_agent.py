@@ -963,14 +963,14 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
     assert inbox.watch_line(watched(tmp_path)).startswith(
         "📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond")
     # the keeper's own step rings its stop (a turn end after its launch, a new Result) through the real `ring`
-    from engine.switchboard import Switchboard, watches as sb
+    from engine.switchboard import watches as sb
     launch = {"v": 1, "kind": "launch", "sender": "cc-conductor", "sender_kind": "conductor"}
     world_ = {"look": lambda target: {"phase": "done", "input": "1:u1", "stamp": launch, "reasons": []},
               "facts": lambda w: facts(state="done", result="[ap:RESQ01]", landed="Result"),
               "conductor_of": lambda program: COND, "settle": lambda now: {},
               "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path,
                                                       words=lambda target: (0, stop_output(COND, "Done.")))}
-    keeper = Switchboard(inbox.seats().store)
+    keeper = sb.Watches(inbox.seats().store)
     for at in (T0 + 2 * MIN, T0 + 2 * MIN + sb.HANDOVER_GRACE + 1):
         keeper.next_look.clear()
         keeper.step(at, world=world_)

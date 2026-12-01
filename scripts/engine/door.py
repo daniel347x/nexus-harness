@@ -81,14 +81,17 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one door into a session (spec D0GOY0 §4): send(session, text, key, label, when) composes the label with oc_steer.compose and steer_stamp, records the message id and recipient through store.once(key) before the send, sends through the Claude or OpenCode adapter (oc_steer's exact-receipt sends), and reconciles a retry or receipt(key) by that exact id: never a second message. Receipt states delivered · pending · uncertain · refused (nothing sent; the key is free again).,
+#   comment=The engine's one door into a session (spec D0GOY0 §4): send(session, text, key, label, when) composes the label with oc_steer.compose and steer_stamp, lets its injected message hook (attach, R1 of the LOCK 9KTKSP: the keeper installs the Switchboard's digest; the Door imports neither the Switchboard nor Meta) add to a new message and marks its lines taken on a delivered or pending receipt, records the message id and recipient through store.once(key) before the send, sends through the Claude or OpenCode adapter (oc_steer's exact-receipt sends), and reconciles a retry or receipt(key) by that exact id: never a second message. Receipt states delivered · pending · uncertain · refused (nothing sent; the key is free again).,
 # ]
 class Door:
     """The one way the engine's modules send into a session, once per key."""
 
-    def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None):
+    def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None, *, attach=None):
         self.store = store
         self._adapters = dict(adapters) if adapters is not None else None
+        # The message hook (R1 of the LOCK [ap:9KTKSP]): attach(session, message) → (message, taken), none by default.
+        # The keeper installs the Switchboard's digest here; the Door never imports the Switchboard or Meta.
+        self.attach = attach
 
     def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now") -> Receipt:
         """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it."""
@@ -98,22 +101,26 @@ class Door:
             raise ValueError("a message has text")
         adapter = self._adapter(session)
         message, who = _compose(text, label)
+        taken = None
         with self.store.once(key) as act:
             if act.outcome is not None:
                 return _receipt(act, act.outcome, (act.evidence or {}).get("detail", ""))
             intent = act.intent
             retry = intent is not None
             if retry:
-                if (intent.get("session"), intent.get("message")) != (session, message):
+                if (intent.get("session"), intent.get("base", intent.get("message"))) != (session, message):
                     raise ValueError(f"key {key!r} already carries a different message or recipient "
                                      f"({intent.get('session')}); a key names one message to one session")
                 seen = _quietly(adapter.look, session, intent["message_id"])
                 if isinstance(seen, Native):
                     return self._settle(act, seen, retry=True)
             else:
+                base = message
+                if self.attach is not None:   # what the hook adds rides this message; a retry resends the intent's
+                    message, taken = self.attach(session, message)
                 stamp = _stamp(message, who)
                 intent = act.intend({"session": session, "backend": adapter.backend, "message_id": adapter.mint(),
-                                     "message": message, "stamp": stamp, "when": when})
+                                     "message": message, "base": base, "stamp": stamp, "when": when})
             try:
                 native = adapter.send(session, intent["message"], message_id=intent["message_id"],
                                       stamp=intent.get("stamp"), when=when)
@@ -121,11 +128,11 @@ class Door:
                 seen = _quietly(adapter.look, session, intent["message_id"])
                 if isinstance(seen, Native):
                     return self._settle(act, seen, retry=True)
-                return Receipt(key, "pending", session, intent["message_id"],
+                return _took(taken, key, Receipt(key, "pending", session, intent["message_id"],
                                f"the send's outcome is unknown ({_one_line(error)}); its intent and message id are "
                                "kept, and the next send or receipt of this key reconciles that id: never a second "
-                               "message")
-            return self._settle(act, native, retry=retry)
+                               "message"))
+            return _took(taken, key, self._settle(act, native, retry=retry))
 
     def receipt(self, key: str) -> Receipt | None:
         """The key's receipt: its recorded outcome, refreshed from the session when it is not final."""
@@ -198,6 +205,16 @@ class Door:
                                             "never a new one")
         act.done(native.state, {"detail": native.detail})
         return _receipt(act, act.outcome, (act.evidence or {}).get("detail", native.detail))
+
+
+def _took(taken, key: str, receipt: Receipt) -> Receipt:
+    """The hook's lines are taken under this message's key only on a delivered or pending receipt."""
+    if taken is not None:
+        try:
+            taken(receipt.state, key)
+        except Exception:  # noqa: BLE001 — the lines stay queued and ride the next message
+            pass
+    return receipt
 
 
 def _receipt(act, state: str, detail: str) -> Receipt:

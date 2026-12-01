@@ -1504,14 +1504,7 @@ def cmd_fork(a) -> int:
         else:
             parent = resolve_session_id(a.parent_seat)
             a.parent_seat, parent_fields = parent["id"], parent.get("metadata") or {}
-    known, busy = busy_seats_on_socket(a.socket)
-    if busy and not getattr(a, "force", False):
-        rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
-        raise SystemExit(f"❌ refusing to fork: socket {a.socket} already has a seat that is still running:\n{rows}\n"
-                         "   Two seats on one socket race each other in the same worktree. Wait for it "
-                         f"(`oc_seat wait {busy[0]['id']}`), or abort it first; `--force` only if you are certain.")
-    if not known:
-        print("⚠️  could not read /api/session/active, so the one-seat-per-socket check was skipped")
+    guard_socket(a.socket, getattr(a, "force", False))   # the one socket guard every socket-bound start meets (P9)
     try:
         s = base_session(a.base)
     except SystemExit:
@@ -1862,11 +1855,50 @@ def fork_boundary(messages: list[dict]) -> str | None:
     return messages[last + 1].get("id") if last + 1 < len(messages) else None
 
 
+def armed_commitment(socket: str) -> dict | None:
+    """The Switchboard's live commitment on this socket (spec [ap:VXED27] §16, P9), read without writing anything:
+    None when the engine has no store or no commitments yet; raises when the store cannot be read."""
+    from engine.store import Store, default_path
+    from engine.switchboard import commitments
+    if not default_path().exists():
+        return None
+    store = Store.reader()
+    try:
+        if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_commitments'"):
+            return None
+        return commitments.armed_on(store, socket)
+    finally:
+        store.close()
+
+
+# @beacon[
+#   id=oc-seat@guard_socket,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The one socket guard every socket-bound start meets (cmd_fork's copy folded in, spec VXED27 §16): P9 first, a live Switchboard commitment on the socket refuses every start that is not that commitment's own (OC_SB_COMMITMENT), --force included, naming its cancel line (an unreadable commitments table refuses unless --force); then one running session per socket, an unreadable OpenCode list refusing an OpenCode start and warning a Claude one.,
+# ]
 def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
-    """One running session per socket: refuse while another is busy on it. An OpenCode start also refuses when
-    OpenCode's busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need
-    OpenCode: an unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an
-    OpenCode start whose Claude host does not answer. --force overrides the refusals."""
+    """P9 (spec [ap:VXED27] §16): while a live Switchboard commitment targets this socket, every start not made by that
+    commitment's own action (``OC_SB_COMMITMENT``) is refused, ``--force`` included, with its cancel line. Then one
+    running session per socket: refuse while another is busy on it. An OpenCode start also refuses when OpenCode's
+    busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need OpenCode: an
+    unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an OpenCode start
+    whose Claude host does not answer. --force overrides the refusals, never a commitment's."""
+    try:
+        armed = armed_commitment(socket)
+    except Exception as e:  # noqa: BLE001 — whether the socket is armed is unknown: doubt refuses, --force overrides
+        if not force:
+            raise SystemExit(f"❌ refusing to start: the Switchboard's commitments could not be read ({str(e)[:160]}), "
+                             f"so whether {socket} is armed is unknown: nothing started (`--force` only if you are "
+                             "certain)") from None
+        print(f"⚠️  the Switchboard's commitments could not be read ({str(e)[:160]}); starting anyway (--force)",
+              flush=True)
+        armed = None
+    if armed is not None and armed.get("label") != os.environ.get("OC_SB_COMMITMENT"):
+        author = armed.get("author_socket") or armed.get("after") or "its author"
+        raise SystemExit(f"❌ refusing to start: [ap:{armed['socket']}] is armed by {armed['label']}: the Switchboard "
+                         f"starts it when {author} lands clear. Cancel it first: oc.sh switchboard cancel "
+                         f"{armed['id']}.")
     known, busy = busy_seats_on_socket(socket)
     if busy and not force:
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)

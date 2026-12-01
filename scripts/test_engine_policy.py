@@ -19,7 +19,7 @@ import pytest
 
 import oc_inbox_agent as ia
 from engine.seats import batch, policy, queue
-from engine.switchboard import Switchboard, watches as W
+from engine.switchboard import watches as W
 from test_engine_seats import wired
 from test_engine_watches import CLAUDE, OPENCODE, World, facts, kinds as journal, run as look
 
@@ -84,7 +84,7 @@ def keeper_rings(s, program, world, now, *, target=COND):
     W.register(s.store, key=policy._core(program), target=target, program=program, conductor=True,
                by="oc.sh quick", now=now - 3600)
     real = Real(world, target)
-    look(Switchboard(s.store), real, now)
+    look(W.Watches(s.store), real, now)
     return real.rings
 
 
@@ -429,7 +429,7 @@ def test_a_rest_and_a_background_wait_are_logged_only_and_ring_nobody(engine):
     world.turn("running", "3:ask", CLAUDE["worker question"])
     world.turn("done")                                                       # it answered a question, and rests
     real = Real(world)
-    look(Switchboard(s.store), real, at("08:05"))
+    look(W.Watches(s.store), real, at("08:05"))
     assert real.rings == [] and [k for k, _ in journal(s.store)][-2:] == ["steer.arrived", "seat.rested"]
     assert ("seat.waiting", "manager") in journal(s.store) and ia.load()["items"] == {} and backend.sent == []
 
@@ -445,7 +445,7 @@ def test_a_stall_on_a_finished_program_after_a_steer_it_acknowledged_is_log_only
     (finish,) = keeper_rings(s, "[ap:PROG01]", world, at("08:00"))
     world.turn("running", "2:steer", stamp)
     world.turn("done")                                       # "Thanks, noted": nothing the facts hold changed
-    sb, real = Switchboard(s.store), Real(world)
+    sb, real = W.Watches(s.store), Real(world)
     look(sb, real, at("08:30"))
     look(sb, real, at("09:30"))
     assert real.rings == [] and len(ia.load()["items"]) == 1   # only the finish: the acknowledgement rang nobody

@@ -209,13 +209,15 @@ WRITES = "writes"
 ALLOCATOR_SENDER = "Seat allocator"
 TRIPWIRE_SENDER = "Sentinel tripwire"   # oc_tripwire's trip message: to the current primary itself, never batched
 STANDING_SENDER = "Standing seats"      # the engine's own messages (a stand-down line, a duty's wake): scripts/engine
+SWITCHBOARD_SENDER = "Switchboard"      # the Switchboard's wakes (spec [ap:VXED27] §14): stamped engine · script, so a
+                                        # wake it makes reads cause `notice` (logged, never a ring) in unit 1's table
 TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P73OJ] is quoted in it whole)
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
 ARCHIVE_CAP = 200_000       # the daily archive's notice names every held program whole (Dan's ruling [ap:32YZXP])
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
-                  r"|Sentinel tripwire|Standing seats|Inbox-\d{3,}")
+                  r"|Sentinel tripwire|Standing seats|Switchboard|Inbox-\d{3,}")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?, not Dan"
@@ -395,7 +397,7 @@ STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
 #   id=oc_steer@steer_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, Standing seats' sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
+#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, Standing seats' and the Switchboard's sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
 # ]
 def steer_stamp(message: str, who: dict | None) -> dict:
     import oc_stamp
@@ -405,7 +407,7 @@ def steer_stamp(message: str, who: dict | None) -> dict:
         sender, sender_kind = "allocator", "allocator"
     elif m and m.group("sender") == TRIPWIRE_SENDER:
         sender, sender_kind = "tripwire", "script"
-    elif m and m.group("sender") == STANDING_SENDER:
+    elif m and m.group("sender") in (STANDING_SENDER, SWITCHBOARD_SENDER):
         sender, sender_kind = "engine", "script"
     elif (tail := LABEL_TAIL.search(message or "")) and (tail.group("via") or tail.group("rvia")):
         # the inbox's relay of the primary's answer (`via Inbox-NNN` in its tail), whichever process sends it (the

@@ -329,3 +329,34 @@ def test_no_file_outside_meta_names_a_meta_table(planted):
     assert sorted(meta_tables_outside(planted, engine)) == ["scripts/engine/switchboard/planted.py names meta_programs",
                                                             "scripts/oc_planted.py names meta_sessions"]
     assert meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is
+
+
+# ------------------------------------------------------------------ R1 of the LOCK [ap:9KTKSP]: the Door's hook
+
+def door_imports_switchboard_or_meta(engine: Path) -> list[str]:
+    """``engine/door.py`` importing anything of ``engine.switchboard`` or ``engine.meta`` (R1: the Door takes the
+    digest as an injected message hook, installed by the keeper; it never imports the module above it)."""
+    import re
+    found = []
+    for node in ast.walk(ast.parse((engine / "door.py").read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = ("engine." if node.level else "") + (node.module or "")
+            names = [base] + [f"{base}.{alias.name}" for alias in node.names]
+        else:
+            continue
+        if any(re.search(r"(?:^|\.)(?:switchboard|meta)(?:\.|$)", n) for n in names):
+            found.append(f"door.py:{node.lineno} imports {names[0]}")
+    return found
+
+
+@pytest.mark.parametrize("line", ["from .switchboard import digest", "from .meta import Meta",
+                                  "import engine.switchboard.digest", "from engine import meta"])
+def test_r1_the_door_never_imports_the_switchboard_or_meta(planted, line):
+    engine = planted / "scripts" / "engine"
+    assert door_imports_switchboard_or_meta(engine) == []          # the repository as it is
+    door = engine / "door.py"
+    door.write_text(door.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")   # the planted violation
+    assert door_imports_switchboard_or_meta(engine) and door_imports_switchboard_or_meta(engine)[0].startswith(
+        "door.py:")
