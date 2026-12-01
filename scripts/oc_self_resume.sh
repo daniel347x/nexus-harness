@@ -10,8 +10,9 @@
 #   • hands everything else to oc_launch: the newest bound registry row is the caller; it may be busy; authority, briefs
 #     and model/variant default to that row's; a new row NNN+1 is written, the session created with the fixed title,
 #     the fixed ignition sent ("Resuming from [ap:PROG] …"), the sid bound, and the caller's row marked stopped · handed off.
-# Prints oc_launch's LAUNCHED block. Exit 0 = the successor is running. Non-zero = nothing was launched; fall back to
-# printing the paste line for the human ([ap:Q7LJJB] fallback).
+# Prints oc_launch's LAUNCHED block. Exit 0 = the successor is running. A non-zero exit does NOT prove nothing launched:
+# a successor can already exist after creation, ignition or binding (including an unfinished predecessor archival), so
+# reconcile it through oc_launch's existing recovery path before printing the paste line for the human ([ap:Q7LJJB]).
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 [ $# -ge 1 ] || { echo "usage: oc_self_resume.sh \"[ap:PROG]\" [--dry-run] [oc_launch flags]" >&2; exit 2; }

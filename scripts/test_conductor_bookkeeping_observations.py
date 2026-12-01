@@ -6,8 +6,13 @@ from pathlib import Path
 import pytest
 
 import conductor_bookkeeping as B
+import usage_db_phases
 from test_conductor_bookkeeping_forms import run_block
 from test_oc_step import StepRuntime, episode, execute, full_job, install, start_for
+from test_oc_handoff import (
+    test_handoff_carries_without_recounting,
+    test_handoff_state_and_open_prefix_size_tracking,
+)
 
 
 def test_stable_episode_updates_and_completion_clocks(tmp_path):
@@ -153,3 +158,34 @@ def test_interim_relay_clock_requires_the_actual_wait_and_piece_kind_is_explicit
     assert B.observe_return(author, observation_file=path)["kind"] == "seat"
     check = {**episode("cc-piece-check"), "kind": "in_series_piece_check", "series": "[ap:SERIES]"}
     assert B.observe_return(check, observation_file=path)["kind"] == "in_series_piece_check"
+
+
+LEDGER_PROGRAM = "[ap:PROG]"
+HANDOFF_WRAPPER = ("bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh "
+                   "handoff '[ap:PROG]' --file /tmp/opencode/handoff.yaml")
+HANDOFF_DIRECT = "python3 -B scripts/oc_handoff.py '[ap:PROG]' --file /tmp/opencode/handoff.yaml"
+LEGACY_SELF_RESUME = "bash scripts/oc_self_resume.sh '[ap:PROG]'"
+STEP_COMMAND = "bash scripts/oc.sh step '[ap:PAGE]' --max 3000"
+
+
+def conductor_life(command):
+    """One Conductor turn list: an ACT, a later closing span, then the end of that turn."""
+    return [
+        {"known": True, "context": 100, "tools": [
+            {"tool": "wf.anchor", "verb": "point.capture", "h": {"parent_handle": LEDGER_PROGRAM}}]},
+        {"known": True, "context": 110, "tools": []},
+        {"known": True, "context": 120, "tools": [{"tool": "shell", "cmd": command}]},
+        {"known": True, "context": 125, "tools": []},
+        {"known": True, "context": 130, "tools": []},
+    ]
+
+
+def test_handoff_command_marks_the_ledger_boundary():
+    """`oc.sh handoff` and direct `oc_handoff.py` are the closing marker; the dry run and non-closing verbs are not."""
+    for command in (LEGACY_SELF_RESUME, HANDOFF_WRAPPER, HANDOFF_DIRECT):
+        numbers, flag, loaded, act_kind = usage_db_phases.conductor_phases(conductor_life(command), LEDGER_PROGRAM)
+        assert numbers == [2, 2, 3, 3, 4]
+        assert (flag, loaded, act_kind) == (None, 100, "workflowy write")
+    for command in (HANDOFF_WRAPPER + " --dry-run", HANDOFF_DIRECT + " --dry-run",
+                    HANDOFF_WRAPPER + " --help", STEP_COMMAND):
+        assert usage_db_phases.conductor_phases(conductor_life(command), LEDGER_PROGRAM)[0] == [2, 2, 2, 2, 2]

@@ -3,7 +3,7 @@
 The Conductor supplies the rulings, classifications and assignments. This module
 carries them; it never selects a worker, accepts work or interprets U2's rules.
 The runtime supplies Workflowy and native-owner boundaries, not another transport.
-The public step adapter executes returns; hand-over execution is a later gate.
+The public step and hand-over adapters share these forms, projections and receipts.
 """
 from __future__ import annotations
 
@@ -1367,13 +1367,13 @@ def _wait_bound(compiled, max_s):
     return max_s if max_s is not None else 6900 if compiled["owner"] == "relay" else 3000
 
 
-def _card_preflight(card, *, kind, occasion=None):
+def _card_preflight(card, *, kind, occasion=None, parts=None):
     from program_cards import replace_parts
     if not card:
         return
     # The real pure owner validates text and the terminal report choice. Its previous
     # Purpose is a placeholder only for validating this projection, never a write.
-    parts = {"purpose": {"text": "Existing program purpose.", "rev": 1}}
+    parts = parts if parts is not None else {"purpose": {"text": "Existing program purpose.", "rev": 1}}
     kwargs = {k: v for k, v in card.items() if k in ("progress", "result", "owed", "report", "no_report")}
     if "result" in kwargs:
         kwargs["state"] = "halted" if occasion == "halt" else "done"
@@ -1524,10 +1524,10 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 #   id=conductor-bookkeeping@plan_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan the facts-only hand-over against current full or quick state with complete tidy inventory exact candidate edits report and measuring-only sizes; no writes or successor starts occur.,
+#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; use the existing self-resume dry run without writes or starts.,
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
-    """Read-only hand-over projection; later execution retains the existing launch owner."""
+    """Print the complete proposed stop while the existing launch owner supplies its own dry run."""
     submitted_text = getattr(request, "submitted_text", None) or yaml.safe_dump(
         {"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted_text, program)
@@ -1540,27 +1540,254 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
         "reason": request["reason"], "stopped_at": request["stopped_at"],
         "in_flight_note": copy.deepcopy(request.get("waits", [])),
         "pending_halt": copy.deepcopy(state["value"].get("pending_halt")),
-        "chat_only_notes": copy.deepcopy(request.get("chat_only_notes", [])),
+        "chat_only_notes": [{"handle": f"$chat_note_{index + 1}",
+                             **{key: item[key] for key in ("class", "speaker", "time", "at") if key in item}}
+                            for index, item in enumerate(request.get("chat_only_notes", []))],
+        "unhandled_returns": copy.deepcopy(request.get("unhandled_returns", [])),
         "next_step": request["next_step"], "next_reads": copy.deepcopy(request.get("next_reads", [])),
         "resume_sentence": f"You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from {program}.",
         "successor": None,
     }
     state_plan["after"]["handoff"] = handoff
+    state_plan["after"]["log_head"] = "$new_log"
+    # Log/tidy and the prepared baton are two acknowledged state updates.
+    state_plan["after"]["version"] = int(state["value"].get("version", 0)) + 2
     changes = {k: v for k, v in state_plan["after"].items()
                if k not in state["value"] or state["value"][k] != v}
     removals = set(state["value"]) - state_plan["after"].keys()
     state_plan["edits"], state_plan["note_after"] = _state_edits(state, changes, removals)
     after_state = state_adapter({**context["root"], "note": state_plan["note_after"]}, context["tree"]["nodes"]) if state["kind"] == "quick" else {
         "bytes": len(state_plan["note_after"].encode("utf-8"))}
-    _card_preflight(request["card"], kind=state["kind"], occasion=request["occasion"])
-    return {"kind": "handoff", "program": program, "input": request, "submitted_text": submitted_text,
-            "context": context, "state": state,
-            "state_plan": state_plan, "handoff": handoff, "report": copy.deepcopy(request["report"]),
-            "sizes": {"state": {"handle": state["handle"], "basis": state["basis"],
-                                "bytes_before_tidy": state["bytes"], "bytes_after_tidy": after_state["bytes"],
-                                "after_basis": "projected"}, "open_unit_prefixes": []},
-            "steps": ["export", "log and tidy", "write the baton", "check records", "file the account",
-                      "link HTML", "freeze", "seat the successor", "record successor", "card"]}
+    card = ({"progress": request["card"]["progress"]} if "progress" in request["card"] else {}) if (
+        request["occasion"] == "handoff") else copy.deepcopy(request["card"])
+    from program_cards import find_card, parse_note
+    card_tree = _Tree(context["tree"])
+    card_node = find_card(card_tree.children[card_tree.root["id"]], warn=lambda text: None)
+    parts = parse_note(card_node["note"]) if card_node else None
+    _card_preflight(card, kind=state["kind"], occasion=request["occasion"], parts=parts)
+    plan = {"kind": "handoff", "program": context["root"].get("ap_id") or program,
+             "input": request, "submitted_text": submitted_text,
+             "context": context, "state": state,
+             "state_plan": state_plan, "handoff": handoff, "report": copy.deepcopy(request["report"]),
+             "sizes": {"state": {"handle": state["handle"], "basis": state["basis"],
+                                 "bytes_before_tidy": state["bytes"], "bytes_after_tidy": after_state["bytes"],
+                                "after_basis": "projected"}, "open_unit_prefixes": _open_prefix_sizes(context)},
+             "card": card,
+             "steps": ["export", "log and tidy", "write the baton", "check records", "file the account",
+                       "link HTML", "freeze", "seat the successor", "record successor", "card"]}
+    return await _complete_handoff_plan(plan, runtime=runtime)
+
+
+def _open_prefix_sizes(context):
+    """Use the existing frontier walk; unavailable measurement data never gates a stop."""
+    if context["state"]["kind"] == "quick":
+        return []
+    tree = _Tree(context["tree"])
+    history = _History(tree, {}, context["policy"])
+    out = []
+    for unit in tree.nodes:
+        if not re.search(r"\bUnit\b", unit["title"]) or unit.get("completed"):
+            continue
+        row = {"unit": tree.ref(unit), "prefix": None, "bytes": None, "basis": "PREFIX note subtree UTF-8"}
+        try:
+            if history.final(unit):
+                continue
+            history.scope(unit)
+            frontier = next((f for f in history.frontiers if f["scope"] == tree.ref(unit)), {})
+            if frontier.get("prefix"):
+                prefix = tree.resolve(frontier["prefix"])
+                row.update(prefix=tree.ref(prefix), bytes=sum(
+                    len(node["note"].encode("utf-8")) for node in tree.nodes if tree.below(node, prefix)))
+            else:
+                row["reason"] = "This open unit has no accepted PREFIX."
+        except Exception as error:
+            row["reason"] = f"The PREFIX measurement is unavailable: {error}"
+        out.append(row)
+    return out
+
+
+def _handoff_rows(state):
+    value = state["value"]
+    if state["kind"] == "full":
+        rows = copy.deepcopy(value.get("in_flight", []))
+    else:
+        rows = copy.deepcopy(value.get("support", []))
+        if value.get("active_socket"):
+            sessions = value.get("worker_sessions") or []
+            rows.insert(0, {"socket": value["active_socket"], "session_id": sessions[-1] if sessions else None,
+                            "status": value.get("state")})
+    return [{**row, "socket": row.get("socket"), "session_id": row.get("session_id", row.get("session")),
+             "status": row.get("status", row.get("state"))} for row in rows]
+
+
+def _startup_facts(plan, state, *, observation_file, carried_ids=(), registry=None):
+    from oc_binding import row_session_id
+    from oc_archive_inventory import decode_record
+    rows = registry if registry is not None else plan["context"]["registry"]
+    numbers = [int(r.get("number", r.get("n", 0))) for r in rows]
+    reservations = [r for r in rows if not row_session_id(r) and r.get("state") == "registered"]
+    # Reuse the existing lexical handle decoder. Plain YAML can turn an
+    # unquoted numeric UUID prefix such as 01234567 into a different integer.
+    decoded = decode_record(state["note"], state["key"]) or state["value"]
+    scopes = decoded.get("active_scopes", [])
+    if not isinstance(scopes, list):
+        scopes = [scopes] if scopes is not None else []
+    return {
+        "schema_version": 1, "program": plan["program"],
+        "state": {"handle": state["handle"], "version": int(state["value"].get("version", 0)),
+                  "updated": state["value"].get("updated")},
+        "predecessor": {"number": plan["input"]["session_number"], "session_id": row_session_id(plan["session"])},
+        "successor_number": max(numbers) if reservations else max(numbers, default=0) + 1,
+        "unresolved": _handoff_rows(state), "next_step": state["value"].get("next_step") or plan["input"]["next_step"],
+        "active_scopes": copy.deepcopy(scopes),
+        "return_observations": {"path": str(observation_file), "carried_ids": list(carried_ids)},
+        "unreviewed_arrivals": list(plan["state_plan"]["unreviewed_arrivals"]),
+    }
+
+
+def _handoff_report_body(plan, *, sizes, recorded_at, author, human=None, continuation=False):
+    request, session = plan["input"], plan["session"]
+    from oc_binding import row_session_id
+    header = {
+        "schema_version": 1, "program": plan["program"], "session_number": request["session_number"],
+        "opencode_session_id": row_session_id(session) if row_session_id(session).startswith("ses_") else None,
+        "recorded_at": recorded_at, "author": author,
+        "reconstructed": False, "occasion": request["occasion"],
+        "observed_state": request["report"]["observed_state"], "conductor_state": plan["state"]["handle"],
+    }
+    if row_session_id(session).startswith("cc-"):
+        header["execution"] = {"backend": "claude", "id": row_session_id(session)}
+    pointer = f"For the human → {human}" if human else "<!-- handoff-human:" + request["id"] + " -->"
+    text = (f"## Continuation · {recorded_at}\n\n" if continuation else "") + pointer + "\n\n"
+    text += _fenced({"conductor_report_update" if continuation else "conductor_report": header})
+    text += "\n" + request["report"]["summary"] + "\n"
+    for key, heading in (("deliverables", "Deliverables"), ("evidence", "Evidence"),
+                         ("direct_worker_steers", "Direct worker steers"), ("allocator_lines", "Allocator lines")):
+        items = request["report"].get(key, [])
+        if key in ("direct_worker_steers", "allocator_lines") and not items:
+            continue
+        text += "\n## " + heading + "\n\n" + (
+            "\n".join("- " + (item if isinstance(item, str) else _json(item)) for item in items) if items else "None supplied.") + "\n"
+    text += (f"\n## Continuation\n\nLive continuation → {plan['state']['handle']} · "
+             "Its handoff and next step remain authoritative; successor facts are recorded there and in the run receipt.\n")
+    text += "\n## Size observations\n\n" + _fenced({"sizes": sizes})
+    return text
+
+
+def _handoff_human_body(text, sizes, report):
+    measured = sizes["state"]
+    lines = [text, "", f"State: {measured['bytes_before_tidy']} → {measured['bytes_after_tidy']} UTF-8 bytes "
+             f"({measured['after_basis']}; {measured['handle']})."]
+    for prefix in sizes["open_unit_prefixes"]:
+        lines.append(f"Open unit {prefix['unit']}: " + (
+            f"PREFIX {prefix['prefix']} · {prefix['bytes']} UTF-8 note-subtree bytes." if prefix["prefix"] else
+            "No accepted PREFIX byte observation; " + prefix.get("reason", "the measurement is unavailable.")))
+    lines += ["", f"Full record → {report}"]
+    return "\n".join(lines) + "\n"
+
+
+async def _complete_handoff_plan(plan, *, runtime):
+    from oc_binding import row_session_id
+    request, context, state = plan["input"], plan["context"], plan["state"]
+    sessions = [r for r in context["registry"] if int(r.get("number", r.get("n", 0))) == request["session_number"]]
+    _require(len(sessions) == 1 and row_session_id(sessions[0]),
+             "The hand-over session number must name its existing bound registry row.", code="registry_invalid")
+    plan["session"] = copy.deepcopy(sessions[0])
+    _require(request["report"]["observed_state"] in ("in_progress", "blocked", "work_complete"),
+             "report.observed_state must be in_progress, blocked or work_complete.")
+    for index, note in enumerate(request.get("chat_only_notes", [])):
+        _text(note.get("text", note.get("fact")), f"chat_only_notes[{index}] exact words or fact")
+        _text(note.get("speaker"), f"chat_only_notes[{index}].speaker")
+        _text(note.get("time", note.get("at")), f"chat_only_notes[{index}].time")
+    for item in request.get("tethers", []):
+        await _resolve_reference(runtime, _handle(item.get("handle"), "tether.handle"), context["tree"])
+        _text(item.get("line"), "tether.line")
+    if request["card"].get("report"):
+        await _resolve_reference(runtime, _handle(request["card"]["report"], "card.report"), context["tree"])
+    for item in request.get("development_artifacts", []):
+        _text(item.get("root"), "development_artifacts.root")
+        _require(Path(item["root"]).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", item["root"]),
+                 "A retained development root must be a literal absolute path.")
+        _text(item.get("needs"), "development_artifacts.needs")
+        _text(item.get("release"), "development_artifacts.release")
+    tree = _Tree(context["tree"])
+    work = [n for n in tree.nodes if n["parent_id"] == tree.root["id"] and
+            re.search(r"📁\s*Working notes", n["title"])]
+    plan["working_notes"] = tree.ref(work[0]) if work else plan["program"]
+    artifacts = [n for n in tree.nodes if n["parent_id"] == tree.root["id"] and
+                 "Development artifacts" in n["title"]]
+    _require(len(artifacts) <= 1, "The program's development artifacts list is ambiguous.")
+    plan["artifacts_home"] = tree.ref(artifacts[0]) if artifacts else None
+    reports = [n for n in tree.nodes if (_record(n["note"], "conductor_report") or {}).get(
+        "session_number") == request["session_number"] and tree.administrative(n)]
+    linked = sessions[0].get("report")
+    if linked:
+        name, note = await runtime.wf.read_note(linked)
+        header = _record(note, "conductor_report", required=True)
+        _require(header.get("session_number") == request["session_number"],
+                 "The existing registry report belongs to another numbered session.")
+        plan["existing_report"] = {"handle": linked, "name": name, "note": note}
+    else:
+        _require(len(reports) <= 1, "This numbered session has several Conductor Reports; reconcile its registry link.")
+        plan["existing_report"] = ({"handle": tree.ref(reports[0]), "name": reports[0]["name"],
+                                    "note": reports[0]["note"]} if reports else None)
+    # The old baton is record before its replacement, even when no memory line is retired.
+    if state["value"].get("handoff"):
+        part = _source_fields(state["note"], state["key"])["handoff"]
+        plan["state_plan"]["retired"].append({
+            "class": "record", "id": "handoff", "source": state["handle"],
+            "content": state["note"][part["start"]:part["end"]],
+            "reason": "This session supplied its next hand-over record.", "retirement_source": state["handle"]})
+    journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
+    plan["export"] = {"handle": state["handle"], "note": state["note"], "window": state["window"],
+                      "sha256": _digest(state["note"]), "window_sha256": _digest(state["window"])}
+    plan["inventory"] = copy.deepcopy(plan["state_plan"]["inventory"])
+    plan["candidate"] = {"note": plan["state_plan"]["note_after"], "handoff": plan["handoff"],
+                         "basis": "Planned capture handles are symbolic until their acknowledged creation."}
+    plan["log"] = log_note(plan, journal)
+    plan["registry_link"] = {"program": plan["program"], "number": request["session_number"],
+                             "report": "The numbered session's Report created or continued by this operation.",
+                             "close_after_link": request["occasion"] != "handoff"}
+    plan["html_link"] = ({"command": ["html", "land", request["card"]["report"], "--human", "$new_human"],
+                          "before": "Freeze the new human child."} if request["occasion"] in ("work_complete", "seal")
+                         and request["card"].get("report") else {"noop": "This stop has no supplied HTML report to link."})
+    plan["tethers"], plan["development_artifacts"] = request.get("tethers", []), request.get("development_artifacts", [])
+    plan["report_note"] = _handoff_report_body(plan, sizes=plan["sizes"], recorded_at=_clock(runtime),
+                                               author=f"Conductor -{request['session_number']:03d}",
+                                               continuation=bool(plan["existing_report"]))
+    plan["human_note"] = _handoff_human_body(request["report"]["human"], plan["sizes"], "The numbered session's Report.")
+    pins = []
+    if request["occasion"] == "halt":
+        pins = [state["handle"], *[r["socket"] for r in _handoff_rows(state) if r.get("socket")]]
+        halt = state["value"].get("pending_halt")
+        if isinstance(halt, dict):
+            pins += [value for key, value in halt.items() if key in ("handle", "record", "page", "human") and
+                     isinstance(value, str) and HANDLE.match(value)]
+        writable = state["value"].get("keep_writable") or {}
+        if isinstance(writable, dict):
+            pins += [_handle(value, "keep_writable node", locator=True) for value in writable.get("nodes", [])]
+    plan["halt_pins"] = list(dict.fromkeys(pins))
+    known, limitations = _known_handoff_observations(journal.program_directory)
+    carried = [identifier for identifier, row in known.items() if not row.get("handled_at")]
+    carried += [item.get("observation", item).get("return_id") for item in request.get("unhandled_returns", [])]
+    plan["observation_preview"] = {"path": str(journal.observation_file), "limitations": limitations}
+    plan["startup_facts"] = _startup_facts(
+        plan, {**state, "value": plan["state_plan"]["after"]}, observation_file=journal.observation_file,
+        carried_ids=list(dict.fromkeys(i for i in carried if i)))
+    # The dry-run launch owner is read-only; it does not require a throwaway facts file.
+    hook = getattr(runtime, "plan_self_resume", None)
+    plan["self_resume"] = await _await(hook(plan["program"])) if request["occasion"] == "handoff" and hook else {
+        "noop": "Only a context hand-over seats a successor."}
+    if request["occasion"] == "handoff" and hook:
+        _require(plan["self_resume"].get("raw_exit") == 0,
+                 "The existing self-resume dry run refused: " + plan["self_resume"].get("output", ""),
+                 code="launch_preflight")
+        actual = plan["self_resume"].get("predecessor")
+        if actual:
+            _require(actual["number"] == request["session_number"] and actual["session_id"] == row_session_id(plan["session"]),
+                     "The file's numbered session differs from the existing self-resume owner's predecessor.",
+                     code="launch_preflight")
+    return plan
 
 
 def _journal_values(value):
@@ -1624,7 +1851,7 @@ async def _file_lock(path):
 #   id=conductor-bookkeeping@OperationJournal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Keep one atomically published input and resumable effect journal per operation with execution and short mutation locks; expose native ids waits opaque U2 mappings and measuring facts without another registry.,
+#   comment=Keep one atomically published input and resumable effect journal per operation with execution and short mutation locks; project native ids waits opaque U2 mappings hand-over sizes and actual successor evidence while detailed process output stays local and no second registry is created.,
 # ]
 class OperationJournal:
     """Durable evidence for one operation, never another Conductor or session registry."""
@@ -1769,9 +1996,16 @@ class OperationJournal:
             "pending": copy.deepcopy(self.data.get("pending", {})),
         }
         for key in ("then", "on_return", "records_check", "waits", "observations", "state_handle",
-                    "state_bytes_after", "state_bytes_basis", "state_bytes_measured_at", "tidy_inventory"):
+                    "state_bytes_after", "state_bytes_basis", "state_bytes_measured_at", "tidy_inventory",
+                    "sizes", "startup_facts", "registry_link", "owner_effects", "manual_resume"):
             if key in self.data:
                 value[key] = copy.deepcopy(self.data[key])
+        if "successor" in self.data:
+            value["successor"] = {key: copy.deepcopy(item) for key, item in self.data["successor"].items()
+                                  if key not in ("output", "native_evidence")}
+            if self.data["successor"].get("native_evidence"):
+                value["successor"]["native_evidence"] = {key: copy.deepcopy(item) for key, item in
+                    self.data["successor"]["native_evidence"].items() if key != "record"}
         value["starts"] = {key: {k: copy.deepcopy(v) for k, v in receipt.items()
                                  if k not in ("output", "compiled", "evidence")}
                            for key, receipt in self.data.get("starts", {}).items()}
@@ -3025,6 +3259,485 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
         return copy.deepcopy(journal.data)
 
 
+async def _saved_handoff(program, request, *, runtime):
+    """A repeated stop resumes its accepted snapshot, even after its predecessor is archived."""
+    base = Path(getattr(runtime, "journal_directory", None) or
+                Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
+    core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", program)
+    directory = base / core[1].upper() if core else base
+    candidates = []
+    identity = None
+    for path in directory.glob("*/input.json" if core else "*/*/input.json") if directory.exists() else ():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        plan = saved["plan"]
+        if (plan["kind"] != "handoff" or plan["input"]["id"] != request["id"] or
+                plan["input"]["session_number"] != request["session_number"]):
+            continue
+        saved_core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", plan["program"])
+        same = program in (plan["program"], saved["identity"][0]) or bool(
+            core and saved_core and core[1].upper() == saved_core[1].upper())
+        if not same and not core:
+            if identity is None:
+                identity = await _resolve_reference(runtime, program)
+            same = saved["identity"][0] in (identity.get("uuid"), identity.get("id"))
+        if same:
+            candidates.append(plan)
+    _require(len(candidates) <= 1, "The hand-over identity names several stored operations.", code="input_conflict")
+    return candidates[0] if candidates else None
+
+
+async def _append_handoff_text(journal, name, *, runtime, target, text):
+    """Append authored receipts without rewriting anyone else's existing note."""
+    stored = journal.data["effects"].get(name)
+    if stored and stored["verb"] == "edit":
+        params = stored["params"]
+        return await exact_edit(journal, name, runtime=runtime, target=target,
+                                search=params["note_search"], replacement=params["note_replace"])
+    _, note = await runtime.wf.read_note(target)
+    if stored is None and note:
+        edit = _exact_edit(note, len(note), len(note), text)
+        return await exact_edit(journal, name, runtime=runtime, target=target,
+                                search=edit["search"], replacement=edit["replace"])
+    params = {"node_handle": target, "text": text, "separator": ""}
+    async def proof(effect):
+        _, live = await runtime.wf.read_note(target)
+        _require(live.startswith(text), "The appended receipt readback differs.", step=name, outcome="unknown")
+        return {"target": target, "readback": {"note_sha256": _digest(live)}}
+    async def reconcile(effect):
+        _, live = await runtime.wf.read_note(target)
+        return await proof(effect) if live.startswith(text) else None
+    return await keyed_effect(journal, name, runtime=runtime, family="node", verb="append_note",
+                              params=params, verify=proof, reconcile=reconcile)
+
+
+async def _handoff_owner(journal, name, call):
+    """Retain an existing idempotent owner's intent, raw outcome and recovery receipt."""
+    effects = journal.data.setdefault("owner_effects", {})
+    if effects.get(name, {}).get("status") == "completed":
+        return copy.deepcopy(effects[name]["result"])
+    receipt = effects.setdefault(name, {"status": "in progress"})
+    journal.save()
+    await _checkpoint(journal.runtime, "before owner call", name, journal)
+    try:
+        result = await _await(call())
+    except Exception as error:
+        receipt.update(status="unknown", error=str(error))
+        journal.save()
+        raise BookkeepingError(f"The existing {name} owner needs reconciliation: {error}",
+                               code="owner_incomplete", step=name, outcome="unknown") from error
+    receipt.update(status="completed", result=_journal_values(result), error=None)
+    journal.save()
+    journal.recovered(name)
+    await _checkpoint(journal.runtime, "after owner acknowledgement", name, journal)
+    return result
+
+
+def _known_handoff_observations(directory):
+    """Read complete published lines and pending durable episodes without creating files."""
+    directory = Path(directory)
+    path, known, limitations = directory / "returns.jsonl", {}, []
+    def retain(row):
+        identifier = row.get("return_id")
+        if not identifier:
+            return
+        previous = known.get(identifier, {})
+        if previous.get("handled_at") and not row.get("handled_at"):
+            return
+        merged = {**previous, **copy.deepcopy(row)}
+        if previous.get("returned_at"):
+            merged["returned_at"] = previous["returned_at"]
+        for key in ("base_call_ids", "fork_call_ids"):
+            if key in previous or key in row:
+                merged[key] = list(dict.fromkeys([*previous.get(key, []), *row.get(key, [])]))
+        known[identifier] = merged
+    if path.exists():
+        lock = path.with_suffix(".lock")
+        stream = lock.open("rb") if lock.exists() else None
+        try:
+            if stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
+            raw = path.read_bytes()
+            complete = raw[:raw.rfind(b"\n") + 1]
+            for line in complete.splitlines():
+                retain(json.loads(line))
+            if len(complete) != len(raw):
+                limitations.append("The final return-observation line is incomplete; its durable episode remains owed.")
+        except Exception as error:
+            limitations.append(f"The existing return projection could not be completely read: {error}")
+        finally:
+            if stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                stream.close()
+    for source in directory.glob("*/journal.json") if directory.exists() else ():
+        try:
+            data = json.loads(source.read_text(encoding="utf-8"))
+            for record in data.get("observation_records", {}).values():
+                retain(record["value"])
+        except Exception as error:
+            limitations.append(f"Pending return evidence in {source} is unavailable: {error}")
+    return known, limitations
+
+
+async def _carry_handoff_observations(journal, *, runtime):
+    """Flush known unhandled episodes, never the stop, successor or a running wait."""
+    if not journal.data.get("handoff_observations_loaded"):
+        known, limitations = _known_handoff_observations(journal.program_directory)
+        for limitation in limitations:
+            if limitation not in journal.data.setdefault("observation_limitations", []):
+                journal.data["observation_limitations"].append(limitation)
+        for identifier, row in known.items():
+            if not row.get("handled_at"):
+                journal.data.setdefault("observation_records", {})["carried " + identifier] = {
+                    "value": row, "published": False}
+        for index, item in enumerate(journal.plan["input"].get("unhandled_returns", [])):
+            try:
+                value = copy.deepcopy(item.get("observation"))
+                if value is None and item.get("return_id"):
+                    value = copy.deepcopy(item)
+                if value is None and item.get("socket"):
+                    hook = getattr(runtime, "returned_observation", None)
+                    value = await _await(hook(item, plan=journal.plan)) if hook else None
+                if value and value.get("return_id"):
+                    value["program"] = journal.program
+                    journal.data.setdefault("observation_records", {})["carried " + value["return_id"]] = {
+                        "value": value, "published": False}
+                else:
+                    journal.data.setdefault("observation_limitations", []).append(
+                        f"Unhandled return {index + 1} has no established completion episode; it remains in the baton.")
+            except Exception as error:
+                journal.data.setdefault("observation_limitations", []).append(
+                    f"Unhandled return {index + 1} observation is unavailable: {error}")
+        journal.data["handoff_observations_loaded"] = True
+        journal.save()
+    await _flush_observations(journal)
+
+
+async def _handoff_log_and_tidy(journal, *, runtime):
+    plan = journal.plan
+    content = journal.data["effects"].get("handoff log capture", {}).get("params", {}).get("content") or log_note(plan, journal)
+    log = await capture_artifact(journal, "handoff log capture", runtime=runtime, parent=plan["program"],
+                                 title=f"Conductor log · {journal.operation}", content=content)
+    journal.data["produce"]["log"] = log
+    journal.save()
+    await _freeze_artifact(journal, "handoff log freeze", runtime=runtime, target=log, source=plan["state"]["handle"])
+    desired = copy.deepcopy(plan["state_plan"]["after"])
+    for field in ("next_step", "handoff"):
+        if field in plan["state_plan"]["before"]:
+            desired[field] = copy.deepcopy(plan["state_plan"]["before"][field])
+        else:
+            desired.pop(field, None)
+    desired["log_head"] = log
+    await _state_phase(journal, "log and tidy", desired, runtime=runtime)
+    journal.data["tidied_state"] = desired
+    journal.data["tidy_inventory"] = copy.deepcopy(plan["inventory"])
+    journal.save()
+
+
+async def _handoff_baton(journal, *, runtime):
+    plan, captures = journal.plan, []
+    for index, item in enumerate(plan["input"].get("chat_only_notes", [])):
+        target = await capture_artifact(
+            journal, "chat note " + str(index), runtime=runtime, parent=plan["working_notes"],
+            title=f"Working note · {journal.operation} · {index + 1}",
+            content=_fenced({"conductor_chat_note": {"program": journal.program, "operation": journal.operation,
+                                                     **copy.deepcopy(item)}}))
+        captures.append({"handle": target, **{key: item[key] for key in ("class", "speaker", "time", "at") if key in item}})
+    desired = copy.deepcopy(plan["state_plan"]["after"])
+    desired["log_head"] = journal.data["produce"]["log"]
+    desired["handoff"]["chat_only_notes"] = captures
+    desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
+    await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
+    _, note = await runtime.wf.read_note(plan["state"]["handle"])
+    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+        plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
+    journal.data["sizes"] = copy.deepcopy(plan["sizes"])
+    journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")
+    journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": _digest(note)}
+    journal.save()
+
+
+async def _link_handoff_report(journal, *, runtime, report):
+    """Use the registry owner's exact row projection, not another sessions serializer."""
+    name = "registry report link"
+    stored = journal.data["effects"].get(name)
+    if stored:
+        params = stored["params"]
+        await exact_edit(journal, name, runtime=runtime, target=journal.program,
+                         search=params["note_search"], replacement=params["note_replace"])
+    else:
+        from oc_registry import sessions_block
+        _, note = await runtime.wf.read_note(journal.program)
+        _, _, records = sessions_block(note)
+        matches = [(row, raw) for row, raw in records if int(row.get("number", row.get("n", 0))) ==
+                   journal.plan["input"]["session_number"]]
+        if not matches:
+            activate = getattr(runtime, "activate_handoff_row", None)
+            _require(activate and journal.plan["existing_report"],
+                     "The stopping session's live registry row is unavailable; reconcile its existing row.",
+                     step=name, outcome="unknown")
+            await _handoff_owner(journal, "registry activate", lambda: activate(
+                journal.program, journal.plan["input"]["session_number"], journal=journal))
+            _, note = await runtime.wf.read_note(journal.program)
+            _, _, records = sessions_block(note)
+            matches = [(row, raw) for row, raw in records if int(row.get("number", row.get("n", 0))) ==
+                       journal.plan["input"]["session_number"]]
+        _require(len(matches) == 1, "The stopping session's registry row is ambiguous.", step=name, outcome="unknown")
+        row, raw = matches[0]
+        if row.get("report") != report:
+            # sessions_block owns row identity. Change only this row's report
+            # scalar, preserving flow style, comments, bindings and unknown keys.
+            mapping = yaml.compose(raw).value[0]
+            field = next((value for key, value in mapping.value if key.value == "report"), None)
+            text = json.dumps(report, ensure_ascii=False)
+            if field:
+                replacement = raw[:field.start_mark.index] + text + raw[field.end_mark.index:]
+            elif mapping.flow_style:
+                at = mapping.end_mark.index - 1
+                replacement = raw[:at] + (", " if mapping.value else "") + "report: " + text + raw[at:]
+            else:
+                indent = mapping.value[0][0].start_mark.column
+                replacement = raw + "\n" + " " * indent + "report: " + text
+            await exact_edit(journal, name, runtime=runtime, target=journal.program, search=raw, replacement=replacement)
+    journal.data["registry_link"] = {"program": journal.program, "number": journal.plan["input"]["session_number"],
+                                      "report": report}
+    journal.save()
+
+
+async def _handoff_account(journal, *, runtime):
+    plan, request = journal.plan, journal.plan["input"]
+    for index, item in enumerate(request.get("tethers", [])):
+        await _append_handoff_text(journal, "tether receipt " + str(index), runtime=runtime,
+                                   target=item["handle"], text="\n" + item["line"] + "\n")
+    if request.get("development_artifacts"):
+        home = plan["artifacts_home"] or journal.data["produce"].get("artifacts")
+        text = "\n" + "\n".join(f"- {item['root']} · {item['needs']} · {item['release']}"
+                                for item in request["development_artifacts"]) + "\n"
+        if home:
+            await _append_handoff_text(journal, "development artifacts", runtime=runtime, target=home, text=text)
+        else:
+            home = await capture_artifact(journal, "development artifacts", runtime=runtime, parent=plan["program"],
+                                          title="🧹 Development artifacts", content=text)
+        journal.data["produce"]["artifacts"] = home
+        journal.save()
+    existing = plan["existing_report"]
+    if existing:
+        report = existing["handle"]
+        if re.search(r"(?:^|\s)#frozen\b", existing["name"]):
+            async def verify(effect):
+                detail = effect["result"].get("detail", effect["result"])
+                _require(not detail.get("refused") and detail.get("thawed"), "The owned Report was not unfrozen.",
+                         step="report continuation unfreeze", outcome="unknown")
+                return {"target": report}
+            await keyed_effect(journal, "report continuation unfreeze", runtime=runtime, family="node", verb="unfreeze",
+                               params={"handles": [report], "reason": "The same numbered session continues its Report.",
+                                       "by": f"Conductor -{request['session_number']:03d}"}, verify=verify)
+        text = _handoff_report_body(plan, sizes=journal.data["sizes"], recorded_at=plan["state_plan"]["after"]["updated"],
+                                    author=f"Conductor -{request['session_number']:03d}", continuation=True)
+        await _append_handoff_text(journal, "report continuation", runtime=runtime, target=report, text="\n\n" + text)
+    else:
+        text = _handoff_report_body(plan, sizes=journal.data["sizes"], recorded_at=plan["state_plan"]["after"]["updated"],
+                                    author=f"Conductor -{request['session_number']:03d}")
+        report = await capture_artifact(journal, "report capture", runtime=runtime, parent=plan["program"],
+                                         title=f"Conductor Report · {request['session_number']:03d}", content=text,
+                                         tags=["prog-report--expand"])
+    journal.data["produce"]["report"] = report
+    journal.save()
+    human = await capture_artifact(
+        journal, "report human capture", runtime=runtime, parent=report,
+        title=("🗣️ For the human · continuation " + plan["state_plan"]["after"]["updated"] if existing else
+               f"🗣️ For the human · Conductor Report {request['session_number']:03d}"), tags=["prog-human"],
+        content=_handoff_human_body(request["report"]["human"], journal.data["sizes"], report))
+    journal.data["produce"]["human"] = human
+    journal.save()
+    name = "report human pointer"
+    stored = journal.data["effects"].get(name)
+    marker = "<!-- handoff-human:" + request["id"] + " -->"
+    await exact_edit(journal, name, runtime=runtime, target=report,
+                     search=stored["params"]["note_search"] if stored else marker,
+                     replacement=stored["params"]["note_replace"] if stored else f"For the human → {human}")
+    await _link_handoff_report(journal, runtime=runtime, report=report)
+    if request["occasion"] != "handoff":
+        await _handoff_owner(journal, "registry close", lambda: runtime.close_handoff_row(
+            journal.program, request["session_number"], report, journal=journal))
+    if plan["halt_pins"]:
+        async def verify(effect):
+            detail = effect["result"].get("detail", effect["result"])
+            _require(not detail.get("refused") and detail.get("pinned"), "The HALT pins were not acknowledged.",
+                     step="halt pins", outcome="unknown")
+            return {"readback": {"pinned": detail["pinned"]}}
+        await keyed_effect(journal, "halt pins", runtime=runtime, family="node", verb="pin",
+                           params={"handles": plan["halt_pins"], "reason": "These pages remain writable when the halted program resumes.",
+                                   "by": f"Conductor -{request['session_number']:03d}"}, verify=verify)
+
+
+async def _handoff_seat(journal, *, runtime):
+    if journal.plan["input"]["occasion"] != "handoff":
+        journal.data["successor"] = {"status": "not requested", "reason": "This is a terminal stop, not a context hand-over."}
+        journal.save()
+        return
+    receipt = journal.data.get("successor")
+    if receipt is None:
+        context = await _context(journal.program, runtime)
+        carried = list(dict.fromkeys(r["value"]["return_id"] for r in journal.data.get("observation_records", {}).values()))
+        facts = _startup_facts(journal.plan, context["state"], observation_file=journal.observation_file,
+                               carried_ids=carried, registry=context["registry"])
+        journal.data["startup_facts"] = facts
+        journal.data["successor"] = receipt = {"status": "in progress", "phase": "intent",
+                                               "number": facts["successor_number"]}
+        journal.save()
+        await _checkpoint(runtime, "after native intent", "self-resume", journal)
+        try:
+            receipt.update(await _await(runtime.launch_handoff(journal=journal, facts=facts)))
+            journal.save()
+            await _checkpoint(runtime, "after native acknowledgement", "self-resume", journal)
+        except Exception as error:
+            receipt.update(status="unknown", error=str(error))
+            journal.save()
+    if receipt.get("status") != "bound":
+        hook = getattr(runtime, "reconcile_handoff", None)
+        proof = await _await(hook(journal=journal, receipt=receipt)) if hook else None
+        if proof:
+            receipt.update(proof)
+            journal.save()
+        if receipt.get("status") == "not sent" and receipt.get("not_sent") is True:
+            receipt.update(await _await(runtime.launch_handoff(journal=journal, facts=journal.data["startup_facts"])))
+            journal.save()
+    if receipt.get("status") != "bound":
+        if receipt.get("status") == "absent" and receipt.get("absence_proven"):
+            journal.data["manual_resume"] = journal.plan["handoff"]["resume_sentence"]
+            journal.save()
+        raise BookkeepingError(receipt.get("error") or "The successor outcome needs the existing launch reconciliation; no replacement was started.",
+                               code="successor_incomplete", step="seat the successor",
+                               outcome="failed" if receipt.get("status") == "absent" and receipt.get("absence_proven") else "unknown")
+    journal.recovered("seat the successor")
+
+
+async def _handoff_successor_record(journal, *, runtime):
+    receipt = journal.data["successor"]
+    if receipt["status"] != "bound":
+        return
+    _, note = await runtime.wf.read_note(journal.plan["state"]["handle"])
+    live = _record(note, journal.plan["state"]["key"], required=True)
+    _require(isinstance(live.get("handoff"), dict),
+             "The live hand-over block changed before successor recording; preserve it and reconcile the bound successor.",
+             code="state_conflict", step="record successor", outcome="unknown")
+    desired = copy.deepcopy(live)
+    desired["handoff"]["successor"] = {
+        "number": receipt["number"], "session_id": receipt["target"], "seated_at": receipt.get("seated_at") or _clock(runtime),
+        "by": "self-resume", "backend": "claude" if receipt["target"].startswith("cc-") else "opencode",
+    }
+    if receipt["target"].startswith("ses_"):
+        desired["handoff"]["successor"]["opencode_session_id"] = receipt["target"]
+    else:
+        desired["handoff"]["successor"]["execution"] = {"backend": "claude", "id": receipt["target"]}
+    await _state_phase(journal, "record successor", desired, runtime=runtime, baseline=live)
+    if not receipt.get("predecessor_archived"):
+        await _handoff_owner(journal, "predecessor archive", lambda: runtime.close_handoff_row(
+            journal.program, journal.plan["input"]["session_number"], journal.data["produce"]["report"], journal=journal))
+        receipt["predecessor_archived"] = True
+        journal.save()
+
+
+@asynccontextmanager
+async def _handoff_mutation_section(journal, step):
+    if step == "seat the successor":
+        # The existing owner may wait on native readiness or a first send.
+        # Keep the operation lock, not the program's short mutation section.
+        yield
+    else:
+        async with journal.mutating_program():
+            yield
+
+
+# @beacon[
+#   id=conductor-bookkeeping@execute_handoff,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Execute or resume the authored stop through frozen log tidy baton Report human registry HTML before freeze and existing self-resume outside the short mutation section; retain uncertain successors carried return ids and measuring-only sizes without deciding what to keep or replacing a doubtful launch.,
+# ]
+async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
+    """Resume each stored effect; release the short mutation section across native launch waits."""
+    submitted = getattr(request, "submitted_text", None) or yaml.safe_dump({"handoff_request": dict(request)}, sort_keys=False)
+    request = parse_handoff_file(submitted, program)
+    plan = await _saved_handoff(program, request, runtime=runtime)
+    plan = plan or await plan_handoff(program, request, runtime=runtime)
+    _require(plan["state_plan"]["selection_complete"],
+             "Every entry in the reviewed tidy inventory needs its keep or retire disposition before execution.")
+    journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
+    journal.runtime = runtime
+    async with journal.executing():
+        journal.initialize()
+        plan = journal.plan
+        if journal.data["outcome"] == "completed":
+            await _carry_handoff_observations(journal, runtime=runtime)
+            await publish_receipt(journal, runtime=runtime)
+            return copy.deepcopy(journal.data)
+        try:
+            for step in plan["steps"]:
+                if journal.data["steps"].get(step, {}).get("status") == "completed":
+                    continue
+                async with _handoff_mutation_section(journal, step):
+                    journal.step(step, "in progress")
+                    if step == "export":
+                        _, note = await runtime.wf.read_note(plan["state"]["handle"])
+                        _require(_digest(note) == plan["export"]["sha256"],
+                                 "The state changed after preflight; preserve the live note and reconcile this plan.",
+                                 code="state_conflict", step="export", outcome="unknown")
+                        journal.data["export"] = copy.deepcopy(plan["export"])
+                        journal.save()
+                        await publish_receipt(journal, runtime=runtime, create_only=True)
+                    elif step == "log and tidy":
+                        await _handoff_log_and_tidy(journal, runtime=runtime)
+                    elif step == "write the baton":
+                        await _handoff_baton(journal, runtime=runtime)
+                        await _carry_handoff_observations(journal, runtime=runtime)
+                    elif step == "check records":
+                        checked = await _await(runtime.check_records(plan, journal=journal))
+                        journal.data["records_check"] = checked
+                        journal.save()
+                        _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
+                                 code="records_invalid", step=step)
+                    elif step == "file the account":
+                        await _handoff_account(journal, runtime=runtime)
+                    elif step == "link HTML":
+                        if plan["html_link"].get("command"):
+                            await _handoff_owner(journal, "HTML landing", lambda: runtime.land_handoff_html(
+                                plan["input"]["card"]["report"], journal.data["produce"]["human"], journal=journal))
+                        else:
+                            journal.data.setdefault("owner_effects", {})["HTML landing"] = {
+                                "status": "completed", "result": copy.deepcopy(plan["html_link"])}
+                            journal.save()
+                    elif step == "freeze":
+                        for kind in ("human", "report"):
+                            await _freeze_artifact(
+                                journal, "report human freeze" if kind == "human" else "report freeze", runtime=runtime,
+                                target=journal.data["produce"][kind], source=plan["state"]["handle"])
+                    elif step == "seat the successor":
+                        await _handoff_seat(journal, runtime=runtime)
+                    elif step == "record successor":
+                        await _handoff_successor_record(journal, runtime=runtime)
+                    elif step == "card":
+                        await _handoff_owner(journal, "card", lambda: runtime.write_card(
+                            plan["program"], plan["card"], journal=journal))
+                    journal.step(step, "completed")
+                    journal.recovered(step)
+                    await _checkpoint(runtime, "after handoff step", step, journal)
+        except Exception as error:
+            step = error.step if isinstance(error, BookkeepingError) else journal.data.get("current_step", "handoff")
+            journal.failure(step, error.outcome if isinstance(error, BookkeepingError) else "failed", str(error))
+        journal.data["outcome"] = ("unknown" if any(v["outcome"] == "unknown" for v in journal.data.get("pending", {}).values())
+                                    else "failed" if journal.data.get("pending") else "completed")
+        journal.data["next"] = (
+            "The authored stop is recorded; the live state and receipt hold the actual successor facts." if journal.data["outcome"] == "completed"
+            else "Reconcile the named unfinished effect and the preserved successor evidence; do not start a replacement.")
+        journal.save()
+        try:
+            await publish_receipt(journal, runtime=runtime)
+        except BookkeepingError as error:
+            journal.failure(error.step, error.outcome, str(error))
+        return copy.deepcopy(journal.data)
+
+
 def _utc(value, *, milliseconds=False):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return datetime.fromtimestamp(value / 1000 if milliseconds else value, timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3146,10 +3859,10 @@ def _send_evidence(target, socket, *, before=None):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy inventory native seat and relay launcher wait card and records owners to the return engine; persist child output and reconcile native evidence without replacing a doubtful start or adding a routing service.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs with the existing self-resume dry run HTML and registry owners; retain launch evidence without replacing a doubtful worker or successor or adding a routing service.,
 # ]
 class BookkeepingRuntime:
-    """Production boundaries, not another transport, launcher, registry or return policy."""
+    """Production step and stop boundaries reuse the existing transport, launch, registry and card owners."""
     def __init__(self, wf, *, journal_directory=None):
         self.wf = wf
         self.journal_directory = journal_directory
@@ -3321,17 +4034,34 @@ class BookkeepingRuntime:
         return {"input_id": value} if value else {}
 
     async def write_card(self, program, card, *, journal):
-        from program_cards import ProgramCards
-        # Progress-only writes are idempotent at the existing owner. Readback after
-        # a lost reply adopts its authored line instead of creating a second card.
+        from program_cards import ProgramCards, _terrain, find_card, parse_note, replace_parts
+        # Read the existing owner's parts on hand-over recovery. Matching authored
+        # fields adopt a lost write without changing its original card stamp.
         cards = ProgramCards()
-        by = f"Conductor -{journal.plan['input']['run']['producer']['conductor_number']:03d}"
-        return await cards.write(self.wf, program, by=by, progress=card.get("progress"))
+        number = (journal.plan["input"]["run"]["producer"]["conductor_number"] if journal.plan["kind"] == "step"
+                  else journal.plan["input"]["session_number"])
+        by = f"Conductor -{number:03d}"
+        terminal = journal.plan["kind"] == "handoff" and journal.plan["input"]["occasion"] != "handoff"
+        kwargs = ({**card, "state": "halted" if journal.plan["input"]["occasion"] == "halt" else "done"}
+                  if terminal else {"progress": card.get("progress")})
+        if journal.plan["kind"] == "handoff":
+            _, children = await _terrain(self.wf, program)
+            node = find_card(children)
+            if node:
+                parts = parse_note(node["note"])
+                expected = replace_parts(parts, by=by, at=0, warn=lambda text: None, **kwargs)
+                semantic = lambda part: {k: v for k, v in (part or {}).items() if k != "at"}
+                if all(semantic(parts.get(key)) == semantic(value) for key, value in expected.items()):
+                    return {"reconciled": True, "card": node["id"], "parts": parts}
+        if journal.plan["kind"] == "step" or journal.plan["input"]["occasion"] == "handoff":
+            return await cards.write(self.wf, program, by=by, progress=card.get("progress"))
+        return await cards.write(self.wf, program, by=by, **kwargs)
 
     async def check_records(self, plan, *, journal):
         from oc_records_check import check_note
-        notes = [plan["program"], plan["state"]["handle"], plan["page"],
-                 *journal.data["produce"]["sockets"].values(), journal.data["produce"]["receipt"]]
+        notes = [plan["program"], plan["state"]["handle"],
+                 *([plan["page"], *journal.data["produce"]["sockets"].values()] if plan["kind"] == "step" else
+                   [journal.data["produce"]["log"]]), journal.data["produce"]["receipt"]]
         results, errors = {}, []
         for handle in dict.fromkeys(notes):
             _, note = await self.wf.read_note(handle)
@@ -3340,3 +4070,184 @@ class BookkeepingRuntime:
             errors += [{"handle": handle, **e} for block in checked for e in block["errors"]]
         context = await _context(plan["program"], self)
         return {"notes": results, "state_handle": context["state"]["handle"], "errors": errors}
+
+    async def plan_self_resume(self, program):
+        code, output = await self._command(["launch", program, "--self-resume", "--dry-run"])
+        result = {"raw_exit": code, "output": output}
+        predecessor = re.search(r"SELF-RESUME: predecessor row -(\d+) \(([^)]+)\) is the caller", output)
+        if predecessor:
+            result["predecessor"] = {"number": int(predecessor[1]), "session_id": predecessor[2]}
+        return result
+
+    async def close_handoff_row(self, program, number, report, *, journal):
+        from oc_registry import move_closed_rows
+        return await move_closed_rows(self.wf, program, close_numbers=[number], report=report,
+                                      reason=f"Conductor session stop recorded by {journal.operation}")
+
+    async def activate_handoff_row(self, program, number, *, journal):
+        from oc_registry import activate
+        return await activate(self.wf, program, number)
+
+    async def land_handoff_html(self, report, human, *, journal):
+        from oc_html import land_report
+        lines = await land_report(self.wf, report, human=[human])
+        _, note = await self.wf.read_note(human)
+        _require(report in note, "The HTML owner did not establish its link on the new human child.",
+                 code="html_link_incomplete", step="HTML landing", outcome="unknown")
+        return {"lines": lines, "human": human, "report": report,
+                "readback": {"note_sha256": _digest(note), "linked": True}}
+
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.launch_handoff,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Run the existing self-resume launcher once with durable typed startup facts and child output then inspect its actual registry and native evidence; preserve created ignited bound and incomplete archival phases rather than interpreting nonzero as absence.,
+    # ]
+    async def launch_handoff(self, *, journal, facts):
+        """The existing owner alone reserves, verifies, ignites and binds the successor."""
+        path = journal.directory / "handoff-facts.json"
+        _atomic_json(path, facts)
+        from conductor_handoff_facts import parse_handoff_facts
+        parse_handoff_facts(path.read_text(encoding="utf-8"))
+        current = await self.plan_self_resume(journal.program)
+        _require(current["raw_exit"] == 0 and current.get("predecessor") == facts["predecessor"],
+                 "The existing launch owner's current predecessor no longer matches this stop; nothing was launched.",
+                 code="launch_preflight", step="seat the successor")
+        receipt = journal.data["successor"]
+        output_path = journal.directory / "self-resume.log"
+        words = ["launch", journal.program, "--self-resume", "--handoff-facts-file", str(path)]
+        receipt.update(argv=words, output_path=str(output_path), facts_file=str(path), started_at=_clock(self))
+        journal.save()
+        with output_path.open("ab", buffering=0) as output:
+            child = await asyncio.create_subprocess_exec("bash", self.launcher, *words, stdout=output, stderr=output)
+            receipt["pid"] = child.pid
+            journal.save()
+            receipt["raw_exit"] = await child.wait()
+        receipt["child_finished"] = True
+        receipt["output"] = output_path.read_text(encoding="utf-8", errors="replace")
+        journal.save()
+        with journal.process_log.open("a", encoding="utf-8") as stream:
+            stream.write(f"\nSelf-resume · raw exit {receipt['raw_exit']}\n{receipt['output']}\n")
+        return await self.reconcile_handoff(journal=journal, receipt=receipt)
+
+    async def _handoff_native_evidence(self, target, *, number, program):
+        from oc_common import ap_core
+        if target.startswith("cc-"):
+            import oc_claude
+            value = await asyncio.to_thread(oc_claude.status, target)
+            record = value.get("record") or {}
+            labels = record.get("labels") or {}
+            identity = (labels.get("registry_n") == number and
+                        str(labels.get("program_core") or "").upper() == (ap_core(program) or "").upper() and
+                        record.get("role") == "conductor")
+            return {"identity_verified": identity, "first_send": record.get("last_input_uuid"),
+                    "record": record, "phase": value.get("phase")}
+        from oc_client import oc_get, oc_messages, msg_type, msg_text
+        record = await asyncio.to_thread(oc_get, f"/api/session/{target}")
+        meta = record.get("metadata") or {}
+        identity = (meta.get("kind") == "conductor" and meta.get("conductor_n") == number and
+                    (ap_core(str(meta.get("program") or "")) or "").upper() == (ap_core(program) or "").upper())
+        messages = await asyncio.to_thread(oc_messages, target)
+        ignition = next((m for m in messages if msg_type(m) == "user" and
+                         msg_text(m).startswith("You are the CONDUCTOR.") and
+                         f"Registry session number {number}" in msg_text(m) and program in msg_text(m)), None)
+        return {"identity_verified": identity, "first_send": ignition.get("id") if ignition else None, "record": record}
+
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_handoff,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Observe the stored self-resume through the complete registry native identity and accepted ignition evidence; adopt a bound successor finish archival through its owner or retain the exact existing recovery instructions. A title match alone never proves creation absence or permission to launch.,
+    # ]
+    async def reconcile_handoff(self, *, journal, receipt):
+        """Read evidence only: an unresolved native create or send never becomes a new launch."""
+        from oc_binding import row_session_id
+        from oc_common import ap_core
+        from oc_registry import live_registry, read_registry, closed
+        number = receipt["number"]
+        text = receipt.get("output", "")
+        if receipt.get("output_path") and Path(receipt["output_path"]).exists():
+            text = Path(receipt["output_path"]).read_text(encoding="utf-8", errors="replace")
+        result = {**receipt, "output": text, "status": "unknown"}
+        if not receipt.get("argv") and not receipt.get("output_path") and not receipt.get("pid"):
+            # This production boundary persists argv/output_path before it can spawn
+            # the owner. Their absence proves that the local intent was never sent.
+            return {**result, "status": "not sent", "not_sent": True, "phase": "intent",
+                    "evidence": "The production launch boundary has no persisted subprocess intent."}
+        try:
+            _, note = await self.wf.read_note(journal.program)
+            _, rows = await read_registry(self.wf, note, cache=False)
+            _, live = live_registry(note)
+            row = next((r for r in rows if int(r.get("number") or 0) == number), None)
+            target = row_session_id(row) if row else None
+            ids = list(dict.fromkeys(re.findall(
+                r"(?:CREATED |ADOPTED |^\s*sid:\s*)(cc-[0-9a-f-]+|ses_[A-Za-z0-9]+)", text, re.M)))
+            if target and ids and target not in ids:
+                return {**result, "error": "The stored native ids and registry binding disagree; preserve both and reconcile.",
+                        "candidates": ids, "binding": row}
+            target = target or receipt.get("target") or (ids[0] if len(ids) == 1 else None)
+            if not target:
+                # Creation stamps these identities; a title alone is not evidence.
+                predecessor = row_session_id(journal.plan["session"])
+                if predecessor.startswith("cc-"):
+                    import oc_launch
+                    _, records, why = await asyncio.to_thread(
+                        oc_launch.claude_records, None, required=True, program=journal.program)
+                    _require(records is not None and not why, why or "The Claude inventory is unavailable.",
+                             step="seat the successor", outcome="unknown")
+                    candidates = [r["execution_id"] for r in records.values() if
+                                  (r.get("labels") or {}).get("registry_n") == number and
+                                  str((r.get("labels") or {}).get("program_core") or "").upper() ==
+                                  (ap_core(journal.program) or "").upper()]
+                    title_candidates = [r["execution_id"] for r in records.values() if
+                                        str((r.get("labels") or {}).get("title") or "").startswith(
+                                            f"{journal.program}-{number:03d}") and
+                                        oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+                else:
+                    from oc_client import oc_sessions
+                    from oc_launch import conductor_like
+                    records = await asyncio.to_thread(oc_sessions)
+                    candidates = [r["id"] for r in records if (r.get("metadata") or {}).get("conductor_n") == number and
+                                  (ap_core(str((r.get("metadata") or {}).get("program") or "")) or "").upper() ==
+                                  (ap_core(journal.program) or "").upper()]
+                    title_candidates = [r["id"] for r in records if str(r.get("title") or "").startswith(
+                        f"{journal.program}-{number:03d}") and conductor_like((r.get("metadata") or {}).get("kind"))]
+                if len(candidates) == 1:
+                    target = candidates[0]
+                elif candidates:
+                    return {**result, "candidates": candidates,
+                            "error": "Several native identities name the expected successor row; no replacement was launched."}
+                elif title_candidates:
+                    return {**result, "candidates": title_candidates,
+                            "error": "A title-only native candidate remains unverified; neither a successor binding nor its absence is established."}
+                elif receipt.get("child_finished"):
+                    return {**result, "status": "absent", "phase": "no successor created", "absence_proven": True,
+                            "evidence": {"registry_row": row, "native_candidates": [],
+                                         "basis": "The owner finished and the complete native inventory has no successor identity."}}
+            if not target:
+                return {**result, "error": "No successor identity is established; the stored launch may still be running."}
+            result["target"] = target
+            bound = bool(row and row_session_id(row) == target)
+            owner_bound = re.search(rf"^✅ bound: row -{number:03d}\.[^\n]* = {re.escape(target)}(?:\s|$)", text, re.M)
+            owner_sent = ("LAUNCHED ·" in text or "IGNITION prompt → 200" in text or
+                          re.search(r"\bignition (?:acknowledged|accepted|delivered):", text) or
+                          f"ADOPTED {target}:" in text)
+            # A conclusive receipt from the existing owner already establishes its
+            # checks. Do not add a new host-availability gate to a successful launch.
+            proof = ({"identity_verified": True, "first_send": {
+                "basis": "The existing launch owner's verified binding and accepted ignition receipt.",
+                "bound_line": owner_bound[0]}, "owner_receipt": True}
+                     if bound and owner_bound and owner_sent else
+                     await self._handoff_native_evidence(target, number=number, program=journal.program))
+            result["native_evidence"] = proof
+            result["phase"] = "ignited" if proof.get("first_send") else "created"
+            if not (proof.get("identity_verified") and proof.get("first_send") and bound):
+                return {**result, "error": "The existing successor is not yet proved ignited and bound; follow the stored launch owner's recovery instructions.",
+                        "binding": row}
+            predecessor = next((r for r in rows if int(r.get("number") or 0) == journal.plan["input"]["session_number"]), None)
+            archived = not any(int(r.get("number") or 0) == journal.plan["input"]["session_number"] for r in live)
+            return {**result, "status": "bound", "phase": "bound", "binding": row,
+                    "first_send": proof["first_send"], "seated_at": receipt.get("seated_at") or _clock(self),
+                    "predecessor_archived": archived and bool(predecessor and closed(predecessor))}
+        except Exception as error:
+            return {**result, "error": f"The stored successor needs reconciliation: {error}"}

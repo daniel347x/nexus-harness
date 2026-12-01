@@ -632,7 +632,8 @@ commit, push, merge, rebase or cherry-pick. `--help` and `--dry-run` are not
 acts. With no ACT, loading ends at the first end-of-turn call; with neither,
 the whole session stays loading and `sessions.phase_flag` is `loading_unfinished`.
 Wrap-up starts at the first later read of [ap:USCX03], capture tagged
-`prog-report--expand`, or `oc_self_resume.sh`. Post-handoff is every call after
+`prog-report--expand`, or a closing command: `oc_self_resume.sh`, `oc.sh handoff`
+or direct `oc_handoff.py`. Post-handoff is every call after
 the end of that turn. `sessions.loaded_context` is the context at the boundary
 call and `sessions.act_kind` is which rule fired, so a later query can multiply
 the loaded context by the calls that carry it.

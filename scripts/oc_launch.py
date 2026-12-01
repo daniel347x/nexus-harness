@@ -109,6 +109,7 @@ from oc_common import (
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
+import conductor_handoff_facts  # noqa: E402 — the optional typed hand-over facts appendix (U1 P4, §6.10)
 import gpt62_launch_guard  # noqa: E402 — Dan's resolved-model ruling for new Conductors
 from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
@@ -590,7 +591,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery and verified binding plus existing admission. After binding, ensure the full overlay entry and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Self-handoffs do neither, so posture cannot release a hold from a handoff. Keep archived rows birth cards seals and inbox wakes unchanged.,
+#   comment=Seat either Conductor backend with registry recovery and verified binding plus existing admission. After binding, ensure the full overlay entry and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Self-handoffs do neither, so posture cannot release a hold from a handoff. Keep archived rows birth cards seals and inbox wakes unchanged. A supplied typed hand-over facts file appends one factual Handoff facts block after the fixed ignition in the same message; omitted, the ignition bytes are unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -601,7 +602,9 @@ async def run(args: argparse.Namespace) -> int:
     before any registry write, never modifying its running predecessor.
     A bound launch ensures the full overlay entry and carries explicit queue words;
     only an external resume advances the card's resumed_at and lifts a resume-released
-    hold. A self-resume handoff does neither, including for a halted or done card."""
+    hold. A self-resume handoff does neither, including for a halted or done card.
+    A --handoff-facts-file appends one factual Handoff facts block after the fixed
+    ignition in the same first message; omitted, the ignition's bytes are unchanged."""
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
@@ -907,6 +910,7 @@ async def run(args: argparse.Namespace) -> int:
             # (model_from_binding) or the Claude host record; a normal launch already has --model / --variant.
             ignition = compose_ignition(program, args.resume, n, args.human_present, briefs,
                                         args.model, args.variant)
+        ignition = conductor_handoff_facts.attach_handoff_facts(ignition, getattr(args, "handoff_facts_file", None))
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant
@@ -1231,6 +1235,9 @@ def main() -> None:
                     help="the caller IS this program's running conductor seating its own successor at the context threshold: "
                          "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
                          "the caller's row is marked stopped · handed off after the bind ([ap:Q7LJJB])")
+    ap.add_argument("--handoff-facts-file",
+                    help="path to the typed hand-over facts JSON (U1 §6.10): its one 'Handoff facts' block follows the fixed "
+                         "ignition in the same first message (used with --self-resume). Omitted: the ignition's bytes are unchanged")
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
                          "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "

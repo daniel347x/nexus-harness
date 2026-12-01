@@ -1,0 +1,686 @@
+"""P4 exercises the shared hand-over engine with real journals and controlled owners."""
+import asyncio
+import copy
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+import conductor_bookkeeping as B
+from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted
+from test_conductor_bookkeeping_forms import fenced, handoff_request
+from test_oc_step import episode
+
+
+class HandoffRuntime(EffectRuntime):
+    def __init__(self, directory, *, quick=False):
+        super().__init__(quick=quick)
+        self.journal_directory = directory
+        self.events, self.launched, self.cards = [], [], []
+        self.launch_result = {"status": "bound", "phase": "bound", "target": "cc-successor",
+                              "number": 4, "seated_at": self.now(), "predecessor_archived": True,
+                              "first_send": {"accepted": True}, "binding": {"verified": True}, "raw_exit": 0}
+        self.recovery = None
+        root_name, note = self.notes["[ap:PROG]"]
+        note = note.replace("  - n: 3", "  - number: 3").replace(
+            "    opencode_session_id: cc-conductor", "    opencode_session_id: cc-conductor\n    state: running\n    report: null")
+        self.notes["[ap:PROG]"] = root_name, note
+        self.notes["[ap:WORK]"] = "[ap:WORK] 📁 Working notes", ""
+        self.notes["[ap:TETHER]"] = "[ap:TETHER] An external to-do", "Keep this original text."
+        self.notes["[ap:HTML01]"] = "[ap:HTML01] HTML report", "The already-written HTML report."
+        from program_cards import render_note, replace_parts
+        self.notes["[ap:CARD01]"] = "[ap:CARD01] 📇 Card #prog-card", render_note(replace_parts(
+            {}, purpose="The existing program's purpose.", by="Conductor -003", at=0,
+            report_add={"id": "HTML01", "name": "The existing report", "address": "https://example.test/report"}))
+        self.notes["[ap:ARTIFACTS]"] = "[ap:ARTIFACTS] 🧹 Development artifacts", "Another worker's retained root.\n"
+        self.parents.update({"[ap:WORK]": "[ap:PROG]", "[ap:ARTIFACTS]": "[ap:PROG]"})
+
+    async def inventory(self, program):
+        value = await super().inventory(program)
+        for node in value["nodes"]:
+            if node["id"] in self.parents:
+                node["parent"] = self.parents[node["id"]]
+        return value
+
+    async def call(self, family, verb, params, **kwargs):
+        self.events.append((verb, copy.deepcopy(params)))
+        if verb == "unfreeze":
+            self.frozen.difference_update(params["handles"])
+            for handle in params["handles"]:
+                name, note = self.notes[handle]
+                self.notes[handle] = name.replace(" #frozen", ""), note
+            return {"success": True, "detail": {"thawed": [{"root": h} for h in params["handles"]], "refused": []}}
+        if verb == "pin":
+            return {"success": True, "detail": {"pinned": [{"node": h} for h in params["handles"]], "refused": []}}
+        reply = await super().call(family, verb, params, **kwargs)
+        if verb == "freeze":
+            for handle in params["handles"]:
+                name, note = self.notes[handle]
+                if " #frozen" not in name:
+                    self.notes[handle] = name + " #frozen", note
+        return reply
+
+    async def plan_self_resume(self, program):
+        self.events.append(("launch dry run", {}))
+        return {"raw_exit": 0, "output": "DRY RUN — existing launch owner; no session created."}
+
+    async def check_records(self, plan, *, journal):
+        from oc_records_check import check_note
+        handles = [plan["program"], plan["state"]["handle"], journal.data["produce"]["log"],
+                   journal.data["produce"]["receipt"]]
+        errors = []
+        for handle in dict.fromkeys(handles):
+            for block in check_note(self.notes[handle][1]):
+                errors.extend(block["errors"])
+        return {"errors": errors}
+
+    async def launch_handoff(self, *, journal, facts):
+        self.events.append(("launch", {}))
+        self.launched.append(copy.deepcopy(facts))
+        return copy.deepcopy(self.launch_result)
+
+    async def reconcile_handoff(self, *, journal, receipt):
+        self.events.append(("reconcile launch", {}))
+        return copy.deepcopy(self.recovery)
+
+    async def close_handoff_row(self, program, number, report, *, journal):
+        self.events.append(("registry close", {"number": number, "report": report}))
+        return {"closed": number, "report": report}
+
+    async def land_handoff_html(self, report, human, *, journal):
+        self.events.append(("html land", {"report": report, "human": human}))
+        assert human not in self.frozen
+        name, note = self.notes[human]
+        line = f"HTML report → The existing report · {report} · https://example.test/report"
+        if line not in note:
+            self.notes[human] = name, note.replace("Full record →", line + "\n\nFull record →", 1)
+        return {"linked": True, "human": human, "report": report, "line": line}
+
+    async def write_card(self, program, card, *, journal):
+        self.events.append(("card", copy.deepcopy(card)))
+        self.cards.append(copy.deepcopy(card))
+        return {"written": True}
+
+
+def request_for(runtime, **changes):
+    value = handoff_request(**changes)
+    context = asyncio.run(B._context("[ap:PROG]", runtime))
+    inventory = B.tidy_inventory(context["state"])["inventory"]
+    value["tidy"] = {"inventory": inventory, "keep": list(inventory), "retire": []}
+    return value
+
+
+def execute(runtime, request):
+    return asyncio.run(B.execute_handoff("[ap:PROG]", request, runtime=runtime))
+
+
+def state(runtime):
+    key = "quick_state" if "quick_state:" in runtime.notes["[ap:PROG]"][1] else "conductor_state"
+    handle = "[ap:PROG]" if key == "quick_state" else "[ap:STATE]"
+    return B._record(runtime.notes[handle][1], key)
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_dry_run_prints_full_plan_without_effects(tmp_path, quick):
+    H = importlib.import_module("oc_handoff")
+    runtime = HandoffRuntime(tmp_path / "journal", quick=quick)
+    request = request_for(runtime)
+    path = tmp_path / "request.yaml"
+    source = "# Exact authored input.\n" + yaml.safe_dump({"handoff_request": request}, sort_keys=False)
+    path.write_text(source)
+    args = H.parser().parse_args(["[ap:PROG]", "--file", str(path), "--dry-run"])
+    original = copy.deepcopy(runtime.notes)
+    result = asyncio.run(H.run(args, runtime=runtime))
+    rendered = H.render(result)
+    for label in ("export", "inventory", "candidate", "report", "self_resume", "startup_facts", "card", "sizes", "log"):
+        assert label in rendered
+    assert result["sizes"]["state"]["after_basis"] == "projected"
+    assert result["submitted_text"] == source
+    assert runtime.notes == original and not runtime.calls and not runtime.launched
+    assert not (tmp_path / "journal").exists()
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_handoff_preserves_rules_owed_and_unresolved_work(tmp_path, quick):
+    runtime = HandoffRuntime(tmp_path, quick=quick)
+    target, key = ("[ap:PROG]", "quick_state") if quick else ("[ap:STATE]", "conductor_state")
+    name, note = runtime.notes[target]
+    live = B._record(note, key)
+    live.update(pending_halt={"flag": "human", "question": "The human has not answered."}, memory={
+        "schema_version": 1, "threads": {},
+        "rules": {"kept": {"scope": "[ap:PROG]", "fact": "Keep this standing human rule.", "next": "Apply it.",
+                           "source": "[ap:OLD]", "leaves": "When withdrawn."}},
+        "owed": {"later": {"scope": "[ap:PROG]", "fact": "An owed promise.", "next": "Return to it.",
+                           "source": "[ap:OLD]", "leaves": "When fulfilled."}}})
+    runtime.notes[target] = name, fenced({key: live}) if not quick else name_and_quick(runtime, live)
+    request = request_for(runtime, waits=[{"kind": "seat", "target": "cc-worker", "socket": "[ap:OLD]",
+                                           "expected": "The unresolved worker will return."}],
+                          chat_only_notes=[{"text": "The human's exact chat-only words.", "speaker": "Dan",
+                                            "time": "2026-12-01T05:00:00Z", "class": "rules"}],
+                          tethers=[{"handle": "[ap:TETHER]", "line": "📍 STATUS ← [ap:PROG] · 2026-12-01 · Parser landed · record: [ap:STATE]"}],
+                          development_artifacts=[{"root": "/literal/retained/root", "needs": "The continuing worker.",
+                                                  "release": "After integration."}])
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    final = state(runtime)
+    assert final["pending_halt"] == live["pending_halt"] and final["memory"] == live["memory"]
+    assert final["handoff"]["next_reads"] == ["[ap:SPEC]"]
+    assert final["handoff"]["successor"]["session_id"] == "cc-successor"
+    assert final["handoff"]["chat_only_notes"][0]["handle"] in runtime.notes
+    assert "The human's exact chat-only words." in "\n".join(n for _, n in runtime.notes.values())
+    assert "Another worker's retained root." in runtime.notes["[ap:ARTIFACTS]"][1]
+    assert "/literal/retained/root" in runtime.notes["[ap:ARTIFACTS]"][1]
+    assert runtime.notes["[ap:TETHER]"][1].startswith("Keep this original text.")
+    if not quick:
+        assert final["in_flight"] == live["in_flight"]
+    else:
+        assert final["worker_sessions"] == live["worker_sessions"] and "in_flight" not in final
+    before = len(runtime.launched)
+    assert execute(runtime, request)["outcome"] == "completed"
+    assert len(runtime.launched) == before == 1
+
+
+def name_and_quick(runtime, live):
+    note = runtime.notes["[ap:PROG]"][1]
+    old = B._document(note, "quick_state")
+    body, offset, key, value = old
+    start, end = offset + key.start_mark.index, offset + value.end_mark.index
+    return note[:start] + yaml.safe_dump({"quick_state": live}, sort_keys=False) + note[end:]
+
+
+@pytest.mark.parametrize("backend", ["cc-", "ses_"])
+@pytest.mark.parametrize("phase", ["created", "ignited", "bound", "predecessor archival incomplete"])
+def test_successor_phase_failures_never_launch_again(tmp_path, backend, phase):
+    runtime = HandoffRuntime(tmp_path)
+    target = backend + "successor"
+    runtime.launch_result = {"status": "bound" if phase in ("bound", "predecessor archival incomplete") else "unknown",
+                             "phase": phase, "target": target, "number": 4, "raw_exit": 2,
+                             "predecessor_archived": phase == "bound", "seated_at": runtime.now()}
+    request = request_for(runtime)
+    first = execute(runtime, request)
+    assert first["successor"]["target"] == target
+    assert len(runtime.launched) == 1
+    if phase in ("created", "ignited"):
+        assert first["outcome"] == "unknown" and not first.get("manual_resume")
+        runtime.recovery = {**runtime.launch_result, "status": "bound", "phase": "bound",
+                            "predecessor_archived": True, "binding": {"verified": True}}
+    second = execute(runtime, request)
+    assert second["outcome"] == "completed" and len(runtime.launched) == 1
+    assert state(runtime)["handoff"]["successor"]["session_id"] == target
+    assert not second.get("manual_resume")
+
+
+def test_report_freeze_and_continuation_pointer(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    result = execute(runtime, request)
+    report, human = result["produce"]["report"], result["produce"]["human"]
+    assert report in runtime.frozen and human in runtime.frozen
+    body = runtime.notes[report][1]
+    old_human_note = runtime.notes[human][1]
+    assert "[ap:STATE]" in body and "cc-successor" not in body
+    assert B._record(body, "conductor_report")["session_number"] == 3
+    assert "prog-human" in next(p["tags"] for _, verb, p, _ in runtime.calls
+                               if verb == "point.capture" and p["parent_handle"] == report)
+    assert result["registry_link"]["report"] == report
+    continued = request_for(runtime, id="handoff-003-continuation")
+    # This fixture represents the same session's later terminal continuation.
+    continued["occasion"] = "halt"
+    continued["card"] = {"result": "Waiting for the human.", "owed": "Dan: answer the question."}
+    second = execute(runtime, continued)
+    assert second["produce"]["report"] == report and second["produce"]["human"] != human
+    assert body in runtime.notes[report][1]
+    assert "Continuation · 2026-12-01" in runtime.notes[report][1]
+    assert runtime.notes[human][1] == old_human_note
+
+
+@pytest.mark.parametrize("occasion", ["handoff", "halt", "work_complete", "seal"])
+def test_terminal_card_keeps_html_report_rule(tmp_path, occasion):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime, occasion=occasion)
+    if occasion != "handoff":
+        request["card"] = {"result": "The authored stop.", "owed": "none"}
+    if occasion in ("work_complete", "seal"):
+        with pytest.raises(B.BookkeepingError, match="report"):
+            execute(runtime, request)
+        assert not runtime.calls and not runtime.launched
+        request["card"]["no_report"] = "The Conductor explicitly chose no report for this fixture."
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    assert len(runtime.launched) == (1 if occasion == "handoff" else 0)
+    if occasion == "handoff":
+        assert "result" not in runtime.cards[0] and state(runtime)["stage"] != "done"
+    assert not any(event == "html land" for event, _ in runtime.events)
+
+
+def test_done_stop_links_html_before_human_freeze(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime, occasion="work_complete",
+                          card={"result": "The work is complete.", "owed": "none", "report": "[ap:HTML01]"})
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    report, human = result["produce"]["report"], result["produce"]["human"]
+    events = [name for name, _ in runtime.events]
+    land = events.index("html land")
+    human_freeze = next(i for i, (verb, p) in enumerate(runtime.events) if verb == "freeze" and human in p["handles"])
+    assert land < human_freeze and report in runtime.frozen
+    assert "HTML report → The existing report · [ap:HTML01]" in runtime.notes[human][1]
+    execute(runtime, request)
+    assert [name for name, _ in runtime.events].count("html land") == 1
+    assert runtime.notes[human][1].count("HTML report →") == 1
+
+
+def test_startup_facts_appendix_is_optional_and_factual():
+    from conductor_handoff_facts import attach_handoff_facts
+    ignition = "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:PROG]."
+    assert attach_handoff_facts(ignition, None) == ignition
+
+
+def test_handoff_carries_without_recounting(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    one = episode()
+    request = request_for(runtime, unhandled_returns=[{"socket": "[ap:OLD]", "session": "ses_old",
+                                                       "observation": one, "expected": "Still unread."}])
+    result = execute(runtime, request)
+    path = Path(result["observations"]["path"])
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert {r["return_id"] for r in rows} == {one["return_id"]}
+    assert not any("handled_at" in r for r in rows)
+    assert result["startup_facts"]["return_observations"]["carried_ids"] == [one["return_id"]]
+    B.observe_return({**one, "handled_at": "2026-12-01T08:00:00Z", "input_id": "successor-input"},
+                     observation_file=str(path))
+    latest = json.loads(path.read_text().splitlines()[-1])
+    assert latest["returned_at"] == one["returned_at"] and latest["input_id"] == "successor-input"
+
+
+def test_handoff_observation_failure_does_not_gate_the_launch(tmp_path, monkeypatch):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime, unhandled_returns=[{"observation": episode(), "socket": "[ap:OLD]"}])
+    original = B.observe_return
+    monkeypatch.setattr(B, "observe_return", lambda *a, **k: (_ for _ in ()).throw(OSError("Controlled publication failure.")))
+    first = execute(runtime, request)
+    assert first["outcome"] == "completed" and len(runtime.launched) == 1
+    assert first["observations"]["pending"]
+    monkeypatch.setattr(B, "observe_return", original)
+    second = execute(runtime, request)
+    assert not second["observations"]["pending"] and len(runtime.launched) == 1
+
+
+@pytest.mark.parametrize("boundary", ["before intent", "after intent", "after call", "after acknowledgement",
+                                     "after verification", "after completion"])
+@pytest.mark.parametrize("effect", ["handoff log capture", "handoff log freeze", "report capture", "report human capture",
+                                   "report freeze", "report human freeze"])
+def test_handoff_resumes_each_workflowy_effect(tmp_path, boundary, effect):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    runtime.stop_at = boundary, effect
+    with pytest.raises(Interrupted):
+        execute(runtime, request)
+    assert runtime.stopped
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed" and len(runtime.launched) == 1
+    reports = [h for h, (_, note) in runtime.notes.items() if "conductor_report:" in note]
+    assert len(reports) == 1
+
+
+def add_node(runtime, handle, title, note, parent):
+    runtime.notes[handle] = handle + " " + title, note
+    runtime.parents[handle] = parent
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_handoff_state_and_open_prefix_size_tracking(tmp_path, quick, capsys):
+    runtime = HandoffRuntime(tmp_path, quick=quick)
+    if not quick:
+        add_node(runtime, "[ap:UNIT01]", "📁 Unit 1", "The open unit.", "[ap:PROG]")
+        add_node(runtime, "[ap:EMPTY1]", "📁 Unit 2", "An open unit without a PREFIX.", "[ap:PROG]")
+        add_node(runtime, "[ap:CLOSED]", "📁 Unit 3", "The closed unit.", "[ap:PROG]")
+        add_node(runtime, "[ap:EARLY1]", "⚖️ CONSOLIDATION · PREFIX · accepted", fenced({"gate_record": {
+            "artifact": "CONSOLIDATION", "kind": "PREFIX", "status": "accepted", "form": "SYNTHESIZE",
+            "covers": {"scope": "[ap:UNIT01]", "rows": []}, "rev": 1}}), "[ap:UNIT01]")
+        accepted = fenced({"gate_record": {
+            "artifact": "CONSOLIDATION", "kind": "PREFIX", "status": "accepted", "form": "SYNTHESIZE",
+            "covers": {"scope": "[ap:UNIT01]", "rows": [], "absorbs": ["[ap:EARLY1]"]}, "rev": 2}})
+        accepted += "\nThe current accepted PREFIX: café 🧭.\n" * 800
+        add_node(runtime, "[ap:PREFIX]", "⚖️ CONSOLIDATION · PREFIX · accepted", accepted, "[ap:UNIT01]")
+        detail = "Its report-detail child: 漢字 🧭.\n" * 700
+        add_node(runtime, "[ap:DETAIL]", "Report details", detail, "[ap:PREFIX]")
+        add_node(runtime, "[ap:DRAFT1]", "⚖️ CONSOLIDATION · PREFIX · DRAFT", fenced({"gate_record": {
+            "artifact": "CONSOLIDATION", "kind": "PREFIX", "status": "draft", "running_prefix": True}}), "[ap:UNIT01]")
+        add_node(runtime, "[ap:FINAL1]", "⚖️ CONSOLIDATION · FINAL · accepted", fenced({"gate_record": {
+            "artifact": "CONSOLIDATION", "kind": "FINAL", "status": "accepted",
+            "covers": {"scope": "[ap:CLOSED]", "rows": []}}}), "[ap:CLOSED]")
+    target, key = ("[ap:PROG]", "quick_state") if quick else ("[ap:STATE]", "conductor_state")
+    name, note = runtime.notes[target]
+    value = B._record(note, key)
+    value["legacy_large"] = "An exact multibyte sole-home record: café 漢字 🧭. " * 2000
+    runtime.notes[target] = name, name_and_quick(runtime, value) if quick else fenced({key: value})
+    request = request_for(runtime)
+    request["tidy"]["keep"].remove("legacy:legacy_large")
+    request["tidy"]["retire"] = [{"id": "legacy:legacy_large", "reason": "The Conductor retired this record.",
+                                  "source": "[ap:OLD]"}]
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=runtime))
+    before = plan["state"]["bytes"]
+    assert plan["state_plan"]["after"]["version"] == int(plan["state"]["value"].get("version", 0)) + 2
+    assert before > 40000
+    assert plan["sizes"]["state"]["bytes_before_tidy"] == before
+    assert plan["sizes"]["state"]["after_basis"] == "projected"
+    if quick:
+        assert plan["sizes"]["open_unit_prefixes"] == []
+    else:
+        prefixes = plan["sizes"]["open_unit_prefixes"]
+        assert [(r["unit"], r["prefix"]) for r in prefixes] == [
+            ("[ap:UNIT01]", "[ap:PREFIX]"), ("[ap:EMPTY1]", None)]
+        assert prefixes[0]["bytes"] == len((accepted + detail).encode("utf-8"))
+        assert prefixes[1]["bytes"] is None
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    assert result["startup_facts"]["state"]["version"] == plan["state_plan"]["after"]["version"]
+    sizes = result["sizes"]
+    assert sizes["state"]["bytes_before_tidy"] == before
+    assert sizes["state"]["after_basis"] == "actual"
+    assert sizes["state"]["bytes_after_tidy"] < before
+    report = runtime.notes[result["produce"]["report"]][1]
+    assert B._record(report, "sizes") == sizes
+    assert len(runtime.launched) == 1
+    assert not capsys.readouterr().out
+    import oc_handoff
+    assert "warning" not in oc_handoff.render(result).lower()
+
+
+def test_handoff_legacy_and_new_arrivals_are_preserved(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    name, note = runtime.notes["[ap:STATE]"]
+    value = B._record(note, "conductor_state")
+    value["memory"] = {"schema_version": 1, "threads": {}, "rules": {
+        "arrival": {"scope": "[ap:PROG]", "fact": "A new standing rule after the file was written.",
+                    "next": "Keep this rule.", "source": "[ap:OLD]", "leaves": "When withdrawn."}}, "owed": {}}
+    runtime.notes["[ap:STATE]"] = name, fenced({"conductor_state": value})
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    assert state(runtime)["memory"] == value["memory"]
+    assert "legacy_story" in state(runtime)
+    assert result["startup_facts"]["unreviewed_arrivals"] == ["rules:arrival"]
+    log = runtime.notes[result["produce"]["log"]][1]
+    assert "legacy_story" not in log  # It was kept, not silently classified as record.
+
+
+def test_handoff_requires_dispositions_only_for_the_reviewed_inventory(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    request["tidy"]["keep"] = []
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=runtime))
+    assert plan["inventory"]["items"] and not plan["state_plan"]["selection_complete"]
+    with pytest.raises(B.BookkeepingError, match="keep or retire"):
+        execute(runtime, request)
+    assert not runtime.calls and not runtime.launched and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("boundary", ["after native intent", "after native acknowledgement"])
+def test_handoff_native_interruption_does_not_repeat_the_owner(tmp_path, boundary):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    runtime.stop_at = boundary, "self-resume"
+    with pytest.raises(Interrupted):
+        execute(runtime, request)
+    assert runtime.stopped
+    if boundary == "after native intent":
+        runtime.recovery = {"status": "not sent", "not_sent": True}
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed" and len(runtime.launched) == 1
+
+
+def test_handoff_duplicate_invocations_join(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    async def together():
+        return await asyncio.gather(B.execute_handoff("[ap:PROG]", request, runtime=runtime),
+                                    B.execute_handoff("[ap:PROG]", request, runtime=runtime))
+    first, second = asyncio.run(together())
+    assert first["outcome"] == second["outcome"] == "completed"
+    assert len(runtime.launched) == 1
+    assert first["produce"] == second["produce"]
+
+
+def test_only_established_absence_prints_the_manual_sentence(tmp_path):
+    import oc_handoff
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    runtime.launch_result = {"status": "absent", "absence_proven": True, "number": 4, "raw_exit": 2}
+    result = execute(runtime, request)
+    assert result["outcome"] == "failed"
+    assert "Open a fresh session and paste:" in oc_handoff.render(result)
+    assert result["manual_resume"].endswith("Resuming from [ap:PROG].")
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("bound", [False, True])
+def test_production_reconciliation_reads_native_identity_not_a_title(tmp_path, monkeypatch, backend, bound):
+    from types import SimpleNamespace
+    import oc_claude
+    import oc_client
+    fake = HandoffRuntime(tmp_path)
+    target = "cc-00000000-0000-0000-0000-000000000004" if backend == "claude" else "ses_successor4"
+    row = {"number": 4, "opencode_session_id": None if backend == "claude" else (target if bound else None),
+           "state": "running" if bound else "registered"}
+    if backend == "claude" and bound:
+        row["execution"] = {"backend": "claude", "id": target}
+    root_name, root_note = fake.notes["[ap:PROG]"]
+    root = B._yaml(next(B.FENCE.finditer(root_note))[1])
+    root["program_interface"]["sessions"].append(row)
+    fake.notes["[ap:PROG]"] = root_name, fenced(root)
+    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path)
+    producer = {"schema_version": 1, "id": "handoff-003", "session_number": 3}
+    journal = SimpleNamespace(program="[ap:PROG]", plan={"input": producer, "session": {
+        "number": 3, "opencode_session_id": "cc-conductor" if backend == "claude" else "ses_conductor"}})
+    labels = {"registry_n": 4, "program_core": "PROG"}
+    record = {"role": "conductor", "program": "[ap:PROG]", "labels": labels, "last_input_uuid": "native-input"}
+    monkeypatch.setattr(oc_claude, "status", lambda target: {"record": record, "phase": "busy"})
+    monkeypatch.setattr(oc_client, "oc_get", lambda path: {"metadata": {
+        "kind": "conductor", "conductor_n": 4, "program": "[ap:PROG]"}})
+    monkeypatch.setattr(oc_client, "oc_messages", lambda target: [
+        {"id": "native-input", "type": "user",
+         "text": "You are the CONDUCTOR. Resuming from [ap:PROG]. Registry session number 4."}])
+    receipt = {"number": 4, "target": target, "output_path": str(tmp_path / "native.log"),
+               "output": "CREATED " + target, "raw_exit": 2, "child_finished": True}
+    value = asyncio.run(runtime.reconcile_handoff(journal=journal, receipt=receipt))
+    assert value["target"] == target and value["status"] == ("bound" if bound else "unknown")
+    if bound:
+        assert value["first_send"] == "native-input" and not value["predecessor_archived"]
+    else:
+        assert value["phase"] == "ignited" and not value.get("absence_proven")
+
+
+def test_native_launch_releases_the_program_mutation_section(tmp_path):
+    import fcntl
+    class Runtime(HandoffRuntime):
+        async def launch_handoff(self, *, journal, facts):
+            with (journal.program_directory / "mutation.lock").open("rb") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            return await super().launch_handoff(journal=journal, facts=facts)
+    runtime = Runtime(tmp_path)
+    assert execute(runtime, request_for(runtime))["outcome"] == "completed"
+
+
+def test_citable_receipt_keeps_process_output_local(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    runtime.launch_result["output"] = "The existing launch owner's complete output.\n" * 500
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "completed" and result["successor"]["output"]
+    published = B._record(runtime.notes[result["produce"]["receipt"]][1], "conductor_run")
+    assert "output" not in published["successor"]
+    assert published["successor"]["target"] == "cc-successor"
+    assert json.loads(Path(result["journal"]).read_text())["successor"]["output"]
+
+
+def test_startup_facts_preserve_lexical_numeric_scope_handles(tmp_path):
+    from conductor_handoff_facts import parse_handoff_facts
+    runtime = HandoffRuntime(tmp_path)
+    name, note = runtime.notes["[ap:STATE]"]
+    runtime.notes["[ap:STATE]"] = name, note.replace("  active_scopes:\n  - '[ap:PROG]'", "  active_scopes: [01234567]")
+    assert "active_scopes: [01234567]" in runtime.notes["[ap:STATE]"][1]
+    assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["active_scopes"] == [342391]
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "completed"
+    assert result["startup_facts"]["active_scopes"] == ["01234567"]
+    assert parse_handoff_facts(json.dumps(result["startup_facts"])).active_scopes == ("01234567",)
+    assert "active_scopes: [01234567]" in runtime.notes["[ap:STATE]"][1]
+
+
+def test_handoff_recovers_unpublished_prior_episode_without_a_new_return(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    row = episode()
+    directory = tmp_path / "PROG" / "prior-operation"
+    directory.mkdir(parents=True)
+    (directory / "journal.json").write_text(json.dumps({
+        "observation_records": {"pending": {"value": row, "published": False}}}))
+    request = request_for(runtime)
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=runtime))
+    assert plan["startup_facts"]["return_observations"]["carried_ids"] == [row["return_id"]]
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    records = [json.loads(line) for line in Path(result["observations"]["path"]).read_text().splitlines()]
+    assert {r["return_id"] for r in records} == {row["return_id"]}
+    assert all(r["returned_at"] == row["returned_at"] and "handled_at" not in r for r in records)
+
+
+def test_registry_report_link_preserves_flow_rows_and_binding_comments(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    name, note = runtime.notes["[ap:PROG]"]
+    runtime.notes["[ap:PROG]"] = name, (
+        "Keep this root prose.\n```yaml\nprogram_interface:\n  state: '[ap:STATE]'\n  sessions:\n"
+        "    - {number: 3, opencode_session_id: cc-conductor, state: running, report: null, "
+        "unknown: 'Keep  two spaces.'} # Preserve this binding comment.\n"
+        "policy:\n  profile: minimal\n```\nKeep the exact tail.\n")
+    before = runtime.notes["[ap:PROG]"][1]
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "completed"
+    after = runtime.notes["[ap:PROG]"][1]
+    assert after == before.replace("report: null", 'report: "' + result["produce"]["report"] + '"')
+
+
+def test_handoff_retirement_has_a_frozen_copy_before_removal(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    request["tidy"]["keep"].remove("legacy:legacy_story")
+    request["tidy"]["retire"] = [{"id": "legacy:legacy_story", "source": "[ap:OLD]",
+                                  "reason": "The Conductor filed this sole-home fact."}]
+    before = runtime.notes["[ap:STATE]"][1]
+    runtime.stop_at = "after completion", "handoff log freeze"
+    with pytest.raises(Interrupted):
+        execute(runtime, request)
+    assert runtime.notes["[ap:STATE]"][1] == before
+    logs = [h for h in runtime.frozen if "conductor_log:" in runtime.notes[h][1]]
+    assert len(logs) == 1 and "An unclassified sole-home fact." in runtime.notes[logs[0]][1]
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    assert "legacy_story" not in state(runtime)
+    assert not any(verb == "edit" and p.get("node_handle") == logs[0] for _, verb, p, _ in runtime.calls)
+
+
+def test_successful_existing_owner_receipt_adds_no_native_availability_gate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    runtime = HandoffRuntime(tmp_path)
+    name, note = runtime.notes["[ap:PROG]"]
+    root = B._yaml(next(B.FENCE.finditer(note))[1])
+    root["program_interface"]["sessions"].append({"number": 4, "opencode_session_id": "ses_successor4", "state": "running"})
+    runtime.notes["[ap:PROG]"] = name, fenced(root)
+    owner = B.BookkeepingRuntime(runtime, journal_directory=tmp_path)
+    async def unavailable(*args, **kwargs):
+        raise AssertionError("A conclusive launch receipt must not commission another native availability check.")
+    monkeypatch.setattr(owner, "_handoff_native_evidence", unavailable)
+    journal = SimpleNamespace(program="[ap:PROG]", plan={
+        "input": {"session_number": 3}, "session": {"number": 3, "opencode_session_id": "ses_conductor"}})
+    receipt = {"number": 4, "raw_exit": 2, "child_finished": True, "output_path": str(tmp_path / "owner.log"),
+               "output": "CREATED ses_successor4\nIGNITION prompt → 200  msg_input\n"
+                         "✅ bound: row -004.opencode_session_id = ses_successor4\n"
+                         "⚠️ predecessor archival is incomplete\n"}
+    result = asyncio.run(owner.reconcile_handoff(journal=journal, receipt=receipt))
+    assert result["status"] == "bound" and not result["predecessor_archived"]
+    assert result["native_evidence"]["owner_receipt"] is True
+
+
+@pytest.mark.parametrize("raw_exit", [0, 2, 7])
+def test_production_self_resume_adapter_keeps_its_exact_command_and_raw_result(tmp_path, raw_exit):
+    fake = HandoffRuntime(tmp_path / "journal")
+    request = request_for(fake)
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=fake))
+    journal = B.OperationJournal(plan, directory=tmp_path / "journal")
+    journal.initialize()
+    journal.data["successor"] = {"status": "in progress", "phase": "intent", "number": 4}
+    journal.save()
+    script = tmp_path / "owner.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$@\" > \"" + str(tmp_path / "argv.txt") + "\"\n"
+        "case \" $* \" in\n"
+        "  *' --dry-run '*) echo '  SELF-RESUME: predecessor row -003 (cc-conductor) is the caller; it will be marked stopped'; exit 0;;\n"
+        "esac\n"
+        "echo 'CREATED ses_successor4'\n"
+        "echo 'The existing owner reports an exact phase, not an inferred absence.'\n"
+        "exit " + str(raw_exit) + "\n")
+    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path / "journal")
+    runtime.launcher = str(script)
+    async def reconcile(*, journal, receipt):
+        return {**receipt, "status": "unknown", "target": "ses_successor4", "phase": "created"}
+    runtime.reconcile_handoff = reconcile
+    result = asyncio.run(runtime.launch_handoff(journal=journal, facts=plan["startup_facts"]))
+    assert result["raw_exit"] == raw_exit and result["target"] == "ses_successor4"
+    assert result["status"] == "unknown" and result["child_finished"] is True
+    assert "CREATED ses_successor4" in result["output"]
+    argv = (tmp_path / "argv.txt").read_text().splitlines()
+    assert argv[:4] == ["launch", "[ap:PROG]", "--self-resume", "--handoff-facts-file"]
+    assert json.loads(Path(argv[4]).read_text()) == plan["startup_facts"]
+    assert "raw exit " + str(raw_exit) in journal.process_log.read_text()
+
+
+def test_dry_run_can_render_existing_registry_yaml_clocks(tmp_path):
+    from datetime import datetime, timezone
+    import oc_handoff
+    runtime = HandoffRuntime(tmp_path)
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
+    plan["session"]["registered_at"] = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert "2026-12-01T00:00:00+00:00" in oc_handoff.render(plan)
+
+
+@pytest.mark.parametrize("occasion", ["handoff", "halt", "work_complete"])
+def test_production_card_adapter_reuses_the_owner_and_adopts_a_lost_write(tmp_path, monkeypatch, occasion):
+    from types import SimpleNamespace
+    import program_cards as C
+    runtime = HandoffRuntime(tmp_path)
+    node = {"id": "[ap:CARD01]", "name": runtime.notes["[ap:CARD01]"][0],
+            "note": runtime.notes["[ap:CARD01]"][1]}
+    async def terrain(*args):
+        return {"id": "[ap:PROG]"}, [node]
+    monkeypatch.setattr(C, "_terrain", terrain)
+    written = []
+    async def write(self, wf, program, **kwargs):
+        written.append(kwargs)
+        parts = C.replace_parts(C.parse_note(node["note"]), at=123, **kwargs)
+        node["note"] = C.render_note(parts)
+        return {"written": True}
+    monkeypatch.setattr(C.ProgramCards, "write", write)
+    card = {"progress": "~40% · Continuing the current program."} if occasion == "handoff" else {
+        "result": "The authored stop.", "owed": "none", "no_report": "The authored reason."}
+    journal = SimpleNamespace(plan={"kind": "handoff", "input": {"session_number": 3, "occasion": occasion}})
+    owner = B.BookkeepingRuntime(runtime, journal_directory=tmp_path)
+    assert asyncio.run(owner.write_card("[ap:PROG]", card, journal=journal))["written"]
+    before = node["note"]
+    recovered = asyncio.run(owner.write_card("[ap:PROG]", card, journal=journal))
+    assert recovered["reconciled"] and len(written) == 1 and node["note"] == before
+    if occasion == "handoff":
+        assert "state" not in written[0] and "result" not in written[0]
+    else:
+        assert written[0]["state"] == ("halted" if occasion == "halt" else "done")
+
+
+def test_repeated_handoff_identity_is_independent_of_ap_case(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    request = request_for(runtime)
+    first = execute(runtime, request)
+    second = asyncio.run(B.execute_handoff("[ap:prog]", request, runtime=runtime))
+    assert first["produce"] == second["produce"] and len(runtime.launched) == 1

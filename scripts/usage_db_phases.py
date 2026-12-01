@@ -47,6 +47,9 @@ LAUNCH_RX = re.compile(r"oc_seat\.sh\s+(?:quick|dispatch|fork|resume)\b|oc_self_
 MESSAGE_RX = re.compile(r"oc\.sh\s+(?:steer|ask)\b")
 GIT_RX = re.compile(r"\bgit\b.*\b(?:commit|push|merge|rebase|cherry-pick)\b")
 DRY_RX = re.compile(r"(?:^|\s)--(?:help|dry-run)\b")
+# The closing commands that start a Conductor's wrap-up: the legacy self-resume wrapper, and the hand-over that
+# replaces it, whether invoked through the generic launcher or its own CLI.
+CLOSING_RX = re.compile(r"oc_self_resume\.sh|oc\.sh\s+handoff\b|oc_handoff\.py\b")
 REPORT = "[ap:USCX03]"
 SHARE_CAP = 40
 
@@ -159,22 +162,24 @@ def _reads_report(call):
 
 
 def _self_resume(call):
+    """True for a non-dry-run closing command: `oc_self_resume.sh`, `oc.sh handoff` or direct `oc_handoff.py`."""
     command = call.get("cmd") or ""
-    return "oc_self_resume.sh" in command and not DRY_RX.search(command)
+    return bool(CLOSING_RX.search(command)) and not DRY_RX.search(command)
 
 
 # @beacon[
 #   id=usage-db-phases@conductor_phases,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Places a Conductor's four forward-only phases from the first ACT, the Conductor Report or self-resume, and the end of that turn; an absent ACT falls back to the first end-of-turn or leaves the session loading.,
+#   comment=Places a Conductor's four forward-only phases from the first ACT, the Conductor Report or the self-resume/hand-over closing command, and the end of that turn; an absent ACT falls back to the first end-of-turn or leaves the session loading.,
 # ]
 def conductor_phases(calls, program_root):
     """(phase_n per call, flag, loaded_context, act_kind). calls are timestamp order, each with tools and context.
 
     Loading ends at the first ACT, and that call is active. Wrap-up starts at the first later report read, report
-    capture or self-resume. Post-handoff starts after the end-of-turn of that self-resume, or of the report capture
-    when there is no self-resume. No ACT and no end-of-turn leaves every call loading and flags loading_unfinished.
+    capture or closing command (`oc_self_resume.sh`, `oc.sh handoff`, `oc_handoff.py`). Post-handoff starts after the
+    end-of-turn of that closing command, or of the report capture when there is no closing command. No ACT and no
+    end-of-turn leaves every call loading and flags loading_unfinished.
     """
     act_at = act_kind = None
     for index, call in enumerate(calls):
