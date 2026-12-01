@@ -42,12 +42,13 @@ def unit(active="active", sub="running", *, frozen=False, restarts=0, since=T - 
             "restarts": restarts, "since": since, "result": result}
 
 
-def beat(at, number=7):
-    """The keeper's heartbeat row as its pass writes it (Keeper._beat): pass `number` began at `at`."""
+def beat(at, number=7, errors=None):
+    """The keeper's heartbeat row as its pass writes it (Keeper._beat): pass `number` began at `at`, with its errors."""
     with Store.open() as store, store.write("engine") as tx:
         tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "
                    "VALUES (1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET pass=excluded.pass, "
-                   "started_at=excluded.started_at, ended_at=excluded.ended_at", (number, at, at + 0.5, 4242, "{}", "{}"))
+                   "started_at=excluded.started_at, ended_at=excluded.ended_at, errors=excluded.errors",
+                   (number, at, at + 0.5, 4242, "{}", json.dumps(errors or {})))
 
 
 @pytest.fixture
@@ -248,6 +249,62 @@ def test_the_first_minutes_after_a_start_or_the_boot_are_not_an_outage(world):
     assert look(world, T + 10 * M)["state"] == "starting" and world.sent == []
     result = look(world, T + 11 * M + 5)
     assert (result["state"], result["told"]) == ("hung", "alarm") and len(world.sent) == 1
+
+
+# ---------------------------------------------------------------------------------------------- RT: an unreadable table
+
+TABLE_ERROR = ("TableError: /repo/config/delivery.toml row 5 senders: unknown 'Engine check' (the closed list: Seat "
+               "allocator, Daily archive, Command memory cap, Subscription meter check, Claude login monitor, Sentinel "
+               "tripwire)")   # what the keeper of 03:13 met at 06:08 ([ap:S6NTTA]), as its heartbeat would now carry it
+
+
+def test_a_keeper_that_cannot_read_its_delivery_table_is_told_once_and_once_more_when_it_reads_one(world, monkeypatch,
+                                                                                                  capsys):
+    """RT ([ap:5IBD5M] Done 3): the doubt rule stands (everything to the batch), but never silently: the keeper's
+    heartbeat carries its table's error (health.TABLE), engine status prints it, and the check tells the primary at
+    once, once per outage, and once when a restart reads a table again."""
+    beat(T - 30, errors={"delivery table": [TABLE_ERROR]})
+    result = look(world, T)
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("table", "alarm", "delivered")
+    [(target, message, delivery)] = world.sent
+    assert target == PRIMARY and delivery == "steer" and message.startswith(
+        f"Engine check writes: ENGINE TABLE UNREADABLE: oc-engine passes (pass 7 at {oc_engine._hhmm(T - 30)}), but it "
+        f"cannot read its delivery table ({TABLE_ERROR}).")
+    for words in ("everything it sends you rides the inbox's batch", "said as what it is", "standing delivery",
+                  "sudo systemctl restart oc-engine", "tells you once more, when it reads its table again"):
+        assert words in message
+    beat(T + M - 5, number=8, errors={"delivery table": [TABLE_ERROR]})
+    assert look(world, T + M)["told"] is None and len(world.sent) == 1       # the same outage: told once
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {**world.unit, "installed": True})
+    monkeypatch.setattr(oc_engine.time, "time", lambda: T + M)
+    oc_engine.main(["status"])
+    shown = capsys.readouterr().out
+    assert f"  ⚠️ delivery table: {TABLE_ERROR}" in shown and "(table): told Manager-Session-345" in shown
+    world.unit = unit(since=T + 5 * M)                                       # restarted on a table it reads
+    beat(T + 5 * M + 10, number=1)
+    result = look(world, T + 6 * M)
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("passing", "recovery", "delivered")
+    assert world.sent[-1][1].startswith(
+        f"Engine check writes: ENGINE BACK: oc-engine reads its delivery table again (pass 1 at "
+        f"{oc_engine._hhmm(T + 5 * M + 10)}); for 5 minutes ({oc_engine._hhmm(T - 30)} to "
+        f"{oc_engine._hhmm(T + 5 * M + 10)}) everything it sent you rode the batch.")
+    assert look(world, T + 7 * M)["told"] is None and len(world.sent) == 2 and inbox_items() == {}
+
+
+def test_a_keeper_with_an_unreadable_table_that_then_stops_passing_is_told_as_a_new_outage(world):
+    """The table outage and a silence are two outages: told the table, the Manager is still told when the keeper then
+    stops passing, and the other way round."""
+    beat(T - 30, errors={"delivery table": [TABLE_ERROR]})
+    assert look(world, T)["told"] == "alarm"
+    result = look(world, T + 6 * M)                                          # no pass since T - 30 s: hung
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "delivered")
+    assert world.sent[-1][1].startswith("Engine check writes: ENGINE DOWN: the keeper is hung")
+    world.unit = unit(since=T + 7 * M)                                       # restarted, on the same unreadable table
+    beat(T + 7 * M + 10, number=1, errors={"delivery table": [TABLE_ERROR]})
+    result = look(world, T + 8 * M)
+    assert (result["state"], result["told"]) == ("table", "alarm") and len(world.sent) == 3
+    assert oc_engine.drill("table", T, patience=QUICK)["text"].startswith(
+        "DRILL, nothing was sent. ENGINE TABLE UNREADABLE: oc-engine passes (pass 1000 at")
 
 
 # ---------------------------------------------------------------------------------------------- dry run, drill, owed

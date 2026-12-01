@@ -815,7 +815,7 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
 def test_the_socket_stays_in_the_notice_without_an_available_current_human_pointer(note):
     watch = {"target": COND, "socket": "[ap:SOCK01]"}
     found = meta_facts(watch, sockets={} if note is None else {"[ap:SOCK01]": {"name": "[ap:SOCK01] s", "note": note}})
-    stop = inbox.ring_facts(watch, 0, stop_output(COND, "Done."), facts_reader=lambda *_a, **_k: found)
+    stop = inbox.ring_facts(watch, 0, stop_output(COND, "Done."), facts_reader=lambda *_a, **_k: found, kind="stalled")
     assert stop["summary"] == (f"{COND} (socket [ap:SOCK01]) stopped without a next step after an input of unknown "
                                "cause; last words: Done.")
 

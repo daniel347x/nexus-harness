@@ -19,9 +19,9 @@ What a caller learns:
 
 What it hides: the turn's cause (the most-ringing of the inputs since its last turn end), the handover grace (a
 Conductor's turn end waits for a successor the registry binds, followed and never rung), the facts comparison, a stop
-the world explains (a named restart rests, §20), which event a turn end is and the journal's verdicts. Each event's
-class is the delivery table's (Seats' ``policy``, §17): ``log only`` is journalled and never rung; anything else is
-rung with its class. The ring's delivery is the inbox's (``oc_inbox_agent.ring``: at once, an urgent item the keeper
+the world explains (a named restart rests, §20), which kind a turn end is (and so its event, ``EVENT_OF``) and the
+journal's verdicts. Each event's class is the delivery table's (Seats' ``policy``, §17): ``log only`` is journalled and
+never rung; anything else is rung with its class, as its own kind (the table never renames a turn end). The ring's delivery is the inbox's (``oc_inbox_agent.ring``: at once, an urgent item the keeper
 sends on its next pass; batch, the role's queue), reached through the injectable world. It writes only ``sb_*`` (and
 the journal through the store) and reads Meta only through its questions.
 """
@@ -297,9 +297,11 @@ def facts_changed(base: dict | None, now: dict) -> list[str]:
     return found
 
 
+# A turn end's kind (what the ring says) and its event (what the delivery table classes), one row each: a kind is said
+# as itself whatever the table does with it, so "stopped without a next step" is the classifier's own `stalled` alone.
 EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.halted", "result": "socket.landed",
             "owed": "socket.landed", "gone": "seat.gone", "unreadable": "seat.stalled", "attention": "seat.stalled",
-            "stalled": "seat.stalled"}
+            "stalled": "seat.stalled", "rested": "seat.rested", "waiting": "seat.waiting"}
 
 
 # ---------------------------------------------------------------------------------------------- the step
@@ -308,7 +310,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring). A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -525,7 +527,8 @@ class Watches:
             facts["human"] = s.human
 
     def _classify(self, w: dict, mark: dict, turn: str, now: float, world: dict) -> str:
-        """One turn end, decided once (§15.3), as one event; its class the delivery table's (§17)."""
+        """One turn end, decided once (§15.3), as one kind and its event (``EVENT_OF``); the delivery table (§17)
+        decides only whether it is logged or rung, never what it is called."""
         pending = mark.pop("pending")
         facts = self._facts(w)
         snap = snapshot(facts)
@@ -535,42 +538,42 @@ class Watches:
         mark["classified"] = pending["event"]
         mark.pop("hang_rang", None)
         mark["causes"] = []   # the next turn's inputs start afresh (with none, its cause is the newest input's)
-        ring, said = None, None
+        said = None
         if turn == "gone" and _finished(snap) and "unreadable" not in found:
-            event, said = "seat.rested", "its session is gone after its Result"
+            kind, said = "rested", "its session is gone after its Result"
         elif turn == "gone":
-            event, ring = "seat.gone", "gone"
+            kind = "gone"
         elif found:
-            event, ring = EVENT_OF[found[0]], found[0]
+            kind = found[0]
         elif phase == "attention":
-            event, ring = "seat.stalled", "attention"
+            kind = "attention"
         elif turn == "waiting":
-            event, said = "seat.waiting", "; ".join(reasons) or "idle, waiting on its own background work"
+            kind, said = "waiting", "; ".join(reasons) or "idle, waiting on its own background work"
         elif why in LOG_ONLY:
-            event, said = "seat.rested", f"rested after {SAID[why]}"
+            kind, said = "rested", f"rested after {SAID[why]}"
         elif why in STEERS and _finished(snap):   # a Conductor resting after it answered a steer: nothing is owed
-            event, said = "seat.rested", f"rested after {SAID[why]}; its program had already finished"
-        else:
-            event, ring = "seat.stalled", "stalled"
-        if ring in ("gone", "stalled"):   # a stop the world explains is named and rests, never a death (§20)
+            kind, said = "rested", f"rested after {SAID[why]}; its program had already finished"
+        else:   # nothing running, nothing in the background, no change, after Dan's, a Manager's or an unknown word
+            kind = "stalled"
+        if kind in ("gone", "stalled"):   # a stop the world explains is named and rests, never a death (§20)
             named = death.stop_cause(w["target"], float(pending["at"]), death.restarts(world))
             if named:
-                event, ring, said = "seat.rested", None, f"its stop was {named}"
+                kind, said = "rested", f"its stop was {named}"
+        event = EVENT_OF[kind]
         verdict = world["classify"](event, w)
         closing = "closed" if turn == "gone" else None
         if verdict.cls == LOG_ONLY_CLASS:
-            return self._log(w, event, snap, mark, now, why, said or f"{ring} after {SAID[why]}", state=closing,
+            return self._log(w, event, snap, mark, now, why, said or f"{kind} after {SAID[why]}", state=closing,
                              delivery=verdict.why)
-        ring = ring or "stalled"   # a resting turn end the table still sends reads as a stop with no next step
-        got = world["ring"](w, {"kind": ring, "event": event, "class": verdict.cls, "why_class": verdict.why,
-                                "changes": found, "cause": why, "facts": facts, "reasons": reasons,
+        got = world["ring"](w, {"kind": kind, "event": event, "class": verdict.cls, "why_class": verdict.why,
+                                "changes": found, "cause": why, "facts": facts, "reasons": reasons, "said": said,
                                 "phase": phase}, now=now) or {}
         kept = snap if not snap.get("unreadable") else w.get("facts")   # doubt never replaces what was known
         w = update(self.store, w["id"], state=closing or "rang", rang_at=now,
-                   rings=int(w.get("rings") or 0) + 1, kind=ring, last_item=got.get("n"), facts=kept, mark=mark)
+                   rings=int(w.get("rings") or 0) + 1, kind=kind, last_item=got.get("n"), facts=kept, mark=mark)
         self._event(event, w, now, cause=why, changes=found, to=got.get("to"), item=got.get("n"),
-                    summary=got.get("summary"), delivery=verdict.cls)
-        return f"{w['program'] or w['target']}: rang ({ring}, {SAID[why]}, {verdict.cls}) → {got.get('to') or '?'}"
+                    summary=got.get("summary"), delivery=verdict.cls, **({"said": said} if said else {}))
+        return f"{w['program'] or w['target']}: rang ({kind}, {SAID[why]}, {verdict.cls}) → {got.get('to') or '?'}"
 
     # @beacon[
     #   id=engine-sb@ring_hang,

@@ -554,6 +554,145 @@ def test_the_mark_is_set_shown_and_cleared_by_hand_or_by_its_delivered_finish(en
     assert halt["delivery"] == "at once" and policy.waited_on(s.store, "[ap:EU5RD2]")
 
 
+# ---------------------------------------------------------------------------------------------- RT: the ring tells the truth
+
+UNKNOWN_SENDER = '\n[[row]]\nwhy = "a sender this code does not know"\nkinds = ["notice"]\nsenders = ["Somebody new"]\n' \
+                 'class = "at once"\n'   # tonight's shape ([ap:S6NTTA]): a row naming a sender the running code lacks
+
+
+def test_a_process_reads_its_table_once_so_a_table_changed_on_disk_waits_for_its_restart(tmp_path, monkeypatch):
+    """[ap:S6NTTA]: the keeper re-read config/delivery.toml whenever the file changed, with the code it started with;
+    the heartbeat merge's new sender made that code refuse the table, and the doubt rule sent every turn end. A process
+    reads its table once, with the code that parses it: a change on disk (good or bad) waits for the process's restart,
+    and a table it could not read stays unreadable for it, loudly, never silently."""
+    shipped = policy.TABLE_PATH.read_text(encoding="utf-8")
+    path = tmp_path / "delivery.toml"
+    path.write_text(shipped, encoding="utf-8")
+    monkeypatch.setenv(policy.TABLE_ENV, str(path))
+    first = policy.load()
+    assert policy.classify("seat.waiting").cls == "log only"
+    path.write_text(shipped.replace('window = "15m"', 'window = "20m"') + UNKNOWN_SENDER, encoding="utf-8")
+    import os
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10 ** 9))   # its time moved, as a merge's
+    assert policy.load() is first and policy.window() == 15 * 60          # not read again while this process runs
+    assert policy.classify("seat.waiting").cls == "log only"               # so never the doubt rule mid-run
+    broken = tmp_path / "broken.toml"
+    broken.write_text(shipped + UNKNOWN_SENDER, encoding="utf-8")
+    monkeypatch.setenv(policy.TABLE_ENV, str(broken))
+    for _ in range(2):
+        with pytest.raises(policy.TableError, match="unknown 'Somebody new'"):
+            policy.load()
+        broken.write_text(shipped, encoding="utf-8")                       # put right on disk: read at the restart
+    verdict = policy.classify("seat.waiting")
+    assert verdict.cls == "batch" and "could not be read" in verdict.why and "Somebody new" in verdict.why
+
+
+FINISH = {"state": "done", "result": "[ap:RES001]", "landed": "Result", "heading": "9:## Result"}
+OPENCODE_COND = "ses_dd30f9d92ffek3uCv4qcgVhdMy"
+
+# Dan's question ([ap:S6NTTA], For the human [ap:QZW2CU]): how the engine tells "stopped, and that is expected" from
+# "stopped, and it should not be". Each kind of turn end once, scripted through Meta's feeds and decided by the keeper's
+# real watches, the real classifier and the shipped table, every ring through the inbox's real ring: (its looks, each a
+# list of turns (phase, input, stamp, facts), the last turn end's event and cause, its class, the words it is rung with).
+TURN_ENDS = [
+    pytest.param(COND, [[("gone",)]], ("seat.gone", "resume"), "batch", "is gone", id="gone"),
+    pytest.param(COND, [[("done", None, None, FINISH)], [("gone",)]], ("seat.rested", "resume"), "log only", None,
+                 id="gone after its Result: a rest"),
+    pytest.param(COND, [[("done", None, None, FINISH)]], ("socket.landed", "resume"), "batch",
+                 "finished, Result ready: [ap:RES001]", id="its records changed: finished"),
+    pytest.param(COND, [[("done", None, None, {"state": "halted", "question": "May I deploy?"})]],
+                 ("seat.halted", "resume"), "batch", "halted: May I deploy?", id="its records changed: halted"),
+    pytest.param(COND, [[("attention",)]], ("seat.stalled", "resume"), "batch", "needs attention", id="attention"),
+    pytest.param(COND, [[("waiting",)]], ("seat.waiting", "resume"), "log only", None,
+                 id="waiting on its background tasks (Claude)"),
+    pytest.param(OPENCODE_COND, [[("waiting",)]], ("seat.waiting", "resume"), "log only", None,
+                 id="waiting on its own background shell (OpenCode)"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:ask", CLAUDE["worker question"]), ("done",)]],
+                 ("seat.rested", "ask"), "log only", None, id="rested after a question"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:relay", CLAUDE["inbox relay"]), ("done",)]],
+                 ("seat.rested", "relay"), "log only", None, id="rested after a relay"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:follow-up", CLAUDE["follow-up"]), ("done",)]],
+                 ("seat.rested", "resume"), "log only", None, id="rested after a resume"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:notice", CLAUDE["host notice"]), ("done",)]],
+                 ("seat.rested", "notice"), "log only", None, id="rested after a notice"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:report", CLAUDE["worker's report"]), ("done",)]],
+                 ("seat.rested", "peer"), "log only", None, id="rested after a message from its program"),
+    pytest.param(COND, [[("done", None, None, FINISH)], [("running", "2:steer", CLAUDE["fork's steer"]), ("done",)]],
+                 ("seat.rested", "manager"), "log only", None, id="rested after a Manager's steer, its program finished"),
+    pytest.param(COND, [[("done", None, None, FINISH)],
+                        [("running", "2:dan", CLAUDE["Manager's Dan rules"]), ("done",)]],
+                 ("seat.rested", "dan"), "log only", None, id="rested after Dan's word, its program finished"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:steer", CLAUDE["fork's steer"]), ("done",)]],
+                 ("seat.stalled", "manager"), "batch", "stopped without a next step after a Manager's steer",
+                 id="the one real stop: nothing running, nothing in the background, nothing landed"),
+]
+
+
+@pytest.mark.parametrize("table", ["shipped", "unreadable"])
+@pytest.mark.parametrize("target, looks, verdict, delivery, words", TURN_ENDS)
+def test_how_the_engine_tells_an_expected_stop_from_one_that_needs_a_look(engine, tmp_path, monkeypatch, table, target,
+                                                                         looks, verdict, delivery, words):
+    """With the shipped table each kind takes its row; with one this process cannot read, the doubt rule sends every
+    turn end to the batch, each said as its own kind: a wait as waiting, a rest as resting, a stop only as a stop."""
+    s, backend = engine
+    if table == "unreadable":
+        broken = tmp_path / "delivery.toml"
+        broken.write_text(policy.TABLE_PATH.read_text(encoding="utf-8") + UNKNOWN_SENDER, encoding="utf-8")
+        monkeypatch.setenv(policy.TABLE_ENV, str(broken))
+        delivery = "batch"
+    program, now = "[ap:PROG01]", at("08:00")
+    W.register(s.store, key=policy._core(program), target=target, program=program, conductor=True,
+               by="oc.sh quick", now=now - 3600)
+    world = World(target, program)
+    sb, rings = W.Watches(s.store), []
+    for n, turns in enumerate(looks):
+        for phase, *rest in turns:
+            input_, stamp, facts_ = (list(rest) + [None, None, None])[:3]
+            world.turn(phase, input_, stamp, **(facts_ or {}))
+        real = Real(world, target)
+        look(sb, real, now + 600 * n)
+        rings = real.rings                                   # the last look's rings: its own turn end's
+    events = [e for e in s.store.events() if e["kind"] in policy.EVENTS]
+    assert (events[-1]["kind"], events[-1]["cause"]) == verdict and events[-1]["delivery"] == delivery
+    if delivery == "log only":
+        assert rings == [] and backend.sent == []            # journalled (oc.sh inbox_agent log), never sent
+    else:
+        (rung,) = rings
+        summary = ia.load()["items"][str(rung["n"])]["summary"]
+        short = target[:11] if target.startswith("cc-") else target   # a normal kind sent anyway is said as itself
+        assert rung["delivery"] == delivery and (words or {"seat.waiting": f"{short} is waiting on its own background "
+                                                                           "work", "seat.rested": f"{short}: "}[verdict[0]]) in summary
+    said = " ".join(i.get("summary") or "" for i in ia.load()["items"].values())
+    assert ("stopped without a next step" in said) == (verdict == ("seat.stalled", "manager"))   # the real stop alone
+
+
+def test_an_unreadable_table_sends_a_wait_and_a_rest_said_as_themselves_never_as_a_stop(engine, tmp_path, monkeypatch):
+    """Done 1 of RT ([ap:5IBD5M]): the doubt rule still sends everything to the Manager (batch), but a sent seat.waiting
+    reads waiting and a sent seat.rested resting; neither is a stop, so neither supersedes the finish still held."""
+    s, backend = engine
+    broken = tmp_path / "delivery.toml"
+    broken.write_text(policy.TABLE_PATH.read_text(encoding="utf-8") + UNKNOWN_SENDER, encoding="utf-8")
+    monkeypatch.setenv(policy.TABLE_ENV, str(broken))
+    world = World().turn("done", "1:launch", CLAUDE["launch"], **FINISH)
+    (finish,) = keeper_rings(s, "[ap:PROG01]", world, at("08:00"))
+    world.turn("running", "2:steer", CLAUDE["fork's steer"])
+    world.turn("waiting")                                    # it acknowledged, and waits on its own background work
+    sb, real = W.Watches(s.store), Real(world)
+    look(sb, real, at("08:10"))
+    world.turn("running", "3:ask", CLAUDE["worker question"])
+    world.turn("done")                                       # it answered a worker's question, and rests
+    look(sb, real, at("08:20"))
+    items = ia.load()["items"]
+    waiting, rested = (items[str(r["n"])] for r in real.rings)
+    assert [r["delivery"] for r in (finish, *real.rings)] == ["batch"] * 3 and "could not be read" in \
+        rested["delivery_why"]
+    assert waiting["summary"].startswith(f"[ap:PROG01]'s Conductor {COND[:11]} is waiting on its own background work")
+    assert rested["summary"] == f"[ap:PROG01]'s Conductor {COND[:11]}: rested after a question (oc.sh ask)"
+    assert not any("stopped without a next step" in (i.get("summary") or "") for i in items.values())
+    assert items[str(finish["n"])]["state"] == "held"        # the finish still rides the batch: never superseded
+    assert [e["kind"] for e in s.store.events() if e["kind"] in policy.EVENTS][-2:] == ["seat.waiting", "seat.rested"]
+
+
 def test_the_managers_listing_shows_the_mark_in_one_line(engine):
     import oc_managers
     from test_oc_managers import inbox_state

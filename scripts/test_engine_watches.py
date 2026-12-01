@@ -216,7 +216,8 @@ class World:
         if self.target.startswith("cc-"):
             c = self.feeds["claude"]
             c.records[self.target] = {"phase": phase, "reasons": list(self.reasons)}
-            c.put({**c.session(self.target), "busy": busy})
+            # a gone Claude session is one its host archived: Meta reads its phase even after an idle turn end
+            c.put({**c.session(self.target), "busy": busy, **({"archived": True} if phase == "gone" else {})})
         else:
             o = self.feeds["opencode"]
             (o.busy.add if busy else o.busy.discard)(self.target)
@@ -448,6 +449,25 @@ def test_both_runtimes_report_an_idle_turn_on_its_own_background_work_as_waiting
     assert ServerOpenCode().phase("ses_dd30f9d92ffek3uCv4qcgVhdMy")[0] == "done"
 
 
+def test_an_opencode_conductor_idle_on_its_own_background_shell_is_waiting_logged_and_never_rung(monkeypatch):
+    """The OpenCode half of "waiting" from its production reader to the verdict: ServerOpenCode.phase over
+    oc_seat.wait_phase's own-shell rule (OpenCode's API faked at its edge, test_oc_doorbell.shell_world), decided by
+    the watches with the shipped table: seat.waiting, log only, naming the shell."""
+    from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
+    from test_oc_doorbell import shell_world
+    shell = {"id": "sh_1", "status": "running", "command": "bash oc_seat.sh wait ses_W --max 3000",
+             "metadata": {"sessionID": "ses_I"}}
+    shell_world(monkeypatch, shells=[shell])
+    monkeypatch.setattr(MemoryOpenCode, "phase", lambda self, sid: ServerOpenCode().phase(sid))
+    store, world = Store.memory(), World("ses_I")
+    sb = W.Watches(store)
+    watched(store, target="ses_I")
+    run(sb, world.turn("done"), T0)                                      # its idle marker, its own shell running
+    waiting = [e for e in store.events() if e["kind"] == "seat.waiting"]
+    assert world.rings == [] and kinds(store)[-1] == ("seat.waiting", "resume") and waiting[-1]["delivery"] == "log only"
+    assert waiting[-1]["said"] == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
+
+
 def test_a_self_resumed_conductor_is_followed_never_rung_even_when_the_registry_lags_its_stop():
     """The program's registry binds a successor within the grace after the stop (Meta's conductor.seated): it is
     followed, with no ring, and the stop it ended is never decided."""
@@ -475,6 +495,28 @@ def test_every_conductor_start_registers_its_watch_owned_by_the_manager_whether_
     alive()
     again = ia.watch(COND, program=PROG, conductor=True, by="oc.sh launch")
     assert again["already"] and again["keeper"] and "for the Manager on duty" in ia.watch_line(again)
+
+
+def test_a_watch_registered_from_inside_a_running_event_loop_still_finds_its_conductor(monkeypatch):
+    """RT Done 5 ([ap:IPTGJH] item 3, point 7 of M1a's Leg 1 [ap:46TQOY]): a program's watch takes its Conductor from
+    Meta read the safe way (oc_meta.program_now: its sources fresh, on a thread), even when registered by synchronous
+    code inside a running event loop. Meta's records adapter opens an event loop per Workflowy read, so on the caller's
+    loop it read the root as unreadable and the watch got no Conductor. Played through the real Meta over records that
+    open their own loop as production's WorkflowyRecords._run does (test_engine_meta.meta_over)."""
+    import asyncio
+
+    import oc_inbox_agent as ia
+    import oc_meta
+    from test_engine_meta import card as meta_card, meta_over
+    roots = {PROG: {"name": f"{PROG} ⚡ QUICK · Demo #prog", "note": "", "registry": [row(1, COND)]}}
+    over = lambda **_: meta_over(roots=roots, claude=[meta_card(COND, program=PROG, title=f"{PROG}-001 · Demo")])  # noqa
+    monkeypatch.setattr(oc_meta, "open_meta", over)                     # the opener of every command-line reader
+    monkeypatch.setattr(Meta, "reader", classmethod(lambda cls, **kw: over()))   # the watch's own opener before RT
+
+    async def a_launch():
+        return ia.describe_target(PROG)                                  # synchronous, inside the launch's loop
+    assert asyncio.run(a_launch()) == {"target": COND, "program": PROG, "conductor": True, "why": None}
+    assert ia.describe_target(PROG)["target"] == COND                    # and from plain code (inbox_agent watch)
 
 
 # ------------------------------------------------------------------ the boom's three lost inputs ([ap:0F7Z97] §3)

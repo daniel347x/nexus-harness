@@ -1250,8 +1250,10 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   death of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at once (an urgent
   item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's wait on it; any
   other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells the inbox to
-  apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is logged only. A
-  stop the check-in already holds is one item, and a newer ring supersedes the watch's earlier stop still only held. A
+  apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is logged only (one
+  the table sends anyway, as a table that does not load does, reads as resting or waiting, never as a stop, and
+  supersedes nothing). A stop the check-in already holds is one item, and a newer ring supersedes the watch's earlier
+  stop still only held. A
   watched seat's
   notice names its session ID and known socket, and carries an explicit `For the human → [ap:H]` from the Result
   when present; a last-words teaser fits whole sentences in at most 160 characters. `status` counts the watched
@@ -1279,7 +1281,10 @@ Dan, and when,** is one table beside it, `config/delivery.toml` (spec §17, Dan'
 notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's
 disposition) and with its program's class (waited on, critical), goes **at once** (straight to the primary), in the
 **batch** (within the table's window, 15 minutes, always) or to the **log only** (journalled, never sent). A message no
-row names goes in the batch; a table that does not load sends everything in the batch, its window 15 minutes.
+row names goes in the batch; a table that does not load sends everything in the batch, its window 15 minutes. Each
+process reads the table once, at its start: a changed table takes effect at the keeper's restart (a command reads it
+at once), and a table the keeper cannot read is its heartbeat's error, shown by `oc.sh engine status` and told by the
+engine check.
 
 - `oc.sh standing holder ROLE [--json]`: who holds the role now (number, session, page, since).
 - `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
@@ -1334,12 +1339,14 @@ minute) watches the keeper from outside it. When the keeper has not been seen pa
 own rule), counted from its newest pass or a deliberate start of its unit, the check tells the primary Manager at once,
 once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
 standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart. It tells once
-more when passes resume. It sends as the notice sender `Engine check`, which the delivery table sends at once, straight to
+more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
+of its own (`table`), told once, and once more when a restart reads a table again. It sends as the notice sender
+`Engine check`, which the delivery table sends at once, straight to
 the primary, never into the inbox's batch (which the keeper itself sends). It stays quiet while the tripwire's halt
 holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
 over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
-recovered` composes that message as of now and routes it the same way as a dry run.
+table|recovered` composes that message as of now and routes it the same way as a dry run.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`steer.arrived` with its cause, `socket.landed`, `seat.halted`, `seat.gone`, `seat.stalled`,

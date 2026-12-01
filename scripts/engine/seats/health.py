@@ -28,6 +28,8 @@ from .tenures import Tenure
 STATES = ("covering", "starting", "overdue", "stopped", "unknown")
 LATE_AFTER = clock.LATE_AFTER   # a due batch not out, or a wake duty not done, by this long reads overdue
 STALE_AFTER = 5 * 60            # a keeper pass older than this makes every role read unknown (§13.2)
+TABLE = "delivery table"        # the heartbeat's errors name the keeper's unreadable delivery table under this key, on
+#                                 every pass until it restarts with one it reads (engine status prints it; check tells)
 COVERAGE_ROLE = "watch"         # the role whose coverage the primary is told about (it keeps its own check-in otherwise)
 COVERAGE_SCHEMA_NAME = "seats.coverage"
 COVERAGE_SCHEMA = (
@@ -60,10 +62,11 @@ def _alive(session: str) -> tuple[bool | None, str]:
 #   id=engine-seats@keeper_beat,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's heartbeat as Seats reads it (engine_heartbeat, written by every pass): None when the keeper never ran on this store; its last pass's time, number and step errors otherwise. A beat older than five minutes makes every role read unknown and oc.sh managers say so first.,
+#   comment=The keeper's heartbeat as Seats reads it (engine_heartbeat, written by every pass): None when the keeper never ran on this store; its last pass's time, number and step errors otherwise (a delivery table the keeper could not read is one, under TABLE, on every pass until it restarts). A beat older than five minutes makes every role read unknown and oc.sh managers say so first.,
 # ]
 def keeper(store) -> dict | None:
-    """The keeper's last heartbeat (``engine_heartbeat``), or None when it never ran on this store."""
+    """The keeper's last heartbeat (``engine_heartbeat``), or None when it never ran on this store. Its ``errors``
+    name each failing step; ``errors[TABLE]`` is the keeper's unreadable delivery table."""
     rows = store.read("SELECT * FROM engine_heartbeat WHERE id=1")
     if not rows:
         return None

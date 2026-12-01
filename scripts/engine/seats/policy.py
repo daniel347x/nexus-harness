@@ -25,9 +25,10 @@ What a caller learns:
 - ``render()``: the table in words, as the inbox's job page carries it (``oc.sh standing delivery``).
 
 What it hides: the file and its checks (an unknown key, kind, sender, program class or class refuses to load, loudly),
-the first-match order, how a program's class is read (the mark in ``seats_waits``; the status page through
-``oc_posture.parse_queue``, read at most every five minutes per process, and never under test), and the allocator's
-headline grammar.
+read once per process (the code that parses the table is the code that runs it: a changed table takes effect when the
+process that reads it starts, the keeper at its restart, a command at once), the first-match order, how a program's
+class is read (the mark in ``seats_waits``; the status page through ``oc_posture.parse_queue``, read at most every five
+minutes per process, and never under test), and the allocator's headline grammar.
 """
 from __future__ import annotations
 
@@ -134,27 +135,32 @@ class Table:
 
 # ---------------------------------------------------------------------------------------------- the table
 
-_LOADED: dict = {}
+_LOADED: dict = {}   # this process's one reading of each table file: its Table, or the words of the TableError it raised
 
 
 def load(path: str | os.PathLike | None = None) -> Table:
-    """The table at ``path`` (default ``$OC_DELIVERY_TABLE``, else ``config/delivery.toml``), read again when the
-    file changes."""
+    """The table at ``path`` (default ``$OC_DELIVERY_TABLE``, else ``config/delivery.toml``), read once per process:
+    the first call reads and checks it with the code this process runs, and every later call answers from that one
+    reading, never from the file again; a table that could not be read raises its TableError every time. A changed
+    table takes effect when the process that reads it starts (the keeper at its restart, a command at once), so a
+    running process never meets a table newer than its code."""
     where = Path(path or os.environ.get(TABLE_ENV) or TABLE_PATH)
+    found = _LOADED.get(str(where))
+    if found is None:
+        found = _LOADED[str(where)] = _read(where)
+    if isinstance(found, str):
+        raise TableError(found)   # a fresh error each time: one raised again would grow its traceback every pass
+    return found
+
+
+def _read(where: Path) -> Table | str:
+    """The table at ``where``, or why it could not be read."""
     try:
-        stamp = where.stat().st_mtime_ns
-    except OSError as error:
-        raise TableError(f"{where}: {error}") from None
-    cached = _LOADED.get(str(where))
-    if cached and cached[0] == stamp:
-        return cached[1]
-    try:
-        data = tomllib.loads(where.read_text(encoding="utf-8"))
+        return parse(tomllib.loads(where.read_text(encoding="utf-8")), where)
     except (OSError, tomllib.TOMLDecodeError) as error:
-        raise TableError(f"{where}: {error}") from None
-    table = parse(data, where)
-    _LOADED[str(where)] = (stamp, table)
-    return table
+        return f"{where}: {error}"
+    except TableError as error:
+        return str(error)
 
 
 def parse(data, where: Path | None = None) -> Table:
@@ -210,12 +216,13 @@ def _seconds(value, where: str) -> float:
 #   id=engine-seats@classify,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The one classifier of what reaches Dan (§17, Dan's ruling [ap:5SZ1TM]): kinds (a watch's event, a notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's disposition) + sender + the program's class (waited on: the Manager's mark; critical: its status-page entry) → at once · batch · log only, from config/delivery.toml, first matching row; several kinds: the most urgent; no row: batch (doubt reaches the Manager, never log only).,
+#   comment=The one classifier of what reaches Dan (§17, Dan's ruling [ap:5SZ1TM]): kinds (a watch's event, a notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's disposition) + sender + the program's class (waited on: the Manager's mark; critical: its status-page entry) → at once · batch · log only, from config/delivery.toml as this process loaded it once (load: never read again while it runs), first matching row; several kinds: the most urgent; no row: batch (doubt reaches the Manager, never log only); a table this process could not read: batch, said in the verdict (the keeper's heartbeat carries the error).,
 # ]
 def classify(kinds, *, sender: str | None = None, program: str | None = None, store=None,
              table: Table | None = None) -> Verdict:
-    """The delivery table's verdict for one message (its program's class read only when a row needs it). A table
-    that cannot be read is an install error, said in the verdict; the message still reaches the Manager (batch)."""
+    """The delivery table's verdict for one message (its program's class read only when a row needs it), from the
+    table this process loaded once. A table that cannot be read is an install error, said in the verdict (and by the
+    keeper's heartbeat); the message still reaches the Manager (batch)."""
     try:
         table = table or load()
     except TableError as error:

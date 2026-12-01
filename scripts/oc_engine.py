@@ -8,12 +8,13 @@
     oc.sh engine check [--dry-run | --drill KIND] [--json]
                                      one look from outside the keeper (oc-engine-check.timer runs it every minute): when
                                      the keeper has not been seen passing for five minutes (hung, stopped, restarting,
-                                     frozen with no tripwire halt standing, or its store unreadable) it tells the
-                                     primary Manager at once, once per outage, and once more when passes resume; quiet
-                                     while the tripwire's halt holds it frozen, and just after a start or the boot.
-                                     --dry-run looks and prints what it would send, changing nothing; --drill KIND
-                                     (hung, stopped, restarting, frozen, unreadable, recovered) composes that message as
-                                     of now and routes it the same way as a dry run, sending nothing.
+                                     frozen with no tripwire halt standing, or its store unreadable), or it passes but
+                                     its heartbeat says it cannot read its delivery table, it tells the primary Manager
+                                     at once, once per outage, and once more when that ends; quiet while the tripwire's
+                                     halt holds it frozen, and just after a start or the boot. --dry-run looks and prints
+                                     what it would send, changing nothing; --drill KIND (hung, stopped, restarting,
+                                     frozen, unreadable, table, recovered) composes that message as of now and routes it
+                                     the same way as a dry run, sending nothing.
     oc.sh engine install [--print]   write oc-engine.service and the check's oc-engine-check.service and .timer into
                                      /etc/systemd/system (sudo -n), reload, enable the keeper at boot without starting
                                      it (`sudo systemctl start oc-engine` starts it), and enable and start the check's
@@ -44,11 +45,16 @@ SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState"
          "ActiveEnterTimestamp")      # unit_state's one systemctl reading
 PATIENCE = 5.0     # seconds the check waits for the store: its own look, and every store read on its send path
 MEMORY = "engine-check.json"          # what the check has told, beside the store and never in it
-DRILLS = ("hung", "stopped", "restarting", "frozen", "unreadable", "recovered")
+TABLE = "table"   # the outage of a keeper that passes but cannot read its delivery table (its heartbeat says so)
+DRILLS = ("hung", "stopped", "restarting", "frozen", "unreadable", TABLE, "recovered")
 LAUNCHER = f"bash {HERE / 'oc.sh'}"
 MEANS = ("Until it passes again nothing wakes the standing roles: no inbox batches, no program rings, no check-in or "
          "allocator wakes, no recovery of a dead standing seat. What scripts send straight to you (this, the "
          "tripwire, money warnings) still arrives.")
+TABLE_MEANS = ("Until it reads one, the doubt rule holds: everything it sends you rides the inbox's batch, nothing at "
+               "once (a finish, HALT or death of a program you wait on arrives up to 15 minutes late), and what the "
+               "table only logs (a Conductor resting, or waiting on its own background work) reaches you too, said as "
+               "what it is. Nothing is lost.")
 
 
 def _at(ts) -> str:
@@ -207,18 +213,20 @@ def diagnose(unit: dict, readable: bool, restarting: bool) -> str:
 #   id=oc-engine@judge,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine check's decision, pure: silent when the keeper has not been seen passing for five minutes (health.STALE_AFTER, the heartbeat's one rule), counted from the later of its newest pass seen (the store's heartbeat, or the check's memory while the store cannot be opened) and a deliberate start of oc-engine (a start or the boot, never systemd's own restart: NRestarts grew); systemd restarting it at every look for five minutes is silence too. Diagnosed stopped · unreadable · restarting · frozen · hung; frozen while the tripwire's halt stands is halted (quiet); else passing or starting.,
+#   comment=The engine check's decision, pure: silent when the keeper has not been seen passing for five minutes (health.STALE_AFTER, the heartbeat's one rule), counted from the later of its newest pass seen (the store's heartbeat, or the check's memory while the store cannot be opened) and a deliberate start of oc-engine (a start or the boot, never systemd's own restart: NRestarts grew); systemd restarting it at every look for five minutes is silence too. Diagnosed stopped · unreadable · restarting · frozen · hung; frozen while the tripwire's halt stands is halted (quiet); a keeper that passes but whose heartbeat carries its delivery table's error (health.TABLE) is the table outage; else passing or starting.,
 # ]
 def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict) -> dict:
     """One look's verdict, pure → {state, kind (the outage's, or None), silent_since, last_pass_at, pass, reason,
     facts, carry (what the memory keeps from this look)}. States: an outage's kind (stopped · unreadable · restarting ·
-    frozen · hung) · halted (frozen by the tripwire's halt: quiet) · unsure (the store cannot be opened, five minutes
-    not yet up) · starting (started, no pass yet, within its five minutes) · passing."""
-    from engine.seats.health import STALE_AFTER
+    frozen · hung; table: it passes, but cannot read its delivery table) · halted (frozen by the tripwire's halt: quiet)
+    · unsure (the store cannot be opened, five minutes not yet up) · starting (started, no pass yet, within its five
+    minutes) · passing."""
+    from engine.seats.health import STALE_AFTER, TABLE as TABLE_ERROR
     restarts, before = unit.get("restarts"), memory.get("restarts")
     auto = restarts is not None and before is not None and restarts > before   # systemd restarted it since the last look
     restarting_since = (memory.get("restarting_since") or now) if auto else None
     readable = "error" not in reading
+    table = ((reading.get("errors") or {}).get(TABLE_ERROR) or [None])[0] if readable else None
     last_pass = max([t for t in ((reading.get("at") if readable else None), memory.get("last_pass_at")) if t],
                     default=None)
     started = unit.get("since") if unit.get("active") == "active" and not auto else None
@@ -228,7 +236,8 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
     number = reading.get("pass") if readable else memory.get("last_pass")
     facts = {"installed": unit.get("installed"), "active": unit.get("active"), "sub": unit.get("sub"),
              "result": unit.get("result"), "restarts": restarts, "frozen": unit.get("frozen"),
-             "unit_error": unit.get("error"), "error": reading.get("error"), "last_pass_at": last_pass, "pass": number}
+             "unit_error": unit.get("error"), "error": reading.get("error"), "last_pass_at": last_pass, "pass": number,
+             "table": table}
     if unit.get("frozen") and halt:
         state, kind = "halted", None
         reason = f"{UNIT} is frozen by the tripwire's halt ({halt}); the check stays quiet until it is thawed"
@@ -242,6 +251,9 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
     elif started and (last_pass or 0) < started:
         state, kind = "starting", None
         reason = f"{UNIT} started {_hhmm(started)}; no pass yet ({_minutes(now - started)} of its five)"
+    elif table:   # its passes run, on a table it could not read: the doubt rule sends everything to the batch
+        state = kind = TABLE
+        reason = outage_words(kind, facts, since, now)
     else:
         state, kind = "passing", None
         reason = (f"pass {number} at {_hhmm(last_pass)}" if last_pass else "no pass yet") + (
@@ -255,6 +267,9 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
 
 def outage_words(kind: str, facts: dict, since: float, now: float) -> str:
     """One outage in words, for the alarm and `engine status`."""
+    if kind == TABLE:
+        return (f"{UNIT} passes (pass {facts.get('pass') or '?'} at {_hhmm(facts.get('last_pass_at'))}), but it cannot "
+                f"read its delivery table ({facts.get('table')})")
     quiet = f"no pass since {_hhmm(since)} ({_minutes(now - since)})"
     if kind == "stopped":
         if facts.get("installed") is False:
@@ -277,6 +292,14 @@ def outage_words(kind: str, facts: dict, since: float, now: float) -> str:
 def alarm_text(outage: dict, now: float, *, drill: bool = False) -> str:
     """The alarm: what is wrong and since when, what it means, the commands to look and to put it right."""
     kind, facts, since = outage["kind"], outage.get("facts") or {}, outage["since"]
+    if kind == TABLE:
+        return "\n".join([("DRILL, nothing was sent. " if drill else "")
+                          + f"ENGINE TABLE UNREADABLE: {outage_words(kind, facts, since, now)}.", TABLE_MEANS,
+                          f"Look: {LAUNCHER} engine status · {LAUNCHER} standing delivery (the table on disk, read now) "
+                          "· config/delivery.toml",
+                          f"Put the table right, then restart it (it reads its table once, at its start): sudo systemctl "
+                          f"restart {UNIT}",
+                          "The engine check tells you once more, when it reads its table again."])
     if kind == "frozen":
         fix = f"Thaw it: sudo systemctl thaw {UNIT}"
     elif kind == "stopped" and facts.get("installed") is False:
@@ -292,11 +315,17 @@ def alarm_text(outage: dict, now: float, *, drill: bool = False) -> str:
 def recovery_text(outage: dict, now: float, *, failure: dict | None = None, drill: bool = False) -> str:
     """The recovery: passes resumed at …, after how long with none, and whether the alarm ever reached anyone."""
     since, back = outage["since"], outage.get("resumed_at") or now
-    text = (("DRILL, nothing was sent. " if drill else "")
-            + f"ENGINE BACK: {UNIT} passes again (pass {outage.get('pass') or '?'} at {_hhmm(back)}), quiet for "
-            f"{_minutes(back - since)} ({_hhmm(since)} to {_hhmm(back)}; it was {outage['kind']}). Batches, rings and "
-            f"duty wakes resume by themselves; what fell due meanwhile is done in its next passes. {LAUNCHER} engine "
-            "status shows it.")
+    if outage["kind"] == TABLE:
+        text = (("DRILL, nothing was sent. " if drill else "")
+                + f"ENGINE BACK: {UNIT} reads its delivery table again (pass {outage.get('pass') or '?'} at "
+                f"{_hhmm(back)}); for {_minutes(back - since)} ({_hhmm(since)} to {_hhmm(back)}) everything it sent you "
+                f"rode the batch. What the table sends at once goes at once again. {LAUNCHER} engine status shows it.")
+    else:
+        text = (("DRILL, nothing was sent. " if drill else "")
+                + f"ENGINE BACK: {UNIT} passes again (pass {outage.get('pass') or '?'} at {_hhmm(back)}), quiet for "
+                f"{_minutes(back - since)} ({_hhmm(since)} to {_hhmm(back)}; it was {outage['kind']}). Batches, rings "
+                f"and duty wakes resume by themselves; what fell due meanwhile is done in its next passes. {LAUNCHER} "
+                "engine status shows it.")
     if not outage.get("told"):
         why = f" ({failure.get('detail')})" if failure and failure.get("detail") else ""
         text += f" The engine check could not tell you when it stopped{why}."
@@ -305,9 +334,13 @@ def recovery_text(outage: dict, now: float, *, failure: dict | None = None, dril
 
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
     """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
-    outage}. An alarm once per outage (owed until it is handed over), one recovery when passes resume."""
+    outage}. An alarm once per outage (owed until it is handed over), one recovery when it ends. A keeper that cannot
+    read its table and one that does not pass are two outages, each told: a silence that becomes the table (it passes
+    again, on a table it cannot read) or the table that becomes a silence opens a new one."""
     new = {**memory, **verdict["carry"], "last_look_at": now, "state": verdict["state"], "reason": verdict["reason"]}
     outage = memory.get("outage")
+    if outage and verdict["kind"] and (outage["kind"] == TABLE) != (verdict["kind"] == TABLE):
+        outage = None
     if verdict["kind"]:
         outage = {**(outage or {"since": verdict["silent_since"], "opened_at": now, "told": None}),
                   "kind": verdict["kind"], "reason": verdict["reason"], "facts": verdict["facts"]}
@@ -388,7 +421,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename); it never restarts, stops or thaws oc-engine and never writes its store. --dry-run changes nothing.,
+#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename); it never restarts, stops or thaws oc-engine and never writes its store. --dry-run changes nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -435,7 +468,9 @@ def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) ->
              "sub": {"stopped": "failed", "restarting": "auto-restart"}.get(kind, "running"),
              "result": "exit-code" if kind == "stopped" else "success", "restarts": 12 if kind == "restarting" else 0,
              "frozen": kind == "frozen", "error": "OperationalError: database is locked (a drill)" if kind == "unreadable"
-             else None, "last_pass_at": since, "pass": 1000}
+             else None, "last_pass_at": now if kind == TABLE else since, "pass": 1000,
+             "table": "TableError: config/delivery.toml row 5 senders: unknown 'Engine check' (a drill)"
+             if kind == TABLE else None}
     outage = {"kind": "hung" if kind == "recovered" else kind, "since": since, "facts": facts,
               "told": {"at": since + STALE_AFTER} if kind == "recovered" else None}
     text = (recovery_text({**outage, "resumed_at": now, "pass": 1001}, now, drill=True) if kind == "recovered"
@@ -498,7 +533,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status · pass · run · check · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes), its unit, and the engine check's timer and memory (last look, last alarm and recovery); pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing (--dry-run, --drill KIND send nothing); install writes the keeper's unit and the check's service and timer (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts the check's timer (--print changes nothing).,
+#   comment=oc.sh engine status · pass · run · check · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, and the engine check's timer and memory (last look, last alarm and recovery); pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing or cannot read its delivery table (--dry-run, --drill KIND send nothing); install writes the keeper's unit and the check's service and timer (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts the check's timer (--print changes nothing).,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):

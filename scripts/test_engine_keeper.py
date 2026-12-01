@@ -243,6 +243,111 @@ def test_meta_looks_first_and_records_what_it_sees_in_the_one_journal():
     assert report["errors"]["meta"][0].startswith("claude: ConnectionError") and "seats" not in report["errors"]
 
 
+# ---------------------------------------------------------------------------------------------- RT: the real path
+
+PROG = "[ap:DEMO01]"
+COND = "cc-c0dc0000-0000-4000-8000-000000000042"
+IDLE_ON_A_BACKGROUND_TASK = {"owner": "host", "state": "ready", "generation": 3, "last_input_uuid": "u1",
+                             "native_session_state": "idle", "background_tasks": {"b1": {}},
+                             "native_state_required": True}   # the host's record of a turn ended on a background task
+
+
+def scripted_host(record: dict):
+    """The host's Catalog in memory, a session's phase read the production way (feeds.HostClaude.phase: the host's
+    `state` record through oc_claude.seat_phase; idle with background tasks is waiting) over the record a test scripts."""
+    from engine.meta.feeds import HostClaude, MemoryClaude
+
+    class ScriptedHost(MemoryClaude):
+        def __init__(self):
+            super().__init__()
+            self.host = HostClaude()
+            self.host._call = lambda verb, **kw: dict(record) if verb == "state" else pytest.fail(f"host verb {verb}")
+
+        def phase(self, sid):
+            return self.host.phase(sid)
+    return ScriptedHost()
+
+
+def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None):
+    """A keeper process on a memory store with a real Switchboard: one watched Conductor started on its launch, whose
+    turn ends idle on a background task (the host's record), decided after the handover grace; every ring through the
+    inbox's real ring. ``again()``: runs between two passes of the same keeper (a table changed under it), then a
+    second turn end follows a Manager's steer the same way. → (seats, keeper, rings)."""
+    import oc_inbox_agent as ia
+    from engine.switchboard import watches as W
+    from test_engine_watches import CLAUDE, QUICK, card, row
+    s, _ = wired()
+    monkeypatch.setattr(ia, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=start - 3600)
+    s.hand_over("primary", to=P, title="Manager-Session-346", ending="adopted", tell=False, now=start - 3600)
+    feeds = {**memory_feeds(), "claude": scripted_host(IDLE_ON_A_BACKGROUND_TASK)}
+    feeds["records"].roots[PROG] = {"name": f"{PROG} ⚡ QUICK · Demo #prog", "note": QUICK.format(state="working", more=""),
+                                    "id": "root-demo", "registry": [row(1, COND)], "children": []}
+    rings: list = []
+    k = keeper(s, meta={"feeds": feeds},
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+                            "settle": lambda now: {}, "restarts": lambda: [],
+                            "stall": lambda target, now: {"stalled": False, "why": "active"}})
+    k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
+    W.register(s.store, key="DEMO01", target=COND, program=PROG, conductor=True, by="oc.sh quick", now=start - 15)
+    host = feeds["claude"]
+    host.receipts[(COND, "u1")] = {"stamp": CLAUDE["launch"]}
+    host.put(card(COND, PROG, start - 10, busy=True, last_input_uuid="u1"))
+    feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-demo", "parent": None})
+    k.run_pass(start)                                         # it started on its launch
+    host.put({**host.session(COND), "busy": False})           # its turn ends: idle, one background task running
+    k.run_pass(start + 60)
+    k.run_pass(start + 60 + W.HANDOVER_GRACE + 1)             # a Conductor's turn end waits out the handover grace
+    if again is not None:
+        again()
+        host.take_input(COND, "u2", CLAUDE["fork's steer"], busy=True)
+        k.run_pass(start + 600)
+        host.put({**host.session(COND), "busy": False})       # it acknowledged, and waits on its background task again
+        k.run_pass(start + 660)
+        k.run_pass(start + 660 + W.HANDOVER_GRACE + 1)
+    return s, k, rings
+
+
+def test_a_conductor_waiting_on_a_background_task_is_logged_by_a_real_keeper_and_said_as_waiting_if_its_table_fails(
+        tmp_path, monkeypatch):
+    """RT ([ap:5IBD5M], [ap:S6NTTA]) through the real path ([ap:RVDI86]): a real keeper pass, a real Switchboard, the
+    shipped table, a host record idle on a background task. It is seat.waiting, logged and never rung, and stays so
+    when the table changes on disk under the running keeper (tonight's glitch: the heartbeat merge's new sender); a
+    keeper that starts on a table it cannot read says so in its heartbeat (and oc.sh engine check judges it), and the
+    same turn end it sends is said as waiting, never as a stop."""
+    import oc_engine
+    import oc_inbox_agent as ia
+    from engine.seats import policy
+    table = tmp_path / "delivery.toml"
+    shipped = policy.TABLE_PATH.read_text(encoding="utf-8")
+    table.write_text(shipped, encoding="utf-8")
+    monkeypatch.setenv(policy.TABLE_ENV, str(table))
+    unknown = ('\n[[row]]\nwhy = "a new sender"\nkinds = ["notice"]\nsenders = ["Engine check, the next one"]\n'
+               'class = "at once"\n')                       # a row this code refuses, as 25c090b2's refused 3fae9c9b's
+    s, k, rings = a_conductor_on_a_background_task(
+        monkeypatch, T0, again=lambda: table.write_text(shipped + unknown, encoding="utf-8"))
+    waits = [e for e in s.store.events() if e["kind"] == "seat.waiting"]
+    assert rings == [] and [(e["cause"], e["delivery"]) for e in waits] == [("resume", "log only"),
+                                                                             ("manager", "log only")]
+    assert "background task" in waits[0]["said"] and health.TABLE not in k.heartbeat()["errors"]
+    assert ia.load()["items"] == {}                           # nothing reached the inbox: a normal condition
+    monkeypatch.setattr(policy, "_LOADED", {})                # a restart: a new process reads the table, now unreadable
+    s, k, rings = a_conductor_on_a_background_task(monkeypatch, T0 + 3600)
+    (error,) = k.heartbeat()["errors"][health.TABLE]
+    assert error.startswith("TableError: ") and "unknown 'Engine check, the next one'" in error
+    (ring,) = rings
+    assert (ring["kind"], ring["event"], ring["class"]) == ("waiting", "seat.waiting", "batch")
+    summary = ia.load()["items"]["1"]["summary"]
+    assert summary.startswith(f"{PROG}'s Conductor {COND[:11]} is waiting on its own background work")
+    assert "stopped without a next step" not in summary
+    beat = health.keeper(s.store)
+    verdict = oc_engine.judge(T0 + 3800, {"installed": True, "active": "active", "sub": "running", "restarts": 0,
+                                          "since": T0}, {k_: beat.get(k_) for k_ in ("pass", "at", "pid", "errors")},
+                              None, {})
+    assert verdict["state"] == verdict["kind"] == "table" and "cannot read its delivery table" in verdict["reason"]
+    assert "unknown 'Engine check, the next one'" in verdict["reason"]
+
+
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
     store = Store.open(tmp_path / FILE_NAME)
     backend = FakeBackend()

@@ -795,6 +795,8 @@ WAIT_TAIL = 3000             # characters of final text a ring reads (a zero-sec
 LAST_WORDS = 600             # raw last words retained in the ring record
 LAST_WORDS_EXCERPT = 160     # maximum characters in the batch teaser, including any omission marks
 NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar)
+NORMAL = ("waiting", "rested")   # ring kinds that are normal conditions, rung only when the delivery table sends them
+#                                 (an unreadable table sends everything): said as themselves, never a stop
 _RULE_LINE = re.compile(r"^\s*[-─━]{20,}\s*$")
 _QUICK_PIN = re.compile(r"📌 (?:result \S+|no result yet) · quick_state \S+ · program \S+")
 _SENTENCE_TOKEN = re.compile(r"""`+[^`]+`+|(?P<end>[.!?]+["'”’)\]*_]*)(?=\s|$)""")
@@ -849,11 +851,18 @@ def keeper_alive(now: float | None = None) -> tuple[bool, str]:
     return True, f"the engine's keeper runs (pass {beat.get('pass')})"
 
 
+CONDUCTOR_READ = 90.0       # seconds a watch's registration waits for Meta's fresh read of a program's Conductor
+
+
 def _conductor_now(program: str) -> str | None:
-    """A program's current Conductor session as Meta answers it (spec VXED27 §19: its index, or a fresh read of its
-    sources on a store the keeper's Meta step has not indexed it on), or None."""
-    from engine.meta import Meta
-    return (Meta.reader().program(program).conductor or {}).get("session")
+    """A program's current Conductor session as Meta answers it now (spec VXED27 §19: ``oc_meta.program_now``, the one
+    safe opener, its sources read fresh), or None. Its callers are synchronous and may run inside an event loop (a
+    launch is async): ``run_bounded`` runs ``program_now`` in a loop of its own on another thread, so Meta's records
+    adapter (an event loop per Workflowy read) never meets the caller's loop and never reads the root as unreadable."""
+    import oc_meta
+    from oc_common import run_bounded
+    view = run_bounded(lambda: oc_meta.program_now(program), CONDUCTOR_READ)
+    return (view.conductor or {}).get("session")
 
 
 def describe_target(handle: str) -> dict:
@@ -1007,11 +1016,12 @@ def last_words(target: str) -> tuple[int, str]:
 #   id=oc-inbox-agent@ring_facts,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Builds a ring's notice from the facts the keeper decided on (its kind: finished, halt, partial, question, owed, gone, attention, stalled after Dan's or a Manager's word, unreadable facts), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do).,
+#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention, unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
 # ]
-def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, kind: str | None = None,
-               cause: str | None = None, reasons_: list | None = None) -> dict:
-    """The ring's compact notice (summary) and full text, handles before any last-words excerpt."""
+def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_reader=None, cause: str | None = None,
+               reasons_: list | None = None, said: str | None = None) -> dict:
+    """The ring's compact notice (summary) and full text, handles before any last-words excerpt. ``kind`` is the
+    watches' (``EVENT_OF``'s keys); ``said`` the words they decided a rest on."""
     target, program = watch_entry.get("target") or "?", watch_entry.get("program")
     short = target[:11] if str(target).startswith("cc-") else target
     observed_final = _last_words(output)
@@ -1037,9 +1047,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, 
         found.append(f"card {card['state']}")
     found += facts.get("why") or []
     who = program or short
-    halted = state == "halted" or card.get("state") == "halted"
-    kind = kind or ("halt" if halted else "partial" if landed == "PARTIAL" else "result"
-                    if (quick and state == "done") or card.get("state") == "done" else "stalled")
+    subject = f"{who}'s Conductor {short}" if conductor else seat
     show_last = False
     if kind == "gone":
         missing = f"{who}: its session {short}" if conductor else seat
@@ -1067,11 +1075,19 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, 
         summary = (f"{who}'s Conductor {short} stopped, and its facts could not be read ({'; '.join(found)})"
                    if conductor else f"{seat} stopped, and its socket could not be read")
         show_last = True
-    else:   # stalled: nothing changed after Dan's or a Manager's word (or an input of unknown cause), no wait running
+    elif kind == "waiting":   # idle on its own background work: a normal condition, sent only as the table says
+        summary = f"{subject} is waiting on its own background work" + (f" ({clip(reasons[0], 160)})" if reasons
+                                                                         else "")
+    elif kind == "rested":    # it answered someone and rests, or the world explains its stop: a normal condition
+        summary = f"{subject}: {said}" if said else \
+            f"{subject} rested after {CAUSE_WORDS.get(cause or 'unknown', cause or 'an input')}"
+    elif kind == "stalled":   # nothing changed after Dan's or a Manager's word (or an input of unknown cause), no wait
         after = CAUSE_WORDS.get(cause or "unknown", cause or "an input")
-        summary = (f"{who}'s Conductor {short} stopped without a next step after {after}"
-                   + (f" ({'; '.join(found)})" if found else "") if conductor else
-                   f"{seat} stopped without a next step after {after}")
+        summary = (f"{subject} stopped without a next step after {after}"
+                   + (f" ({'; '.join(found)})" if found and conductor else ""))
+        show_last = True
+    else:                     # a kind this notice has no words for: said as the watches named it, never as a stop
+        summary = f"{subject} ended a turn the engine calls {kind!r}"
         show_last = True
     human_link = f" · For the human → {facts['human']}" if facts.get("human") else ""
     summary = clip(summary, 300 - len(human_link)) + human_link
@@ -1095,7 +1111,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, 
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), its class the delivery table's for the ring's event and program (the Switchboard's verdict, else engine.seats.policy): at once, an urgent item the keeper sends to the primary on its next pass, whoever is on duty; batch, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder, resolved at the ring's own clock, to apply its halt bar); log only, journalled and never sent. A stop a live fork doorbell claims is written claimed (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. A program's finish sent at once clears the Manager's waited-on mark. → {n, to, summary, delivery}.,
+#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), its class the delivery table's for the ring's event and program (the Switchboard's verdict, else engine.seats.policy): at once, an urgent item the keeper sends to the primary on its next pass, whoever is on duty; batch, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder, resolved at the ring's own clock, to apply its halt bar); log only, journalled and never sent. A stop a live fork doorbell claims is written claimed (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. A rest or a wait the table sends anyway (NORMAL: an unreadable table sends everything) is said as itself and is no stop: never claimed, it supersedes nothing. A program's finish sent at once clears the Manager's waited-on mark. → {n, to, summary, delivery}.,
 # ]
 def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=None, words=None) -> dict:
     """Deliver one ring: its notice built from the keeper's facts, its class the delivery table's (§17)."""
@@ -1110,13 +1126,15 @@ def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=
         cls, why = verdict.cls, verdict.why
     code, output = (words or last_words)(watch_entry.get("target")) if watch_entry.get("target") else (5, "")
     facts = ring_facts(watch_entry, code, output, facts_reader=lambda *_a, **_k: ring_.get("facts") or {},
-                       kind=ring_.get("kind"), cause=ring_.get("cause"), reasons_=ring_.get("reasons"))
+                       kind=ring_["kind"], cause=ring_.get("cause"), reasons_=ring_.get("reasons"),
+                       said=ring_.get("said"))
     summary = " ".join(str(facts["summary"] or "").split())
     if cls == policy.LOG_ONLY:   # the table logs it: journalled (the Switchboard's event, this line), never sent
         log_event("logged", state_dir=state_dir, now=now, key=key, program=program, kind=facts["kind"],
                   event_kind=event, summary=summary, why=why, target=watch_entry.get("target"))
         return {"n": None, "to": "log", "summary": summary, "delivery": cls}
-    claimable = facts["kind"] not in NEEDS_LOOK      # a HALT stays the inbox's: its halt bar decides who answers
+    stop = facts["kind"] not in NORMAL                # a rest or a wait the table sends is no stop: it is never
+    claimable = stop and facts["kind"] not in NEEDS_LOOK   # claimed and supersedes nothing; a HALT stays the inbox's
     fresh = _watches().find(seats().store, key) or watch_entry
     alive = _claim_alive(fresh.get("claim"))         # False when the watch has no claim
     claimed = claimable and alive is not False
@@ -1148,7 +1166,7 @@ def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=
     with transaction(state_dir) as state:
         item = _item(state, n)
         item.update(clean_finish=facts["clean_finish"], watch=key, kinds=[event], delivery_class=cls, delivery_why=why)
-        old = (state.get("items") or {}).get(str(previous)) if previous else None
+        old = (state.get("items") or {}).get(str(previous)) if previous and stop else None
         if (old and old.get("sender_kind") == "doorbell" and old.get("state") in ("held", CLAIMED)
                 and not _ever_out(state, int(previous))):
             old.update(state="done", settled_at=now, note=f"superseded by {TOKEN}{n}: its program's newer state")

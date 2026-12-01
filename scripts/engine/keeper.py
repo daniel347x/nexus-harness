@@ -7,6 +7,10 @@ install`` (``scripts/oc_engine.py``); the system unit ``scripts/systemd/oc-engin
 What it hides: the cadence and the order of a pass, each step complete in itself and idempotent, so a crashed pass is
 simply run again:
 
+0. **The delivery table** (``policy.load``): the one this process read at its first pass, never read again while it
+   runs (a changed table takes effect at the keeper's restart). One it could not read is this pass's error under
+   ``health.TABLE``, written with both heartbeats, so ``oc.sh engine status`` shows it and ``oc.sh engine check`` tells
+   the primary; meanwhile every message it classes rides the batch (the doubt rule).
 1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
    reconciled through the Door by its exact message id; released only when its session is proved gone and holds no
    trace of it (``Door.settle``).
@@ -35,7 +39,7 @@ import os
 import time
 
 from .meta import Meta
-from .seats import Seats
+from .seats import Seats, health, policy
 from .store import Store
 from .switchboard import Switchboard, actions, commitments, watches
 
@@ -70,7 +74,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -103,6 +107,7 @@ class Keeper:
         start = time.monotonic()
         self.number += 1
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
+        self._step(report, health.TABLE, self._table)   # before the first beat: both beats of every pass say it
         self._beat(now, None, report)
         self._step(report, "intents", lambda: self._settle(now))
         self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
@@ -142,6 +147,13 @@ class Keeper:
         return beat
 
     # ------------------------------------------------------------------ the steps
+
+    @staticmethod
+    def _table() -> None:
+        """The delivery table this process loaded (``policy.load``: read at the first pass, never again): one it could
+        not read raises its TableError here on every pass, so the heartbeat carries it until a restart reads a good
+        one."""
+        policy.load()
 
     def _settle(self, now: float) -> list[str]:
         gone = self.world.get("gone") or _gone
