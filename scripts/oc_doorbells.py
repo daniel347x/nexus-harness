@@ -45,6 +45,7 @@ import oc_backend
 import oc_claude
 import oc_doorbell
 import oc_running
+import seat_turn
 from engine.meta.rules import session_of
 from oc_client import oc_get, oc_list, oc_recent_messages
 from oc_unbog import session_name
@@ -868,8 +869,8 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
                                                   else " (keeper down)")
                                 for _ in item.get("inbox_watchers") or []])
         status = "watched · " + watching if watching else "unwatched"
-        phase = (item.get("phase") or s.get("doorbell_activity")
-                 or (oc_claude.seat_phase(s["record"])[0] if s.get("record") else "running"))
+        phase = (item.get("phase") or s.get("doorbell_activity")   # a started (busy) record's turn end, as it reads
+                 or (seat_turn.turn_end(s["id"], record=s["record"]).word if s.get("record") else "running"))
         via = item["via"]
         source = scopes.get(via) if isinstance(via, str) else None
         if source and source.get("backend") == "opencode":

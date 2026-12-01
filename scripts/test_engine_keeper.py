@@ -253,11 +253,12 @@ IDLE_ON_A_BACKGROUND_TASK = {"owner": "host", "state": "ready", "generation": 3,
 
 
 def scripted_host(record: dict, receipts: dict | None = None):
-    """The host's Catalog in memory, a session's phase read the production way (feeds.HostClaude.phase: the host's
-    `state` record through oc_claude.seat_phase; idle with background tasks is waiting; a turn end it reads done or
-    attention asks for the newest input's `receipt` too, how that turn ended) over the record a test scripts.
-    ``receipts`` by input uuid: the receipt the host answers, None for none, or the exception it answers with; an input
-    not named has a receipt whose turn ended cleanly."""
+    """The host's Catalog in memory, a session's phase read the production way (feeds.HostClaude.phase: the one turn
+    end, seat_turn.turn_end, through the pass's host connection: the host's `state` record, the newest input's
+    `receipt` when it is not busy, idle with background tasks waiting, an error the host recorded attention) over the
+    record a test scripts. ``receipts`` by input uuid: the receipt the host answers, None for none, or the exception
+    it answers with; a list answers its items in turn, its last for every later read; an input not named has a
+    receipt whose turn ended cleanly."""
     from engine.meta.feeds import HostClaude, MemoryClaude
 
     def call(verb, **kw):
@@ -266,6 +267,8 @@ def scripted_host(record: dict, receipts: dict | None = None):
         if verb != "receipt":
             pytest.fail(f"host verb {verb}")
         found = (receipts or {}).get(kw["message_uuid"], turn_receipt(CLEAN, mid=kw["message_uuid"]))
+        if isinstance(found, list):
+            found = found.pop(0) if len(found) > 1 else found[0]
         if isinstance(found, Exception):
             raise found
         return found
@@ -586,7 +589,7 @@ PROMPT_TOO_LONG = {"subtype": "success", "is_error": True, "result": "Prompt is 
                    "handler": "continuation_needed", "terminal_error": True}
 ENDED_ON_U2 = {**ENDED_DONE, "last_input_uuid": "u2"}   # the host's record: the turn on its newest input, u2, ended
 ESCALATED = ("1 pending escalation(s) awaiting a disposition (a follow-up is still accepted and records them on its "
-             "receipt)")   # oc_claude.seat_phase's own line for an error the host escalated
+             "receipt)")   # the Claude adapter's own line (oc_claude._seat_phase) for an error the host escalated
 
 
 INTERRUPTED = {"subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming",
@@ -609,14 +612,16 @@ def transcript(start: float, error: dict | None = None, outcome: str | None = No
                     **({"error": dict(error)} if error else {}))]
 
 
-def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends, waited_on: bool = False):
+def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends, waited_on: bool = False,
+                                      later: int = 0):
     """A keeper process on a memory store with a real Switchboard (each pass: Meta.step, then Switchboard.step): one
     watched Conductor of a quick program, started on its launch, takes a message from inside its program (cause peer,
     as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it, read by its backend's production
-    phase reader: OpenCode's ServerOpenCode.phase over oc_seat.wait_phase, the server's API faked at its edge (``ends``:
-    the messages); Claude's HostClaude.phase over the host's record and receipts (``ends``: {record, receipts}). Every
-    ring through the inbox's real ring, with the shipped table; ``waited_on``: the Manager's mark that Dan waits on
-    the program stands. → (seats, rings)."""
+    phase reader, the one turn end (seat_turn.turn_end): OpenCode's ServerOpenCode.phase, the server's API faked at
+    its edge (``ends``: the messages); Claude's HostClaude.phase over the host's record and receipts (``ends``:
+    {record, receipts}). Every ring through the inbox's real ring, with the shipped table; ``waited_on``: the Manager's
+    mark that Dan waits on the program stands; ``later``: more passes, each a handover grace after the last.
+    → (seats, rings)."""
     import oc_inbox_agent as ia
     import oc_seat
     from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
@@ -673,6 +678,8 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
         server.write(session(target, PROG, start - 10, start + 60))
     k.run_pass(start + 60)                                    # its turn ends
     k.run_pass(start + 60 + W.HANDOVER_GRACE + 1)             # a Conductor's turn end waits out the handover grace
+    for n in range(2, later + 2):
+        k.run_pass(start + 60 + n * (W.HANDOVER_GRACE + 1))
     return s, rings
 
 
@@ -724,16 +731,30 @@ def test_a_turn_that_ended_on_an_error_is_failed_and_rings_through_a_real_keeper
 @pytest.mark.parametrize("target, ends", [
     pytest.param(OC, transcript(T0), id="opencode: a clean turn"),
     pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(CLEAN)}}, id="claude: a clean turn"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": ConnectionError("the host is restarting")}},
-                 id="claude: its receipt cannot be read"),
     pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": None}}, id="claude: the host has no receipt"),
 ])
-def test_a_clean_turn_after_a_peers_message_rests_and_an_unread_receipt_decides_nothing(monkeypatch, target, ends):
+def test_a_clean_turn_after_a_peers_message_rests(monkeypatch, target, ends):
     """RT unchanged ([ap:5IBD5M]): a turn that ended cleanly after a message from inside its program rests, logged and
-    never rung; a receipt the host cannot give leaves the turn end as the record reads it (UNKNOWN decides nothing,
-    never attention from doubt)."""
+    never rung; a newest input with no receipt leaves the turn end as the record reads it."""
     import oc_inbox_agent as ia
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
+    ended, verdicts = told(s)
+    assert ended == [("done", [])] and verdicts == [("seat.rested", "peer", "log only")]
+    assert rings == [] and ia.load()["items"] == {}
+
+
+def test_an_unread_receipt_decides_nothing_until_it_reads(monkeypatch):
+    """UNKNOWN decides nothing, never attention from doubt, and never a clean end either (R10 [ap:AFOLBN], one reader
+    for both backends; the Conductor's reading, [ap:NQMFIO]): while the host answers the record but not its newest
+    input's receipt, how the turn ended is not known, so Meta records no turn end and reads it again each pass, as
+    `oc.sh wait` reads it UNKNOWN; once the receipt reads clean, the turn rests."""
+    import oc_inbox_agent as ia
+    unreadable = ConnectionError("the host is restarting")
+    s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=COND, later=0, ends={
+        "record": ENDED_ON_U2, "receipts": {"u2": [unreadable, unreadable, unreadable]}})
+    assert told(s) == ([], []) and rings == []                              # unread at the turn end and the pass after
+    s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=COND, later=2, ends={
+        "record": ENDED_ON_U2, "receipts": {"u2": [unreadable, unreadable, turn_receipt(CLEAN)]}})
     ended, verdicts = told(s)
     assert ended == [("done", [])] and verdicts == [("seat.rested", "peer", "log only")]
     assert rings == [] and ia.load()["items"] == {}

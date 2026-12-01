@@ -728,8 +728,8 @@ def test_oc_seat_wait_reporting_lines():
     msgs = [{"type": "assistant"},
             {"type": "assistant", "retry": {"attempt": 3, "at": 1, "error": {"type": "api", "message": "x"}},
              "error": {"type": "api", "status": 429, "message": "rate limited upstream"}}]
-    assert oc_seat.last_api_error(msgs) == "api 429 (after retry 3): rate limited upstream"
-    assert oc_seat.last_api_error([{"type": "assistant"}]) is None
+    assert oc_seat._last_api_error(msgs) == "api 429 (after retry 3): rate limited upstream"
+    assert oc_seat._last_api_error([{"type": "assistant"}]) is None
     line = oc_seat.fmt_retry_state({"phase": "backoff", "last_status": 429, "route": "openrouter",
                                     "model": "z-ai/glm-5.3-flashx", "attempt": 4, "max_retries": 10, "next_in_s": 80})
     assert "retry 4/10" in line and "not hung" in line

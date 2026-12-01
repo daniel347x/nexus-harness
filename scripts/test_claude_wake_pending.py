@@ -17,7 +17,7 @@ def _state(session, value):
 
 def _phase(session, mid):
     receipt = session.store.get('receipts', session.sid, mid)
-    return oc_claude.seat_phase(dict(session.record, last_input_uuid=mid), receipt=receipt)[0]
+    return oc_claude._seat_phase(dict(session.record, last_input_uuid=mid), receipt=receipt)[0]
 
 
 def _first_turn_with_background_wait(session, mid):
@@ -51,7 +51,7 @@ def test_the_gap_before_a_wake_up_turn_never_reads_done(tmp_path):
             frame(session, {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': []})
             # The 70 ms window that rang the doorbell early: level empty, native idle, receipt completed.
             assert session.record['background_tasks'] == {} and session.record['native_session_state'] == 'idle'
-            phase, reasons = oc_claude.seat_phase(dict(session.record, last_input_uuid=mid),
+            phase, reasons = oc_claude._seat_phase(dict(session.record, last_input_uuid=mid),
                                                   receipt=session.store.get('receipts', session.sid, mid))
             assert phase == 'running' and reasons == ['a background task ended; its wake-up turn is due']
             assert 'a background task ended; its wake-up turn is due' in settlement_blockers(session.record)
@@ -66,7 +66,7 @@ def test_the_gap_before_a_wake_up_turn_never_reads_done(tmp_path):
             # The wake-up's result is a row of its own; the host's `state` answer carries the newest one.
             state = await host.dispatch({'method': 'state', 'params': {'execution_id': session.record['execution_id']}})
             assert 'synthetic_results' not in state
-            assert oc_claude.wake_result(state)['result'] == 'done.'
+            assert oc_claude._wake_result(state)['result'] == 'done.'
         finally:
             await cleanup(host)
     asyncio.run(scenario())

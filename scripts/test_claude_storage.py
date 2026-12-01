@@ -226,7 +226,7 @@ def test_result_copies_are_rows_of_their_own_and_duplicates_are_still_caught(tmp
             state = await host.dispatch({'method': 'state', 'params': {'execution_id': session.record['execution_id']}})
             assert state['last_synthetic_result']['result'] == 'the worker is done.'
             assert state['last_synthetic_result']['category'] == 'turn_receipt'  # classified before it was written
-            assert oc_claude.wake_result(state)['result'] == 'the worker is done.'
+            assert oc_claude._wake_result(state)['result'] == 'the worker is done.'
             listed = await host.dispatch({'method': 'list', 'params': {}})
             assert 'last_synthetic_result' not in listed[0]  # `state` answers it; list rows stay lean
         finally:
@@ -259,7 +259,7 @@ def test_old_records_are_migrated_once_on_open(tmp_path, capfd):
     assert 'result_identities' not in record and 'synthetic_results' not in record
     assert reopened.result_seen(sid, 'a' * 64) and reopened.result_seen(sid, 'b' * 64)
     assert reopened.last_background_result(sid)['result'] == 'newest wake-up'
-    assert oc_claude.wake_result({**record, 'last_synthetic_result': reopened.last_background_result(sid)})
+    assert oc_claude._wake_result({**record, 'last_synthetic_result': reopened.last_background_result(sid)})
     assert json.loads(reopened.db.execute("SELECT value FROM meta WHERE key='migration_unit2'").fetchone()[0])
     plan = ' '.join(str(tuple(r)) for r in reopened.db.execute(
         'EXPLAIN QUERY PLAN SELECT COALESCE(MAX(offset+length),0) FROM events WHERE sid=? AND generation=? '

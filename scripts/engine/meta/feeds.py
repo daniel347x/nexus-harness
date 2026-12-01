@@ -5,13 +5,14 @@ in-memory adapter (tests and the budgets).
 - **Claude** (``ClaudeFeed``): the host Catalog's card versions (``client.ask_changes``), paged while ``has_more``;
   its cursor is the card version and the Catalog's ``store`` identity (a changed store is a reset: resync from 0).
   On a change only: every input since the last seen (the host's ``replay`` of the session's events lists each
-  one's ``stdin_intent``; its ``receipt`` gives its send stamp) and one ``state`` read (``oc_claude.seat_phase``).
-- **A Claude turn end** (``HostClaude.phase``): a ``state`` read that says ``done`` or ``attention`` costs one more
-  read, the newest input's ``receipt``, for how the turn ended (``oc_claude.turn_error``): an error the host recorded
-  is ``failed``, an authorized interrupt ``attention``; a receipt that cannot be read decides nothing.
+  one's ``stdin_intent``; its ``receipt`` gives its send stamp) and its turn end.
 - **OpenCode** (``OpenCodeFeed``): the session list newest-updated first, page by page until ``time.updated`` reaches
   the cursor, and the active set once; the older pages a long list left, a few a pass (``read_backfill``); on a
-  change only: the newest user messages and ``oc_seat.wait_phase``.
+  change only: the newest user messages and its turn end.
+- **A turn end** (``HostClaude.phase``, ``ServerOpenCode.phase``): the one answer, ``seat_turn.turn_end`` (R10
+  [ap:AFOLBN]; Claude through this pass's host connection), in Meta's words (``_ended``): a turn its backend ended on
+  an error is ``failed`` ([ap:Q6S2S2]), an authorized interrupt ``attention``; a backend that cannot be read decides
+  nothing (UNKNOWN: read again next pass).
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
   ``file:offset`` cursor, across the month's file boundary.
 - **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note, its 📇 card
@@ -298,6 +299,15 @@ class MemoryRecords:
 
 # ------------------------------------------------------------------ production adapters (read-only, lazy imports)
 
+def _ended(turn) -> tuple[str, list[str]]:
+    """A ``seat_turn.TurnEnd`` in Meta's words, for ``seat.ended``: its phase, except that a turn its backend ended on
+    an error is ``failed`` ([ap:Q6S2S2]: the watches ring it ``seat.failed``) unless that backend recorded a deliberate
+    interrupt (the error's category ``interrupted``: the host's classifier, OpenCode's idle outcome), which stays
+    ``attention``; the reasons as they are. The category is the backend's own structured flag, never its words."""
+    failed = turn.error is not None and turn.error.get("category") != "interrupted"
+    return ("failed" if failed else turn.phase), list(turn.reasons)
+
+
 class HostClaude:
     """The live Claude host: one connection per pass, a view's single fast attempt (``wait=False``)."""
 
@@ -350,49 +360,21 @@ class HostClaude:
             out.append({"id": uid, "stamp": (receipt or {}).get("stamp"), "read": receipt is not None})
         return out + [last], True
 
+    def call(self, method: str, **params):
+        """This pass's host connection as the Claude adapter reads through it (seat_turn.turn_end's ``host``): one
+        fast attempt each."""
+        return self._host()(method, **params)
+
     # @beacon[
     #   id=engine-meta@HostClaude.phase,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Claude's turn end as Meta reads it (spec VXED27 §6): the host's state record through oc_claude.seat_phase (gone when unknown to the host or archived; idle on its own background tasks is waiting); a turn end it reads done or attention whose newest turn ended on an error (oc_claude.turn_error: the newest input's receipt, read once at that turn end, or a wake-up's result on the record) is failed, or attention when the host classified it an authorized interrupt, with the error among its reasons, the reason itself when the host said done ([ap:SWMJNK], [ap:Q6S2S2]). A receipt that cannot be read decides nothing.,
+    #   comment=Claude's turn end as Meta reads it (spec VXED27 §6): the one answer, seat_turn.turn_end(sid, host=this pass's connection) (R10 AFOLBN), in Meta's words (_ended: an error the host recorded is failed, an authorized interrupt attention, Q6S2S2). Nothing composed here; a host or receipt that cannot be read is unknown (read again next pass).,
     # ]
     def phase(self, sid: str) -> tuple[str, list[str]]:
-        """A turn end's phase and reasons. ``done`` and ``attention`` cost one more read, the newest input's receipt,
-        for how the turn ended: an error the host recorded is a stop without a next step, never ``done``: ``failed``,
-        or ``attention`` for an authorized interrupt (a deliberate stop)."""
-        import oc_claude
-        try:
-            record = self._host()("state", execution_id=sid)
-        except Exception as error:  # noqa: BLE001
-            if "unknown exact execution ID" in str(error):
-                return "gone", ["its Claude session is gone"]
-            return "unknown", [f"the host is unreadable ({' '.join(str(error).split())[:120]})"]
-        if not isinstance(record, dict):
-            return "unknown", ["the host returned no session record"]
-        if record.get("archived"):
-            return "gone", ["its Claude session is archived"]
-        phase, reasons = oc_claude.seat_phase(record)
-        if (phase in ("running", "starting") and record.get("native_session_state") == "idle"
-                and not record.get("pending_message_uuids")
-                and (record.get("background_tasks") or record.get("background_unsettled"))):
-            return "waiting", list(reasons)
-        if phase in ("done", "attention"):
-            error = oc_claude.turn_error(self._receipt(sid, record), record)
-            if error:   # the host's own attention reading (a halt, an escalation) stays first
-                how, line = error
-                return ("attention" if how == "interrupted" else "failed"), [*reasons, line]
-        return phase, list(reasons)
-
-    def _receipt(self, sid: str, record: dict) -> dict | None:
-        """The newest input's receipt, read at a turn end; None when it has no input or the host cannot answer (doubt
-        decides nothing: the turn end reads as the record says)."""
-        mid = record.get("last_input_uuid")
-        if not mid:
-            return None
-        try:
-            return self._host()("receipt", execution_id=sid, message_uuid=mid) or None
-        except Exception:  # noqa: BLE001 — unread: how the turn ended is not known, so it decides nothing
-            return None
+        """A turn end's phase and reasons: ``seat_turn.turn_end`` through this pass's host connection, in Meta's words."""
+        from seat_turn import turn_end
+        return _ended(turn_end(sid, host=self))
 
     def session(self, sid: str) -> dict | None:
         from claude_headless.client import ask_session
@@ -499,22 +481,12 @@ class ServerOpenCode:
     #   id=engine-meta@ServerOpenCode.phase,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=OpenCode's turn end as Meta reads it (spec VXED27 §6): oc_seat.wait_phase (gone on a 404, unknown when the server cannot be read; idle owning a running shell of its own is waiting); a done turn whose newest assistant message ended on an error (oc_seat.last_api_error, the one reader cmd_wait and info use, over the messages wait_phase already read: no second read) is failed, or attention when the server's idle marker says the turn was interrupted (oc_seat.outcome_of: a deliberate stop), the error its reason ([ap:SWMJNK], [ap:Q6S2S2]).,
+    #   comment=OpenCode's turn end as Meta reads it (spec VXED27 §6): the one answer, seat_turn.turn_end(sid) (R10 AFOLBN: one wait_phase read; the error on the assistant message or the idle marker's own), in Meta's words (_ended: an error the server recorded is failed, a turn OpenCode interrupted attention, Q6S2S2). Nothing composed here.,
     # ]
     def phase(self, sid: str) -> tuple[str, list[str]]:
-        """A turn end's phase and reasons, from one ``wait_phase`` read: a done turn that ended on an error (a
-        provider's refusal, a context overflow) is a stop without a next step, never ``done``: ``failed``, or
-        ``attention`` when OpenCode itself says the turn was interrupted (a deliberate stop)."""
-        from oc_seat import last_api_error, outcome_of, wait_phase
-        phase, messages, reason = wait_phase(sid)
-        if phase == "running" and reason:
-            return "waiting", [reason]
-        reasons = [reason] if reason else []
-        error = last_api_error(messages) if phase == "done" else None
-        if error:
-            how = "attention" if outcome_of(messages) == "interrupted" else "failed"
-            return how, [f"its turn ended on an error: {' '.join(error.split())}", *reasons]
-        return phase, reasons
+        """A turn end's phase and reasons: ``seat_turn.turn_end``, in Meta's words."""
+        from seat_turn import turn_end
+        return _ended(turn_end(sid))
 
     def session(self, sid: str) -> dict | None:
         from oc_client import OpenCodeError, oc_session

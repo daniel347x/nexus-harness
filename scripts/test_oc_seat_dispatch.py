@@ -347,13 +347,13 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
     assert code == 0 and "UNAVAILABLE" in out and "no completed copied" in out
 
 
-@pytest.mark.parametrize("outcome,idle_error,reason", [
-    ("failed", {"message": "Prompt is too long"}, "Prompt is too long"),
-    ("interrupted", None, "the answering turn was interrupted"),
-    ("succeeded", None, None),
+@pytest.mark.parametrize("outcome,idle_error,reason,code", [
+    ("failed", {"message": "Prompt is too long"}, "Prompt is too long", 4),   # R10: an idle marker's own error is attention
+    ("interrupted", None, "the answering turn was interrupted", 0),
+    ("succeeded", None, None, 0),
 ])
 def test_opencode_wait_carries_the_current_idle_reason_without_changing_the_wait(
-        monkeypatch, outcome, idle_error, reason):
+        monkeypatch, outcome, idle_error, reason, code):
     turns = [
         {"type": "user", "id": "old", "text": "Your socket is [ap:PREVIOUS]: its note is your prompt."},
         {"type": "assistant", "error": {"message": "Stale error"}},
@@ -371,7 +371,7 @@ def test_opencode_wait_carries_the_current_idle_reason_without_changing_the_wait
     previous = {"socket": "[ap:PREVIOUS]"}
     terminal = {"socket": "[ap:CURRENT]"}
     plain = run(oc_seat.do_wait, "ses_answer", 5)
-    assert plain[0] == 0
+    assert plain[0] == code
     assert plain == run(oc_seat.do_wait, "ses_answer", 5, terminal=terminal)
     assert plain == run(oc_seat.do_wait, "ses_answer", 5, terminal=previous)
     assert previous == {"socket": "[ap:PREVIOUS]"}

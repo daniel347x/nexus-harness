@@ -1482,7 +1482,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
+#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes (the OpenCode adapter's turn end done: one that ended on an error is not completed) retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1525,9 +1525,10 @@ def cmd_fork(a) -> int:
     if conversation:
         if oc_backend.same_socket(oc_socket_wait.canonical(a.socket), oc_socket_wait.canonical(md.get("socket") or "")):
             raise SystemExit(f"❌ {a.socket} is the base's own socket: give the fork a new job socket")
-        phase, _, reason = wait_phase(base)
-        if phase != "done":
-            raise SystemExit(f"❌ pre-pass {base} is {phase}, not completed: {reason or 'reading or inbox work has not ended at idle'}. "
+        turn = _turn_end(base)   # a pre-pass whose turn ended on an error is not a completed reading: never forked
+        if turn.phase != "done":
+            raise SystemExit(f"❌ pre-pass {base} is {turn.word}, not completed: "
+                             f"{'; '.join(turn.reasons) or 'reading or inbox work has not ended at idle'}. "
                              f"Wait/inspect it with `{SEAT_HINT} wait {base}` before forking")
         native = s.get("model") or {}
         agent = s.get("agent")
@@ -4665,26 +4666,49 @@ def fmt_retry_state(s: dict) -> str:
     return format_retry(s)
 
 
-def last_api_error(msgs: list[dict]) -> str | None:
+def _error_words(err, retry: dict | None = None) -> str | None:
+    """One OpenCode error object (an assistant message's, or the idle marker's own) as one line: its type, status and
+    retry, then its message; None for none."""
+    if not err:
+        return None
+    if not isinstance(err, dict):
+        return str(err)[:300]
+    bits = [str(err.get("type") or "error")]
+    if err.get("status"):
+        bits.append(str(err["status"]))
+    if (retry or {}).get("attempt"):
+        bits.append(f"(after retry {retry['attempt']})")
+    msg = str(err.get("message") or "").strip().replace("\n", " ")
+    return " ".join(bits) + (f": {msg[:300]}" if msg else "")
+
+
+def _last_api_error(msgs: list[dict]) -> str | None:
     """The error on the session's newest assistant message, if it ended on one (e.g. a 429 the proxy finally passed on),
-    as one line; None when the last turn ended cleanly."""
+    as one line; None when it ended cleanly."""
     for m in reversed(msgs or []):
-        if msg_type(m) != "assistant":
-            continue
-        err = m.get("error")
-        if not err:
-            return None
-        if not isinstance(err, dict):
-            return str(err)[:300]
-        bits = [str(err.get("type") or "error")]
-        if err.get("status"):
-            bits.append(str(err["status"]))
-        retry = m.get("retry") or {}
-        if retry.get("attempt"):
-            bits.append(f"(after retry {retry['attempt']})")
-        msg = str(err.get("message") or "").strip().replace("\n", " ")
-        return " ".join(bits) + (f": {msg[:300]}" if msg else "")
+        if msg_type(m) == "assistant":
+            return _error_words(m.get("error"), m.get("retry"))
     return None
+
+
+# @beacon[
+#   id=oc-seat@_turn_error,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The OpenCode adapter's one error reader (private: _turn_end, and info for its last-turn line): the error on the newest assistant message, else the server's closing idle marker's own (a turn that failed before writing an assistant message), else that marker's outcome failed → {category, text}: category interrupted when the marker says OpenCode interrupted the turn, else failed. None for a clean end. The error's words never decide.,
+# ]
+def _turn_error(msgs: list[dict]) -> dict | None:
+    """How the session's newest turn ended, when on an error its server recorded → ``{"category", "text"}``; None for a
+    clean end. The newest assistant message's error first (the line `wait` and `info` have always printed), else the
+    closing idle marker's own error, else that marker's outcome ``failed``. The category is the marker's outcome
+    (oc_seat.outcome_of): ``interrupted`` (OpenCode stopped the turn) or ``failed``."""
+    idle = msgs[-1] if msgs and msg_type(msgs[-1]) == "idle" else {}
+    outcome = outcome_of(msgs)
+    text = (_last_api_error(msgs) or _error_words(idle.get("error"))
+            or ("OpenCode reported that the turn failed" if outcome == "failed" else None))
+    if not text:
+        return None
+    return {"category": "interrupted" if outcome == "interrupted" else "failed", "text": " ".join(text.split())}
 
 
 def outcome_of(msgs: list[dict]) -> str:
@@ -4744,11 +4768,33 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 
 
 # @beacon[
+#   id=oc-seat@_turn_end,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=seat_turn.turn_end for an OpenCode session (and do_wait's and the fork base's each lap): one wait_phase read → TurnEnd; idle at its marker with a background shell of its own running is waiting; a done turn that ended on an error its server recorded (_turn_error: the assistant message's, the idle marker's own, or its failed outcome) is attention, the error's line first, the category interrupted when OpenCode interrupted it. Never raises: an unreadable server is unknown, a 404 gone.,
+# ]
+def _turn_end(sid: str):
+    """``seat_turn.turn_end`` for an OpenCode session (see that module), from one ``wait_phase`` read (the messages it
+    read are the evidence: nothing is read twice). ``running`` with a reason is wait_phase's own-shell rule: the turn
+    ended at the idle marker and a background shell of its own will resume it, so it is ``waiting``."""
+    from seat_turn import TurnEnd
+    phase, msgs, reason = wait_phase(sid)
+    reasons = (reason,) if reason else ()
+    evidence = {"messages": msgs, "idle": msgs[-1] if msgs and msg_type(msgs[-1]) == "idle" else None}
+    if phase == "running" and reason:
+        return TurnEnd("waiting", None, reasons, evidence)
+    error = _turn_error(msgs) if phase == "done" else None
+    if error:
+        return TurnEnd("attention", error, (f"its turn ended on an error: {error['text']}", *reasons), evidence)
+    return TurnEnd(phase, None, reasons, evidence)
+
+
+# @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle; optionally return the final text to the fork doorbell or the requested socket's terminal facts to the boom. A Manager fork ending on an error interruption or no final result needs attention. One proxy read per lap and one relay marker on non-done returns; no wake.,
+#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle, each lap the OpenCode adapter's turn end (_turn_end); optionally return the final text to the fork doorbell or the requested socket's terminal facts to the boom. A turn that ended on an error its server recorded (the assistant's, the idle marker's own, or a failed outcome) needs attention (exit 4, the error named); a Manager fork also on an interruption or no final result. One proxy read per lap and one relay marker on returns before a turn end; no wake.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None, terminal: dict | None = None) -> int:
@@ -4761,7 +4807,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     The exit codes
     are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
     again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
-    `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4.
+    A turn that ended on an error is attention, exit 4, as on Claude (seat_turn.turn_end's reading, its error printed);
+    `tail` is the result budget on either runtime; Manager forks also signal interrupted work with exit 4.
     Opt-in `terminal` names a socket; fill it only from that input's deciding idle snapshot."""
     from oc_relay_marker import relay_marker
     from oc_stream_status import retry_lines
@@ -4776,25 +4823,27 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
             if gone:
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
-            phase, msgs, reason = wait_phase(sid)
+            turn = _turn_end(sid)     # the adapter's turn end: one wait_phase read
+            phase, msgs = turn.phase, turn.evidence.get("messages") or []
+            reason = "; ".join(turn.reasons[1:] if turn.error else turn.reasons)   # an error's own line: once, below
             if phase == "gone":
                 raise SystemExit(f"❌ {sid}: {reason}")
             if phase == "unknown" and reason != said:
                 print(f"❓ {sid} unknown: {reason}", flush=True)
             elif phase != "unknown" and reason and reason != noted:
-                print(f"{'⚙️ ' if phase == 'running' else '  '} {sid} {reason}", flush=True)
+                print(f"{'⚙️ ' if phase in ('running', 'waiting') else '  '} {sid} {reason}", flush=True)
             if phase != "unknown":
                 noted = reason
-            settle = settle or (phase == "running" and bool(reason))   # its own shell ran: confirm the end once
+            settle = settle or phase == "waiting"   # its own shell ran: confirm the end once
             said = reason if phase == "unknown" else None
             lines = tuple(retry_lines(rs, sid, since=t0 - 60))
             if lines and lines != seen:
                 for line in lines:
                     print(line, flush=True)
                 seen = lines
-            if phase == "done" and settle:
+            if phase in ("done", "attention") and settle:
                 settle = False             # a shell that just ended resumes the session: one more lap sees that turn
-            elif phase == "done":
+            elif phase in ("done", "attention"):
                 break
             if time.time() - t0 > max_s:
                 for line in retry_lines(rs, sid, only_backoff=True):
@@ -4807,7 +4856,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                       + f" — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
                 return 2
             time.sleep(5)
-        api_err = last_api_error(msgs)
+        api_err = turn.error["text"] if turn.error else None
         if terminal is not None:
             # Bind to the latest actual prompt, but do not borrow an error from an earlier idle/wake cycle.
             user = next((m for m in reversed(msgs) if msg_type(m) == "user"), {})
@@ -4822,7 +4871,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 idle_error = msgs[-1].get("error") or {}
                 native_error = (idle_error.get("message") or idle_error.get("type")) if isinstance(
                     idle_error, dict) else str(idle_error)
-                reason = native_error or last_api_error(current)
+                reason = native_error or _last_api_error(current)
                 if outcome == "interrupted":
                     reason = f"the answering turn was interrupted ({reason})" if reason else "the answering turn was interrupted"
                 elif outcome == "failed" and not reason:
@@ -4846,8 +4895,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if after:
             asst, inherited = asst[after:], []
         total = sum(msg_cost(m) for m in asst)
-        print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f} · outcome {outcome_of(msgs)}"
-              + (" · follow-up only (earlier turns excluded)" if after else ""))
+        print(f"{'⚠️ ' if phase == 'attention' else '✅'} {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · "
+              f"${total:.4f} · outcome {outcome_of(msgs)}" + (" · follow-up only (earlier turns excluded)" if after else ""))
         if inherited:
             copied_cost = sum(msg_cost(m) for m in inherited)
             print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
@@ -4864,13 +4913,14 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if final:
             print("-" * 96)
             print(final[-tail:])
-        if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted") or not final):
-            if not final:
-                print(f"⚠️ needs attention: {sid} ended without a final Result.")
+        manager = meta.get("fork_source") == "manager"
+        if manager and not final:
+            print(f"⚠️ needs attention: {sid} ended without a final Result.")
+        if phase == "attention" or (manager and (outcome_of(msgs) == "interrupted" or not final)):
             return oc_backend.EXIT_ATTENTION
         return 0
     finally:
-        marker = relay_marker(rs, sid) if phase not in ("done", "gone") else None
+        marker = relay_marker(rs, sid) if phase not in ("done", "attention", "gone") else None
         if marker:
             print(marker, flush=True)
 
@@ -5600,7 +5650,7 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status (an idle session's own running background shell named) and frozen first-NEW-call accounting; a live session gets the one wake line; corrected handles get an exact status reread and cc keeps its native owner.,
+#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status (an idle session's own running background shell named), the error its last turn ended on (the OpenCode adapter's one error reader, _turn_error: the idle marker's own included) and frozen first-NEW-call accounting; a live session gets the one wake line; corrected handles get an exact status reread and cc keeps its native owner.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
@@ -5644,9 +5694,9 @@ def cmd_info(a) -> int:
             print(f"   ⚙️  {shell_reason(shells)}: it is resumed when that ends", flush=True)
     if sid in status or not status_ok or shells:
         print(oc_doorbell.seat_wake_line(sid, oc_doorbell.ONLY_LOOKS), flush=True)
-    err = last_api_error(msgs)
+    err = _turn_error(msgs)   # the adapter's one error reader: the assistant's error, else the idle marker's own
     if err:
-        print(f"   ❌ last turn ended on {err}")
+        print(f"   ❌ last turn ended on {err['text']}")
     account_line = format_fork_cache(fork_cache_account(s, msgs))
     if account_line:
         print(account_line)

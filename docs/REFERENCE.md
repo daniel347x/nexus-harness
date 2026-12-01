@@ -1061,7 +1061,7 @@ it returns the linked native reply and live disposition or, at cutoff, the evide
 | having launched one full program | at the launch | 0 |
 | having launched one quick program | by its `RING:` line: NOW now, AT END when the program stops; none readable: now | 0 |
 | having launched two or more programs | once, now, with every launch line | 0 |
-| without its final Result, or a wait failed | needs attention | 4 |
+| without its final Result, on an error its backend recorded (`seat_turn.turn_end`), or a wait failed | needs attention | 4 |
 | still running at `--max` | the re-arm line | 2 |
 | handed over to a newer claim | — | 9 |
 

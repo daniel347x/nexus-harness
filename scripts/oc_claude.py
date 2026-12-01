@@ -11,9 +11,11 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
              below bound only how long this script watches, and an unready seat is reported, never killed. With
              fork_from (oc_seat fork --base cc-…) it starts a native FORK of a base: its whole conversation, same
              cwd, role and stored prompt; `info`/`wait` then name the base and the fork's first-turn cache HIT/MISS.
-  status     the computed phase of one session: starting · running · recovering · done · attention · unknown
+  status     the computed phase of one session (its turn end, seat_turn.turn_end's Claude adapter _read_turn): starting ·
+             running · recovering · done · attention · gone (archived) · unknown
   wait       internal/non-Manager: 0 done (prints the result) · 2 still running · 4 needs attention (an escalation, a failed
-             recovery, an input that never completed) · 5 UNKNOWN (ownership or the host unreachable; never "done") ·
+             recovery, an input that never completed, a turn that ended on an error) · 5 UNKNOWN (ownership or the host
+             unreachable; never "done") ·
               9 a Manager's doorbell handed over to a newer Manager (through oc_seat wait; oc_doorbell.py).
               At a proven Manager CLI boundary, running and handed over instead exit 0 with the outcome first;
               re-arm only running, stop on handover. Real attention and UNKNOWN remain non-zero.
@@ -148,14 +150,15 @@ def undelivered_line(record: dict, receipt: dict) -> str:
 
 
 # @beacon[
-#   id=oc-claude@seat_phase,
+#   id=oc-claude@_seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery, last input's receipt and undelivered pending inputs) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation; a pending input no process will answer (withheld, or uncertain while it is not working) is attention naming the release, never running for ever (item 108).,
+#   comment=Private to the Claude adapter (_read_turn; callers ask seat_turn.turn_end): one host record (plus its pending recovery, last input's receipt and undelivered pending inputs) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation; a pending input no process will answer (withheld, or uncertain while it is not working) is attention naming the release, never running for ever (item 108). How the turn ended (an error) is _read_turn's, not this record's.,
 # ]
-def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
-               now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str]]:
-    """The phase `wait` and `status` report. `done` needs the newest input's receipt completed, nothing busy, no
+def _seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
+                now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str]]:
+    """The record's phase, the first half of a turn end (``_read_turn`` adds how the turn ended). `done` needs the
+    newest input's receipt completed, nothing busy, no
     pending recovery or escalation, and (for a live process that publishes native state) native idle. A live session
     with no input yet is `starting` for UNSENT_GRACE seconds after launch (its `start` is still sending), then
     `attention`. `stuck` (:func:`undelivered`) holds the pending inputs no process will answer as they stand: they
@@ -210,12 +213,7 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
             return "starting", ["ready; its first message is being sent"]
         return "attention", ["no input was ever sent to this session"]
     if receipt is not None and not receipt.get("completed"):
-        if receipt.get("status") == "withheld":
-            return "attention", [f"its newest input was never delivered: nothing reached the agent (withheld; never "
-                                 f"resent){'; it was released' if released(receipt) else ''}"]
-        if released(receipt):
-            return "attention", [f"its newest input was superseded and never completed (status {receipt.get('status')})"]
-        return "attention", [f"its newest input never completed (receipt {receipt.get('status')}); effects uncertain"]
+        return "attention", [_unfinished(receipt)]
     if owner == "host" and record.get("native_state_required") and record.get("native_session_state") != "idle":
         return "running", [f"waiting for the native idle state ({record.get('native_session_state') or 'unknown'})"]
     return "done", []
@@ -248,14 +246,25 @@ def recovery_text(recovery: dict | None, record: dict) -> str:
     return f"a terminal capacity/quota error: the host sends one `continue` {when} ({recovery.get('delay_basis') or '?'})"
 
 
-def last_result(receipt: dict | None) -> dict | None:
+def _unfinished(receipt: dict) -> str:
+    """The one line for an input whose receipt will not complete as it stands: withheld (never delivered), released
+    (superseded), or otherwise uncertain."""
+    if receipt.get("status") == "withheld":
+        return (f"its newest input was never delivered: nothing reached the agent (withheld; never resent)"
+                f"{'; it was released' if released(receipt) else ''}")
+    if released(receipt):
+        return f"its newest input was superseded and never completed (status {receipt.get('status')})"
+    return f"its newest input never completed (receipt {receipt.get('status')}); effects uncertain"
+
+
+def _last_result(receipt: dict | None) -> dict | None:
     """The newest primary (user-origin) result on a receipt; background task notifications are skipped."""
     from claude_headless.supervision import user_origin
     rows = [r for r in (receipt or {}).get("results") or [] if user_origin(r.get("origin"))]
     return rows[-1] if rows else None
 
 
-def wake_result(record: dict) -> dict | None:
+def _wake_result(record: dict) -> dict | None:
     """The session's last word when it came from a background-task wake-up (a Conductor's doorbell turn, which has no
     input of its own, so it is on no receipt): the host's `state` answers the newest such result as
     `last_synthetic_result` (an older host kept them all as `synthetic_results`), and the newest result of all is the
@@ -268,26 +277,94 @@ def wake_result(record: dict) -> dict | None:
                 None)
 
 
-# @beacon[
-#   id=oc-claude@turn_error,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The one reader of a Claude turn that ended on an error (oc_ask's answer window, Meta's turn end): the newest result (a background-task wake-up's when it is the newest of all, wake_result, else the receipt's own, last_result) is an error when the host marked it is_error or terminal_error; → (how, line): how is interrupted when the host's classifier (supervision.classify_result) recorded an authorized interrupt, else failed; line names its category and the native terminal reason, with the result's text cut to one line. None for a clean end or no result. The error's words never decide.,
-# ]
-def turn_error(receipt: dict | None, record: dict | None = None) -> tuple[str, str] | None:
-    """How the newest turn ended, when on an error: ``(how, line)``, ``how`` ``interrupted`` (an authorized interrupt,
-    the host's category) or ``failed`` (anything else the host marked an error), ``line`` ``its turn ended on an error
-    (category · reason): text`` on one line; None when it ended cleanly or no result is recorded. With ``record`` (the
-    host's ``state``), a background-task wake-up's result counts when it is the newest of all: it has no input, so it
-    is on no receipt."""
-    result = (wake_result(record) if record else None) or last_result(receipt)
+def _turn_error(result: dict | None) -> tuple[dict, str] | None:
+    """How a turn whose result is ``result`` ended, when on an error the host recorded (``is_error`` or
+    ``terminal_error``): ``({"category", "text"}, line)``, the category the host's classifier recorded
+    (supervision.classify_result; ``interrupted`` for an authorized interrupt, ``unknown`` when it recorded none), the
+    text the category, native reason and result on one line, the line ``its turn ended on an error (category ·
+    reason): text``. None for a clean end or no result. The error's words never decide."""
     if not result or not (result.get("is_error") or result.get("terminal_error")):
         return None
     why = " · ".join(dict.fromkeys(str(k) for k in (result.get("category"), result.get("terminal_reason")) if k))
-    text = " ".join(str(result.get("result") or "").split())
-    line = f"its turn ended on an error ({why or result.get('subtype') or 'unknown'})"
-    return ("interrupted" if result.get("category") == "interrupted" else "failed",
-            line + (f": {text[:300]}" if text else ""))
+    why = why or str(result.get("subtype") or "unknown")
+    text = " ".join(str(result.get("result") or "").split())[:300]
+    return ({"category": str(result.get("category") or "unknown"), "text": why + (f": {text}" if text else "")},
+            f"its turn ended on an error ({why})" + (f": {text}" if text else ""))
+
+
+def _input_turn(receipt: dict):
+    """The turn on one input, judged from its receipt alone (nothing is read; a background-task wake-up after it is
+    another turn): running until it completes, attention when it will not as it stands (``_unfinished``) or ended on an
+    error, else done."""
+    from seat_turn import TurnEnd
+    result = _last_result(receipt)
+    evidence = {"receipt": receipt, "result": result}
+    if not receipt.get("completed"):
+        if receipt.get("status") in ("withheld", "uncertain", "cancelled", "stale") or released(receipt):
+            return TurnEnd("attention", None, (_unfinished(receipt),), evidence)
+        return TurnEnd("running", None, (), evidence)
+    found = _turn_error(result)
+    return TurnEnd("attention", found[0], (found[1],), evidence) if found else TurnEnd("done", None, (), evidence)
+
+
+# @beacon[
+#   id=oc-claude@_read_turn,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase over them; waiting when idle on its own background tasks (native idle, no pending input); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
+# ]
+def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
+    """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
+    (else read through ``host``); through ``host`` the rest is read (``wait`` its policy, None the connection's own);
+    with a record and no host nothing is read. Raises whatever the host raises: a caller that must never raise asks
+    ``_turn_end``."""
+    from seat_turn import TurnEnd
+    w = {} if wait is None else {"wait": wait}
+    if record is None:
+        record = host.call("state", execution_id=execution_id, **w)
+        if not isinstance(record, dict):
+            return TurnEnd("unknown", None, ("the host returned no session record",))
+    if record.get("archived"):
+        return TurnEnd("gone", None, ("its Claude session is archived",), {"record": record})
+    busy, recovery, receipt, stuck = seat_busy(record), None, None, []
+    if host is not None:
+        recovery = _recovery(host, execution_id, record, wait=wait)
+        stuck = undelivered(host, execution_id, record, wait=wait) if busy else []
+        receipt = None if busy else _receipt(host, execution_id, record, wait=wait)
+    phase, reasons = _seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
+    if (phase in ("running", "starting") and record.get("native_session_state") == "idle"
+            and not record.get("pending_message_uuids")
+            and (record.get("background_tasks") or record.get("background_unsettled"))):
+        phase = "waiting"                     # its turn ended on its own background tasks, which wake it again
+    result = _wake_result(record) or _last_result(receipt)
+    error = None
+    if phase in ("done", "attention"):
+        found = _turn_error(result)
+        if found:   # the host's own attention reading (a halt, an escalation) stays first
+            error, phase, reasons = found[0], "attention", [*reasons, found[1]]
+    return TurnEnd(phase, error, tuple(reasons),
+                   {"record": record, "receipt": receipt, "recovery": recovery, "result": result})
+
+
+# @beacon[
+#   id=oc-claude@_turn_end,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=seat_turn.turn_end for a Claude session, never raising: a given receipt is that input's turn (_input_turn: nothing read); else _read_turn over the given record and host, or through a new connection's one fast attempt when nothing is given. A host that cannot be read is unknown (never done); an id the host does not know is gone.,
+# ]
+def _turn_end(execution_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None):
+    """``seat_turn.turn_end`` for a Claude session (see that module): never raises."""
+    from seat_turn import TurnEnd
+    if receipt is not None:
+        return _input_turn(receipt)
+    try:
+        if record is None and host is None:
+            host = connect(require_seats=False, wait=False)
+        return _read_turn(execution_id, host=host, record=record)
+    except Exception as error:  # noqa: BLE001 — a host that cannot be read decides nothing
+        if "unknown exact execution ID" in str(error):
+            return TurnEnd("gone", None, ("its Claude session is gone",))
+        return TurnEnd("unknown", None, (f"the Claude host is unreachable: {' '.join(str(error).split())[:200]}",))
 
 
 def _recovery(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
@@ -317,15 +394,15 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Phase, provenance, recovery and receipt stay the same, and observers never hide a required wait. A busy session's undelivered pending inputs (item 108) are read for its phase.,
+#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Its phase and reasons are the Claude adapter's turn end (_read_turn: an error the host recorded is attention with its line; waiting reads running, archived gone); provenance, recovery and the receipt's last_result stay the same, and observers never hide a required wait. A host that cannot be read raises, as before.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
-    record = host.call("state", execution_id=eid, wait=wait)
-    recovery = _recovery(host, eid, record, wait=wait)
-    receipt = _receipt(host, eid, record, wait=wait) if not seat_busy(record) else None
-    stuck = undelivered(host, eid, record, wait=wait) if seat_busy(record) else []
-    phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
+    turn = _read_turn(eid, host=host, wait=wait)
+    record, recovery, receipt = (turn.evidence.get(k) for k in ("record", "recovery", "receipt"))
+    if record is None:   # the host answered no record: nothing to describe
+        raise SeatError(f"❌ Claude host state for {eid}: {'; '.join(turn.reasons)}", EXIT_UNKNOWN)
+    phase, reasons = turn.word, list(turn.reasons)
     return {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
             "labels": record.get("labels") or {}, "role": record.get("role"), "agent": record.get("agent"),
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
@@ -333,7 +410,7 @@ def status(execution_id: str, *, host: HostConnection | None = None, wait: bool 
             "owning_conductor": record.get("owning_conductor"), "generation": record.get("generation"),
             "state": record.get("state"), "owner": record.get("owner"),
             "pending_escalations": record.get("pending_escalations") or [], "recovery": recovery,
-            "last_input_uuid": record.get("last_input_uuid"), "last_result": last_result(receipt),
+            "last_input_uuid": record.get("last_input_uuid"), "last_result": _last_result(receipt),
             "record": record}
 
 
@@ -1269,7 +1346,7 @@ def _result_lines(result: dict | None, tail: int, record: dict | None = None) ->
     """The newest input's result; then, when the session spoke last from a background-task wake-up (a Conductor
     collecting its worker), that last word too, labelled."""
     lines = _one_result_lines(result, tail)
-    wake = wake_result(record or {})
+    wake = _wake_result(record or {})
     if wake:
         lines += [RULE, "   after a background-task wake-up (its last word):"] + [
             line for line in _one_result_lines(wake, tail) if line != RULE]
@@ -1321,7 +1398,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager's or a Conductor's fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
+#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence; each lap is the Claude adapter's turn end (_read_turn), so a turn the host recorded as ended on an error is attention naming the error, and an archived session is gone (an error exit, as OpenCode's deleted one). Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager's or a Conductor's fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1344,20 +1421,20 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         if gone:
             out(gone)
             return EXIT_HANDED_OVER
-        record = None
+        record = receipt = recovery = None
         try:
             host = host or connect(require_seats=False, wait=False)
-            record = host.call("state", execution_id=eid, wait=False)
-            recovery = _recovery(host, eid, record, wait=False)
-            receipt = _receipt(host, eid, record, wait=False) if not seat_busy(record) else None
-            stuck = undelivered(host, eid, record, wait=False) if seat_busy(record) else []
-            phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
+            turn = _read_turn(eid, host=host, wait=False)
+            record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
+            phase, reasons = turn.word, list(turn.reasons)
         except SeatError as e:
             if "unknown exact execution ID" in str(e):
                 raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.") from None
             phase, reasons = "unknown", [f"the Claude host is unreachable: {str(e).splitlines()[0][:200]}"]
             if e.exit_code == EXIT_NO_HOST:
                 host = None
+        if phase == "gone":   # archived: trimmed into History, as OpenCode's deleted session ends its wait
+            raise SeatError(f"❌ {eid}: {'; '.join(reasons)}; nothing more will happen there")
         notice = channels_warning_line(record) if record else None
         if notice and notice != channel_notice:
             out("   " + notice)
@@ -1366,9 +1443,9 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             socket = terminal["socket"]
             head = str(receipt.get("submitted") or "").partition("\n\n")[0]
             if f"Your socket is {socket}:" in head or f"current socket {socket} and follow it" in head:
-                result = last_result(receipt)
+                result = _last_result(receipt)
                 # A wake result can only follow this prompt once its primary result is recorded.
-                native = ((wake_result(record) or result) if result else {})
+                native = ((_wake_result(record) or result) if result else {})
                 category = native.get("category")
                 reason = str(native.get("terminal_reason") or "")
                 if category == "interrupted" or reason in ("interrupted", "aborted") or reason.startswith("aborted_"):
@@ -1377,8 +1454,8 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
                     terminal["reason"] = ("context window exceeded" if category == "context" else
                                           reason or str(category or native.get("subtype") or "native error").replace("_", " "))
         if phase == "done":
-            result = last_result(receipt)
-            final = str((wake_result(record) or result or {}).get("result") or "").strip()
+            result = _last_result(receipt)
+            final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
             if result_text is not None:
                 result_text.append(final)
             if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
@@ -1400,7 +1477,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
                 out(f"   - {reason}")
             if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
                 out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note \"…\"`")
-            for line in _escalation_lines(host, eid, record) + _result_lines(last_result(receipt), tail, record):
+            for line in _escalation_lines(host, eid, record) + _result_lines(_last_result(receipt), tail, record):
                 out(line)
             return EXIT_ATTENTION
         key = (phase, reasons[0] if phase in ("recovering", "unknown") else None)

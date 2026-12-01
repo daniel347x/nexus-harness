@@ -168,7 +168,7 @@ def done_receipt(host, eid, text="RESULT TEXT", **result):
 # ------------------------------------------------------------------------------------ the phase
 
 def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
-    P = oc_claude.seat_phase
+    P = oc_claude._seat_phase
     done = {"completed": True, "status": "completed"}
     assert P(live(last_input_uuid="m"), receipt=done) == ("done", [])
     assert P(live(last_input_uuid="m", owner="gone", state="exited", native_session_state="running"),
@@ -202,7 +202,7 @@ def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
 def test_quota_recovery_is_explained_with_the_cancel_way_out():
     record = live(last_input_uuid="m", pending_recovery="r",
                   last_rate_limit_info={"rateLimitType": "seven_day", "resetsAt": NOW + 600})
-    phase, reasons = oc_claude.seat_phase(record, recovery={"status": "scheduled", "due_at": NOW + 600,
+    phase, reasons = oc_claude._seat_phase(record, recovery={"status": "scheduled", "due_at": NOW + 600,
                                                             "reason": "terminal_error"})
     assert phase == "recovering"
     assert "Max quota exhausted (seven_day)" in reasons[0] and "cancel" in reasons[0]

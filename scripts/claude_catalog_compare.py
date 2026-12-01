@@ -10,7 +10,8 @@ ext4, builds the cards there with the Catalog's own first build (timed: total an
 copy: v1 ``list`` over a matrix of selections (every page), ``state`` on a sample, ``program_activity``,
 ``window_for`` against ``oc_claude.known_window``'s rule (with the stated exception counted and every model key whose
 records disagree on the window), quota candidates against every record and against today's default window, kept
-tombstones (excluded from ``live``), and ``inventory by fault`` against ``seat_phase``'s durability-failure rule.
+tombstones (excluded from ``live``), and ``inventory by fault`` against ``oc_claude._seat_phase``'s durability-failure
+rule.
 Prints one JSON report; exit 0 when every comparison holds, 3 otherwise.
 """
 import argparse
@@ -129,7 +130,10 @@ def compare(args):
                 store.cached_sessions(), {'since': since}, now=now):
             report['failures'].append({'program_activity': since})
     report['kept_tombstones'] = sum(1 for r in by_id.values() if r.get('archived') and rules.is_kept(r))
-    from oc_claude import seat_phase
+    # The Catalog's fault column against the one rule that sets it, the Claude adapter's record classifier (private to
+    # it): a compare of one raw fact on stored records, not a turn end. seat_turn.turn_end is not the rule here: it
+    # answers an archived record `gone` before any fault, and the compare needs the classifier's own reading.
+    from oc_claude import _seat_phase as seat_phase
     faulted = sorted(sid for sid, r in by_id.items() if rules.has_fault(r) and seat_phase(r)[0] == 'unknown')
     by_fault = sorted(row['native_uuid'] for row in catalog.inventory(store.db, by='fault', fields='record',
                                                                       limit=100)['rows'])

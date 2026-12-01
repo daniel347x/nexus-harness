@@ -9,7 +9,7 @@ host on Dan's Max subscription), in OpenCode's own shapes, so one renderer serve
                        a v1 window, programs, ids or the durability failures, through the contract's questions) as
                        OpenCode-shaped session dicts: title, agent, model,
                        times and metadata from the host's immutable launch labels (program, socket, kind, quick,
-                       parent_seat, conductor_sid …), plus the status of the live ones, computed by oc_claude.seat_phase
+                       parent_seat, conductor_sid …), plus the status of the live ones, computed by seat_turn.turn_end
                        from the same record: busy · bg-wait (only background tasks, or a wake-up turn due) · starting ·
                        recovering · unknown. A session that is not live is absent from the map (= idle, as OpenCode's).
   messages(cc-…)       the history from the session's native Claude Code transcript (the path the host records as
@@ -62,12 +62,14 @@ from engine.meta import rules as meta_rules  # noqa: E402
 
 
 def phase_of(record: dict) -> tuple[str, list[str]]:
-    """oc_claude.seat_phase on the list record alone (no receipt/recovery reads): the phase `oc.sh seat wait` uses."""
-    from oc_claude import seat_phase
+    """The session's turn end from its list record alone (seat_turn.turn_end given the record: nothing more is read,
+    so an error only its receipt holds is not seen), in the words `oc.sh seat wait` prints (running for waiting)."""
+    import seat_turn
     try:
-        return seat_phase(record)
+        turn = seat_turn.turn_end(record["execution_id"], record=record)
     except Exception as e:  # noqa: BLE001 — one malformed record never hides the others
         return "unknown", [f"phase unreadable ({type(e).__name__})"]
+    return turn.word, list(turn.reasons)
 
 
 def status_token(phase: str, reasons: list[str]) -> str | None:
@@ -168,7 +170,7 @@ def program_members(call, core, known=()) -> dict[str, dict]:
 
 def fault_rows(call) -> list[dict]:
     """The sessions with a host durability failure, at any age, through `inventory by fault` (Conductor ruling 51: line
-    A's card fact `fault`, set exactly when oc_claude.seat_phase calls the record `unknown` for its
+    A's card fact `fault`, set exactly when oc_claude._seat_phase calls the record `unknown` for its
     `infrastructure_error`, with its partial index), every page, so a durability failure stays visible however old, as
     a full read showed it.
 
@@ -303,10 +305,11 @@ def host_record(sid: str) -> dict | None:
 
 
 def phase_note(session: dict) -> str:
-    """'' for an OpenCode session or a done Claude one; else the host's plain reasons, e.g.
-    'claude: 2 background task(s)' or '⚠ needs attention: 1 pending escalation(s) …'."""
+    """'' for an OpenCode session, a done Claude one or one gone (archived: trimmed into History, which its row
+    already says); else the host's plain reasons, e.g. 'claude: 2 background task(s)' or '⚠ needs attention: 1 pending
+    escalation(s) …'."""
     info = (session or {}).get("claude") if isinstance(session, dict) else None
-    if not isinstance(info, dict) or info.get("phase") in (None, "done"):
+    if not isinstance(info, dict) or info.get("phase") in (None, "done", "gone"):
         return ""
     reasons = "; ".join(info.get("reasons") or []) or info["phase"]
     return ("⚠ needs attention: " if info["phase"] == "attention" else "claude: ") + reasons

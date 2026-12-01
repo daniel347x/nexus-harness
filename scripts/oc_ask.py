@@ -87,6 +87,7 @@ import oc_claude  # noqa: E402
 import oc_claude_view  # noqa: E402
 import oc_doorbell  # noqa: E402
 import oc_steer  # noqa: E402
+import seat_turn  # noqa: E402
 from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatBusy, SeatError  # noqa: E402
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_tools,  # noqa: E402
                        msg_type, new_message_id, oc_messages, oc_recent_messages, oc_session, prompt_evidence)
@@ -286,19 +287,19 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
 #   id=oc_ask@claude_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The window rule on Claude, one look at the question's receipt: the question's turn (it opened it; a legacy mid-turn steer receipt, the turn it landed in) ends at the receipt's result, and the answer is every reply text of the window (turn_answer: the transcript's texts after the question's own message, a background-task notification being a step, up to the receipt's result, the result last; the result alone when the transcript holds nothing more), labelled by combined. No first-reply rule. Ended on an error (oc_claude.turn_error, the one reader) or without a reply → attention; never resends.,
+#   comment=The window rule on Claude, one look at the question's receipt: the question's turn (it opened it; a legacy mid-turn steer receipt, the turn it landed in) ends at the receipt's result, and the answer is every reply text of the window (turn_answer: the transcript's texts after the question's own message, a background-task notification being a step, up to the receipt's result, the result last; the result alone when the transcript holds nothing more), labelled by combined. No first-reply rule. How that turn ended is seat_turn.turn_end's, given the receipt (that input's turn, nothing read): ended on an error or without a reply → attention; never resends.,
 # ]
-def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple[str, str] | None:
+def claude_answer(eid: str, receipt: dict, read_messages, mid: str | None = None) -> tuple[str, str] | None:
     """One look → ("answered", text) · ("attention", why) · None (the turn on the question is still open)."""
     status = receipt.get("status")
     if status in ENDED or oc_claude.released(receipt):
         return "attention", f"the question's receipt is {status} before any reply (it was not resent)"
     if not receipt.get("completed"):
         return None
-    error = oc_claude.turn_error(receipt)        # the question's own turn: the receipt's result, never a wake-up's
-    if error:                                    # failed or interrupted alike: no answer came
-        return "attention", error[1]
-    text = str((oc_claude.last_result(receipt) or {}).get("result") or "").strip()
+    turn = seat_turn.turn_end(eid, receipt=receipt)   # the question's own turn: its receipt, never a wake-up's
+    if turn.phase != "done":                          # failed or interrupted alike: no answer came
+        return "attention", "; ".join(turn.reasons)
+    text = str((turn.evidence.get("result") or {}).get("result") or "").strip()
     answer = turn_answer(read_messages, mid or receipt.get("message_uuid"), text)
     return ("answered", answer) if answer else ("attention", "its turn ended with no text in chat")
 
@@ -567,7 +568,7 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
         gap, got = None, None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=False) or {}
-            got = claude_answer(receipt, read_messages, mid)
+            got = claude_answer(eid, receipt, read_messages, mid)
         except (SeatError, RuntimeError, OSError) as e:
             gap = str(e).splitlines()[0][:200]
         opened = opened_of(receipt)

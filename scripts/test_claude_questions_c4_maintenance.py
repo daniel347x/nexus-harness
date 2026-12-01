@@ -351,7 +351,7 @@ def test_fault_rows_reads_none_on_an_older_host_and_unknown_on_a_host_refusal(tm
             return old(method, **params)
         assert oc_claude_view.fault_rows(older) == [] and asked == ['inventory']   # the question, then nothing read
         failures = sorted(r['execution_id'] for r in list_all(old, all=True)
-                          if rules.has_fault(r) and oc_claude.seat_phase(r)[0] == 'unknown')
+                          if rules.has_fault(r) and oc_claude._seat_phase(r)[0] == 'unknown')
         assert failed['execution_id'] in failures
         assert sorted(r['execution_id'] for r in oc_claude_view.fault_rows(new)) == failures
 
