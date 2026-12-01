@@ -685,7 +685,8 @@ outside the window.
 ## Lines and components
 
 Each build relabels every session into `session_lines` (`scripts/usage_db_lines.py`, rules `l1`), from the ledger
-alone, so the same ledger gives the same labels. `usage_db lines` does it by hand and prints what each rule placed
+and each session's line as Meta answers it (`oc_meta.lines`: one batch read of Meta's index; Meta unreadable, none),
+so the same ledger and index give the same labels. `usage_db lines` does it by hand and prints what each rule placed
 (`--program '[ap:X]'`: that program's lines and components with their first and last round trip; `--dry-run`
 computes without storing; `--json`):
 
@@ -697,10 +698,14 @@ bash scripts/oc.sh usage_db lines --program '[ap:6MU3WV]'
 - `program_shape`: `quick` (launched as a quick program and still small: at most 6 non-helper workers, or first to
   last call within 12 hours), `full` (a quick program past both bounds too, with `launched_quick` 1), `job`,
   `manager`, `session`, `unattributed`, `none`.
-- `line`: a quick program, a job or a conversation is one line, the program itself. In a full program the Conductor
-  and a pre-pass base serve the whole program (`*`); a helper takes its parent's line; any other session takes the
-  unit its launch title names (`U18`, `W2-U03`) when some non-helper session of the program names that unit alone;
-  several such units give `+`, listed in `serves`; otherwise NULL (unplaced).
+- `line`: a quick program still small, a job or a conversation is one line, the program itself. In a full program
+  (a quick one that grew included) the Conductor serves the whole program (`*`); a session whose start stamped its
+  line (`--line`, else its socket's title at the start) takes Meta's line for it (a later follow-up's), else that
+  stamp; a helper takes its parent's line; a pre-pass base serves the whole program; any other session takes the
+  unit its launch title names (`U18`, `W2-U03`) when some non-helper session of the program names that unit alone
+  (never in a program launched quick: its titles name other programs' units); several such units give `+`, listed in
+  `serves`; else Meta's line (its socket's title); otherwise NULL (unplaced). Each turn row keeps the `socket` and
+  `line` its send stamp names, so a session resumed onto another socket keeps where each leg went.
 - `kind`: conductor · spec · implementation · audit · remediation · consolidation · authoring · research · prose ·
   sidecar · experiment · manager · helper · other · unknown, from the row (stamp, else read row), else the seat role,
   else a role-less title's Toolkit words; the launcher's `REMEDIATION` marker makes building and auditing remediation.
@@ -709,5 +714,5 @@ bash scripts/oc.sh usage_db lines --program '[ap:6MU3WV]'
   `Readiness 2`, `FINAL`, `PREFIX`), else for building and support work `Leg 3` or `stage 0`; NULL when none.
 
 Each label keeps its basis (`line_basis`, `kind_basis`, `component_basis`). Units and components are socket-naming
-conventions, not structure: a program that names its lines otherwise (`G1`, `line A`, `Step 3`) stays unplaced, and
-its basis says so. Coverage on real programs and the token telemetry pane's data contract: [ap:DX7RTO].
+conventions, not structure: a program that names its lines otherwise (`G1`, `line A`, `Step 3`) is placed by Meta's
+reading of its sockets' titles, or stamps its lines at each start; the basis says which. Coverage on real programs and the token telemetry pane's data contract: [ap:DX7RTO].

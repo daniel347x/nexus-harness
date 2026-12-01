@@ -242,11 +242,11 @@ def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, mo
     monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: None)
     run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:JOB2]", program="[ap:ROOT]", title="t",
         lookup_conductor=False, conductor_n=1)
-    assert created["metadata"]["conductor_n"] == 1 and "conductor_sid" not in created["metadata"]
+    assert created["metadata"]["conductor_n"] == 1 and created["metadata"]["conductor_sid"] is None
     assert created["title"].startswith("[ap:ROOT]-001 ▸ ⚡ quick worker")
     run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:JOB3]", title="t", lookup_conductor=False,
         conductor_n=1)                                                    # no program: no number, no prefix
-    assert "conductor_n" not in created["metadata"] and created["title"].startswith("▸ ⚡ quick worker")
+    assert created["metadata"]["conductor_n"] is None and created["title"].startswith("▸ ⚡ quick worker")
 
 
 def test_model_and_variant_overrides_and_conflicts(host):

@@ -423,7 +423,7 @@ def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
     monkeypatch.delenv("OPENCODE_SESSION_ID")
     assert oc_launch.claude_conductor_labels(title="t", program=PROG, n=3, entry_action="resume", quick=False,
                                              choice={"model_ref": "m", "effort": "high"},
-                                              composed={"kind": "k", "prompt_sha256": "0" * 64})["launched_by"] is None
+                                              composed={"kind": "k", "prompt_sha256": "0" * 64}).get("launched_by") is None
 
 
 @pytest.mark.parametrize("runtime", ["opencode", "claude"])
@@ -750,7 +750,7 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     assert oc_quick.printed_sid(out) == "ses_new2"
     md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
     assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
-    assert isinstance(md["manager_session"], str) and "context_target" not in md
+    assert isinstance(md["manager_session"], str) and md["context_target"] is None   # every key (engine.meta.vocab)
 
 
 # ------------------------------------------------------------------------------------ birth-only program favorites

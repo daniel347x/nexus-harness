@@ -163,6 +163,29 @@ def test_the_five_questions_answer_from_one_place():
     assert meta.changes(after).events == () and meta.changes(after).cursor == after
 
 
+def test_a_sessions_line_is_its_stamp_first_then_a_follow_ups_then_its_sockets_title():
+    """§4 its socket, line and leg (M2, Meta's choice 2): the line a start stamped (engine.meta.vocab: a Claude label
+    or OpenCode metadata) answers before its socket's title; a follow-up whose send stamp names another line replaces
+    it; an unstamped session still reads its socket's title (one parser)."""
+    children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
+    meta, f, _ = build(children=children)
+    meta.step(T0 - 5)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True, last_input_uuid="u1",
+                         labels={"row": "IMPL.primary", "line": "M2 the write side"}))
+    f["claude"].put(card(H1, socket="[ap:SOCK01]", parent=W1, busy=True))
+    f["opencode"].write({"id": "ses_w", "title": "w", "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "socket": "[ap:SOCK01]", "line": "M2 on OpenCode"}})
+    assert meta.step(T0)["errors"] == []
+    assert (meta.session(W1).line, meta.session(H1).line) == ("M2 the write side", "build")
+    assert meta.session("ses_w").line == "M2 on OpenCode"
+    f["claude"].take_input(W1, "u2", {"v": 1, "kind": "follow-up", "sender": C1, "sender_kind": "conductor",
+                                      "leg": 2, "socket": "[ap:SOCK02]", "line": "M3 the shape"}, busy=True)
+    assert meta.step(T0 + 5)["errors"] == []
+    assert meta.session(W1).line == "M3 the shape"                   # the newest stamp's line
+    assert meta.sessions([W1])[W1].line == "M3 the shape"
+
+
 def test_running_is_a_list_seven_lines_give_seven():
     children = [{"id": f"s{i}", "name": socket_name(f"SOCK0{i}", f"line {i}", 1), "created": T0 + i} for i in range(7)]
     meta, f, _ = build(children=children)

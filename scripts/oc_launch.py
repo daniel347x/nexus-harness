@@ -545,18 +545,26 @@ def ignition_stamp() -> dict:
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
                             composed: dict, launcher: str = "oc_launch") -> dict:
     """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place),
-    `launched_by` and the launch stamp (row CONDUCTOR, `launcher`) included."""
+    `launched_by` and the launch stamp (row CONDUCTOR, `launcher`) included: its relationships in the host's spelling
+    (engine.meta.vocab: its own number as registry_n beside program_core)."""
     from claude_headless.seat_prompt import drift_label
-    labels = {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
-              "entry_action": entry_action, "quick_program": bool(quick),
-              "manager_session": str(load_config().get("manager_session") or "?"),
-              "model_ref": choice["model_ref"], "variant": choice["effort"], "composer": composed["kind"],
-              "prompt_sha256": composed["prompt_sha256"][:16], "launched_by": launched_by()}
-    if drift := drift_label(composed):
-        labels["prompt_drift"] = drift   # a doctrine drift skipped these overrides (loud at launch, kept here)
-    import oc_stamp
-    labels.update(oc_stamp.claude_labels(conductor_stamp(program, launcher)))
+    from engine.meta import vocab
+    labels, _ = vocab.claude(conductor_start(program, n, quick, launcher),
+                             title=title, entry_action=entry_action, model_ref=choice["model_ref"],
+                             variant=choice["effort"], composer=composed["kind"],
+                             prompt_sha256=composed["prompt_sha256"][:16],
+                             prompt_drift=drift_label(composed) or None)   # a doctrine drift's skipped overrides
     return labels
+
+
+def conductor_start(program: str, n: int, quick: bool, launcher: str):
+    """Where a Conductor stands (engine.meta.vocab.Start): its program, its own registry number, its Manager Session,
+    the session that launched it, whether its program was launched quick, and its launch stamp. No socket, no line: a
+    Conductor serves the whole program."""
+    from engine.meta import vocab
+    return vocab.Start("conductor", conductor_stamp(program, launcher), program=program, conductor=(None, int(n)),
+                       manager_session=str(load_config().get("manager_session") or "?"), launched_by=launched_by(),
+                       quick_program=bool(quick))
 
 
 NOT_CONDUCTOR_KINDS = ("seat", "worker", "helper", "warm")
@@ -575,12 +583,9 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
                                 launcher: str = "oc_launch") -> dict:
     """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
     tree) place it by label rather than by its title prefix: kind, program, number, Manager Session, launched_by (+
-    context target), and the launch stamp (its `program` keeps the value given here)."""
-    meta = {"kind": "conductor", "program": program, "conductor_n": int(n), "quick_program": bool(quick),
-            "manager_session": str(load_config().get("manager_session") or "?"), "launched_by": launched_by()}
-    if target is not None:
-        meta["context_target"] = target
-    return {**conductor_stamp(program, launcher), **meta}
+    context target), and the launch stamp, in OpenCode's spelling (engine.meta.vocab: every relationship key)."""
+    from engine.meta import vocab
+    return vocab.opencode(conductor_start(program, n, quick, launcher), context_target=target)
 
 
 # @beacon[

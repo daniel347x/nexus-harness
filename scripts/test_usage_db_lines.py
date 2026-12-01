@@ -110,9 +110,39 @@ def test_quick_programs_are_one_line_until_they_grow_past_both_bounds():
     got = by_id(small)          # seven workers, but within twelve hours: still quick, and `U06` is never read
     assert {(r["program_shape"], r["line"], r["launched_quick"]) for r in got.values()} == {("quick", QUICK, 1)}
     grown = small + [s("q9", "▸ ⚡ quick worker · [ap:Q9AAAA] · QUICK · later", program=QUICK, parent="qc", at=13 * HOUR)]
-    got = by_id(grown)          # eight workers over thirteen hours: counts with the full programs, still one line
-    assert {(r["program_shape"], r["launched_quick"], r["line"]) for r in got.values()} == {("full", 1, QUICK)}
-    assert got["q1"]["line_basis"] == "launched quick, grown: one line"
+    got = by_id(grown)          # eight workers over thirteen hours: counts with the full programs, never one line
+    assert {(r["program_shape"], r["launched_quick"]) for r in got.values()} == {("full", 1)}
+    assert got["qc"]["line"] == L.WHOLE                    # its Conductor serves the whole program
+    assert (got["q1"]["line"], got["q1"]["line_basis"]) == (None, "unplaced: launched quick, no line stamped or named")
+
+
+def test_a_grown_quick_program_takes_each_sessions_line_from_meta():
+    """M2 (spec [ap:VXED27] §25): the "launched quick, grown: one line" fallback is gone. A session whose start stamped
+    its line (engine.meta.vocab) takes the line Meta answers for it (a later follow-up's), else its stamp; any other
+    takes Meta's line (its socket's title); a quick program's `U06` is never one of its units."""
+    grown = [conductor("qc", QUICK, quick=True)] + [
+        s(f"q{i}", f"▸ ⚡ quick worker · [ap:Q{i}AAAA] · QUICK · U06-A{i} verdict", program=QUICK,
+          row="RESEARCH.experiment", parent="qc", at=i * HOUR) for i in range(1, 9)] + [
+        s("st", "▸ ⚡ quick worker · [ap:STAAAA] · QUICK · later", program=QUICK, parent="qc", at=13 * HOUR,
+          meta={"line": "line B"})]
+    alone = {r["session_id"]: r for r in L.label(grown)}               # Meta unanswered: the stamp itself
+    assert (alone["st"]["line"], alone["st"]["line_basis"]) == ("line B", "stamped at its start")
+    got = {r["session_id"]: r for r in L.label(grown, {"q1": "line A", "st": "line C", "qc": "not the Conductor's"})}
+    assert {r["program_shape"] for r in got.values()} == {"full"} and got["qc"]["line"] == L.WHOLE
+    assert (got["q1"]["line"], got["q1"]["line_basis"]) == ("line A", "Meta's line")
+    assert (got["st"]["line"], got["st"]["line_basis"]) == ("line C", "stamped: Meta's line")
+    assert got["q2"]["line"] is None
+    assert "launched quick, grown: one line" not in {r["line_basis"] for r in got.values()}
+
+
+def test_a_stamped_line_wins_over_a_declared_unit_in_a_full_program():
+    got = by_id([conductor(),
+                 s("impl", "▸ ⚡ quick worker · [ap:X2S49S] · IMPLEMENTER · U21 · Leg 1", role="implementer",
+                   parent="cond"),
+                 s("new", "▸ ⚡ quick worker · [ap:X3S49S] · IMPLEMENTER · U21 · Leg 2", role="implementer",
+                   parent="cond", meta={"line": "U21 the write side"})])
+    assert (got["impl"]["line"], got["impl"]["line_basis"]) == ("U21", "title: one declared unit")   # history
+    assert (got["new"]["line"], got["new"]["line_basis"]) == ("U21 the write side", "stamped at its start")
 
 
 def test_one_session_programs_and_no_program():
@@ -149,6 +179,28 @@ def test_label_lines_stores_only_changes_and_removes_gone_sessions(tmp_path):
     db.execute("DELETE FROM sessions WHERE id='impl'")
     assert L.label_lines(db)["removed"] == 1
     assert L.label_lines(db, dry_run=True)["dry_run"] is True
+
+
+def test_label_lines_takes_each_sessions_line_from_meta(tmp_path):
+    """label_lines asks Meta once (oc_meta.lines: one batch read of its index), through the real Meta on in-memory
+    adapters; a session its own title cannot place takes Meta's line. With Meta unreadable (the live one is never
+    opened in a test) it guesses nothing."""
+    from test_engine_meta import QUICK_NOTE, meta_indexed
+    db = connect(tmp_path / "usage.sqlite")
+    _seed(db)
+    db.execute("INSERT INTO sessions(id, program_root, seat_role, parent_session, title, first_call, last_call) "
+               "VALUES ('ses_w', ?, 'quick worker', 'cond', '▸ ⚡ quick worker · [ap:W2S49S] · QUICK · shard', 100.0, "
+               "200.0)", (FULL,))
+    meta = meta_indexed(roots={FULL: {"name": f"{FULL} Demo #prog", "note": QUICK_NOTE, "registry": []}},
+                        opencode=[{"id": "ses_w", "title": "w", "time": {"created": 1.8e12, "updated": 1.8e12},
+                                   "metadata": {"program": FULL, "kind": "seat", "socket": "[ap:W2S49S]",
+                                                "line": "shard line"}}])
+    receipt = L.label_lines(db, meta=meta)
+    stored = {r["session_id"]: dict(r) for r in db.execute("SELECT * FROM session_lines")}
+    assert receipt["meta_lines"] == 1 and (stored["ses_w"]["line"], stored["ses_w"]["line_basis"]) == (
+        "shard line", "Meta's line")
+    assert stored["impl"]["line"] == "U21"                              # its declared unit, as before
+    assert L.label_lines(db, dry_run=True)["meta_lines"] == 0           # Meta unreadable: nothing guessed
 
 
 def test_coverage_reads_tokens_by_shape_basis_and_line(tmp_path):

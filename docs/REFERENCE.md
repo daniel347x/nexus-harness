@@ -258,6 +258,15 @@ every option. The Manager's launch forms require it: `oc_quick` (recorded as `po
 to the workers it starts), `quick --fork-self` with or without `--forklift`, and a quick seat with no `--program`,
 `--parent-seat` or `--helper`; elsewhere a missing row keeps its default.
 
+## The line a seat serves (`--line`)
+
+Every start with a socket stamps the line its work is on (the legs of one piece of work, in sequence): `--line "‹words›"`
+on `oc_seat quick | dispatch | fork --base` and `resume`, else the line its socket's title names at that moment (the
+words before `· Leg N`), else none. It is written with the session's other relationships through one vocabulary,
+`scripts/engine/meta/vocab.py` (OpenCode metadata and Claude labels alike), and on the first message's send stamp; a
+follow-up's send stamp names its own socket's line. Meta answers a session's line from the stamp first, then its socket's
+title (`oc.sh meta session ‹id›`). A Manager's fork, a Conductor and its forks have no socket and stamp no line.
+
 ## Read once, independent seat jobs
 
 Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):

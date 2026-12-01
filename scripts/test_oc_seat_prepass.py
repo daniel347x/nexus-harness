@@ -141,8 +141,11 @@ def test_full_native_fork_restamps_every_identity_and_uses_new_socket_authority(
     assert native.events[0] == ("native_fork", BASE, None, sid)
     forked = native.sessions[sid]
     md = forked["metadata"]
-    assert {k: md[k] for k in ("kind", "seat_role", "role", "fresh", "pre_pass", "quick")} == {
-        "kind": "seat", "seat_role": "lead", "role": "lead", "fresh": False, "pre_pass": False, "quick": False}
+    # Every relationship key is written (engine.meta.vocab), None where the fork has none: the pre-pass base's own marks
+    # (fresh, pre_pass, quick, its line) never pass for the fork's through fork_session's merge.
+    assert {k: md[k] for k in ("kind", "seat_role", "role", "fresh", "pre_pass", "quick", "line")} == {
+        "kind": "seat", "seat_role": "lead", "role": "lead", "fresh": None, "pre_pass": None, "quick": None,
+        "line": None}
     assert (md["seat_base"], md["warm_sid"], md["socket"], md["program"]) == (BASE, BASE, "[ap:JOB]", "[ap:PROG]")
     assert (md["agent"], md["model"], md["variant"]) == ("sol61-xhigh", "openai/gpt-6.1-sol-fast", "xhigh")
     assert (md["manager_session"], md["conductor_sid"], md["conductor_n"]) == ("200", "ses_current", 5)

@@ -34,7 +34,7 @@ import time
 from oc_claude_view import queued_message
 from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
 from opencode_parts import has_parts, message_parts, parts_signature, with_parts
-from usage_db_store import READ_COLUMNS, TURN_TABLE_SQL
+from usage_db_store import READ_COLUMNS, TURN_TABLE_SQL, ensure_turn_columns
 
 try:  # the shared module Piece A owns; without it every kind falls back to wording
     import oc_stamp
@@ -78,13 +78,14 @@ QUOTA_RX = re.compile(r"^\s*(?:⏳|🔋)?\s*(?:QUOTA|Quota) (?:reset|wake|WAKE)"
 NOTICE_RX = re.compile(r"^\s*<task-notification>")
 VERB_KIND = {"rules": "relay", "writes": "steer", "asks": "question"}
 TURN_COLUMNS = ("id", "session_id", "at", "input_id", "kind", "kind_source", "sender", "sender_kind", "absorbed",
-                "leg", "leg_source", "leg_check", "stamp_row", "source")
+                "leg", "leg_source", "leg_check", "stamp_row", "source", "socket", "line")
 TOOL_COLUMNS = ("id", "session_id", "call_id", "call_row", "tool", "input", "started_at", "ended_at", "background",
                 "run_id", "notice_at", "class", "class_rules", "edited_paths", "exit_status", "exit_code", "source",
                 "waits_on_kind", "waits_on")
 def ensure_tables(db):
     for statement in TURN_TABLE_SQL:
         db.execute(statement)
+    ensure_turn_columns(db)
 
 
 # ------------------------------------------------------------------------------------------------ tool classes
@@ -616,6 +617,8 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
                     warnings["unknown_kind"] += 1
             row.update(kind=kind, kind_source="stamp", sender=stamp.get("sender"), sender_kind=stamp.get("sender_kind"),
                        stamp_row=stamp.get("row"), stamp_leg=stamp.get("leg"))
+            if stamp.get("socket") or stamp.get("line"):   # a launch's or a follow-up's: the socket and line it serves
+                row.update(socket=stamp.get("socket"), line=stamp.get("line"))
             if kind in ("launch", "follow-up"):
                 stamped_starts.add(0 if kind == "launch" else pos)
         elif isinstance(receipt, dict) and receipt.get("recovery_id"):
@@ -791,7 +794,9 @@ def ledger_rows(session_id, facts, source):
                       "sender": t.get("sender"), "sender_kind": t.get("sender_kind"),
                       "absorbed": t.get("absorbed") or "after-turn", "leg": t.get("leg"),
                       "leg_source": t.get("leg_source"), "leg_check": t.get("leg_check"),
-                      "stamp_row": t.get("stamp_row"), "source": source})
+                      "stamp_row": t.get("stamp_row"), "source": source,
+                      # the socket and line its send stamp names: a follow-up that resumed the session onto another
+                      "socket": t.get("socket"), "line": t.get("line")})
     calls = []
     for c in facts.get("tool_calls") or ():
         if c.get("class_rules") != TT_VERSION:   # a copy classed under older rules: the ledger holds the current ones

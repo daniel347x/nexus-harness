@@ -77,7 +77,8 @@ SESSION_ROWS_VIEW = """
 TURN_TABLE_SQL = (
     """CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at REAL NOT NULL,
         input_id TEXT, kind TEXT NOT NULL, kind_source TEXT NOT NULL, sender TEXT, sender_kind TEXT,
-        absorbed TEXT NOT NULL, leg INTEGER, leg_source TEXT, leg_check TEXT, stamp_row TEXT, source TEXT)""",
+        absorbed TEXT NOT NULL, leg INTEGER, leg_source TEXT, leg_check TEXT, stamp_row TEXT, source TEXT,
+        socket TEXT, line TEXT)""",
     "CREATE INDEX IF NOT EXISTS turns_session_time ON turns(session_id, at)",
     """CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, call_id TEXT NOT NULL,
         call_row TEXT, tool TEXT NOT NULL, input TEXT, started_at REAL, ended_at REAL, background INTEGER,
@@ -144,10 +145,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     """)
     for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,) + LINES_TABLE_SQL + CHATGPT_LOGIN_SCHEMA:
         db.execute(statement)
-    have = {row[1] for row in db.execute("PRAGMA table_info(tool_calls)")}
-    for name in ("waits_on_kind", "waits_on"):   # added after the table (launch-stamp Leg 2)
-        if name not in have:
-            db.execute(f"ALTER TABLE tool_calls ADD COLUMN {name} TEXT")
+    ensure_turn_columns(db)
     _ensure_columns(db)
     db.execute("DROP VIEW IF EXISTS call_details")
     db.execute("""
@@ -171,6 +169,21 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
           LEFT JOIN programs p ON p.id=s.program_root
     """)
     return db
+
+
+# Columns added to the turn tables after them: a tool call's wait (launch-stamp Leg 2), and the socket and line a turn's
+# send stamp names (engine unit 2 M2: a follow-up that resumed its session onto another socket keeps it).
+TURN_ADDED = {"tool_calls": ("waits_on_kind", "waits_on"), "turns": ("socket", "line")}
+
+
+def ensure_turn_columns(db):
+    """Add the turn tables' later columns (TURN_ADDED) to a database created before them. Never drops or rewrites a
+    row."""
+    for table, names in TURN_ADDED.items():
+        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name in names:
+            if name not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
 
 
 def _ensure_columns(db):

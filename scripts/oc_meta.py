@@ -118,6 +118,25 @@ def kinds(handles, *, meta=None) -> dict:
     return {c.handle: c.kind for c in cards if c.handle in wanted and c.kind in ("quick", "full")}
 
 
+# @beacon[
+#   id=oc-meta@lines,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The line each of these sessions is on, for a display reader (spec VXED27 §25 M2: the usage ledger's session lines): Meta's session(s).line from one batch read of its index (sessions(ids): the line its start or a later follow-up stamped, else its socket's title through Meta's one parser), never a fresh read. → {id: line}; a session Meta places on no line, or Meta unreadable, is absent (the reader keeps its own reading for unstamped history, never a guess).,
+# ]
+def lines(ids, *, meta=None) -> dict:
+    """{session id: its line} for each of ``ids`` Meta's index places on a line, from ``meta`` (default:
+    ``open_meta()``) in one batch; none asked, none read; Meta unreadable → {}."""
+    wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
+    if not wanted:
+        return {}
+    try:
+        views = (meta or open_meta()).sessions(wanted)
+    except Exception:  # noqa: BLE001 — Meta unreadable: these lines are unknown, never guessed
+        return {}
+    return {sid: view.line for sid, view in views.items() if view.line}
+
+
 def _gather(handles, meta, question: str) -> tuple[set, list]:
     """One of Meta's questions (``program`` → its members, ``socket`` → its sessions) for each handle, off any running
     event loop (Meta's records reads run loops of their own): (the ids, the handles it could not answer whole)."""

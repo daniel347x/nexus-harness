@@ -7,13 +7,16 @@ transcript, so the same ledger always gives the same labels (`usage_db lines` re
     QUICK_MAX_WORKERS non-helper workers, or first-to-last call within QUICK_MAX_HOURS); `full` (a full program, or a
     quick one past both bounds, which keeps `launched_quick` = 1); `job`, `manager`, `session`, `unattributed` (the
     ledger's program kinds of one-session work); `none` (no program).
-  · line: a quick program (grown or not: its titles name other programs' units, never its own lines), a job or a
-    conversation is one line, the program itself. In a full program a Conductor and
-    a pre-pass base serve the whole program (WHOLE); a helper takes its parent's line; any other session takes the unit
-    its title names (`U18`, `W2-U03`), but only a DECLARED unit, one that some non-helper session of the same program
-    names alone (a helper's title is never read, so a measuring helper's `U06-A6` is never a line); in a program with
-    waves a bare `U5` is its one wave's `W2-U05`, or unplaced when several waves have one. Several declared units:
-    SEVERAL, with `serves` listing them. Otherwise NULL (unplaced).
+  · line: a quick program while it stays small, a job or a conversation is one line, the program itself. In a full
+    program (a quick one that grew included) a Conductor serves the whole program (WHOLE); a session whose start
+    stamped its line (engine.meta.vocab, `--line` or its socket's title at the start) takes the line Meta answers for
+    it (`session(s).line`: that stamp, or a later follow-up's), else the stamped one; a helper takes its parent's line;
+    a pre-pass base serves the whole program; any other session takes the unit its title names (`U18`, `W2-U03`), but
+    only a DECLARED unit, one that some non-helper session of the same program names alone (a helper's title is never
+    read, so a measuring helper's `U06-A6` is never a line), and never in a program launched quick (its titles name
+    other programs' units); in a program with waves a bare `U5` is its one wave's `W2-U05`, or unplaced when several
+    waves have one. Several declared units: SEVERAL, with `serves` listing them. Else the line Meta answers (its
+    socket's title, Meta's one parser); otherwise NULL (unplaced).
   · kind: what the session does, from its row (launch stamp, else the taxonomy's read row), else its seat role, else
     the Toolkit's socket words in a role-less title; the launcher's REMEDIATION marker makes it remediation; a helper
     takes its parent's.
@@ -23,7 +26,9 @@ transcript, so the same ledger always gives the same labels (`usage_db lines` re
 
 Every label carries its basis, so a reader shows how much of a program each rule placed and how much is unplaced.
 Unit and component names are socket-naming conventions, not structure: a program that names its lines otherwise
-(`G1`, `line A`, `Step 3`) leaves them unplaced, which the basis says. Writes only `session_lines`.
+(`G1`, `line A`, `Step 3`) is placed by Meta's reading of its sockets' titles, or stamps its lines at each start.
+`label` reads only what it is handed; `label_lines` hands it Meta's lines (oc_meta.lines, one batch read of Meta's
+index). Writes only `session_lines`.
 """
 from __future__ import annotations
 
@@ -31,6 +36,8 @@ from collections import defaultdict
 import json
 import re
 import time
+
+from engine.meta import vocab
 
 LINES_VERSION = "l1"
 QUICK_MAX_WORKERS = 6        # a quick program with more non-helper workers than this ...
@@ -178,11 +185,12 @@ def _is_helper(row) -> bool:
 #   id=usage-db-lines@label,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a quick program, grown or not, a job or a conversation = one line; in a full program the Conductor and pre-pass base serve the whole program, a helper takes its parent's, others the unit their title names when a non-helper session of the program names it alone, a bare unit mapped to its one wave), kind (row, else seat role, else Toolkit title words; REMEDIATION marker) and component (leftmost chain round, audit, readiness, FINAL or PREFIX, else a leg), each with its basis; unplaced stays NULL.,
+#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, others the unit their title names when a non-helper session names it alone (never in a program launched quick), else Meta's line from its socket's title), kind (row, else seat role, else Toolkit title words; REMEDIATION marker) and component (leftmost chain round, audit, readiness, FINAL or PREFIX, else a leg), each with its basis; unplaced stays NULL.,
 # ]
-def label(sessions) -> list[dict]:
+def label(sessions, lines=None) -> list[dict]:
     """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,
-    parent_session, title, metadata, first_call, last_call`. Pure and deterministic: no clock, no I/O."""
+    parent_session, title, metadata, first_call, last_call`; `lines` is Meta's answer for each session's line
+    ({id: line}, oc_meta.lines), absent ids unanswered. Pure and deterministic: no clock, no I/O."""
     rows = {r["id"]: dict(r) for r in sessions}
     for r in rows.values():
         r["own_kind"], r["own_kind_basis"] = kind_of(r.get("row_code"), r.get("seat_role"), r.get("title"))
@@ -218,12 +226,11 @@ def label(sessions) -> list[dict]:
             out[r["id"]] = {"session_id": r["id"], "program_root": program, "program_shape": shape,
                             "launched_quick": launched_quick, "rules": LINES_VERSION, "kind": r["kind"],
                             "kind_basis": r["kind_basis"], "serves": None}
-            if shape in ("quick", *ONE_LINE_KINDS) or launched_quick:
-                out[r["id"]].update(line=program, line_basis=ONE_LINE_KINDS.get(
-                    shape, "quick program: one line" if shape == "quick" else "launched quick, grown: one line"))
+            if shape in ("quick", *ONE_LINE_KINDS):
+                out[r["id"]].update(line=program, line_basis=ONE_LINE_KINDS.get(shape, "quick program: one line"))
             elif shape != "full":
                 out[r["id"]].update(line=None, line_basis="no program")
-        if shape != "full" or launched_quick:
+        if shape != "full":
             continue
 
         def line_of(r, seen=()):
@@ -231,8 +238,11 @@ def label(sessions) -> list[dict]:
             if "line" in got:
                 return got["line"]
             p = parent(r)
+            said, stamped = (lines or {}).get(r["id"]), vocab.line_of(_meta(r))
             if r["kind"] == "conductor" and not _is_helper(r):
                 got.update(line=WHOLE, line_basis="conductor: the whole program")
+            elif stamped:     # a fact its start wrote: Meta's answer for it (a later follow-up's line), else the stamp
+                got.update(line=said or stamped, line_basis="stamped: Meta's line" if said else "stamped at its start")
             elif p is not None and r["id"] not in seen and len(seen) <= 8:
                 line = line_of(p, seen + (r["id"],))
                 got.update(line=line, serves=out[p["id"]]["serves"],
@@ -241,12 +251,16 @@ def label(sessions) -> list[dict]:
                                                    or (r.get("row_code") or "").upper().startswith("PREPASS")):
                 got.update(line=WHOLE, line_basis="pre-pass base: the whole program")
             else:
-                named = [_canon(u, waved) for u in units_named(r.get("title"))]
+                named = [] if launched_quick else [_canon(u, waved) for u in units_named(r.get("title"))]
                 units = sorted({u for u in named if u in declared})
                 if len(units) == 1:
                     got.update(line=units[0], line_basis="title: one declared unit")
                 elif units:
                     got.update(line=SEVERAL, serves=",".join(units), line_basis="title: several declared units")
+                elif said:
+                    got.update(line=said, line_basis="Meta's line")     # its socket's title, through Meta's parser
+                elif launched_quick:
+                    got.update(line=None, line_basis="unplaced: launched quick, no line stamped or named")
                 elif None in named:
                     got.update(line=None, line_basis="unplaced: its unit is in several waves")
                 elif named:
@@ -288,12 +302,16 @@ SESSIONS_SQL = """
 #   id=usage-db-lines@label_lines,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Relabels every session into session_lines under rules l1 (label): writes only rows whose labels changed, removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
+#   comment=Relabels every session into session_lines under rules l1 (label), each full program's sessions with Meta's lines (oc_meta.lines: one batch read of Meta's index; Meta unreadable, none, said in the receipt): writes only rows whose labels changed, removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, Meta's lines, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
 # ]
-def label_lines(db, *, dry_run: bool = False) -> dict:
-    """Label every session and store what changed; the receipt counts sessions per line basis."""
-    labels = label(dict(r) for r in db.execute(SESSIONS_SQL))
-    receipt = {"rules": LINES_VERSION, "sessions": len(labels), "changed": 0, "removed": 0,
+def label_lines(db, *, dry_run: bool = False, meta=None) -> dict:
+    """Label every session and store what changed; the receipt counts sessions per line basis. ``meta``: the Meta
+    to ask (default: the live one, read-only)."""
+    import oc_meta
+    sessions = [dict(r) for r in db.execute(SESSIONS_SQL)]
+    lines = oc_meta.lines([r["id"] for r in sessions if r.get("program_kind") == "program"], meta=meta)
+    labels = label(sessions, lines)
+    receipt = {"rules": LINES_VERSION, "sessions": len(labels), "changed": 0, "removed": 0, "meta_lines": len(lines),
                "line_basis": dict(sorted(_count(labels, "line_basis").items(), key=lambda kv: -kv[1]))}
     if dry_run:
         receipt["dry_run"] = True

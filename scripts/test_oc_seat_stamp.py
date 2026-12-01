@@ -10,13 +10,14 @@ import pytest
 import oc_launch
 import oc_seat
 import oc_stamp
+from engine.meta import vocab
 
 
 @pytest.fixture
 def runtime(monkeypatch):
     """Record what every starter would create, fork or launch; no daemon, host or OpenCode is touched."""
     seen = {"stamps": [], "name": "⚡ QUICK · IMPLEMENTER · stamp", "note": "dispatch:\n  role: IMPLEMENTER\n",
-            "ancestors": "", "parent": None}
+            "ancestors": "", "parent": None, "sent": []}
 
     def create(**kw):
         seen["stamps"].append(("opencode", kw["metadata"]))
@@ -28,6 +29,8 @@ def runtime(monkeypatch):
 
     def claude(**kw):
         seen["stamps"].append(("claude", kw["labels"]))
+        seen["sent"].append(kw.get("stamp"))
+        seen["claude"] = kw
         return {"message_uuid": "m123456789", "acknowledged": True}
 
     monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (seen["name"], seen["note"], seen["ancestors"]))
@@ -63,7 +66,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(oc_seat, "oc_messages", lambda p: [{"id": "msg_before"}])
     monkeypatch.setattr(oc_seat, "oc_create_session", create)
     monkeypatch.setattr(oc_seat, "fork_session", fork)
-    monkeypatch.setattr(oc_seat, "send", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, stamp=None, **k: seen["sent"].append(stamp))
     monkeypatch.setattr(oc_seat.oc_claude, "new_execution_id", lambda: "cc-00000000-0000-0000-0000-000000000008")
     monkeypatch.setattr(oc_seat.oc_claude, "start", claude)
     composed = {"kind": "test", "text": "offline prompt", "prompt_sha256": "a" * 64}
@@ -92,7 +95,7 @@ def start_path(runtime, path, *, program="[ap:PROG]", **extra):
             "launcher": "oc_seat.warm"}}                                    # a parked base carries its own stamp
         runtime["monkeypatch"].setattr(oc_seat, "base_session", lambda b: base)
         oc_seat.cmd_fork(SimpleNamespace(base="sb-test", socket=kw["socket"], title=None, parent_seat=None,
-                                         no_wait=True, timeout=1, row=extra.get("row")))
+                                         no_wait=True, timeout=1, row=extra.get("row"), line=extra.get("line")))
     (written,) = runtime["stamps"]
     return written
 
@@ -242,6 +245,49 @@ def test_a_failed_ancestry_read_gives_no_row_and_the_launch_goes_ahead(runtime, 
     _, written = start_path(runtime, "dispatch")
     assert written["row"] is None and written["launcher"] == "oc_seat.dispatch"
     assert "launch stamp" not in capsys.readouterr().out          # only the title's own existing lookup line
+
+
+LINE_TITLE = "⚖️ DISPATCHED · RESULT · One engine · M2 the write side · Leg 1 · contract [ap:VXED27] · IMPLEMENTER"
+
+
+@pytest.mark.parametrize("path", [p for p, *_ in EXPECTED])
+def test_every_start_stamps_the_line_its_socket_names_or_its_own(runtime, path):
+    """M2 (spec [ap:VXED27] §25, Meta's choice 2): every start writes `line` through engine.meta.vocab, in its
+    session's metadata or labels and on its first message's send stamp: --line when given, else the line its socket's
+    title names at that moment (the read the start already makes)."""
+    runtime["name"] = LINE_TITLE
+    backend, written = start_path(runtime, path)
+    assert written["line"] == "M2 the write side" and runtime["sent"][-1]["line"] == "M2 the write side"
+    runtime["stamps"].clear()
+    backend, written = start_path(runtime, path, line="  my   line ")
+    assert written["line"] == "my line" and runtime["sent"][-1]["line"] == "my line"
+
+
+@pytest.mark.parametrize("path", [p for p, *_ in EXPECTED if "claude" not in p])
+def test_an_opencode_start_writes_every_relationship_key(runtime, path):
+    """The OpenCode spelling (vocab.opencode) carries every relationship key, None where unknown, and every other
+    spelling of the Conductor's id cleared: a fork's merged base can leave none behind."""
+    _, written = start_path(runtime, path)
+    keys = {oc for oc, _label, _field in vocab.SPELLINGS.values()} | set(vocab.ALSO_CLEARED["conductor"])
+    assert keys <= set(written) and written["conductor_sid"] == "ses_cond" and written["conductor_n"] == 8
+
+
+def test_a_fork_inherits_no_relationship_key_of_its_base(runtime):
+    """oc_pack.fork_session merges the fork's metadata over its base's ({**copied, **given}). The base here carries a
+    value under every key the vocabulary knows; after the merge the fork holds none of them but its program (its base's
+    by design): no list of keys to clear is kept beside the start (the old one missed line, launched_by and the
+    fork lineage)."""
+    names = {oc for oc, _label, _field in vocab.SPELLINGS.values()} | set(vocab.ALSO_CLEARED["conductor"])
+    base_md = {name: f"base-{name}" for name in names} | {"program": "[ap:PROG]", "role": "lead",
+                                                          "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol"}
+    runtime["monkeypatch"].setattr(oc_seat, "base_session", lambda b: {"id": "ses_base", "time": {}, "metadata": base_md})
+    runtime["name"] = "Some task"
+    oc_seat.cmd_fork(SimpleNamespace(base="sb-test", socket="[ap:SOCKET]", title=None, parent_seat=None, no_wait=True,
+                                     timeout=1, row=None))
+    (_, written), = runtime["stamps"]
+    merged = {**base_md, **written}
+    assert [name for name in names - {"program"} if str(merged[name]).startswith("base-")] == []
+    assert (merged["kind"], merged["socket"], merged["seat_base"]) == ("seat", "[ap:SOCKET]", "sb-test")
 
 
 def test_a_fork_overwrites_every_key_of_its_bases_stamp(runtime):

@@ -16,7 +16,7 @@ import oc_stamp as S
 def test_constants_match_the_contract():
     assert S.STAMP_VERSION == 1
     assert S.LAUNCH_KEYS == ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
-    assert S.SEND_KEYS == ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
+    assert S.SEND_KEYS == ("v", "kind", "sender", "sender_kind", "leg", "socket", "row", "line")   # M2: the line
     assert S.READER_ONLY_ROWS == {"UNCLEAR", "MANAGER.native_subagent"}
     assert "unknown" not in S.KINDS
     assert set(S.KINDS) == {"launch", "follow-up", "steer", "relay", "question", "recovery", "restart", "quota",
@@ -346,7 +346,7 @@ def test_read_launch_stamp_keeps_unknown_values_with_warnings():
 def test_read_send_stamp_from_every_source():
     stamp, _ = S.send_stamp(kind="relay", sender="cc-x", sender_kind="manager")
     expected = {"v": 1, "kind": "relay", "sender": "cc-x", "sender_kind": "manager", "leg": None, "socket": None,
-                "row": None, "warnings": []}
+                "row": None, "line": None, "warnings": []}
     sources = (
         {"input_id": "u1", "kind": "steer", "stamp": stamp},           # host receipt (its own kind is the method)
         {"id": "msg_1", "metadata": {"stamp": stamp}},                  # OpenCode message

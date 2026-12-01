@@ -16,7 +16,7 @@ The authority table (§4), and the function that decides each row:
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
 | its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
-| its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line from the socket's title through one parser | ``session_socket``, ``parse_title`` |
+| its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line its start stamped, then each follow-up's send stamp (M2), else the socket's title through one parser | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line``, ``parse_title`` |
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
 | a socket's landing marks | its newest marker line and its landed section's ``For the human →`` pointer | ``socket_marks`` |
 | a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
@@ -459,24 +459,14 @@ def _ms(epoch) -> int:
 #   id=engine-meta@session_of,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The Claude adapter (moved in from oc_claude_view; its callers import it here, the old name gone): one host record as an OpenCode-shaped session (program from the record or its program_core label, socket, kind, quick, parent seat, conductor id and number, manager_session, seat role, fork source, model and effort, created and updated in ms), so the ownership ladder reads both backends one way; card_session maps a Catalog card onto it.,
+#   comment=The Claude adapter (moved in from oc_claude_view; its callers import it here, the old name gone): one host record as an OpenCode-shaped session, its relationships in OpenCode's spelling through the one vocabulary (vocab.metadata_of: program, socket, kind, quick, parent seat, conductor id and number, manager_session, seat role, fork source, the stamped line), with model and effort, created and updated in ms, so the ownership ladder reads both backends one way; card_session maps a Catalog card onto it.,
 # ]
 def session_of(record: dict) -> dict:
     """One host record → an OpenCode-shaped session dict, including the Conductor's program kind stamp."""
+    from .vocab import metadata_of
     labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
     role = record.get("role")
-    program = record.get("program") or (f"[ap:{labels['program_core']}]" if labels.get("program_core") else None)
-    md = {
-        "backend": "claude", "program": program, "socket": record.get("socket"),
-        "kind": labels.get("kind") or (role if role in ("helper", "base") else None), "quick": labels.get("quick"),
-        "quick_program": labels.get("quick_program"),
-        "parent_seat": record.get("parent") or labels.get("parent_seat"),
-        "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
-        "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),
-        "seat_role": labels.get("seat_role"), "variant": record.get("requested_effort"),
-        # A fork's base: a Manager's quick fork worker is grouped under that Manager (oc_running, "fork source").
-        "forked_from": record.get("forked_from"),
-    }
+    md = {"backend": "claude", **metadata_of(record), "variant": record.get("requested_effort")}
     created = _ms(record.get("first_launched_at") or record.get("context_generation_started_at"))
     model = {"providerID": "anthropic", "id": record.get("requested_model") or "?"}
     if record.get("requested_effort"):

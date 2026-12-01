@@ -168,6 +168,29 @@ class RealStampModule(unittest.TestCase):
                          ("ANALYST.test_runner", "oc_seat.quick", "[ap:PROG01]"))
         self.assertEqual(facts["warnings"], {})
 
+    def test_a_follow_up_keeps_the_socket_and_line_its_stamp_names(self):
+        """M2 (spec [ap:VXED27] §25): a session resumed onto another socket keeps that socket and its line on the
+        follow-up's turn row, in the facts and the ledger, a ledger built before the columns included."""
+        import oc_stamp
+        launch, _ = oc_stamp.send_stamp(kind="launch", sender="cc-c", sender_kind="conductor", leg=1,
+                                        socket="[ap:LEG001]", line="M2 the write side")
+        follow, _ = oc_stamp.send_stamp(kind="follow-up", sender="cc-c", sender_kind="conductor", leg=2,
+                                        socket="[ap:LEG002]", line="M3 the shape")
+        recs = [user(0, "You are a QUICK WORKER", "a"), assistant(1, "m1", stop="end_turn"),
+                user(5, "FOLLOW-UP from your conductor", "b")]
+        facts = T.claude_facts(lines(*recs), SID, {}, {"a": {"stamp": launch}, "b": {"stamp": follow}})
+        self.assertEqual([(t.get("socket"), t.get("line")) for t in facts["turns"]],
+                         [("[ap:LEG001]", "M2 the write side"), ("[ap:LEG002]", "M3 the shape")])
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at REAL NOT NULL, input_id TEXT, "
+                   "kind TEXT NOT NULL, kind_source TEXT NOT NULL, sender TEXT, sender_kind TEXT, absorbed TEXT NOT NULL, "
+                   "leg INTEGER, leg_source TEXT, leg_check TEXT, stamp_row TEXT, source TEXT)")   # before M2
+        T.ensure_tables(db)
+        T.write_rows(db, SID, facts, "live")
+        self.assertEqual(db.execute("SELECT kind, leg, socket, line FROM turns ORDER BY at").fetchall(),
+                         [("launch", 1, "[ap:LEG001]", "M2 the write side"),
+                          ("follow-up", 2, "[ap:LEG002]", "M3 the shape")])
+
 
 class Legs(unittest.TestCase):
     def facts(self, records, receipts=None):

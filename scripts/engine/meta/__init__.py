@@ -68,7 +68,7 @@ from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
 from . import feeds as _feeds
-from . import index, rules
+from . import index, rules, vocab
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, as_json, unread)
 
@@ -413,6 +413,8 @@ class Meta:
             row["updated_at"] = now
             for keep in ("phase", "phase_at", "line", "leg"):
                 row.setdefault(keep, (old or {}).get(keep))
+            if row.get("line") is None:      # §4: the line its start stamped first (a follow-up's replaces it below)
+                row["line"] = vocab.line_of(row.get("facts"))
             plan.sessions[sid] = row
             if not row["tracked"]:
                 continue
@@ -458,6 +460,8 @@ class Meta:
                     why = rules.cause(item.get("stamp")) if item.get("read") else "unknown"
                     plan.events.append(("steer.arrived", now, {**who, "cause": why, "input": item.get("id"),
                                                                **rules.stamp_who(item.get("stamp"))}))
+                    if item.get("read") and (line := vocab.sent_line(item.get("stamp"))):
+                        row["line"] = line   # §4: a follow-up that resumed it onto another line (the newest wins)
                 if backend == "opencode" and taken:
                     row["last_input"], row["last_input_at"] = taken[-1].get("id"), now
                 took = bool(taken) or not complete
@@ -810,10 +814,11 @@ class Meta:
                 return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
                                           self._holds().get(sid), coverage)
             coverage = {**coverage, row["backend"]: "ok: read now", "index": "not indexed: read from its backend now"}
-            if row.get("socket"):           # its line and leg from its socket's title, read now (one read)
+            row["line"] = vocab.line_of(row.get("facts"))   # §4: the line its start stamped first
+            if row.get("socket"):           # else its line, and its leg, from its socket's title, read now (one read)
                 try:
                     title = rules.parse_title((self.feeds["records"].socket(f"[ap:{row['socket']}]") or {}).get("name"))
-                    row["line"], row["leg"] = title["line"], title["leg"]
+                    row["line"], row["leg"] = row["line"] or title["line"], title["leg"]
                 except Exception:  # noqa: BLE001 — unread: its line stays unknown
                     pass
         return self._session_view(row, self._holds().get(sid), coverage)
@@ -973,7 +978,8 @@ class Meta:
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            row.get("program"), row.get("conductor"), started_by,
                            f"[ap:{row['socket']}]" if row.get("socket") else None,
-                           (leg or {}).get("line") or row.get("line") or title["line"],
+                           # §4: the stamped line (its start's, or a later follow-up's) first, else its socket's title
+                           row.get("line") or (leg or {}).get("line") or title["line"],
                            (leg or {}).get("leg") or row.get("leg") or title["leg"], _state(row, coverage),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage)

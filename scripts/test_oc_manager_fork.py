@@ -473,9 +473,12 @@ def claims_file(state, tmp_path):
 
 
 def expected_metadata(**over):
-    # Every launch-stamp key explicitly (fork_session merges the Manager's copied metadata); a forklift's own row.
+    # Every launch-stamp and relationship key explicitly (engine.meta.vocab: fork_session merges the Manager's copied
+    # metadata), None where the fork has none; a forklift's own row.
+    from engine.meta import vocab
     forklift = over.get("forklift")
-    meta = {"stamp_v": 1, "row": "FORKLIFT.seed_launch" if forklift else None, "row_by": "default" if forklift else None,
+    meta = dict.fromkeys([oc for oc, _label, _field in vocab.SPELLINGS.values()] + list(vocab.ALSO_CLEARED["conductor"]))
+    meta |= {"stamp_v": 1, "row": "FORKLIFT.seed_launch" if forklift else None, "row_by": "default" if forklift else None,
             "leg": 1, "socket": None, "launcher": "oc_seat.forklift" if forklift else "oc_seat.fork_self",
             "program": None,
             "kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",

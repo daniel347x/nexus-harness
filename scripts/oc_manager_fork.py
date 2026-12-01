@@ -282,7 +282,7 @@ def settle_start(sid, call, mid, metadata, claims, save, **extra):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send, through the transaction pieces a Conductor's door shares (one_call, allocate, send_first, settle_start). Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency.,
+#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send, through the transaction pieces a Conductor's door shares (one_call, allocate, send_first, settle_start). Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency. Its metadata comes from engine.meta.vocab (every relationship key: fork_session merges the Manager's).,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None, allow_gpt62=False):
@@ -316,15 +316,16 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     from oc_common import context_profile, profile_target
     number = oc_seat.manager_session()
     kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
-    metadata = {"kind": "fork", "quick": True, "forked_from": me, "fork_source": "manager", "fork_point": "call",
-                "fork_entry": entry, "fork_call": call, "fork_mode": "background" if background else "foreground",
-                "manager_session": number, "composer": "manager", "fork_launch_pending": True,
-                "model_ref": model_ref_str(model), "variant": model.get("variant") or "",
-                "context_target": profile_target(context_profile(model.get("id") or ""), window, worker=True)}
-    if forklift:
-        metadata["forklift"] = True
-    # Every launch-stamp key explicitly (fork_session merges the Manager's copied metadata).
-    metadata = {**oc_seat.manager_fork_stamp(forklift=forklift, row=row), **metadata}
+    from engine.meta import vocab
+    # Every launch-stamp and relationship key (vocab: None where unknown): fork_session merges the Manager's metadata.
+    metadata = vocab.opencode(
+        vocab.Start("fork", oc_seat.manager_fork_stamp(forklift=forklift, row=row), quick=True, forked_from=me,
+                    fork_source="manager", fork_point="call", fork_entry=entry, fork_call=call,
+                    fork_mode="background" if background else "foreground", forklift=True if forklift else None,
+                    manager_session=number),
+        composer="manager", fork_launch_pending=True, model_ref=model_ref_str(model),
+        variant=model.get("variant") or "",
+        context_target=profile_target(context_profile(model.get("id") or ""), window, worker=True))
     with start_lock(me) as (claims, save):
         rows = oc_sessions()
         one_call(me, call, claims, rows)

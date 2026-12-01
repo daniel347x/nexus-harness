@@ -127,6 +127,34 @@ def test_a_follow_up_is_stamped_with_its_leg_socket_and_row(monkeypatch, capsys)
     assert capsys.readouterr().out.count("⚠️") == 1
 
 
+def test_a_launch_or_follow_up_names_its_line_within_the_hosts_eight_keys(monkeypatch, capsys):
+    """M2 (spec [ap:VXED27] §25, Meta's choice 2): a follow-up's send stamp names the line it serves (--line, cleaned
+    by engine.meta.vocab; else its socket's title read now; unread: none, sent anyway). With it the stamp holds eight
+    keys, which the host takes whole (its cap), and oc_stamp reads the line back."""
+    monkeypatch.setattr(oc_seat, "stamp_sender", lambda: ("cc-cond", "conductor"))
+    monkeypatch.setattr(oc_seat, "follow_up_leg", lambda sid: 2)
+    stamp = oc_seat.follow_up_stamp("ses_w", "[ap:LEG002]", "IMPL.primary", line="  M2   the write side ")
+    assert stamp == {"v": 1, "kind": "follow-up", "sender": "cc-cond", "sender_kind": "conductor", "leg": 2,
+                     "socket": "[ap:LEG002]", "row": "IMPL.primary", "line": "M2 the write side"}
+    assert len(oc_stamp.SEND_KEYS) == 8 and validate_stamp(stamp) == stamp
+    assert oc_stamp.read_send_stamp({"stamp": stamp})["line"] == "M2 the write side"
+    asked = []
+    monkeypatch.setattr(oc_seat, "socket_name", lambda s: asked.append(s) or
+                        "⚖️ DISPATCHED · RESULT · One engine · M3 the shape · Leg 2 · contract [ap:VXED27]")
+    assert oc_seat.follow_up_stamp("ses_w", "[ap:LEG003]")["line"] == "M3 the shape" and asked == ["[ap:LEG003]"]
+    monkeypatch.setattr(oc_seat, "socket_name", lambda s: (_ for _ in ()).throw(ValueError("no unique name")))
+    assert "line" not in oc_seat.follow_up_stamp("ses_w", "[ap:LEG004]")
+    assert capsys.readouterr().out == ""                           # a normal follow-up prints nothing new
+
+
+@pytest.mark.parametrize("verb", [["quick", "--agent", "quick-x", "--socket", "[ap:S]"],
+                                  ["dispatch", "--agent", "a", "--socket", "[ap:S]", "--program", "[ap:P]"],
+                                  ["fork", "--base", "sb-x", "--socket", "[ap:S]"], ["resume", "ses_w", "--socket", "[ap:S]"]])
+def test_every_socket_bound_start_takes_line(verb):
+    assert oc_seat.parser().parse_args([*verb, "--line", "M2 the write side"]).line == "M2 the write side"
+    assert oc_seat.parser().parse_args(verb).line is None          # default: its socket's title at that moment
+
+
 def test_follow_up_leg_counts_the_legs_oc_telemetry_draws(monkeypatch):
     import oc_telemetry
     steps = [{"k": "user", "text": "You are a QUICK WORKER …"}, {"k": "assistant"},
@@ -159,6 +187,9 @@ def test_resume_sends_the_follow_up_stamp_on_opencode(monkeypatch):
     oc_seat.cmd_resume(a)
     assert sent == [{"v": 1, "kind": "follow-up", "sender": "cc-cond", "sender_kind": "conductor", "leg": 2,
                      "socket": "[ap:LEG002]"}]
+    a.line = "M2 the write side"                                   # resume --line: the line on its send stamp
+    oc_seat.cmd_resume(a)
+    assert sent[-1]["line"] == "M2 the write side" and sent[-1]["socket"] == "[ap:LEG002]"
 
 
 def test_a_strand_notice_is_a_restart_from_the_script():

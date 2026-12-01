@@ -10,7 +10,8 @@ the usage ledger and History read them back (Piece B). Pure: standard library on
     `role` · `override`), `leg` (1 at a launch), `socket`, `launcher` (LAUNCHERS) and `program`.
   · The SEND STAMP is one object (SEND_KEYS) on a message sent into a session: Claude `receipt["stamp"]`, OpenCode
     `metadata.stamp` on the prompt. `kind` is one of KINDS; `sender` is the caller's session id (or `terminal`, `host`,
-    a script's name), `sender_kind` one of SENDER_KINDS.
+    a script's name), `sender_kind` one of SENDER_KINDS; a launch or follow-up names its `socket` and `line` (the line
+    of work it serves, engine.meta.vocab's: the session's own launch metadata or labels carry it too).
 
 ROWS is the one list of row codes: the scripts validate `--row` against it, the usage ledger normalizes read rows to
 it, and every other place that needs the codes points here (`oc.sh stamp --rows`, or `beacon.snippet ROWS`).
@@ -26,7 +27,7 @@ import re
 
 STAMP_VERSION = 1
 LAUNCH_KEYS = ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
-SEND_KEYS = ("v", "kind", "sender", "sender_kind", "leg", "socket", "row")
+SEND_KEYS = ("v", "kind", "sender", "sender_kind", "leg", "socket", "row", "line")   # 8: the host's cap on a stamp
 
 # Contract Amendment 3: a helper's row is `HELPER.‹its parent's t3 row name›`, verbatim as the taxonomy writes it
 # (`session_rows_t3.sub_code`), so stamped and read rows compare by string. Stamped family → t3 row name.
@@ -468,10 +469,12 @@ def launch_stamp(*, launcher, row=None, row_by=None, program=None, socket=None, 
 #   id=oc-stamp@send_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp a script or the host puts on one message into a session ({v, kind, sender, sender_kind} plus leg, socket, row when known; Claude receipt["stamp"], OpenCode metadata.stamp), with its warnings. kind None is a site that cannot classify (readers fall back to wording); an unknown value is kept as given and warned, never refused.,
+#   comment=The send stamp a script or the host puts on one message into a session ({v, kind, sender, sender_kind} plus leg, socket, row and line when known; Claude receipt["stamp"], OpenCode metadata.stamp), with its warnings. kind None is a site that cannot classify (readers fall back to wording); an unknown value is kept as given and warned, never refused. The line arrives cleaned by engine.meta.vocab.,
 # ]
-def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, row=None) -> tuple[dict, list[str]]:
-    """`v`, `kind`, `sender`, `sender_kind` always; `leg`, `socket`, `row` only when given. At most 7 scalar keys."""
+def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, row=None,
+               line=None) -> tuple[dict, list[str]]:
+    """`v`, `kind`, `sender`, `sender_kind` always; `leg`, `socket`, `row`, `line` only when given. At most 8 scalar
+    keys (the host's cap on a stamp)."""
     warnings: list[str] = []
     try:
         kind_v, why = check_kind(kind)
@@ -492,6 +495,8 @@ def send_stamp(*, kind, sender=None, sender_kind=None, leg=None, socket=None, ro
             warnings.append(why)
         if row_v is not None:
             stamp["row"] = row_v
+        if line is not None and line != "":
+            stamp["line"] = _scalar(line)
         return stamp, warnings
     except Exception as e:  # noqa: BLE001 — a stamp problem never refuses a send
         return {"v": STAMP_VERSION, "kind": None, "sender": None, "sender_kind": None}, \
@@ -591,7 +596,7 @@ def _send_source(source) -> dict | None:
 #   id=oc-stamp@read_send_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Reads a send stamp back from a host receipt (stamp), an OpenCode message (metadata.stamp, also under info), an inbox item (payload.metadata.stamp) or the stamp itself: {v, kind, sender, sender_kind, leg, socket, row, warnings}, or None when unstamped. The host's {"invalid": reason} comes back with that reason as a warning.,
+#   comment=Reads a send stamp back from a host receipt (stamp), an OpenCode message (metadata.stamp, also under info), an inbox item (payload.metadata.stamp) or the stamp itself: {v, kind, sender, sender_kind, leg, socket, row, line, warnings}, or None when unstamped. The host's {"invalid": reason} comes back with that reason as a warning.,
 # ]
 def read_send_stamp(source) -> dict | None:
     """The send stamp as stored, its values checked (never dropped), or None for an unstamped message."""
@@ -622,6 +627,7 @@ def read_send_stamp(source) -> dict | None:
             "leg": _check_leg(stamp.get("leg"), warnings),
             "socket": _check_handle("socket", stamp.get("socket"), warnings),
             "row": row,
+            "line": _scalar(stamp.get("line")) or None,
             "warnings": warnings,
         }
     except Exception as e:  # noqa: BLE001 — a reader never raises on bad input

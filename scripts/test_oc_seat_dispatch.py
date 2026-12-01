@@ -125,7 +125,9 @@ def test_an_opencode_fresh_worker(host, opencode):
     assert c["agent"] == "sol61-xhigh" and "directory" not in c          # the server's own folder: home, ~/AGENTS.md
     assert c["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}
     assert c["title"] == "[ap:PROG]-003 ▸ worker · [ap:SOCK] · IMPLEMENTER · the unit"
-    assert c["metadata"] == {"kind": "seat", "fresh": True, "seat_role": "worker", "program": "[ap:PROG]",
+    # Every relationship key is written (engine.meta.vocab), None where unknown; the known ones:
+    assert {k: v for k, v in c["metadata"].items() if v is not None} == {
+                             "kind": "seat", "fresh": True, "seat_role": "worker", "program": "[ap:PROG]",
                              "socket": "[ap:SOCK]", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol",
                              "manager_session": "183", "variant": "xhigh", "conductor_sid": "cc-cond", "conductor_n": 3,
                              "context_target": 0.4,
