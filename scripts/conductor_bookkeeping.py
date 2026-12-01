@@ -1495,10 +1495,19 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     hook = getattr(runtime, "preflight", None)
     if hook:
         await _await(hook(context, parsed, jobs))
-    return {"kind": "step", "program": run["program"], "page": page, "page_name": name,
+    plan = {"kind": "step", "program": run["program"], "page": page, "page_name": name,
             "input": parsed, "context": context, "state": state, "state_plan": state_plan,
             "jobs": jobs, "waits": waits, "max_s": max_s, "then": run.get("then"), "on_return": run.get("on_return"),
             "steps": ["check", "socket", "state before start", "record and human", "start", "card and parse", "wait"]}
+    # Include write-ahead rows in the read-only state-projection check. The real
+    # created identities replace these placeholders only after capture/readback.
+    sockets = {job["key"]: page if job["mode"] == "self" else "$created:" + job["key"]
+               for job in jobs if job["mode"] != "none"}
+    for final in (False, True):
+        candidate = _assignment_projection(plan, sockets, final=final)
+        changes = {key: value for key, value in candidate.items() if value != state["value"].get(key)}
+        _state_edits(state, changes, state["value"].keys() - candidate.keys())
+    return plan
 
 
 # @beacon[
@@ -2263,7 +2272,7 @@ def project_socket(plan, job):
     text += _carry_block(job.get("carry_lines", []))
     if job["blinded"]:
         # This is the existing explicit forbidden-handle check, not a prose sanitizer.
-        forbidden = [plan["page"], *(dispatch or {}).get("reads_forbidden", [])]
+        forbidden = [plan["page"], *(job.get("dispatch") or {}).get("reads_forbidden", [])]
         for handle in forbidden:
             match = HANDLE.match(handle) if isinstance(handle, str) else None
             if match:
