@@ -55,6 +55,10 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .running-pane .rs-row-marks { grid-column: 5; }
 .running-pane .rs-menu { grid-column: 6; }
 .running-pane .rs-seal { grid-column: 4 / -1; }
+/* Only the desktop strip relocates the shared marker's lock; Programs and phone keep its inline glyph.
+   Marker presence also covers lost/missing seal records without interpreting their warning text. */
+.running-pane .rs-line:has(.rs-seal .program-seal-lock) .rs-name::before { content: '🔒 '; }
+.running-pane .rs-seal .program-seal-lock { display: none; }
 /* These are Programs' actual selection controls, re-homed here, with their existing callbacks and one selection. */
 .rs-selection { flex: none; min-width: 0; max-height: 50%; overflow-y: auto; }
 .rs-selection:empty { display: none; }

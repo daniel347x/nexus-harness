@@ -1450,7 +1450,7 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
+    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. The seal marker keeps its exact text with the lock in a dedicated inline span for surface-local placement. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Seal and Release need the live list and a running queue; Keep below uses only the existing stars owner.
@@ -1499,8 +1499,10 @@
       const line=element('div',undefined,'program-seal-line');line.dataset.core=core;
       if(facts?.sealed || archivedAt) {
         const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,starred=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a ★ holds trimming
-        line.append(element('span',note?.state==='lost'?'🔒 seal record lost · Seal again':note?.state==='missing'?'🔒 seal record missing · Ask a Manager':
-          ['🔒 sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !starred?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · '),'program-seal-marker'));
+        const marker=element('span',undefined,'program-seal-marker');
+        marker.append(element('span','🔒','program-seal-lock'),doc.createTextNode(note?.state==='lost'?' seal record lost · Seal again':note?.state==='missing'?' seal record missing · Ask a Manager':
+          [' sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !starred?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · ')));
+        line.append(marker);
         if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. ★ keeps its conversations.','program-seal-note'));
       }
       if(facts?.sealed?note?.root_archived:row?.archived)line.append(element('span','🗄️ record archived','program-seal-archived'));

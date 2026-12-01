@@ -151,6 +151,8 @@
         click(panel.querySelector('[data-bulk="' + what + '"]')); };
       check(label + ' both lists have visible sibling menu buttons, not nested buttons',
         root.querySelectorAll('.rs-menu').length === 4 && root.querySelectorAll('.rs-line').length === 4 && !root.querySelector('button button'));
+      check(label + ' unsealed entries have no name-side lock', [...root.querySelectorAll('.rs-name')].every(name =>
+        !w.getComputedStyle(name, '::before').content.includes('🔒')));
       const dot = row('FULLAA').querySelector('.rs-menu');
       await mouse('move', dot); await mouse('press', dot); await mouse('release', dot);
       placement('FULLAA', 'after a real click');
@@ -235,8 +237,55 @@
       const accepted = fx.seals.queue.entries.at(-1);
       check(label + ' Recently finished Seal and accept is completed without clearing its star', accepted.outcome === 'completed' && !accepted.clear_star && !!fx.pins['program:DONEAA']);
       Object.assign(accepted, {state: 'done', reply: {star: null}}); fx.seals.sealed.DONEAA = {sealed_at: fx.now, outcome: 'completed'}; await refresh();
+      // Exercise the actual sealControl markup, not a parsed prose prefix, in both Running lists and on both devices.
+      fx.seals.sealed.FULLAA = {sealed_at: fx.now, outcome: 'stopped'}; await refresh();
+      for (const state of ['ok', 'lost', 'missing', 'archived']) {
+        for (const core of ['FULLAA', 'DONEAA']) api.state.seals.notes.set(core, {
+          state: state === 'archived' ? 'ok' : state, note_archived: state === 'archived', root_archived: state === 'archived'
+        });
+        api.inventory(true); strip.tick(true); strip.tick(true);
+        for (const core of ['FULLAA', 'DONEAA']) {
+          const node = row(core), name = node.querySelector('.rs-name'), seal = node.querySelector('.rs-seal'),
+            marker = seal.querySelector('.program-seal-marker'), lock = marker.querySelector('.program-seal-lock'),
+            before = w.getComputedStyle(name, '::before').content, at = name.getBoundingClientRect();
+          const range = d.createRange(); range.setStart(name.firstChild, 0); range.setEnd(name.firstChild, 1);
+          const textAt = range.getBoundingClientRect(), detail = ' for ' + core + ' with ' + state + ' seal record';
+          check(label + ' shared marker keeps exactly one lock and its original text' + detail,
+            marker.querySelectorAll('.program-seal-lock').length === 1 && lock.textContent === '🔒' &&
+            (state === 'lost' ? marker.textContent === '🔒 seal record lost · Seal again' :
+              state === 'missing' ? marker.textContent === '🔒 seal record missing · Ask a Manager' :
+                marker.textContent.startsWith('🔒 sealed ') && marker.textContent.includes(core === 'FULLAA' ? 'stopped' : 'completed')));
+          const visibleLocks = [...node.querySelectorAll('.program-seal-lock')].filter(icon =>
+            w.getComputedStyle(icon).display !== 'none').length + (before.split('🔒').length - 1);
+          check(label + ' shows the lock exactly once in its existing device placement' + detail,
+            visibleLocks === 1 && (phone ?
+              !before.includes('🔒') && w.getComputedStyle(lock).display === 'inline' && lock.getBoundingClientRect().width > 0 &&
+                Math.abs(textAt.left - at.left) < 1 :
+              before.includes('🔒') && textAt.left > at.left && w.getComputedStyle(lock).display === 'none' &&
+                lock.getClientRects().length === 0 && !marker.innerText.includes('🔒')));
+          check(label + ' seal information and wrapping remain in the original grey row' + detail,
+            marker.innerText.trim() === (phone ? marker.textContent : marker.textContent.slice('🔒'.length).trim()) &&
+            w.getComputedStyle(seal).color === w.getComputedStyle(root.querySelector('.rs-summary')).color &&
+            w.getComputedStyle(marker.parentElement).flexWrap === 'wrap' &&
+            (state !== 'archived' || seal.textContent.includes('Archived with the program: can’t be unsealed. ★ keeps its conversations.')));
+          if (!phone) check('Desktop keeps the accepted seal/name column alignment' + detail,
+            Math.abs(seal.getBoundingClientRect().left - at.left) < 1 &&
+            Math.abs(marker.getBoundingClientRect().left - at.left) < 1 &&
+            seal.getBoundingClientRect().right <= node.getBoundingClientRect().right + 1);
+          const programMarker = source.contentDocument.querySelector('.program-seal-line[data-core="' + core + '"] .program-seal-marker');
+          check(label + ' Programs keeps the original inline lock and exact marker text' + detail,
+            programMarker?.textContent === marker.textContent &&
+            source.contentWindow.getComputedStyle(programMarker.querySelector('.program-seal-lock')).display === 'inline');
+        }
+      }
+      delete fx.seals.sealed.FULLAA;
+      for (const core of ['FULLAA', 'DONEAA']) api.state.seals.notes.delete(core);
+      await refresh();
       show('DONEAA'); click(action('program-unseal')); await settle();
       check(label + ' Unseal reuses the program control', !fx.seals.sealed.DONEAA && post('/api/program-seal').at(-1)[2].action === 'unseal');
+      check(label + ' Unseal removes the name-side lock on the ordinary repaint',
+        !w.getComputedStyle(row('DONEAA').querySelector('.rs-name'), '::before').content.includes('🔒') &&
+        !row('DONEAA').querySelector('.program-seal-lock'));
       show('FULLAA'); click(action('program-release')); await settle();
       request = post('/api/program-seal').at(-1)[2];
       check(label + ' Running Release posts the actual host device, including the phone inventory frame',
