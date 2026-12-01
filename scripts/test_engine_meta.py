@@ -239,6 +239,16 @@ def test_a_sessions_role_is_its_row_else_one_derived_reading(row, seat_role, age
     assert rules.label_role("strictness pass") == "STRICTNESS PASS" and rules.label_role("whatever") is None
 
 
+def test_a_titles_role_words_have_one_home_every_reader_shares():
+    """The title's role words (rules.title_role / label_role) are one parser: Meta's derived reading, telemetry and the
+    usage ledger's own reading (usage_db_sources.role, the word the derived reading starts from) read the same one."""
+    import oc_telemetry
+    import usage_db_sources
+    assert oc_telemetry.role_of_title is usage_db_sources.role_of_title is rules.title_role
+    assert oc_telemetry.role_of_label is usage_db_sources.role_of_label is rules.label_role
+    assert oc_telemetry.ROLE_RULES is rules.ROLE_RULES
+
+
 def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot_read():
     """rules.acting_conductor over the real Meta's cold read (§4: backend silent → UNKNOWN): an OpenCode row newer than
     the live Claude Conductor is read when OpenCode answers, and makes the answer UNKNOWN when it does not."""
