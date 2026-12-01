@@ -194,13 +194,14 @@ def test_scry_refusal_reaches_both_command_errors(
     else:
         assert captured.err.startswith(f"{command}: check: ")
         rendered = captured.err
-    assert message in rendered and "node.scry" in rendered and "[ap:PROG]" in rendered
+    assert message in rendered and "operation_failed" in rendered
+    assert "node.scry" in rendered and "[ap:PROG]" in rendered
     assert "missing scry root" not in rendered and "Traceback" not in captured.err
     assert len(calls) == 1 and wf.notes == before and not wf.writes
     assert not directory.exists()
 
 
-def test_runtime_inventory_requests_complete_archive_inclusive_scry(monkeypatch):
+def test_runtime_inventory_requests_complete_archive_inclusive_scry():
     from types import SimpleNamespace
     calls = []
     reply = {"root": {"id": "root", "name": "Program", "note": "The root note."},
