@@ -148,6 +148,12 @@ def register_start(host, eid, *, fork_from=None, labels=None, program=None, owne
         out(f"⚠️ fork base warmth was not armed: {error}")
 
 
+# @beacon[
+#   id=oc-base-warm@release,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The owner's durable off for one retained base: preserve receipts, send nothing and keep automatic enrollment from undoing the release. An explicit arm is the only re-entry.,
+# ]
 def release(eid, *, root=None, now=None):
     """Owner release is local and durable, not deletion or a message to the base."""
     root = state_root() if root is None else Path(root)
@@ -238,9 +244,9 @@ def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=p
 
         if now >= row["expires_at"]:
             return save("maximum age reached", stop=True)
-        if reason := stopped(row.get("program")):
-            return save(reason, stop=True)
         try:
+            if reason := stopped(row.get("program")):
+                return save(reason, stop=True)
             host = host or oc_backend.connect(row["socket"], wait=False)
             if not oc_claude.host_sends_only_if_idle(host):
                 return save("host needs idle-only Send support")
@@ -349,6 +355,12 @@ def install(*, root=None, socket_path=None, enabled=True, run=subprocess.run, un
         run(["systemctl", "--user", "disable", "--now", UNIT + ".timer"], check=True, timeout=20)
 
 
+# @beacon[
+#   id=oc-base-warm@main,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The owned native fork-base controls: explicitly install or disable the minute timer, arm or release one source, inspect local receipts or run a due check. Installation enrolls no old sessions and never enables OpenCode warming.,
+# ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=state_root(), help="Local owned-base state directory.")

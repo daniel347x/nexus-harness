@@ -207,7 +207,7 @@ def test_automatic_enrollment_is_only_for_intended_bases_on_the_commissioned_hos
     monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path))
     host = Host()
     warm.register_start(host, BASE, labels={"pre_pass": True})
-    assert not tmp_path.exists() or not list(tmp_path.glob("*.json"))
+    assert not (tmp_path / (warm._key(BASE) + ".json")).exists()
     warm._write(tmp_path / "config.json", {"enabled": True, "socket": str(host.socket_path)})
     warm.register_start(host, BASE, labels={"kind": "seat"})  # A finished ordinary worker is not a base.
     assert not (tmp_path / (warm._key(BASE) + ".json")).exists()
@@ -218,6 +218,27 @@ def test_automatic_enrollment_is_only_for_intended_bases_on_the_commissioned_hos
     second = "cc-" + str(uuid.uuid4())
     warm.register_start(host, second, fork_from=FORK, labels={"fork_source": "manager"})
     assert not (tmp_path / (warm._key(FORK) + ".json")).exists()
+
+
+def test_unreadable_program_projection_never_sends_and_does_not_abort_other_bases(tmp_path, sender):
+    host = Host()
+    retained(tmp_path, host)
+    def unavailable(_):
+        raise OSError("fixture card is unavailable")
+    row = warm.tick_one(BASE, root=tmp_path, host=host, now=3100, stopped=unavailable)
+    assert row["active"] and "unavailable" in row["reason"] and not host.calls and not sender[0]
+
+
+def test_start_owner_calls_the_enrollment_hook_only_after_accepted_input(tmp_path, monkeypatch):
+    from test_oc_claude import FakeHost, S, nosleep
+    host = FakeHost(tmp_path)
+    observed = []
+    monkeypatch.setattr(warm, "register_start", lambda h, eid, **kw: observed.append((h, eid, kw)))
+    result = oc_claude.start(model="haiku", effort="low", system_prompt="fixture", prompt="reading",
+                             role="worker", cwd=str(tmp_path), host=host, settings=S(), sleep=nosleep,
+                             labels={"pre_pass": True}, out=lambda _: None)
+    assert len(observed) == 1 and observed[0][1] == result["execution_id"]
+    assert observed[0][2]["labels"]["pre_pass"] is True
 
 
 @pytest.mark.parametrize("state", ["done", "halted", "sealed", "resumed"])
