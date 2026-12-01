@@ -3,6 +3,8 @@
 The one-time OpenCode park remains oc_pack.warm; OpenCode's recurring warmer stays off.
 This sender uses the existing native owner, idle-only Send, quota admission and exact receipts.
 It never starts/resumes a native process, changes a program record or decides a program's work.
+U2's return loop retains armed waits here beside the fork-use lifecycle: an explicit claim keeps
+one base eligible while it exists (retain_wait/release_wait); tick_one stays the only sender.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ PROMPT = (
     "Reply with exactly: OK"
 )
 UNIT = "oc-base-warm"
+NOT_APPLICABLE = "not applicable: native Claude sender"
 
 
 def state_root():
@@ -162,6 +165,76 @@ def release(eid, *, root=None, now=None):
         return row
 
 
+# @beacon[
+#   id=oc-base-warm@retain_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=U2's explicit armed-wait claim for one native base, keyed by the engine watch identity with program, owner address and armed time in the same per-base file and lock. Idempotent; it renews no fork-use horizon and never undoes an owner release (an explicit arm is the only re-entry). OpenCode owners are reported not applicable, never enrolled.,
+# ]
+def retain_wait(eid, *, wait_id, host, program, owner, root=None, now=None):
+    """Record one explicit watch claim; no model call, no scan, no timer change."""
+    if str(eid).startswith("ses"):
+        return {"base": eid, "wait_id": wait_id, "maintenance": NOT_APPLICABLE}
+    if not isinstance(wait_id, str) or not wait_id:
+        raise ValueError("A non-empty engine watch identity is required.")
+    root = state_root() if root is None else Path(root)
+    now = time.time() if now is None else now
+    key = _key(eid)
+    with _locked(root, key):
+        path = root / (key + ".json")
+        old = _read(path)
+        waits = dict(old.get("waits") or {})
+        if wait_id not in waits:
+            waits[wait_id] = {"program": program, "owner": owner, "armed_at": now}
+        row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
+               "program": program or old.get("program"), "owner": owner or old.get("owner"),
+               "waits": waits, "interval": INTERVAL}
+        if old.get("reason") != "released by owner":
+            # A live claim keeps this exact base eligible even past an exhausted fork-use
+            # horizon; the owner-release, program-terminal and ended-base stops still apply.
+            row["active"] = True
+            row["reason"] = "retained for an armed wait"
+            # A wait-only record has no invented eight-hour expiry; real call evidence
+            # replaces this initial clock, exactly as for fork retention.
+            row.setdefault("registered_at", now)
+        _write(path, row)
+        return row
+
+
+# @beacon[
+#   id=oc-base-warm@release_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Remove one explicit wait claim idempotently under the same per-base lock. Releasing the last claim stops a wait-only record with no fork-use horizon, never an independently fork-retained base; receipts, horizons and the sticky owner release are untouched. OpenCode owners are reported not applicable.,
+# ]
+def release_wait(eid, *, wait_id, root=None, now=None):
+    """Drop one watch claim; no send, no fork-use change, no deletion."""
+    if str(eid).startswith("ses"):
+        return {"base": eid, "wait_id": wait_id, "maintenance": NOT_APPLICABLE}
+    if not isinstance(wait_id, str) or not wait_id:
+        raise ValueError("A non-empty engine watch identity is required.")
+    root = state_root() if root is None else Path(root)
+    now = time.time() if now is None else now
+    key = _key(eid)
+    with _locked(root, key):
+        path = root / (key + ".json")
+        row = _read(path)
+        waits = row.get("waits") or {}
+        if wait_id not in waits:
+            return {**row, "base": "cc-" + key}  # Idempotent: no claim, no write.
+        row["waits"] = {name: claim for name, claim in waits.items() if name != wait_id}
+        if row.get("active"):
+            if row["waits"]:
+                row["reason"] = "wait claim released"
+            elif "expires_at" in row:
+                # The fork-use lifecycle keeps this base; only the claim is gone.
+                row["reason"] = "last wait claim released"
+            else:
+                row.update(active=False, stopped_at=now, reason="last wait claim released")
+        _write(path, row)
+        return row
+
+
 def program_stop(program):
     """Read the existing card and seal owners; never rewrite or migrate their records."""
     if not program:
@@ -185,7 +258,7 @@ def program_stop(program):
 #   id=oc-base-warm@tick_one,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One deterministic due check under the base lock: stop on release, program stop or age; use the base's own call clock, never infer renewal from sibling reads; reuse capture_fork_account for login and route eligibility and the existing live idle-only Send for one tiny input. Persisted UUIDs are query-only after uncertainty and actual ping usage remains visible.,
+#   comment=One deterministic due check under the base lock: stop on owner release, program stop, base end or fork-use age; a live armed-wait claim overrides only that age, never the release or program stops; use the base's own call clock, never infer renewal from sibling reads; reuse capture_fork_account for login and route eligibility and the existing live idle-only Send for one tiny input. Persisted UUIDs are query-only after uncertainty and actual ping usage remains visible.,
 # ]
 def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=print):
     """At most one tiny input. Never resume a process or turn an observation gap into a replay."""
@@ -208,8 +281,14 @@ def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=p
             _write(path, row)
             return row
 
-        if now >= row["expires_at"]:
-            return save("maximum age reached", stop=True)
+        # U2 §6.9 aggregation: an explicitly retained live armed wait keeps this exact base
+        # eligible while its claim exists; otherwise its original fork-use lifecycle decides.
+        if not (row.get("waits") or {}):
+            horizon = row.get("expires_at")
+            if horizon is None:
+                return save("no armed wait or fork-use horizon remains", stop=True)
+            if now >= horizon:
+                return save("maximum age reached", stop=True)
         try:
             if reason := stopped(row.get("program")):
                 return save(reason, stop=True)
