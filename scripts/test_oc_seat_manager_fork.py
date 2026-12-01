@@ -1376,7 +1376,8 @@ def test_the_boom_groups_a_manager_fork_under_its_manager():
                        "quick": True, "manager_session": "219", "forked_from": MGR}}
     sessions = [oc_claude_view.session_of(manager), oc_claude_view.session_of(fork)]
     assert sessions[1]["metadata"]["forked_from"] == MGR
-    owner = oc_running.RunningOwners(sessions).owner(NEW)
+    from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)
+    owner = RunningOwners(sessions).owner(NEW)
     assert (owner.kind, owner.identity, owner.evidence) == ("manager", MGR, "fork source")
     assert not oc_running.is_manager_session(sessions[1])
 

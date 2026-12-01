@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engine.meta.rules import RunningOwners
 import oc_client as C
 import oc_running as R
 import oc_view as V
@@ -32,7 +33,7 @@ class Ownership(unittest.TestCase):
         sessions = [session("full", "renamed", agent="conductor"), session("child", parent="full"),
                     session("nested", parent="child"), session("quick", "[ap:QUICK1]-001 · Job", agent="conductor")]
         roots = {"[ap:FULL01]": facts("full"), "[ap:QUICK1]": facts("quick", quick=True)}
-        owners = R.RunningOwners(sessions, roots)
+        owners = RunningOwners(sessions, roots)
         self.assertEqual(owners.owner("nested").identity, "[ap:FULL01]")
         self.assertIn("Program [ap:QUICK1]", owners.label(owners.owner("quick")))
         self.assertEqual(owners.owner("full").evidence, "registry")
@@ -41,14 +42,14 @@ class Ownership(unittest.TestCase):
         sessions = [session("manager", "Manager-Session-169", agent="manager"),
                     session("lead", "Investigate boom", parent="manager", agent="manager-quick"),
                     session("helper", md={"kind": "helper", "program": None, "socket": "[ap:SOCKET]", "parent_seat": "lead"})]
-        o = R.RunningOwners(sessions)
+        o = RunningOwners(sessions)
         self.assertEqual(o.owner("helper").identity, "manager")
         self.assertEqual(o.label(o.owner("helper")), "Manager-Session-169")
         self.assertEqual(o.candidates(["helper"]), [])
 
     def test_gpt_manager_agent_is_a_manager_conversation_without_a_manager_title(self):
         sessions = [session("g", "Untitled conversation", agent="manager-gpt"), session("lead", parent="g")]
-        o = R.RunningOwners(sessions)
+        o = RunningOwners(sessions)
         self.assertTrue(o.is_manager_conversation("g"))
         self.assertEqual(o.owner("lead").identity, "g")
 
@@ -57,7 +58,7 @@ class Ownership(unittest.TestCase):
                     session("fresh", "▸ quick worker", md={"quick": True, "socket": "[ap:JOB123]", "manager_session": "169"}),
                     session("fork", "Manager-Session-169 ▸ quick fork", md={"quick": True, "forked_from": "m"}, agent="manager"),
                     session("program", md={"quick": True, "program": "[ap:QUICK1]", "forked_from": "m"})]
-        o = R.RunningOwners(sessions)
+        o = RunningOwners(sessions)
         self.assertEqual(o.owner("fresh").kind, "manager-label")
         self.assertEqual(o.owner("fork").identity, "m")
         self.assertEqual(o.owner("program").kind, "program")
@@ -82,7 +83,7 @@ class Ownership(unittest.TestCase):
             self.assertFalse(R.is_manager_session({**fork, "agent": agent}))
             self.assertFalse(R.is_manager_session({**fork, "agent": agent, "metadata": {"kind": "fork"}}))
         self.assertIsNone(R.CONDUCTOR_RE.match(title))
-        owners = R.RunningOwners([base, fork])
+        owners = RunningOwners([base, fork])
         owner = owners.owner("f")
         self.assertEqual((owner.kind, owner.identity, owner.problem), ("program", "[ap:PROG01]", ""))
         self.assertEqual(owners.program_names, {"[ap:PROG01]": "Real name"})
@@ -92,7 +93,7 @@ class Ownership(unittest.TestCase):
                     session("seat", md={"program": "PROG01", "kind": "seat", "conductor_sid": "c"}),
                     session("helper", md={"kind": "helper", "parent_seat": "seat"}),
                     session("nested", parent="helper"), session("legacy", md={"conductor": "c"})]
-        o = R.RunningOwners(sessions)
+        o = RunningOwners(sessions)
         self.assertTrue(all(o.owner(s["id"]).identity == "[ap:PROG01]" for s in sessions))
         self.assertIn("unverified", o.label(o.owner("nested")))
 
@@ -100,7 +101,7 @@ class Ownership(unittest.TestCase):
         sessions = [session("a", "Read [ap:PROG01]", md={"socket": "[ap:SOCKET]"}, directory="/home/daniel347x"),
                     session("b", "[ap:SOCKET] Task", directory="/manager-sessions"),
                     session("c", "renamed conductor", agent="conductor")]
-        o = R.RunningOwners(sessions)
+        o = RunningOwners(sessions)
         self.assertTrue(all(o.owner(s["id"]).kind == "unknown" for s in sessions))
         self.assertEqual(o.candidates(["a", "b", "c"]), [])
 
@@ -110,7 +111,7 @@ class Ownership(unittest.TestCase):
                     session("badfields", md={"parent_seat": [], "conductor_sid": {}, "program": {}}),
                     session("conflict", "[ap:TITLE1]-001", md={"program": "OTHER1"})]
         roots = {"[ap:PROG01]": facts("conflict")}
-        o = R.RunningOwners(sessions, roots)
+        o = RunningOwners(sessions, roots)
         self.assertIn("cycle", o.owner("a").problem)
         self.assertIn("absent", o.owner("orphan").problem)
         self.assertIn("malformed", o.owner("bad").problem)
@@ -124,7 +125,7 @@ class Ownership(unittest.TestCase):
         sessions = [session("a", "Manager-Session-169", agent="manager"),
                     session("b", "[ap:PROG01]-001"),
                     session("child", parent="a", md={"parent_seat": "b"}), session("bound")]
-        o = R.RunningOwners(sessions, {"[ap:PROG01]": facts("bound"), "[ap:OTHER1]": facts("bound")})
+        o = RunningOwners(sessions, {"[ap:PROG01]": facts("bound"), "[ap:OTHER1]": facts("bound")})
         self.assertEqual(o.owner("child").kind, "unknown")
         self.assertIn("conflict", o.owner("child").problem)
         self.assertEqual(o.owner("bound").kind, "unknown")
@@ -134,10 +135,10 @@ class Ownership(unittest.TestCase):
         sessions = [session("c", "Renamed", agent="conductor"),
                     session("idle", md={"program": "PROG01", "conductor_sid": "c"}),
                     session("irrelevant", "[ap:OLD001]-001")]
-        self.assertEqual(R.RunningOwners(sessions).candidates(["c"]), ["[ap:PROG01]"])
+        self.assertEqual(RunningOwners(sessions).candidates(["c"]), ["[ap:PROG01]"])
 
     def test_title_only_heading_is_group_not_certified_program(self):
-        owners = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name")])
+        owners = RunningOwners([session("c", "[ap:PROG01]-001 · A name")])
         self.assertTrue(owners.label(owners.owner("c")).startswith("Group [ap:PROG01]"))
         self.assertIn("unverified", owners.label(owners.owner("c")))
 
@@ -145,7 +146,7 @@ class Ownership(unittest.TestCase):
         uuid = "12345678-1234-1234-1234-123456789012"
         root = {**facts("c"), "canonical": "[ap:PROG01]"}
         sessions = [session("c", "[ap:PROG01]-001 · Work"), session("seat", md={"program": uuid})]
-        o = R.RunningOwners(sessions, {uuid: root, "[ap:PROG01]": root})
+        o = RunningOwners(sessions, {uuid: root, "[ap:PROG01]": root})
         self.assertEqual(o.owner("seat").identity, "[ap:PROG01]")
         self.assertEqual(o.owner("c").problem, "")
 
@@ -216,12 +217,12 @@ class Lean(unittest.TestCase):
         return [line.split(" · ")[0].strip() for line in lines[1:]]
 
     def test_shared_program_header_grammar_registry_metadata_title(self):
-        title = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")])
+        title = RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")])
         self.assertEqual(title.label(title.owner("c")), "Group [ap:PROG01] · A name (title-derived, unverified)")
-        meta = R.RunningOwners([session("seat", md={"program": "PROG01"})])
+        meta = RunningOwners([session("seat", md={"program": "PROG01"})])
         self.assertEqual(meta.label(meta.owner("seat")),
                          "Program [ap:PROG01] · name unavailable (metadata ownership; name unverified)")
-        verified = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")],
+        verified = RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")],
                                    {"[ap:PROG01]": facts("c", name="Real name")})
         self.assertEqual(verified.label(verified.owner("c")), "Program [ap:PROG01] · Real name (registry verified)")
 

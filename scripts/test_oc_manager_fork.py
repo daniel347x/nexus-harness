@@ -347,11 +347,12 @@ def test_running_and_recent_group_a_native_fork_under_its_actual_subsession_mana
     manager = {"id": ME, "agent": "manager", "title": "Manager-Session-227-a smoke"}
     fork = {"id": NEW, "metadata": {"kind": "fork", "quick": True, "forked_from": ME,
                                    "manager_session": "227-a"}}
-    owners = oc_running.RunningOwners([manager, fork])
+    from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)
+    owners = RunningOwners([manager, fork])
     owner = owners.owner(NEW)
     assert (owner.kind, owner.identity, owner.evidence) == ("manager", ME, "fork source")
     assert owners.label(owner) == "Manager-Session-227-a"
-    orphan = oc_running.RunningOwners([fork])
+    orphan = RunningOwners([fork])
     assert orphan.label(orphan.owner(NEW)) == "Manager-Session-227-a (metadata stamp)"
 
 

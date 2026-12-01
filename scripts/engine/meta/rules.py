@@ -130,7 +130,7 @@ class Owner:
 #   id=engine-meta@RunningOwners,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running, which re-exports it): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager, the title (flagged), the fork source and the manager_session stamp; disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
+#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running; its callers import it here, the old name gone): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager, the title (flagged), the fork source and the manager_session stamp; disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
 # ]
 class RunningOwners:
     def __init__(self, sessions, roots=None):

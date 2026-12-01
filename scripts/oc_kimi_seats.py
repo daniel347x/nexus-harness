@@ -90,7 +90,7 @@ def role(session: dict) -> str:
 def count_open(sessions: list[dict], status: dict, programs: dict, *, exclude=(), notes=()) -> dict:
     """Pure snapshot projection. programs maps a handle to the reader's {rows, running, name, error} facts."""
     from oc_binding import row_session_id
-    from oc_running import RunningOwners
+    from engine.meta.rules import RunningOwners
     by_id = {s["id"]: s for s in sessions}
     owners = RunningOwners(list(by_id.values()))
     excluded, problems, seats = set(exclude), list(notes), {}
@@ -163,7 +163,7 @@ async def _programs(handles) -> dict:
 
 async def _read_count() -> dict:
     from oc_client import oc_get, oc_list, oc_running_shells, oc_status
-    from oc_running import RunningOwners
+    from engine.meta.rules import RunningOwners
     from oc_view_now import db_sessions
     sessions = db_sessions("1", ())
     if sessions is None:

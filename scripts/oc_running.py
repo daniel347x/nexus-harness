@@ -25,8 +25,9 @@ WORKFLOWY_SECONDS = 2.5
 VERIFY_PROCESS_SECONDS = 3.5
 ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly (6-7 s seen), not never; UNKNOWN past this
 INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
-# The ownership ladder and its helpers live in Meta's rules (spec [ap:VXED27] §5 M1): re-exported here until their callers move (M1a).
-from engine.meta.rules import (CONDUCTOR_RE, MANAGER_AGENTS, MANAGER_RE, SEAT_RE, Owner, RunningOwners,  # noqa: E402,F401
+# The ownership ladder lives in Meta's rules (spec [ap:VXED27] §5 M1) and its callers import it from there (M1a); its
+# helpers are re-exported here until their callers move.
+from engine.meta.rules import (CONDUCTOR_RE, MANAGER_AGENTS, MANAGER_RE, SEAT_RE, Owner,  # noqa: E402,F401
                                brief, metadata, program_handle, title_program)
 
 # @beacon[
@@ -350,6 +351,7 @@ async def collect_running(no_workflowy=False, verify_programs=False):
     sessions = sessions + claude["sessions"]
     roots = {}
     if verify_programs and not no_workflowy and sessions:
+        from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)
         candidates = RunningOwners(sessions).candidates(active)
         roots, extra = await verify_running_roots(candidates)
         notes.extend(extra)
