@@ -205,7 +205,8 @@ def test_runtime_inventory_requests_complete_archive_inclusive_scry():
     from types import SimpleNamespace
     calls = []
     reply = {"root": {"id": "root", "name": "Program", "note": "The root note."},
-             "children": [{"id": "child", "name": "Record", "note": "The whole record.", "children": []}],
+             "children": [{"id": "child", "parent_id": "root", "name": "Record",
+                           "note": "The whole record.", "children": [], "children_status": "complete"}],
              "node_count": 2, "export_root_children_status": "complete"}
 
     async def scry(family, verb, params):
