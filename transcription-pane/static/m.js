@@ -3160,11 +3160,157 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       finally { state.receiptBusy.delete('oc:'+rec.operationId); }
     }
   }
+  // A short diagnostic fingerprint, not a receipt witness or a security hash. UTF-8 bytes, including replacement of lone surrogates.
+  function phoneCopyFingerprint(text) {
+    const bytes=new TextEncoder().encode(text); let hash=0x811c9dc5;
+    for (const byte of bytes) hash=Math.imul(hash^byte,0x01000193)>>>0;
+    return {chars:text.length,utf8Bytes:bytes.length,hash:'fnv1a32:'+hash.toString(16).padStart(8,'0')};
+  }
+  // JSON.parse on WebKit does not always name a position. This syntax-only walk locates it without exposing its error message.
+  function phoneJsonErrorPosition(raw) {
+    let at=0;
+    const fail=()=>{throw at;}, space=()=>{while (/[ \t\r\n]/.test(raw[at] || '\0')) at++;};
+    function string() {
+      if (raw[at++] !== '"') { at--; fail(); }
+      while (at<raw.length) {
+        const code=raw.charCodeAt(at), char=raw[at++];
+        if (char === '"') return;
+        if (code<32) { at--; fail(); }
+        if (char === '\\') {
+          const escape=raw[at++];
+          if (escape === 'u') { for (let i=0;i<4;i++,at++) if (!/[a-fA-F0-9]/.test(raw[at] || ' ')) fail(); }
+          else if (!escape || !'"\\/bfnrt'.includes(escape)) { at=Math.min(at-1,raw.length); fail(); }
+        }
+      }
+      at=raw.length; fail();
+    }
+    function value() {
+      space(); const char=raw[at];
+      if (char === '"') return string();
+      if (char === '{' || char === '[') {
+        const object=char === '{', end=object ? '}' : ']'; at++; space();
+        if (raw[at] === end) { at++; return; }
+        for (;;) {
+          if (object) { string(); space(); if (raw[at] !== ':') fail(); at++; }
+          value(); space();
+          if (raw[at] === end) { at++; return; }
+          if (raw[at] !== ',') fail(); at++; space();
+        }
+      }
+      for (const word of ['true','false','null']) if (char === word[0]) {
+        for (const letter of word) { if (raw[at] !== letter) fail(); at++; } return;
+      }
+      const number=raw.slice(at).match(/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/);
+      if (!number) fail(); at+=number[0].length;
+    }
+    try { value(); space(); if (at !== raw.length) fail(); } catch (position) { return typeof position === 'number' ? position : null; }
+    return null;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneJournalReport,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Read-only investigation copy of an unreadable phone or OpenCode record: exact existing detector verdict and field checks plus typed identity state and receipt facts. Message and unknown values become UTF-8 size shape and short fingerprints; malformed JSON gets a structure-only error excerpt. Never changes validation storage holds or drafts and never copies credentials or raw message text.,
+  // ]
+  function phoneJournalReport(kind, key, raw) {
+    raw=String(raw ?? '');
+    const phone=kind === 'phone Send', type=value=>value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+    const measuredStrings=new Map();
+    const shape=value=>{
+      if (value === undefined) return {type:'missing'};
+      if (typeof value === 'string' && measuredStrings.has(value)) return measuredStrings.get(value);
+      const text=typeof value === 'string' ? value : JSON.stringify(value);
+      const answer={type:type(value),...phoneCopyFingerprint(text),...(Array.isArray(value) ? {items:value.length} :
+        value && typeof value === 'object' ? {fields:Object.keys(value).length} : {})};
+      if (typeof value === 'string') measuredStrings.set(value,answer);
+      return answer;
+    };
+    const enums=new Set(['host','claude','opencode','Manager','send','control','launch','pending','uncertain','accepted','settled','refused','released',
+      'preparing','prepared','executing','observed','not-sent','receipt-missing','delivered','acknowledged','withheld','cancelled','complete','applied','failed','conflict']);
+    const meta=value=>{
+      if (value === null || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && (enums.has(value) || UUID.test(value) && value.length===36 ||
+          /^cc-[a-f0-9-]{36}$/i.test(value) || /^ses_[A-Za-z0-9]{8,64}$/.test(value))) return value;
+      return shape(value);
+    };
+    const project=(value,fields)=>Object.fromEntries(fields.filter(field=>value && Object.hasOwn(value,field)).map(field=>
+      [field,['targetRef','title'].includes(field) ? shape(value[field]) : meta(value[field])]));
+    const result={report:'Send record investigation v1',family:phone ? 'phone Send' : 'OpenCode Manager',record:phoneCopyFingerprint(raw)};
+    // A malformed storage key is evidence too, not a reason to copy an arbitrary string.
+    result.key=/^pane_m_v1:(?:send:[a-f0-9-]{36}|manager:opencode:(?:send|control|launch):(?:ses_[A-Za-z0-9]{8,64}|new):[a-f0-9-]{36})$/i.test(key) ? key : shape(key);
+    let op;
+    try { op=JSON.parse(raw); }
+    catch (_) {
+      const position=phoneJsonErrorPosition(raw), start=Math.max(0,(position ?? 0)-96), end=Math.min(raw.length,start+192);
+      // All words/digits and non-structural punctuation are masked, including keys, credentials and message text.
+      const excerpt=raw.slice(start,end).replace(/[^{}\[\]":, \t\r\n]/g,'·');
+      result.parse={valid:false,position,positionUnit:'UTF-16 offset',excerptStart:start,excerpt,
+        excerptPolicy:'Structure only; all other characters are masked.'};
+      result.omitted='Raw text and parser error wording omitted; they can contain message text or credentials.';
+      return {text:JSON.stringify(result,null,2),data:result};
+    }
+    result.parse={valid:true};
+    const body=phone ? op : op?.intent, target=body?.target, witness=phone ? op?.witness : op;
+    result.schemaVersion=meta(body?.schemaVersion);
+    result.target=project(target,['schemaVersion','backend','source','role','uuid','executionId','generation','targetRef','sessionId','witness','title']);
+    for (const field of phone ? ['messageUuid','createdAt','state'] : ['operationId','kind','nativeId','createdAt','phase','state'])
+      result[field]=meta(op?.[field]);
+    result.witness=project(witness,['page','executionId','selectionRevision','draftRevision','origin','draftId','draftRev','selected','sessionId','selectionEpoch']);
+    const original=body?.original, submitted=body?.submitted, strings=typeof original === 'string' && typeof submitted === 'string';
+    result.messages={original:shape(original),submitted:shape(submitted),originalEqualsSubmitted:strings ? original === submitted : null,
+      submittedEqualsOriginalTrim:strings ? submitted === original.trim() : null};
+    result.receipt=project(op?.receipt,['durable','acknowledged','started','completed','queued','delivered','cancelled','uncertain','withheld','status','state']);
+    result.disposition=project(op,['steer','handledAck','notSent','releasedAt','opening','handledLaunch','adopted','receiptMissingAt']);
+    const version=phone ? witness?.draftWitness : op?.draftWitness;
+    if (version) {
+      result.draftVersion={container:shape(version),value:shape(version.value)};
+      if (typeof version.value === 'string') try {
+        const draft=JSON.parse(version.value);
+        result.draftVersion.valueJsonValid=true;
+        if (draft && typeof draft === 'object') {
+          result.draftVersion.contents=Object.fromEntries(['base','text','original','parked'].filter(field=>Object.hasOwn(draft,field)).map(field=>[field,shape(draft[field])]));
+          result.draftVersion.currentEqualsOriginal=typeof draft.text === 'string' && typeof original === 'string' ? draft.text === original : null;
+        } else result.draftVersion.valueShape=shape(draft);
+      } catch (_) { result.draftVersion.valueJsonValid=false; }
+    }
+    const checks=phone ? {
+      schemaVersion:op?.schemaVersion === 1,'target.source':target?.source === 'host','target.role':target?.role === 'Manager',
+      'target.uuid':UUID.test(target?.uuid),'target.executionId':!!target && target.executionId === 'cc-'+target.uuid,
+      'target.generation':Number.isSafeInteger(target?.generation) && target.generation>0,
+      'target.targetRef':typeof target?.targetRef === 'string' && !!target.targetRef,
+      messageUuid:UUID.test(op?.messageUuid),key:key === KEYS.send+op?.messageUuid,
+      original:typeof original === 'string',submitted:typeof submitted === 'string',
+      'submitted === original.trim()':strings && submitted === original.trim(),'submitted nonempty':!!submitted,
+      createdAt:Number.isFinite(op?.createdAt),'witness.page':typeof witness?.page === 'string',
+      'witness.selectionRevision':Number.isSafeInteger(witness?.selectionRevision),'witness.draftRevision':Number.isSafeInteger(witness?.draftRevision),
+      'witness.executionId':!!witness && !!target && witness.executionId === target.executionId,
+      state:['pending','uncertain','accepted','settled','refused','released'].includes(op?.state)
+    } : {
+      operationId:!!op?.operationId,intent:!!body,kind:['send','control','launch'].includes(op?.kind),
+      'intent.target':op?.kind === 'launch' || !!ocApi?.valid(target)
+    };
+    result.validation={validator:phone ? 'journalValid' : 'ocBadRecords set-aside checks',
+      valid:phone ? !!journalValid(op,key) : Object.values(checks).every(Boolean),checks};
+    const bulk=[];
+    const fieldName=name=>/^[\w.]{1,80}$/.test(name) ? name : 'field '+phoneCopyFingerprint(name).hash;
+    function fields(value,path='',depth=0) {
+      if (!value || typeof value !== 'object') return;
+      for (const [field,child] of Object.entries(value)) {
+        const name=path ? path+'.'+field : field;
+        if (depth<2 && ['target','witness','intent','receipt'].includes(field) && child && typeof child === 'object') fields(child,name,depth+1);
+        else bulk.push({field:fieldName(name),...shape(child)});
+      }
+    }
+    fields(op); bulk.sort((a,b)=>b.utf8Bytes-a.utf8Bytes);
+    result.bulk=bulk.slice(0,8); result.otherFields= Math.max(0,bulk.length-result.bulk.length);
+    result.omitted='Message text, titles, opaque references, unknown values and credentials omitted; sizes, shapes and hashes describe the largest fields. Full raw text remains a separate local view, not a Copy choice.';
+    return {text:JSON.stringify(result,null,2),data:result};
+  }
   // @beacon[
   //   id=opc-pane@renderJournals,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Repaint the existing Send hold and release controls without changing their rules. Unreadable phone and OpenCode records reconcile by storage key and raw text: unchanged disclosures and textareas stay mounted with open state scroll and selection intact. Each has direct-click full raw Copy with inline feedback; records never write into the draft.,
+  //   comment=Repaint existing Send holds without changing their rules. Unreadable phone and OpenCode records keep their mounted disclosures and selections by key; Copy produces a small validator-and-state investigation report with message text omitted. Full raw text is a separately labelled local view only. Clipboard feedback stays inline and no copy writes into a draft.,
   // ]
   function renderJournals() {
     for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
@@ -3202,15 +3348,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       let details=existing.get(id);
       if (!details) {
         details=document.createElement('details'); details.dataset.recordKey=id; details.setAttribute('data-opc-no-handles','');
-        const summary=document.createElement('summary'), label=document.createElement('span'), text=document.createElement('textarea');
+        const summary=document.createElement('summary'), label=document.createElement('span'), text=document.createElement('textarea'),
+          full=document.createElement('details'), fullLabel=document.createElement('summary'), rawText=document.createElement('textarea');
         label.textContent='Unreadable '+kind+' record set aside (does not hold Send): '+key;
-        text.readOnly=true; text.rows=12; text.className='m-record-raw'; text.setAttribute('aria-label','Full unreadable '+kind+' record: '+key);
+        text.readOnly=true; text.rows=12; text.className='m-record-summary'; text.setAttribute('aria-label','Small investigation summary: '+key);
+        fullLabel.textContent='Full raw record (local only; larger; not copied)';
+        rawText.readOnly=true; rawText.rows=12; rawText.className='m-record-raw'; rawText.setAttribute('aria-label','Full unreadable '+kind+' record: '+key);
+        full.append(fullLabel,rawText);
         const copy=globalThis.opcStatusToast?.copyControl(()=>text.value,document);
+        if (copy) { const button=copy.element.querySelector('button'); button.textContent='Copy summary'; button.title='Copy the small investigation summary; message text and credentials are omitted'; }
         summary.append(label); if (copy) summary.append(copy.element);
-        details.append(summary,text); unreadable.append(details);
+        details.append(summary,text,full); unreadable.append(details);
       }
-      const text=details.querySelector('textarea'), value=raw ?? '';
-      if (text.value !== value) text.value=value;
+      const text=details.querySelector('.m-record-summary'), rawText=details.querySelector('.m-record-raw'), value=raw ?? '';
+      if (rawText.value !== value || !text.value) { rawText.value=value; text.value=phoneJournalReport(kind,key,value).text; }
     }
     for (const [id,node] of existing) if (!kept.has(id)) node.remove();
   }
@@ -6212,17 +6363,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneDiagnosticReport,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds a bounded diagnostic copy: losslessly dictionary-pack the complete retained Finish trace first then fit recent strip interaction summaries under 30 KiB with explicit trimming counts. The unabridged text is a separate Full log choice. No draft or clipboard writes.,
+  //   comment=Builds a few-KB Send investigation copy without dropping a retained Finish event: dictionary-pack values then emit only changed columns and lossless millisecond offsets from one ISO clock. Presence and change masks preserve missing versus null and outcome arrays use runs. Strip interaction and geometry detail stays in the explicit Full log choice; the previous 30 KiB ceiling remains for unusually diverse traces. No draft or clipboard writes.,
   // ]
   function phoneDiagnosticReport(trace, strip) {
-    const cap=30*1024, size=text=>new TextEncoder().encode(text).length;
+    const cap=30*1024, target=8*1024, size=text=>new TextEncoder().encode(text).length;
     const columns=[...new Set(trace.flatMap(row=>Object.keys(row)))], strings=[], indexes=new Map();
     const intern=value=>{ if (!indexes.has(value)) { indexes.set(value,strings.length); strings.push(value); } return indexes.get(value); };
-    const stringColumns=columns.filter(key=>trace.some(row=>typeof row[key] === 'string'));
+    const timed=trace.length>0 && trace.every(row=>typeof row.at === 'string' && Number.isFinite(Date.parse(row.at)) && new Date(row.at).toISOString() === row.at);
+    const baseAt=timed ? trace[0].at : null, baseMs=timed ? Date.parse(baseAt) : 0;
+    const stringColumns=columns.filter(key=>!(timed && key === 'at') && trace.some(row=>typeof row[key] === 'string'));
     const arrayStringColumns=columns.filter(key=>trace.some(row=>Array.isArray(row[key])));
+    let previous=[];
     const rows=trace.map(row=>{
       const cells=columns.map(key=>{
         const value=row[key];
+        if (timed && key === 'at') return Date.parse(value)-baseMs;
         if (typeof value === 'string') return intern(value);
         if (Array.isArray(value)) {
           const items=value.map(intern), runs=[];
@@ -6231,29 +6386,29 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         }
         return value ?? null;
       });
-      while (cells.length && cells.at(-1) === null) cells.pop();
-      return [columns.reduce((mask,key,index)=>mask+(Object.hasOwn(row,key) ? 2**index : 0),0),...cells];
+      const present=columns.reduce((mask,key,index)=>mask+(Object.hasOwn(row,key) ? 2**index : 0),0);
+      const changed=columns.reduce((mask,key,index)=>mask+((present&2**index) &&
+        (previous[index] === undefined || JSON.stringify(cells[index]) !== JSON.stringify(previous[index])) ? 2**index : 0),0);
+      previous=cells.map((cell,index)=>(present&2**index) ? cell : undefined);
+      return [present,changed,...cells.filter((_,index)=>changed&2**index)];
     });
     const marker='Finish and send diagnostics (this page; no audio or draft text):\n';
-    const packed={format:'Finish trace v1',presenceMaskFirst:true,columns,stringColumns,arrayStringColumns,strings,rows};
+    const packed={format:'Finish trace v2',rowMasks:['present','changed'],
+      decode:'Masks use column bits. Values follow changed columns in order; other present columns keep their prior value. Absent columns disappear. String columns index strings; array values may use runs. At is baseAt plus milliseconds when baseAt is non-null.',
+      baseAt,columns,stringColumns,arrayStringColumns,strings,rows};
     const lead=marker+JSON.stringify(packed);
-    const all=strip.split('\n').filter(line=>/^\d+(?:\.\d+)? /.test(line)), recent=all.slice(-64).map(line=>{
-      const [position,body]=line.split(' | '); let facts={};
-      try { const row=JSON.parse(body); for (const key of ['target','trusted','view','focus','draftLength','reason']) if (row[key] !== undefined) facts[key]=row[key]; } catch (_) {}
-      return position+' | '+JSON.stringify(facts);
-    });
+    const all=strip.split('\n').filter(line=>/^\d+(?:\.\d+)? /.test(line));
     const full=marker+JSON.stringify(trace,null,2)+'\n\nFull strip diagnostics:\n'+strip;
-    const tail=()=>'\n\nRecent strip interactions: '+recent.length+' of '+all.length+
-      '; '+(all.length-recent.length)+' older rows omitted. Detailed geometry omitted; use Full log for the unabridged snapshot.\n'+recent.join('\n');
-    if (size(lead)>cap-512) return {text:'The complete retained Finish trace exceeds the compact copy budget. Choose Full log to view and copy it explicitly; no trace was deleted.',full,cap};
-    while (recent.length && size(lead+tail())>cap) recent.shift();
-    return {text:lead+tail(),full,cap};
+    const tail='\n\nRecent strip interactions: 0 of '+all.length+' copied; all interaction and geometry detail omitted. '+
+      'The complete retained Finish trace is above. Full log is the separate unabridged choice.';
+    if (size(lead)>cap-512) return {text:'The complete retained Finish trace exceeds the compact copy budget. Choose Full log to view and copy it explicitly; no trace was deleted.',full,cap,target};
+    return {text:lead+tail,full,cap,target};
   }
   // @beacon[
   //   id=opc-pane@phoneStripDiagnostics,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One diagnostics tap opens a stable selectable snapshot in its own dialog on the first use. Copy starts the clipboard write synchronously in its own click and reports Copying then Copied size or an inline manual-copy fallback. Polling never refreshes the textarea; Full log is explicit and diagnostics never write to a message draft.,
+  //   comment=One diagnostics tap opens a stable investigation-sized Finish trace with no event loss. Copy writes synchronously in its click and reports Copying then Copied size or manual selection. Full log including strip geometry remains an explicit larger choice; reopening resets to the small report and no action writes to a message draft.,
   // ]
   function phoneStripDiagnostics() {
     setMoreMenu(false);
@@ -6715,7 +6870,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,READERS}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

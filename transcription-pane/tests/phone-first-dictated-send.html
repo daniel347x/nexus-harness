@@ -127,37 +127,47 @@
       /Select.*copy/i.test(el('strip-log-status').textContent)&&el('strip-log-text').value===snapshot&&el('strip-log-box').open);
     f.denyCopy=false;el('strip-log-close').click();
      check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
-       el('unreadable').querySelectorAll('details').length===2&&!el('send').disabled);
-     const record=el('unreadable').querySelector('details'),rawArea=record.querySelector('textarea'),rawText=rawArea.value,
+       el('unreadable').querySelectorAll(':scope > details').length===2&&!el('send').disabled);
+     const record=el('unreadable').querySelector('details'),rawArea=record.querySelector('.m-record-summary'),rawText=rawArea.value,
        untouchedDraft=box.value,untouchedTarget=api.state.selected,untouchedRevision=api.state.selectionRevision;
      record.open=true;rawArea.focus();rawArea.setSelectionRange(2,19);rawArea.scrollTop=80;
      const innerScroll=rawArea.scrollTop,polls=f.requests.filter(row=>row.path==='/api/claude/state').length;
      await api.pollReceipts();await api.loadManagers();await sleep(5250);
-     check('An unreadable Send record keeps the same open element, raw textarea, selection and scroll through repaint and periodic polling',
+     check('An unreadable Send record keeps the same open element, summary textarea, selection and scroll through repaint and periodic polling',
        el('unreadable').querySelector('details')===record&&record.open&&record.querySelector('textarea')===rawArea&&
        rawArea.selectionStart===2&&rawArea.selectionEnd===19&&rawArea.scrollTop===innerScroll&&
        f.requests.filter(row=>row.path==='/api/claude/state').length>polls);
-     check('The raw record box is taller and readable',rawArea.rows>=12&&rawArea.clientHeight>=180);
+     check('The investigation summary is readable and small, with a separate complete local-only raw view',
+       rawArea.rows>=12&&rawArea.clientHeight>=180&&new TextEncoder().encode(rawText).length<8192&&
+       record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&record.querySelector('details summary').textContent.includes('local only'));
      const copy=record.querySelector('.pane-copy-button'),feedback=record.querySelector('.pane-copy-feedback');
      f.holdCopy=true;f.pressing=true;copy.click();f.pressing=false;
-     check('Raw record Copy invokes the clipboard synchronously inside its click and shows Copying without toggling the disclosure',
+     check('Record Copy invokes the clipboard synchronously inside its click and shows Copying without toggling the disclosure',
        f.copyCalls.at(-1).duringPress&&f.copied===rawText&&feedback.textContent==='Copying…'&&record.open);
      f.finishCopy();f.holdCopy=false;await sleep(20);
-     check('Raw record Copy shows Copied and retains the selected range',feedback.textContent==='Copied'&&rawArea.selectionStart===2&&rawArea.selectionEnd===19);
+     check('Record Copy shows Copied and retains the selected range',feedback.textContent==='Copied'&&rawArea.selectionStart===2&&rawArea.selectionEnd===19);
+     record.querySelector('details').open=true;
+     f.pressing=true;copy.click();f.pressing=false;await sleep(20);
+     check('Opening the complete local raw view never changes Copy back to the large raw record',
+       f.copied===rawText&&record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&
+       record.querySelectorAll('.pane-copy-button').length===1);
      f.denyCopy=true;copy.click();await sleep(20);
-     check('Raw record clipboard failure is visible and leaves the complete raw text available for manual selection',
+     check('Record clipboard failure is visible and leaves the summary selected and full local raw text intact',
        /Clipboard unavailable.*select/i.test(feedback.textContent)&&rawArea.value===rawText&&record.open);
      f.denyCopy=false;
-     const second=el('unreadable').querySelectorAll('details')[1],temp='pane_m_v1:manager:opencode:broken-fixture';
+     const second=el('unreadable').querySelectorAll(':scope > details')[1],temp='pane_m_v1:manager:opencode:broken-fixture';
      f.storage.set(temp,'{broken OpenCode record');await api.loadManagers();
      check('Adding an unreadable OpenCode record leaves existing disclosures and selections untouched',
-       el('unreadable').querySelectorAll('details').length===3&&el('unreadable').querySelector('details')===record&&record.open&&rawArea.selectionEnd===19);
-     const ocRecord=[...el('unreadable').querySelectorAll('details')].find(node=>node.textContent.includes(temp));
+       el('unreadable').querySelectorAll(':scope > details').length===3&&el('unreadable').querySelector('details')===record&&record.open&&rawArea.selectionEnd===19);
+     const ocRecord=[...el('unreadable').querySelectorAll(':scope > details')].find(node=>node.textContent.includes(temp));
      f.pressing=true;ocRecord.querySelector('.pane-copy-button').click();f.pressing=false;await sleep(20);
-     check('The OpenCode unreadable-record Copy uses its own complete raw text',f.copied==='{broken OpenCode record'&&f.copyCalls.at(-1).duringPress);
+     const ocSummary=JSON.parse(f.copied);
+     check('The OpenCode unreadable-record Copy uses its own small parse-error report, never raw text',
+       ocSummary.parse.valid===false&&ocSummary.record.chars==='{broken OpenCode record'.length&&
+       !f.copied.includes('broken OpenCode record')&&f.copyCalls.at(-1).duringPress);
      f.storage.delete(temp);await api.loadManagers();
-     check('Removing a record only removes that record',el('unreadable').querySelectorAll('details').length===2&&
-       el('unreadable').querySelectorAll('details')[1]===second&&record.open&&rawArea.selectionEnd===19);
+     check('Removing a record only removes that record',el('unreadable').querySelectorAll(':scope > details').length===2&&
+       el('unreadable').querySelectorAll(':scope > details')[1]===second&&record.open&&rawArea.selectionEnd===19);
      rawArea.blur();
      const setup=el('setup-status');setup.textContent='A setup message to hand to the Manager.';
      await sleep(20);f.pressing=true;setup.click();f.pressing=false;await sleep(20);
@@ -225,7 +235,14 @@
       f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
     el('strip-log').click();el('strip-log-copy').click();await until(()=>f.copied.includes('plain Finish entered'),'diagnostic copy');
     const packed=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1].split('\n\nRecent strip')[0]);
-    const trace=packed.rows.map(([mask,...values])=>Object.fromEntries(packed.columns.flatMap((key,index)=>{
+     let previous=[];
+     const trace=packed.rows.map(([mask,...values])=>{
+       if(packed.format==='Finish trace v2'){
+         const changed=values.shift();let at=0;
+         previous=packed.columns.map((_,index)=>!(mask&2**index)?undefined:(changed&2**index)?values[at++]:previous[index]);
+         values=previous;
+       }
+       return Object.fromEntries(packed.columns.flatMap((key,index)=>{
       if (!(mask&2**index))return [];
       let value=values[index]??null;
       if(packed.stringColumns.includes(key)&&value!==null)value=packed.strings[value];
@@ -233,8 +250,9 @@
         if(value.runs)value=value.runs.flatMap(([item,count])=>Array(count).fill(item));
         value=value.map(item=>packed.strings[item]);
       }
-      return [[key,value]];
-    })));
+       if(key==='at'&&packed.baseAt)value=new Date(Date.parse(packed.baseAt)+value).toISOString();
+       return [[key,value]];
+     }));});
     const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
     check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
       lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
