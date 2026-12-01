@@ -113,9 +113,9 @@ def f3_ledger(path):
     return conn
 
 
-def build(conn, queue_text=QUEUE, *, now=M1, replay=True):
+def build(conn, queue_text=QUEUE, *, now=M1, replay=True, cards=None):
     return posture.build_posture(conn, now=now, replay=replay, queue=posture.parse_queue(queue_text),
-                                 queue_source="test", queue_error=None, view=None, view_error=None)
+                                 queue_source="test", queue_error=None, view=None, view_error=None, cards=cards)
 
 
 def family(report, name):
@@ -393,10 +393,13 @@ def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_f
     conn.commit()
     queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
                                                        '  - program: "[ap:6MU3WV]"')
-    drift = build(conn, queue)["drift"]
+    drift = build(conn, queue, replay=False, cards={"[ap:NEWONE]": {"kind": "full"}})["drift"]
     assert any("unified archiving [ap:ZN65YR] is held but running" in line for line in drift)
     assert any("[ap:NEWONE] is running but not on the status page" in line for line in drift)
     assert any("quiet one [ap:QUIET1]: no calls for 24 h and no hold" in line for line in drift)
+    # quick or full is the card's, else the live row's, never the spend name's words ([ap:72T3YU]): a replay reads no
+    # card, so "PROGRAM · New one" says nothing and no unlisted-full line is drawn from it
+    assert not any("[ap:NEWONE] is running but not" in line for line in build(conn, queue)["drift"])
 
 
 # --------------------------------------------------------------------------- the command

@@ -876,6 +876,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     proposals = propose_logins(logins, selected, now=now, aim=aim, next_wake_h=next_wake_minutes / 60.0,
                               claude_logins=claude_logins)
 
+    from oc_view_now import program_kind
     listed = {e["program"] for e in entries}
     lasts = last_calls(conn, sorted(listed), until)
     view = view or {}
@@ -902,10 +903,10 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         program["running"] = active or bool(live and live.get("busy_sessions"))
         program["view"] = live if live else ("not replayable" if replay else None)
         program["sealed"] = handle in seals or bool(live and live.get("sealed"))
-        name = str((program.get("spend") or {}).get("name") or "")
         card = cards.get(handle) or {}
-        program["kind"] = card.get("kind") or (live or {}).get("kind") or (
-            "quick" if name.startswith("⚡") else "full" if name.startswith("PROGRAM") else None)
+        # quick or full ([ap:72T3YU]): the card's recorded kind, else the live row's (read_view: its card's, else
+        # Meta's), else unknown; the spend name's words ("⚡ …", "PROGRAM …") never decide it
+        program["kind"] = program_kind(card, held=(live or {}).get("kind"))
         result, resumed = card.get("result") or {}, card.get("resumed_at") or 0
         program["dormant"] = (result.get("state") == "done" and resumed <= (result.get("at") or 0)
                               and not program["running"])
