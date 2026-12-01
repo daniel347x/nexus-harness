@@ -5,6 +5,7 @@
 // The real markup, styles, row builder and token charts on both surfaces. Only inventory and token IO are inert.
 (async () => {
   const checks = [], check = (name, ok) => { checks.push({name, passed: !!ok}); if (!ok) throw Error(name); };
+  const timings = [];
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const until = async (fn, name) => { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(10); } throw Error(name + ' did not settle'); };
   try {
@@ -189,6 +190,25 @@
       const reportButton = row('p:ENDED').querySelector('.rs-reports'); reportButton.click();
       check(label + ' finished report control delegates to the same owner and exact anchor', reports.length === 1 && reports[0][0] === 'ENDED' && reports[0][1] === reportButton);
       check(label + ' layout changes add no reads or page errors', calls.length === 2 && !errors.length);
+      // The actual row builder and charts at the new largest count, using one already cached finished-window answer.
+      recent.push(...Array.from({length: 99}, (_, i) => ({...recent[0], key: 'p:SP' + String(i + 1).padStart(4, '0'),
+        name: 'Measured finished program ' + (i + 1), title: 'Measured finished program ' + (i + 1), reports: [], entry: {}})));
+      const count = root.querySelector('.rs-recent-count'), start = performance.now();
+      count.value = '100'; count.dispatchEvent(new w.Event('change'));
+      const synchronousMs = performance.now() - start;
+      await until(() => root.querySelectorAll('.rs-recent-list .rs-line').length === 100 &&
+        [...root.querySelectorAll('.rs-recent-list .rs-gauge')].every(chart => chart.dataset.state === 'data'), label + ' 100 real charts');
+      await new Promise(resolve => w.requestAnimationFrame(() => w.requestAnimationFrame(resolve)));
+      const settledMs = performance.now() - start, warmTickMs = [];
+      for (let i = 0; i < 3; i++) {
+        const at = performance.now(); strip.tick(); root.getBoundingClientRect(); warmTickMs.push(performance.now() - at);
+      }
+      const measuredRows = root.querySelectorAll('.rs-recent-list .rs-line'), measuredCharts = root.querySelectorAll('.rs-recent-list .rs-gauge');
+      timings.push({surface: label, rows: measuredRows.length, charts: measuredCharts.length, synchronousMs, settledMs, warmTickMs});
+      check(label + ' shows 100 finished entries with 100 drawn gauges and no horizontal overflow',
+        measuredRows.length === 100 && measuredCharts.length === 100 && [...measuredCharts].every(chart => chart.dataset.state === 'data') &&
+        root.querySelector('.rs-list').scrollWidth <= root.querySelector('.rs-list').clientWidth + 1);
+      check(label + ' 100-row rendering reuses the existing cached gauge reads and adds no page errors', calls.length === 2 && !errors.length);
       strip.stop();
     }
     document.body.dataset.testPassed = 'true';
@@ -197,6 +217,7 @@
     document.body.dataset.testPassed = 'false';
   }
   document.getElementById('results').textContent = JSON.stringify({
+    timings,
     passed: checks.filter(row => row.passed).length, failed: checks.filter(row => !row.passed).length, checks
   }, null, 2);
 })();

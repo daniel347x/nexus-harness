@@ -19,9 +19,10 @@
   const OPEN_KEY = 'pane_running_strip_open', TICK_MS = 1000, HOVER_MS = 120, NOTE_MS = 4000;
   const REMOVAL_HOLD_MS = 30_000;
   const HOLD_MS = 450, HOLD_SLOP = 10, SWALLOW_MS = 500; // handle-links.js's iOS hold timing and finger slop
-  const RECENT_OPEN_KEY = 'pane_running_recent_open', RECENT_RANGE_KEY = 'pane_running_recent_range', RECENT_CAP = 30, RECENT_DEFAULT = '1d';
+  const RECENT_OPEN_KEY = 'pane_running_recent_open', RECENT_RANGE_KEY = 'pane_running_recent_range', RECENT_CAP = 100, RECENT_DEFAULT = '1d';
   const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
-  const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30]), RECENT_COUNT_DEFAULT = 5;
+  const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30, 50, 100]), RECENT_COUNT_DEFAULT = 5;
+  const RECENT_HIDE_SEALED_KEY = 'pane_running_recent_hide_sealed';
   const RECENT_PROGRAMS_KEY = 'pane_running_recent_programs_only';
   const RECENT_FILTERS = Object.freeze([['programs', 'Programs'], ['pinned', 'Pinned'], ['favorites', 'Favorites'], ['all', 'All']]);
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
@@ -82,11 +83,11 @@
   //   id=opc-pane@recentView,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Which recently finished programs and freestanding workers the strip shows: those last active (endedAt, seconds) within the chosen window (1h, 3h, 6h, 1d, 3d; anything else is the 1d default), never one the running list holds right now, newest first, at most cap (the show-how-many choice: 1, 3, 5 default, 10 or 30; RECENT_CAP, 30, at most); total counts every one in the window, without a preference by kind.,
+  //   comment=Which recently finished programs and freestanding workers the strip shows: those last active (endedAt, seconds) within the chosen window (1h, 3h, 6h, 1d, 3d; anything else is the 1d default), never one the running list holds right now, newest first, at most cap (1, 3, 5 default, 10, 30, 50 or 100). Optional admission filters already held seal facts before the count limit; total counts every admitted row in the window, without a preference by kind.,
   // ]
-  function recentView(items, range, now = Date.now(), running = new Set(), cap = RECENT_CAP) {
+  function recentView(items, range, now = Date.now(), running = new Set(), cap = RECENT_CAP, admit = () => true) {
     const span = (RECENT_RANGES.find(([id]) => id === range) || RECENT_RANGES.find(([id]) => id === RECENT_DEFAULT))[1], from = now / 1000 - span;
-    const within = (Array.isArray(items) ? items : []).filter(item => item && typeof item.endedAt === 'number' && item.endedAt >= from && !running.has(item.key))
+    const within = (Array.isArray(items) ? items : []).filter(item => item && typeof item.endedAt === 'number' && item.endedAt >= from && !running.has(item.key) && admit(item))
       .sort((a, b) => b.endedAt - a.endedAt);
     return {items: within.slice(0, Math.max(1, Math.min(RECENT_CAP, Number(cap) || RECENT_CAP))), total: within.length};
   }
@@ -98,7 +99,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. A program's Reports icon sits with its marks as a sibling button, opens through opcSidebar and never starts a row click or hold. Its hover cancels the separate details card. Recently finished retains its Programs Pinned Favorites All choice and window and count. No report painter server read store or poll here.,
+    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Reports keep their sibling button and existing owner. Recently finished remembers its Programs Pinned Favorites All choice, off-by-default Hide sealed, window and count through 100. The existing shared seal marker admits rows before the count limit, with one local line snapshot per tick reused for painting. No report painter server read store or poll here.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -113,12 +114,13 @@
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
-    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentFilter = 'all';
+    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentFilter = 'all', recentHideSealed = false;
     try {
       const saved = storage?.getItem(RECENT_PROGRAMS_KEY);
       recentFilter = saved === 'true' ? 'programs' : RECENT_FILTERS.some(([id]) => id === saved) ? saved : 'all';
     } catch (_) { /* display preference only */ }
     try { const n = Number(storage?.getItem(RECENT_COUNT_KEY)); if (RECENT_COUNTS.includes(n)) recentCount = n; } catch (_) { /* display preference only */ }
+    try { recentHideSealed = storage?.getItem(RECENT_HIDE_SEALED_KEY) === 'true'; } catch (_) { /* display preference only */ }
     try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
     const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
     const recentToggle = element(doc, 'button', '', 'rs-recent-toggle'), recentSummary = element(doc, 'span', '', 'rs-recent-summary');
@@ -128,10 +130,12 @@
     // Left of the window: how many to show, so a long finished list never drowns the running count.
     const recentCountSelect = element(doc, 'select', undefined, 'rs-recent-count'); recentCountSelect.title = 'How many finished entries to show (remembered)';
     const recentKinds = element(doc, 'button', '', 'rs-recent-kinds'); recentKinds.type = 'button';
+    const recentSealed = element(doc, 'button', 'Hide sealed', 'rs-recent-hide-sealed'); recentSealed.type = 'button';
+    recentSealed.title = 'Hide sealed programs in Recently finished (remembered on this device)';
     recentCountSelect.setAttribute('aria-label', 'Recently finished: how many to show');
     for (const n of RECENT_COUNTS) { const option = element(doc, 'option', 'show ' + n); option.value = String(n); recentCountSelect.append(option); }
     recentCountSelect.value = String(recentCount);
-    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentKinds, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
+    recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentKinds, recentSealed, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
     let recentAll = [], recent = {items: [], total: 0}, recentAvail = 0, recentMap = new Map();
     const recentRows = new Map();
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
@@ -318,6 +322,7 @@
       recentKinds.textContent = label; recentKinds.dataset.filter = recentFilter;
       recentKinds.title = 'Recently finished: ' + label + '; ' + (touch ? 'tap' : 'click') + ' to show ' + nextLabel + ' (remembered on this device)';
       recentKinds.setAttribute('aria-label', recentKinds.title);
+      recentSealed.setAttribute('aria-pressed', String(recentHideSealed));
       if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
       if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
       const empty = {all: 'none', programs: 'no programs', pinned: 'none pinned', favorites: 'no favorites'}[recentFilter];
@@ -329,7 +334,7 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recent, recentAvail]);
+      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recentHideSealed, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -373,9 +378,16 @@
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
       // Read the existing marks afresh on every tick, including candidates hidden by the filter or show count.
       const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
+      // The existing controls expose held seal facts without a read. Reuse each line for filtering and painting this tick.
+      const sealLines = new Map(), sealFor = key => {
+        if (!sealLines.has(key)) sealLines.set(key, api?.runningControls?.(key, 'line', selectionHost) || null);
+        return sealLines.get(key);
+      };
       const candidates = recentAll.map(enrich).filter(item => recentFilter === 'programs' ? item.kind === 'full' || item.kind === 'quick' :
         recentFilter === 'pinned' ? item.entry?.pinned : recentFilter === 'favorites' ? item.entry?.starred : true);
-      recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
+      recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount,
+        item => !recentHideSealed || !sealFor(item.key)?.querySelector('.program-seal-marker'));
+      recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
@@ -391,7 +403,7 @@
           own.select.replaceChildren(...(control ? [control] : [])); own.select.hidden = !control;
           if (control) { const click = control.onclick; control.onclick = event => { click(event); tick(true); }; }
         }
-        const status = api?.runningControls?.(key, 'line', selectionHost), signature = status?.outerHTML || status?.textContent || '';
+        const status = sealFor(key), signature = status?.outerHTML || status?.textContent || '';
         if (own.sealSignature !== signature || own.sealApi !== api) {
           own.sealSignature = signature; own.sealApi = api; own.seal.replaceChildren(...(status ? [status] : [])); own.seal.hidden = !status;
         }
@@ -550,6 +562,11 @@
     recentKinds.onclick = () => {
       recentFilter = RECENT_FILTERS[(RECENT_FILTERS.findIndex(([id]) => id === recentFilter) + 1) % RECENT_FILTERS.length][0];
       try { storage?.setItem(RECENT_PROGRAMS_KEY, recentFilter); } catch (_) { /* display preference only */ }
+      tick(true);
+    };
+    recentSealed.onclick = () => {
+      recentHideSealed = !recentHideSealed;
+      try { storage?.setItem(RECENT_HIDE_SEALED_KEY, String(recentHideSealed)); } catch (_) { /* display preference only */ }
       tick(true);
     };
     recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; ' +

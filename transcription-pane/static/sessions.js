@@ -2326,10 +2326,10 @@
       }
       return {schemaVersion:1,source:'live',items:items.sort((a,b)=>b.endedAt-a.endedAt)};
     }
-    // The programs with nothing busy or waiting now, newest last activity first (at most 40): recentItems' rows, and the extra cores loadProgramProgress asks for.
+    // The loaded programs with nothing busy or waiting now, newest last activity first: the strip filters before its visible count; loadProgramProgress keeps its own request limit.
     function recentPrograms() {
       const tree=state.tree;if(!tree)return [];
-      return tree.programs.filter(p=>typeof p.facts?.activityAt==='number' && !activityOf(p.key).any).sort((a,b)=>b.facts.activityAt-a.facts.activityAt).slice(0,40);
+      return tree.programs.filter(p=>typeof p.facts?.activityAt==='number' && !activityOf(p.key).any).sort((a,b)=>b.facts.activityAt-a.facts.activityAt);
     }
     function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;

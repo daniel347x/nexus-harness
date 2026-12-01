@@ -2482,7 +2482,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the route answers 404 and is asked again in five minutes. Nothing computes or interpolates it.
 - **▾ Recently finished, under the entries past a dotted line:** full and quick programs and freestanding quick workers,
   forks and forklifts, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
-  default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30; remembered,
+  default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30, 50, 100; remembered,
   `pane_running_recent_count`; *5 of 41 in 3d* when more fall in the window), so an entry that drops off the list is still
   there to find, while the running count stays plain. The section sits well apart from the entries on a very mild red. Each is a dashed box: the same first-to-latest activity span before the name, how long
   ago it was last active, and for a program on a second line its card's last progress line (often a final *100% · waiting on Dan*). At its
@@ -2496,15 +2496,18 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   and click as for a running entry (its newest Conductor, or the freestanding worker). It folds on its own (remembered,
   `pane_running_recent_open`), appears only when an entry was last active within three days, and never repeats an entry
   the list still shows, its 30-second hold included. From `opcSidebar.recent` (`sessions.js` `recentItems` /
-  `recentPrograms`: the 40 newest programs by `programFacts.activityAt`, merged with quiet freestanding trees and flat quick
+  `recentPrograms`: the already loaded finished programs by `programFacts.activityAt`, merged with quiet freestanding trees and flat quick
   rows from the same loaded inventory). An unknown last activity is omitted. All kinds share one newest-first order and
   the same show count: with All selected, five newer workers can occupy the default five ahead of an older program.
   Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
   existing finished-gauge matching already handles their `ledger.sessions` trees.
-  One button immediately left of the count and window cycles **Programs → Pinned → Favorites → All → Programs**,
+  The kind button immediately left of Hide sealed cycles **Programs → Pinned → Favorites → All → Programs**,
   on desktop and phone. Programs keeps full and quick programs; Pinned reads the existing 📌 Pin mark and Favorites the
   existing ★ star, including marked freestanding workers, not just programs. The choice is remembered on this device
   in the same `pane_running_recent_programs_only` preference (old `true` stays Programs; old `false` or no choice stays All).
+  **Hide sealed**, between that button and the count dropdown, is off by default and remembered on this device
+  (`pane_running_recent_hide_sealed`). It hides programs with the existing sealed marker, including lost or missing seal
+  records, before the show count is applied; the summary counts only matching rows. The header can wrap on a narrow pane.
   Marks are read before filtering, then the window and show count apply, so newer unmarked entries cannot hide older
   matches. An empty filter keeps the section and button available, with a line saying what has no matches; its hover
   and accessible label name the current filter and the next click. Mark changes and late-loading marks follow the

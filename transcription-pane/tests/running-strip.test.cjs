@@ -505,7 +505,7 @@ test('the hover carries the progress line whole, with its writer and age; a new 
 const finished = (key, kind, name, endedAt, extra = {}) => ({key, kind, name, handle: '[ap:' + key.slice(2) + ']', endedAt, title: name,
   lines: ['[ap:' + key.slice(2) + '] · ' + kind + ' program · from Manager-Session-333 · 2 sessions'], opens: 'its Conductor', progress: null, ...extra});
 
-test('recentView keeps what finished within the window, newest first, never an entry still listed as running, at most 30', () => {
+test('recentView keeps what finished within the window, newest first, never an entry still listed as running, at most 100', () => {
   const {api} = fixture({snapshot: SNAP}), now = 100_000_000, s = now / 1000;
   const items = [finished('p:AAAA01', 'quick', 'Ten minutes', s - 600), finished('p:BBBB01', 'full', 'Two hours', s - 7200), finished('p:FULL01', 'full', 'Still listed', s - 60),
     finished('p:CCCC01', 'quick', 'Two days', s - 2 * 86400), {key: 'p:DDDD01', kind: 'quick', name: 'No time'}];
@@ -515,7 +515,7 @@ test('recentView keeps what finished within the window, newest first, never an e
   assert.deepEqual(api.recentView(items, 'nonsense', now).items.map(i => i.name), ['Still listed', 'Ten minutes', 'Two hours'], 'an unknown window is the default day');
   const many = Array.from({length: 45}, (_, i) => finished('p:M' + String(i).padStart(5, '0'), 'quick', 'M' + i, s - i));
   const capped = api.recentView(many, '1h', now);
-  assert.deepEqual([capped.items.length, capped.total, capped.items[0].name, capped.items[29].name], [30, 45, 'M0', 'M29']);
+  assert.deepEqual([capped.items.length, capped.total, capped.items[0].name, capped.items[29].name], [45, 45, 'M0', 'M29']);
   assert.deepEqual([api.recentView(many, '1h', now, new Set(), 5).items.length, api.recentView(many, '1h', now, new Set(), 5).total], [5, 45]);
   assert.deepEqual([api.agoText(s - 30, now), api.agoText(s - 600, now), api.agoText(null, now)], ['just now', '10m ago', 'unknown']);
 });
@@ -553,7 +553,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']); assert.equal(summaryR.textContent, '· 2 in 3d');
   assert.equal(f.storage.getItem('pane_running_recent_range'), '3d');
   const count = box.querySelector('.rs-recent-count'); assert.equal(count.value, '5', 'show 5 by default');
-  assert.deepEqual(box.querySelector('.rs-recent-head').children.map(c => c.className), ['rs-recent-toggle', 'rs-recent-summary', 'rs-recent-kinds', 'rs-recent-count', 'rs-recent-range'], 'kind toggle, then how many, left of the window');
+  assert.deepEqual(box.querySelector('.rs-recent-head').children.map(c => c.className), ['rs-recent-toggle', 'rs-recent-summary', 'rs-recent-kinds', 'rs-recent-hide-sealed', 'rs-recent-count', 'rs-recent-range'], 'kind toggle, Hide sealed, then how many, left of the window');
   count.value = '1'; count.onchange();
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one']); assert.equal(summaryR.textContent, '· 1 of 2 in 3d'); assert.equal(f.storage.getItem('pane_running_recent_count'), '1');
   count.value = '30'; count.onchange(); assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']);

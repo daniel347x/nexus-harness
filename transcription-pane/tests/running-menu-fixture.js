@@ -509,6 +509,95 @@
             at.left >= 0 && at.right <= w.innerWidth + 1 && at.width > 0 && (!phone || at.height >= 44) && hit === filterButton());
         }
       }
+      // Header preferences and admission use the actual shared Programs owner, including rows beyond the former 40-program truncation.
+      const hideKey = 'pane_running_recent_hide_sealed', hideSealed = () => root.querySelector('.rs-recent-hide-sealed');
+      choose('Programs'); count(100);
+      check(label + ' Hide sealed is off by default between the kind filter and count choice',
+        hideSealed()?.textContent === 'Hide sealed' && hideSealed().getAttribute('aria-pressed') === 'false' && !device.has(hideKey) &&
+        filterButton().nextElementSibling === hideSealed() && hideSealed().nextElementSibling === root.querySelector('.rs-recent-count'));
+      check(label + ' the count keeps its old choices and adds Show 50 and Show 100',
+        [...root.querySelector('.rs-recent-count').options].map(option => option.value).join() === '1,3,5,10,30,50,100');
+      const scaleCore = i => 'SCL' + String(i).padStart(3, '0');
+      for (let i = 0; i < 150; i++) {
+        fx.rows.push(endedRow(200 + i, 'Scale program ' + i, 200 + i,
+          {program: scaleCore(i), kind: 'conductor', conductorN: 1, quickProgram: true, title: 'Scale program ' + i}));
+        if (i < 40) fx.seals.sealed[scaleCore(i)] = {sealed_at: fx.now, outcome: 'completed'};
+      }
+      fx.rows.push(endedRow(999, 'An older finished program', 7200,
+        {program: 'SCL999', kind: 'conductor', conductorN: 1, quickProgram: true, title: 'An older finished program'}));
+      await api.list(); await api.loadProgramCards(true);
+      api.state.seals.notes.set(scaleCore(0), {state: 'lost', root_archived: true});
+      api.state.seals.notes.set(scaleCore(1), {state: 'missing', root_archived: false});
+      api.state.seals.notes.set(scaleCore(2), {state: 'ok', note_archived: true, root_archived: true});
+      api.inventory(true); strip.tick(true);
+      const held = source.contentWindow.opcSidebar.recent().items, heldPrograms = held.filter(item => ['full', 'quick'].includes(item.kind));
+      const sealed = item => item.key.startsWith('p:') && !!fx.seals.sealed[item.key.slice(2)];
+      const unsealed = heldPrograms.filter(item => !sealed(item)), activeKeys = runningKeys();
+      check(label + ' the existing loaded source supplies more than 100 finished programs without its old pre-filter truncation', heldPrograms.length > 100);
+      expectKeys('Show 100 displays exactly the first 100 programs with Hide sealed off', heldPrograms.slice(0, 100).map(item => item.key));
+      check(label + ' the off summary counts sealed and unsealed rows together', summaryR().textContent === '· 100 of ' + heldPrograms.length + ' in 1d');
+      const callsBeforeHide = fx.calls.length;
+      click(hideSealed());
+      expectKeys('Hide sealed filters before Show 100 so older useful rows fill its slots', unsealed.slice(0, 100).map(item => item.key));
+      check(label + ' Hide sealed includes lost, missing and archived seal records and updates the total',
+        !recentKeys().some(key => [0, 1, 2].map(i => 'p:' + scaleCore(i)).includes(key)) &&
+        summaryR().textContent === '· 100 of ' + unsealed.length + ' in 1d' && device.get(hideKey) === 'true' &&
+        hideSealed().getAttribute('aria-pressed') === 'true' && fx.calls.length === callsBeforeHide);
+      remount(device);
+      check(label + ' Hide sealed on and Show 100 survive a remount through the existing preference mechanism',
+        hideSealed().getAttribute('aria-pressed') === 'true' && root.querySelector('.rs-recent-count').value === '100' &&
+        root.querySelectorAll('.rs-recent-hide-sealed').length === 1);
+      expectKeys('persisted Hide sealed still fills the same 100 slots', unsealed.slice(0, 100).map(item => item.key));
+      count(50); remount(device);
+      expectKeys('Show 50 works and is remembered', unsealed.slice(0, 50).map(item => item.key));
+      check(label + ' Show 50 has an honest filtered summary and saved count',
+        summaryR().textContent === '· 50 of ' + unsealed.length + ' in 1d' && device.get('pane_running_recent_count') === '50');
+      count(100);
+      const range = root.querySelector('.rs-recent-range'); range.value = '1h'; range.dispatchEvent(new w.Event('change'));
+      const inHour = unsealed.filter(item => item.endedAt >= fx.now / 1000 - 3600);
+      expectKeys('the date window still applies before the larger count', inHour.slice(0, 100).map(item => item.key));
+      check(label + ' the date-window summary excludes the older program', summaryR().textContent === '· 100 of ' + inHour.length + ' in 1h');
+      range.value = '1d'; range.dispatchEvent(new w.Event('change'));
+      fx.pins['program:' + scaleCore(0)] = fx.pins['program:' + scaleCore(50)] = {pinned_at: now};
+      fx.showcase['program:' + scaleCore(0)] = fx.showcase['program:' + scaleCore(50)] = {pinned_at: now};
+      await api.loadStars(); await api.loadShowcase(); strip.tick();
+      for (const kind of ['Pinned', 'Favorites', 'All', 'Programs']) {
+        choose(kind);
+        const matching = held.filter(item => !sealed(item) && (kind === 'Programs' ? ['full', 'quick'].includes(item.kind) :
+          kind === 'Pinned' ? api.runningEntry(item.key)?.pinned : kind === 'Favorites' ? api.runningEntry(item.key)?.starred : true));
+        expectKeys('Hide sealed composes with ' + kind + ' before the count', matching.slice(0, 100).map(item => item.key));
+      }
+      fx.seals.sealed[scaleCore(50)] = {sealed_at: fx.now, outcome: 'stopped'};
+      await api.loadProgramCards(true); strip.tick();
+      check(label + ' a newly sealed row disappears on an ordinary repaint without changing the preference', !recentKeys().includes('p:' + scaleCore(50)));
+      delete fx.seals.sealed[scaleCore(50)]; await api.loadProgramCards(true); strip.tick();
+      check(label + ' an Unseal restores its row on an ordinary repaint', recentKeys().includes('p:' + scaleCore(50)));
+      click(hideSealed()); remount(device);
+      check(label + ' Hide sealed off is remembered and restores the existing warning markers',
+        hideSealed().getAttribute('aria-pressed') === 'false' && device.get(hideKey) === 'false' &&
+        row(scaleCore(0)).querySelector('.program-seal-marker').textContent === '🔒 seal record lost · Seal again' &&
+        row(scaleCore(1)).querySelector('.program-seal-marker').textContent === '🔒 seal record missing · Ask a Manager');
+      show(scaleCore(0)); click(action('select')); await settle();
+      click(hideSealed());
+      check(label + ' hiding a selected sealed row preserves its original selection and hidden count',
+        api.state.select.cores.has(scaleCore(0)) && !row(scaleCore(0)) && bar().querySelector('.select-bar-hidden')?.textContent.includes('1 not shown'));
+      click(hideSealed());
+      check(label + ' restoring sealed rows restores the same checked selection', row(scaleCore(0)).querySelector('.program-select').getAttribute('aria-checked') === 'true');
+      click(bar().querySelector('.select-bar-done')); strip.tick();
+      const fold = root.querySelector('.rs-recent-toggle'); click(fold); click(hideSealed());
+      check(label + ' the Hide sealed choice does not expand a folded Recently finished list', fold.getAttribute('aria-expanded') === 'false' && root.querySelector('.rs-recent-list').hidden);
+      click(fold);
+      check(label + ' the folded list expands back to its filtered count', recentKeys().length === 100 && hideSealed().getAttribute('aria-pressed') === 'true');
+      check(label + ' the new controls never filter Running', JSON.stringify(runningKeys()) === JSON.stringify(activeKeys));
+      for (const width of phone ? [320, 375, 390, 430] : [1000, 1400]) {
+        frame.style.width = width + 'px'; await sleep(20);
+        for (const control of [filterButton(), hideSealed(), root.querySelector('.rs-recent-count'), root.querySelector('.rs-recent-range')]) {
+          control.scrollIntoView({block: 'nearest'}); await sleep(10);
+          const at = control.getBoundingClientRect(), hit = d.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+          check(label + ' header control ' + control.className + ' stays reachable at ' + width + ' px',
+            at.left >= 0 && at.right <= w.innerWidth + 1 && (!phone || at.height >= 44) && (hit === control || control.contains(hit)));
+        }
+      }
       check(label + ' no new transport, confirmation or page error', !fx.paneReads.length && !fx.confirms && !fx.errors.length);
       strip.stop();
     }
