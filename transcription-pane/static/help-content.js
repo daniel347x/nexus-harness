@@ -6859,6 +6859,7 @@ window.opcHelpContent = {
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
             brief: [
               {title: 'A release', lines: [
+                'Choose **📤 Release** beside Seal in a program\'s **⋯** menu in Programs or Running, or select several and use **Actions ▾ → Release**: after a two-day grace, its already-frozen finished pages may leave when the daily archive runs; unfinished and pinned pages stay, and later work cancels the release. **Revoke release** undoes a Release recorded here while its receipt is kept; for a release made elsewhere, use `--revoke` on the command below.',
                 '- It covers only what was frozen **before** it.',
                 '- **Work ends it.** One write of real work in the program, and the program counts as running again: the two work days apply.',
                 '- `--revoke` undoes it for whatever has not moved.',

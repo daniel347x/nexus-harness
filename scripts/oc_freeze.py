@@ -11,7 +11,7 @@ fails the record and returns one line saying what was not done.
 
     oc.sh freeze "[ap:X]" … --basis accepted_final [--basis-ref "[ap:FINAL]"] [--by …]
     oc.sh unfreeze "[ap:X]" … --reason "…"          oc.sh pin | unpin "[ap:X]" … --reason "…"
-    oc.sh frozen "[ap:PROG]" [--json]               oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]
+    oc.sh frozen "[ap:PROG]" [--json]               oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke] [--json]
 """
 from __future__ import annotations
 
@@ -836,6 +836,30 @@ def default_by(command):
     return who or f"oc.sh {command}"
 
 
+# @beacon[
+#   id=oc-freeze@release_reply,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Adapts Release and Revoke release to the existing seal Reply and write-class contract: one final JSON line for the App's one queue, including daemon refusals, unavailable verbs and lost replies. It creates no release store and changes no archive rule.,
+# ]
+def release_reply(args, *, daemon_reply=None, error=None):
+    """Use the seal queue's existing reply owner, not a second JSON contract."""
+    from oc_seal import Reply, Refusal, write_class
+    core = re.fullmatch(r"(?:\[ap:)?([A-Z0-9]{6})\]?", args.program)
+    reply = Reply("release_revoke" if args.revoke else "release", core[1] if core else args.program,
+                  args.via or "manager", True, getattr(args, "_json_out", None))
+    if error is not None:
+        cls = "unavailable" if isinstance(error, FreezeUnavailable) else write_class(str(error), lost=True)
+        return reply.refuse(Refusal(cls, f"Release was not confirmed: {error}"))
+    if daemon_reply.get("success") is True:
+        return reply.done("release_revoked" if args.revoke else "released",
+                          "Release revoked for pages that have not moved." if args.revoke else
+                          "Release recorded. Already-frozen pages may leave after the two-day grace when an archive runs.")
+    detail = daemon_reply.get("detail") or daemon_reply
+    message = json.dumps(daemon_reply.get("error") or detail, ensure_ascii=False)
+    return reply.refuse(Refusal(write_class(message), f"Release was refused: {message}"))
+
+
 def parser():
     p = argparse.ArgumentParser(prog="oc.sh freeze | unfreeze | frozen | pin | unpin | release",
                                 description="The frozen state (MasterSpec [ap:NMAS6N] §4, §5.5, §7.1, §8.1): each "
@@ -862,6 +886,9 @@ def parser():
     r.add_argument("--by", required=True, help="Dan, or the Manager on his standing word")
     r.add_argument("--reason", required=True)
     r.add_argument("--revoke", action="store_true", help="revoke the release for whatever has not moved")
+    r.add_argument("--via", choices=["app:phone", "app:desktop"],
+                   help="record the Manager App's device alongside --by")
+    r.add_argument("--json", action="store_true", help="one seal-queue JSON reply on stdout; transcript on stderr")
     return p
 
 
@@ -869,7 +896,7 @@ def parser():
 #   id=oc-freeze@run,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: each prints what the daemon answered. freeze refuses, before the call, a program's Working-notes or Doctrine-pointers placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
+#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: each prints what the daemon answered; release also accepts bare program cores, stamps its App device beside --by and uses the seal queue's JSON reply when requested. freeze refuses, before the call, a program's Working-notes or Doctrine-pointers placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
 # ]
 async def run(args, wf):
     if args.command == "frozen":
@@ -880,8 +907,18 @@ async def run(args, wf):
             print_frozen(data)
         return 0 if not data["problems"] else 1
     if args.command == "release":
+        program = f"[ap:{args.program}]" if re.fullmatch(r"[A-Z0-9]{6}", args.program) else args.program
+        by = f"{args.by} via {args.via}" if args.via else args.by
+        try:
+            answer = await release(wf, program, by=by, reason=args.reason, revoke=args.revoke)
+        except Exception as error:
+            if args.json:
+                return release_reply(args, error=error)
+            raise
+        if args.json:
+            return release_reply(args, daemon_reply=answer)
         return report("freeze.release_revoked" if args.revoke else "freeze.release",
-                      await release(wf, args.program, by=args.by, reason=args.reason, revoke=args.revoke))
+                      answer)
     by = args.by or default_by(args.command)
     if args.command == "freeze":
         handles, code = [], 0
@@ -909,15 +946,23 @@ async def _main(args):
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    try:
-        return asyncio.run(_main(args))
-    except FreezeUnavailable as error:
-        print(f"oc.sh {args.command}: {error} (it arrives with Dan's attended daemon restart); nothing was changed.",
-              file=sys.stderr)
-        return 1
-    except Exception as error:  # noqa: BLE001
-        print(f"oc.sh {args.command}: {error}", file=sys.stderr)
-        return 1
+    release_json = args.command == "release" and args.json
+    if release_json:
+        args._json_out = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr) if release_json else contextlib.nullcontext():
+        try:
+            return asyncio.run(_main(args))
+        except FreezeUnavailable as error:
+            if release_json:
+                return release_reply(args, error=error)
+            print(f"oc.sh {args.command}: {error} (it arrives with Dan's attended daemon restart); nothing was changed.",
+                  file=sys.stderr)
+            return 1
+        except Exception as error:  # noqa: BLE001
+            if release_json:
+                return release_reply(args, error=error)
+            print(f"oc.sh {args.command}: {error}", file=sys.stderr)
+            return 1
 
 
 if __name__ == "__main__":

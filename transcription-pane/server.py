@@ -3698,10 +3698,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_seal_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m-guarded seal route: GET the queue; POST queues a Seal (or a Seal all batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after a pause or forgets shown rows. It never runs the script itself: the one SealQueue worker does.,
+    #   comment=The /m-guarded seal route: GET the queue; POST queues Seal, Release or Revoke release (single or batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after a pause or forgets shown rows. It never runs a script itself: the one SealQueue worker does.,
     # ]
     def _program_seal_route(self, query):
-        """Seal, Unseal, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
+        """Seal, Release, their Undo, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
         try:
             self._claude_origin()
             queue = getattr(self.server, 'seal_queue', None) or _seal_queue
@@ -3722,11 +3722,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, 'schema', 'a seal request needs schemaVersion 1')
             action = args.get('action')
             try:
-                if action == 'seal':
+                if action in ('seal', 'release', 'release_revoke'):
                     items = args.get('items')
                     if not isinstance(items, list) or not items or len(items) > 1000:
-                        raise ValueError('seal needs 1-1000 items')
-                    result = {'queued': queue.submit(items, via=args.get('via'), batch=bool(args.get('batch')))}
+                        raise ValueError(f'{action} needs 1-1000 items')
+                    result = {'queued': queue.submit(items, via=args.get('via'), batch=bool(args.get('batch')),
+                                                     action=action)}
                 elif action == 'unseal':
                     cores = args.get('cores')
                     if not isinstance(cores, list) or not cores or len(cores) > 1000:
@@ -3745,7 +3746,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('dismiss needs ids')
                     result = {'dismissed': queue.dismiss(set(map(str, ids)))}
                 else:
-                    raise ValueError('action must be seal, unseal, cancel, resume or dismiss')
+                    raise ValueError('action must be seal, unseal, release, release_revoke, cancel, resume or dismiss')
             except (ValueError, TypeError, QueueError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, **result, **self._seal_block()})

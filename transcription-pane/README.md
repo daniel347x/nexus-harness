@@ -1542,7 +1542,18 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
   again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
   sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and every
-  `universe_idle_scan_minutes`, with `--seal-notes` hourly, keeping the last answer when one fails.
+    `universe_idle_scan_minutes`, with `--seal-notes` hourly, keeping the last answer when one fails.
+- **Release uses that same queue and route**, not a release store or another poll. In Programs and the shared Running
+  strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
+  **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,
+  an already-queued program and 📦 History offer no Release. It records Dan's word, with the device and reason
+  `pressed Release in the Manager App`: already-frozen finished pages may leave when an archive runs after the
+  two-day grace; unfinished and pinned pages stay, and later work cancels the release. POST uses
+  `{action:"release"|"release_revoke", via, items:[{core}], batch?}`. The worker runs `oc.sh release … --by Dan --via
+  app:… --reason … --json` (`--revoke` for Undo) with the seal script's reply contract. **Revoke release** uses only
+  the last successful Release receipt retained in this queue, not a fresh claim that the release is still in force.
+  The CLI remains the Undo for releases made elsewhere or whose receipts have aged out. Card buttons and the seal
+  filters' Seal N buttons are unchanged.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a

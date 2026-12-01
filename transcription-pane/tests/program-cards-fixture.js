@@ -66,6 +66,8 @@
           let result;
           if(args.action==='seal'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
             result={queued:args.items.map(item=>entry(item.core,'seal',{outcome:item.outcome,clear_star:!!item.clear_star,batch}))};q.entries.push(...result.queued);}
+          else if(args.action==='release'||args.action==='release_revoke'){
+            result={queued:args.items.map(item=>entry(item.core,args.action))};q.entries.push(...result.queued);}
           else if(args.action==='unseal'){result={unseal:args.cores.map(core=>entry(core,'reopen'))};q.entries.push(...result.unseal);}
           else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&((args.ids||[]).includes(e.id)||args.batch&&e.batch===args.batch)).map(e=>{e.state='cancelled';return e.id;})};}
           else if(args.action==='resume'){q.paused=null;result={resumed:true};}
@@ -205,6 +207,32 @@
       if(state==='done'&&e.action==='seal'){fx.seals.sealed[e.core]={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:e.via,outcome:answer.outcome};fx.seals.reopened=fx.seals.reopened.filter(c=>c!==e.core);}
       if(state==='done'&&e.action==='reopen'){delete fx.seals.sealed[e.core];fx.seals.reopened.push(e.core);}};
     await refresh();
+    check('Release joins Seal in the same menu, says its words once and explains what stays and the grace',
+      seen(menuItem('CARD02','program-release'))==='📤 Release'&&!!menuItem('CARD02','program-seal')&&
+      /already-frozen.*two-day grace.*Unfinished and pinned.*work write cancels/.test(menuItem('CARD02','program-release').title)&&
+      !menuItem('CARD02','program-release-revoke'));
+    press(menuItem('CARD02','program-release'));await settled('Release');api.inventory(true);
+    check('Release posts one core and the actual device through the seal route, with no seal outcome or star write',
+      JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'release',via:VIA,items:[{core:'CARD02'}]})&&
+      rowLine('CARD02')?.textContent.includes('Release queued')&&!menuItem('CARD02','program-release')&&!menuItem('CARD02','program-seal'));
+    Object.assign(entryOf('CARD02','release'),{state:'running'});await refresh();
+    check('Release progress is not called Sealing',rowLine('CARD02')?.querySelector('.program-seal-state')?.textContent==='Releasing…');
+    finish(entryOf('CARD02','release'),'done',{ok:true,message:'Release recorded.'});await refresh();
+    check('the successful queue receipt offers Revoke release as Undo without sealing or clearing its star',
+      seen(menuItem('CARD02','program-release-revoke'))==='↩ Revoke release'&&!!menuItem('CARD02','program-seal')&&
+      !fx.seals.sealed.CARD02&&!!fx.pins['program:CARD02']&&rowLine('CARD02')?.textContent.includes('Release recorded here'));
+    press(menuItem('CARD02','program-release-revoke'));await settled('Revoke release');api.inventory(true);
+    check('Revoke release posts through the same route with the same device',
+      JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'release_revoke',via:VIA,items:[{core:'CARD02'}]})&&
+      rowLine('CARD02')?.textContent.includes('Revoke release queued'));
+    finish(entryOf('CARD02','release_revoke'),'done',{ok:true,message:'Release revoked.'});await refresh();
+    check('a successful revoke removes that Undo and leaves ordinary Release and Seal available',
+      !menuItem('CARD02','program-release-revoke')&&!!menuItem('CARD02','program-release')&&!!menuItem('CARD02','program-seal')&&!rowLine('CARD02'));
+    press(menuItem('CARD02','program-release'));await settled('Release on an older daemon');
+    finish(entryOf('CARD02','release'),'refused',{ok:false,refusal:{class:'unavailable'},message:'The daemon has no node.freeze.release yet'});await refresh();
+    check('an unavailable release verb is a plain refusal on the existing row, not a crash or a known release',
+      rowLine('CARD02')?.textContent.includes('no node.freeze.release yet')&&!menuItem('CARD02','program-release-revoke'));
+    press(rowLine('CARD02').querySelector('.program-seal-dismiss'));await settled('dismiss Release refusal');api.inventory(true);
     check('⋯ offers Seal, plus Seal and accept only where the card says done with nothing owed, each item saying its words once',seen(menuItem('CARD06','program-seal'))==='🔒 Seal'&&
       seen(menuItem('CARD06','program-seal-accept'))==='✓ Seal and accept'&&!!menuItem('CARD02','program-seal')&&!menuItem('CARD02','program-seal-accept')&&!menuItem('CARD06','program-unseal'));
     check('a running program still offers Seal: the script refuses it plainly',!!menuItem('CARD04','program-seal'));
@@ -220,7 +248,7 @@
     check('a running press says Sealing…, with no Cancel',rowLine('CARD06')?.textContent.includes('Sealing…')&&!rowLine('CARD06').querySelector('.program-seal-cancel'));
     finish(entryOf('CARD06'),'done',reply('completed'));await refresh();
     check('a sealed row carries the marker (no trim date while its ★ holds it), and ⋯ offers Unseal instead of Seal',rowLine('CARD06')?.querySelector('.program-seal-marker')?.textContent===MARKER+'completed'&&
-      seen(menuItem('CARD06','program-unseal'))==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept'));
+      seen(menuItem('CARD06','program-unseal'))==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept')&&!menuItem('CARD06','program-release'));
     check('a finished press raises no toast: the row’s 🔒 marker is the feedback',!toasts().length);
     await refresh();check('the next ten-second answer raises none either, and the finished id is remembered for a reload',!toasts().length&&JSON.parse(fx.store.get('pane_seal_seen') || '[]').includes(entryOf('CARD06').id));
     press(menuItem('CARD06','program-unseal'));await settled('⋯ Unseal');api.inventory(true);

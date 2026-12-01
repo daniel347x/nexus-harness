@@ -70,7 +70,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted seal queue (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline; account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release and Revoke release (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal or release --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again.,
 # ]
 class SealQueue:
     def __init__(self, path=None, lock=None, *, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -127,18 +127,23 @@ class SealQueue:
 
     # ------------------------------------------------------------------ requests
 
-    def submit(self, items, *, via, batch=False):
-        """Queue seals; → the new entries. items: [{core, outcome?, clear_star?}]."""
+    def submit(self, items, *, via, batch=False, action='seal'):
+        """Queue Seal, Release or Revoke release; → the new entries. Seal items also take outcome and clear_star."""
         if via not in VIAS:
             raise QueueError(f'via must be one of {VIAS}')
+        if action not in ('seal', 'release', 'release_revoke'):
+            raise QueueError('action must be seal, release or release_revoke')
         batch_id = uuid.uuid4().hex[:10] if batch else None
         new = []
         for item in items:
+            if not isinstance(item, dict):
+                raise QueueError('each queue item must be an object with a program core')
             core = str((item or {}).get('core') or '')
             outcome = (item or {}).get('outcome') or 'auto'
             if not re.fullmatch(r'[A-Z0-9]{6}', core) or outcome not in OUTCOMES:
                 raise QueueError(f'bad seal item {item!r}')
-            new.append(self._entry(core, 'seal', via, outcome=outcome, clear_star=bool(item.get('clear_star')),
+            new.append(self._entry(core, action, via, outcome=outcome if action == 'seal' else None,
+                                   clear_star=action == 'seal' and bool(item.get('clear_star')),
                                    batch=batch_id))
 
         def change(data):
@@ -226,6 +231,10 @@ class SealQueue:
         return self._change(change)
 
     def argv(self, entry):
+        if entry['action'] in ('release', 'release_revoke'):
+            return ['bash', str(OC_SH), 'release', entry['core'], '--via', entry['via'], '--json',
+                    '--by', 'Dan', '--reason', 'pressed Release in the Manager App'] + (
+                        ['--revoke'] if entry['action'] == 'release_revoke' else [])
         args = ['bash', str(OC_SH), 'seal', entry['core'], '--via', entry['via'], '--json']
         if entry['action'] == 'reopen':
             return args + ['--reopen']

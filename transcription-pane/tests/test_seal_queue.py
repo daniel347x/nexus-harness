@@ -187,6 +187,44 @@ class Queue(unittest.TestCase):
                 self.q.submit(items, via=via)
         assert self.q.status()['entries'] == []
 
+    def test_release_and_revoke_share_submit_persistence_worker_and_reply_contract(self):
+        for via in ('app:desktop', 'app:phone'):
+            queued = self.q.submit([{'core': 'REL001'}, {'core': 'REL002', 'clear_star': True}],
+                                   via=via, batch=True, action='release')
+            assert queued[0]['batch'] and queued[0]['batch'] == queued[1]['batch']
+            self.q = self.make()  # the existing queue file survives a pane restart, without a release store
+            done = self.drain()
+            assert [e['action'] for e in done] == ['release', 'release']
+            assert all(e['state'] == 'done' and not e['clear_star'] and e['outcome'] is None for e in done)
+            for argv in self.child.calls[-2:]:
+                assert argv[2] == 'release'
+                assert argv[4:] == ['--via', via, '--json', '--by', 'Dan', '--reason',
+                                   'pressed Release in the Manager App']
+                assert '--outcome' not in argv and '--no-archive' not in argv and '--clear-star' not in argv
+            undo = self.q.submit([{'core': 'REL001'}], via=via, action='release_revoke')[0]
+            assert self.q.argv(undo)[-1] == '--revoke'
+            assert self.q.run_one()['state'] == 'done'
+
+    def test_release_refusals_and_cancel_use_the_existing_queue(self):
+        self.child.answers = {'REL001': {'ok': False, 'refusal': {'class': 'unavailable'},
+                                         'message': 'The daemon has no node.freeze.release yet'},
+                              'REL002': {'ok': False, 'refusal': {'class': 'account'},
+                                         'message': 'Account writes are blocked'}}
+        queued = self.q.submit([{'core': c} for c in ('REL001', 'REL002', 'REL003')],
+                               via='app:phone', batch=True, action='release')
+        assert self.q.run_one()['state'] == 'refused' and not self.q.status()['paused']
+        assert self.q.run_one()['state'] == 'refused' and self.q.status()['paused']['class'] == 'account'
+        assert self.q.cancel(batch=queued[0]['batch']) == [queued[2]['id']]
+        assert len(self.child.calls) == 2 and self.q.run_one() is None
+
+    def test_invalid_release_batch_writes_nothing(self):
+        for items in ([{'core': 'REL001'}, {'core': 'bad'}], ['REL001']):
+            with self.assertRaises(seal_queue.QueueError):
+                self.q.submit(items, via='app:phone', action='release')
+        with self.assertRaises(seal_queue.QueueError):
+            self.q.submit([{'core': 'REL001'}], via='app:phone', action='other')
+        assert self.q.status()['entries'] == []
+
 
 class Scan(unittest.TestCase):
     def test_scan_keeps_the_last_answer_and_checks_seal_notes_hourly(self):
@@ -373,6 +411,28 @@ class Route(unittest.TestCase):
         program = next(p for g in cards['groups'] for p in g['programs'] if p['core'] == 'STOP01')
         assert (program['group'], program['reason'], program['sealed'], program['seal_outcome'],
                 program['sealed_at']) == ('forgettable', 'sealed · stopped', True, 'stopped', 5)
+
+    def test_release_and_revoke_use_the_same_route_and_ten_second_queue_answer(self):
+        for action in ('release', 'release_revoke'):
+            status, answer = self.request('/api/program-seal', 'POST', {
+                'schemaVersion': 1, 'action': action, 'via': 'app:phone', 'batch': True,
+                'items': [{'core': 'REL001'}, {'core': 'REL002'}]})
+            assert status == 200 and [e['action'] for e in answer['queued']] == [action, action]
+            assert answer['queued'][0]['batch'] == answer['queued'][1]['batch']
+            assert self.queue.run_one()['state'] == 'done'
+            status, cards = self.request('/api/program-cards')
+            assert status == 200 and cards['seals']['queue']['entries'][-2]['action'] == action
+            assert cards['seals']['queue']['entries'][-2]['state'] == 'done'
+            assert 'released' not in cards['seals']  # no second state store or added read channel
+            self.queue.run_one()
+
+    def test_release_keeps_the_existing_json_origin_and_schema_guards(self):
+        base = {'schemaVersion': 1, 'action': 'release', 'via': 'app:desktop', 'items': [{'core': 'REL001'}]}
+        for changes in ({'via': 'manager'}, {'items': []}, {'items': ['REL001']}, {'items': [{'core': 'bad'}]}):
+            status, _ = self.request('/api/program-seal', 'POST', {**base, **changes})
+            assert status == 400
+        status, _ = self.request('/api/program-seal', 'POST', base, {'Origin': 'https://evil.example'})
+        assert status == 403 and not self.queue.status()['entries']
 
 
 if __name__ == '__main__':

@@ -182,6 +182,70 @@ def test_a_command_on_a_daemon_without_the_verbs_says_so_and_changes_nothing(mon
     assert daemon.calls == [("node", "unfreeze", {"handles": ["[ap:AAAAAA]"], "reason": "continues", "by": "w"})]
 
 
+@pytest.mark.parametrize("via", ["app:desktop", "app:phone"])
+@pytest.mark.parametrize("revoke", [False, True])
+def test_release_json_uses_the_seal_reply_and_stamps_dans_device(via, revoke, capsys):
+    verb = "freeze.release_revoked" if revoke else "freeze.release"
+    daemon = Daemon({("node", verb): {"success": True, "event": "release_revoked" if revoke else "release",
+                                     "program": ROOT, "at": "2026-12-01T09:00:00Z", "release": {}}})
+    args = F.parser().parse_args(["release", "PROGRM", "--by", "Dan", "--via", via, "--reason",
+                                  "pressed Release in the Manager App", "--json"] + (["--revoke"] if revoke else []))
+    assert run(F.run(args, daemon)) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 1
+    answer = json.loads(out)
+    assert answer["ok"] is True and answer["refusal"] is None and answer["via"] == via
+    assert answer["action"] == ("release_revoke" if revoke else "release")
+    assert answer["core"] == "PROGRM" and answer["star"] is None
+    assert "Release" in answer["message"] and "Release" in err
+    assert daemon.calls == [("node", verb, {"program": "[ap:PROGRM]", "by": "Dan via " + via,
+                                           "reason": "pressed Release in the Manager App"})]
+
+
+@pytest.mark.parametrize("failure,cls", [("unknown", "unavailable"), ("account", "account"),
+                                        ("refusal", "transient"), ("lost", "uncertain"), ("malformed", "uncertain")])
+def test_release_json_refuses_without_a_traceback(failure, cls, capsys):
+    class Broken(Daemon):
+        async def call(self, family, verb, params=None):
+            if failure == "lost":
+                raise OSError("connection closed before the reply")
+            if failure == "malformed":
+                return "not JSON"
+            return await super().call(family, verb, params)
+
+    daemon = Broken({("node", "freeze.release"): {"success": False, "error": {
+        "code": "account_blocked" if failure == "account" else "freeze_register_unavailable",
+        "message": "Account writes are blocked WFB(3)" if failure == "account" else "register unavailable"}}},
+        live=failure != "unknown")
+    if failure == "unknown":
+        daemon.replies.clear()
+    args = F.parser().parse_args(["release", "[ap:PROGRM]", "--by", "Dan", "--reason", "parked", "--json"])
+    assert run(F.run(args, daemon)) == 1
+    out, err = capsys.readouterr()
+    answer = json.loads(out)
+    assert len(out.splitlines()) == 1 and answer["ok"] is False
+    assert answer["refusal"]["class"] == cls and answer["message"]
+    assert "Traceback" not in out + err
+
+
+def test_release_json_main_redirects_client_noise_and_reports_connection_failure(monkeypatch, capsys):
+    import oc_common
+
+    class Context:
+        async def __aenter__(self):
+            print("client connection transcript")
+            raise OSError("daemon unavailable")
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Context)
+    assert F.main(["release", "[ap:PROGRM]", "--by", "Dan", "--reason", "parked", "--json"]) == 1
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 1 and json.loads(out)["refusal"]["class"] == "uncertain"
+    assert "client connection transcript" in err and "Traceback" not in out + err
+
+
 def test_oc_sh_routes_the_six_names_to_oc_freeze(tmp_path):
     here = Path(F.__file__).resolve().parent
     (tmp_path / "oc.sh").write_text((here / "oc.sh").read_text(encoding="utf-8"), encoding="utf-8")

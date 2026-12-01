@@ -62,6 +62,8 @@
           let result;
           if(args.action==='seal'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
             result={queued:args.items.map(item=>entry(item.core,'seal',{outcome:item.outcome,clear_star:!!item.clear_star,batch}))};q.entries.push(...result.queued);}
+          else if(args.action==='release'||args.action==='release_revoke'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
+            result={queued:args.items.map(item=>entry(item.core,args.action,{batch}))};q.entries.push(...result.queued);}
           else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&((args.ids||[]).includes(e.id)||args.batch&&e.batch===args.batch)).map(e=>{e.state='cancelled';return e.id;})};}
           else if(args.action==='dismiss'){q.entries=q.entries.filter(e=>!args.ids.includes(e.id));result={dismissed:true};}
           else result={};
@@ -134,7 +136,7 @@
     check('Pinned’s Select all adds its two',ticked(C(2))&&ticked(C(3))&&barText().includes('8 selected'));
     // ---- The Actions menu: one item per action that applies, each saying how many of the selection it changes.
     check('Actions ▾ offers each action with its count; a mixed pin selection offers Pin 6 of 8 and Unpin 2 of 8; Seal and accept only where ⋯ would ['+offered().join(' | ')+']',
-      JSON.stringify(offered())===JSON.stringify(['☆ Unstar 8','📌 Pin 6 of 8','📌 Unpin 2 of 8','🔒 Seal 8','✓ Seal and accept 7 of 8'])&&
+      JSON.stringify(offered())===JSON.stringify(['☆ Unstar 8','📌 Pin 6 of 8','📌 Unpin 2 of 8','🔒 Seal 8','📤 Release 8','✓ Seal and accept 7 of 8'])&&
       bar().querySelector('.sidebar-menu-toggle').textContent==='Actions ▾');
     // ---- Pin / Unpin: one marks write each, of exactly the keys it names.
     let posts=marksPosts('showcase').length;press(bulk('pin'));await settled('bulk Pin');await until(()=>!d.querySelector('.program-head[data-anchor="p:'+C(4)+'"]')?.closest('[data-group="programs:favorite"]'),'pinned rows move');
@@ -148,11 +150,30 @@
     check('Unpin posts one write removing all eight',marksPosts('showcase').length===posts+1&&Object.keys(unpinBody.set).length===8&&Object.values(unpinBody.set).every(v=>v===null)&&offered().includes('📌 Pin 8'));
     // ---- Seal and accept: one batch of exactly the programs whose ⋯ offers it, through the server's one queue.
     const VIA=phone?'app:phone':'app:desktop',accepted=[2,3,4,6,7,8,10].map(C);
+    press(bulk('release'));await settled('bulk Release');api.inventory(true);
+    const releaseBody=lastSeal(),released=fx.seals.queue.entries.filter(e=>e.batch===api.state.select.batch);
+    check('Release posts one batch for all eight eligible programs, including the unfinished one, with no seal fields',
+      releaseBody.action==='release'&&releaseBody.via===VIA&&releaseBody.batch===true&&
+      sorted(releaseBody.items.map(i=>i.core))===sorted([2,3,4,6,7,8,9,10].map(C))&&releaseBody.items.every(i=>Object.keys(i).join()==='core'));
+    check('queued releases leave no duplicate Release or Seal in Actions',!bulk('release')&&!bulk('seal')&&barText().includes('Queued 8'));
+    released[0].state='running';await refresh();
+    check('the release batch says Releasing, not Sealing',barText().includes('Releasing 1 of 8'));
+    press(bar().querySelector('.select-bar-cancel'));await settled('cancel queued releases');
+    Object.assign(released[0],{state:'done',ended_at:Date.now()/1000,reply:{ok:true},message:'Release recorded.'});await refresh();
+    check('the completed release keeps stars and ticks and exposes only the receipt-backed Undo',
+      barText().includes('Released 1 of 1')&&offered().includes('↩ Revoke release 1 of 8')&&
+      [2,3,4,6,7,8,9,10].every(i=>!!fx.pins['program:'+C(i)]&&ticked(C(i))));
+    press(bulk('release_revoke'));await settled('bulk Revoke release');
+    const revoked=fx.seals.queue.entries.at(-1);
+    check('bulk Revoke release includes only the known successful app receipt',
+      lastSeal().action==='release_revoke'&&lastSeal().via===VIA&&JSON.stringify(lastSeal().items)===JSON.stringify([{core:released[0].core}]));
+    Object.assign(revoked,{state:'done',ended_at:Date.now()/1000+1,reply:{ok:true}});await refresh();
+    check('revoke completion removes its Undo without sealing anything',!bulk('release_revoke')&&offered().includes('📤 Release 8')&&barText().includes('Revoked release 1 of 1'));
     press(bulk('accept'));await settled('bulk Seal and accept');api.inventory(true);
     const acceptBody=lastSeal();
     check('Seal and accept posts one batch: completed, no star cleared, the owing program left out',acceptBody.action==='seal'&&acceptBody.via===VIA&&acceptBody.batch===true&&
       sorted(acceptBody.items.map(i=>i.core))===sorted(accepted)&&acceptBody.items.every(i=>i.outcome==='completed'&&i.clear_star===false));
-    const batch=fx.seals.queue.entries.filter(e=>e.batch);
+    const batch=fx.seals.queue.entries.filter(e=>e.batch===api.state.select.batch);
     check('the bar says Queued 7 with Cancel, each row says Queued, and Actions now offers Seal 1 of 8 (the one left)',barText().includes('Queued 7')&&!!bar().querySelector('.select-bar-cancel')&&
       head(C(4)).parentElement.querySelector(':scope > .program-seal-line')?.textContent.includes('Queued')&&offered().includes('🔒 Seal 1 of 8')&&!bulk('accept'));
     Object.assign(batch[0],{state:'running',started_at:Date.now()/1000});await refresh();
@@ -166,7 +187,7 @@
     press(bulk('seal'));await settled('bulk Seal');api.inventory(true);
     const sealBody=lastSeal(),rest=[2,3,4,6,7,8,9,10].map(C).filter(c=>c!==batch[0].core);
     check('Seal posts one batch of every unsealed selected program, stopped',sealBody.batch===true&&sorted(sealBody.items.map(i=>i.core))===sorted(rest)&&sealBody.items.every(i=>i.outcome==='stopped'&&i.clear_star===false));
-    const second=fx.seals.queue.entries.filter(e=>e.batch&&e.batch!==batch[0].batch),refusedCore=second[0].core;
+    const second=fx.seals.queue.entries.filter(e=>e.batch===api.state.select.batch),refusedCore=second[0].core;
     for(const e of second){if(e===second[0])Object.assign(e,{state:'refused',ended_at:Date.now()/1000,message:'Running: can’t seal while it runs.',reply:{ok:false,result:'refused',refusal:{class:'running'},star:null}});
       else{Object.assign(e,{state:'done',ended_at:Date.now()/1000,reply:{ok:true,result:'sealed',outcome:'stopped',star:null}});fx.seals.sealed[e.core]={sealed_at:Date.now(),seal:'[ap:SEAL00]',via:VIA,outcome:'stopped'};}}
     await refresh();

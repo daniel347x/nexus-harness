@@ -67,6 +67,10 @@
                 const batch=args.batch?'batch'+(++fixture.sealSeq):null;
                 result.queued=args.items.map(item=>({id:'seal'+(++fixture.sealSeq),core:item.core,action:'seal',state:'queued',batch,via:args.via,
                   outcome:item.outcome,clear_star:item.clear_star,queued_at:fixture.now/1000}));q.entries.push(...result.queued);
+              }else if(args.action==='release'||args.action==='release_revoke'){
+                const batch=args.batch?'batch'+(++fixture.sealSeq):null;
+                result.queued=args.items.map(item=>({id:'seal'+(++fixture.sealSeq),core:item.core,action:args.action,state:'queued',batch,via:args.via,
+                  queued_at:fixture.now/1000}));q.entries.push(...result.queued);
               }else if(args.action==='cancel')for(const entry of q.entries){if(entry.state==='queued'&&((args.ids||[]).includes(entry.id)||args.batch===entry.batch))entry.state='cancelled';}
               else if(args.action==='unseal')for(const core of args.cores)delete fixture.seals.sealed[core];
               else if(args.action==='dismiss')q.entries=q.entries.filter(entry=>!args.ids.includes(entry.id));
@@ -183,7 +187,7 @@
         d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
       }
       show('FULLAA');
-      check(label + ' program menu adds the existing seal and selection actions', !!action('star') && !!action('pin') && !!action('program-seal') &&
+      check(label + ' program menu adds Release beside the existing seal and selection actions', !!action('star') && !!action('pin') && !!action('program-seal') && !!action('program-release') &&
         !!action('program-seal-accept') && !!action('select') && !!action('programs') && !fx.opens.length);
       const held = action('star'); strip.tick(true);
       check(label + ' a repaint preserves the focused menu button', action('star') === held);
@@ -213,6 +217,20 @@
       Object.assign(accepted, {state: 'done', reply: {star: null}}); fx.seals.sealed.DONEAA = {sealed_at: fx.now, outcome: 'completed'}; await refresh();
       show('DONEAA'); click(action('program-unseal')); await settle();
       check(label + ' Unseal reuses the program control', !fx.seals.sealed.DONEAA && post('/api/program-seal').at(-1)[2].action === 'unseal');
+      show('FULLAA'); click(action('program-release')); await settle();
+      request = post('/api/program-seal').at(-1)[2];
+      check(label + ' Running Release posts the actual host device, including the phone inventory frame',
+        request.action === 'release' && request.via === (phone ? 'app:phone' : 'app:desktop') &&
+        JSON.stringify(request.items) === JSON.stringify([{core:'FULLAA'}]));
+      const released = fx.seals.queue.entries.at(-1);
+      released.state = 'running'; await refresh();
+      check(label + ' Running shows the shared release progress', row('FULLAA').textContent.includes('Releasing…'));
+      Object.assign(released, {state:'done', ended_at:fx.now/1000, reply:{ok:true}}); await refresh();
+      show('FULLAA'); click(action('program-release-revoke')); await settle();
+      check(label + ' Running Revoke release is the same queue-backed Undo',
+        post('/api/program-seal').at(-1)[2].action === 'release_revoke' &&
+        post('/api/program-seal').at(-1)[2].via === (phone ? 'app:phone' : 'app:desktop'));
+      Object.assign(fx.seals.queue.entries.at(-1), {state:'done', ended_at:fx.now/1000+1, reply:{ok:true}}); await refresh();
       show('FULLAA'); click(action('select')); await settle();
       click(row('QUICKA').querySelector('.program-select')); strip.tick(true);
       click(row('DONEAA').querySelector('.program-select')); strip.tick(true);
@@ -245,6 +263,12 @@
       click(bar().querySelector('.select-bar-undo-button')); await settle();
       const sortedEntries = entries => JSON.stringify(Object.entries(entries).sort(([a], [b]) => a.localeCompare(b)));
       check(label + ' Undo restores the original whole star entries', sortedEntries(fx.pins) === sortedEntries(original) && post('/api/program-cards/restore').length === 1);
+      bulk('release'); await settle(); request = post('/api/program-seal').at(-1)[2];
+      check(label + ' Running Actions Release uses one eligible batch and the host device',
+        request.action === 'release' && request.batch === true && request.items.length === 3 &&
+        request.items.every(item => Object.keys(item).join() === 'core') &&
+        request.via === (phone ? 'app:phone' : 'app:desktop'));
+      click(bar().querySelector('.select-bar-cancel')); await settle();
       bulk('accept'); await settle(); request = post('/api/program-seal').at(-1)[2];
       const batch = fx.seals.queue.entries.filter(entry => entry.batch === api.state.select.batch);
       check(label + ' bulk accept is one eligible batch with shared progress', request.batch === true && request.items.map(item => item.core).sort().join() === 'DONEAA,FULLAA' &&

@@ -1342,24 +1342,29 @@
     // The seal facts (the index's sealed and reopened programs) and the one server queue ride the ten-second cards answer
     // as `seals`; a press posts /api/program-seal and the server's queue runs the seal script. No poll of its own.
     const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
+    const RELEASE_TITLE="Let this program's finished, already-frozen pages leave Workflowy when the daily archive runs after a two-day grace. Unfinished and pinned pages stay. The program can work again; a later work write cancels the release.";
+    const REVOKE_RELEASE_TITLE='Undo the last Release recorded here for pages that have not moved. Later work may already have cancelled it; this is an app receipt, not a fresh release status check.';
     const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
     // A status's "as of": 14:20 today, else Oct 14 14:20 (clock without the seconds).
     const asOf=seconds=>{const at=clock(seconds);return at.length===8?at.slice(0,5):at;};
     // A card that says finished with nothing owed (the one rule's `completed` half; the script checks it again at the press).
     const cardDone=program=>program?.result?.state==='done' && !!program.owed && !program.owed.items?.length;
-    // One program's seal facts: sealed now (its index entry), reopened, its queued/running entry and its refusal rows.
+    // One program's seal facts and its last successful Release receipt as Undo, not a second release-status store.
     function sealFacts(core) {
       const seals=state.seals.data;if(!seals)return null;
       const entries=(seals.queue?.entries || []).filter(e=>e.core===core);
+      const release=entries.filter(e=>e.state==='done' && e.reply?.ok && ['release','release_revoke'].includes(e.action))
+        .sort((a,b)=>(a.ended_at || 0)-(b.ended_at || 0)).at(-1);
       return {sealed:seals.sealed[core] || null,reopened:seals.reopened.includes(core),
         active:entries.findLast(e=>e.state==='queued' || e.state==='running') || null,
+        release:release?.action==='release'?release:null,
         problems:entries.filter(e=>e.state==='refused' || e.state==='uncertain')};
     }
     // @beacon[
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control for Programs and the shared Running strip: its ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld for a missing or archived seal note), card buttons and status line with Queued / Cancel, Sealing and refusals. Unseal and restore ★ is the seal's Undo when it cleared that star. The optional via records the strip's actual device, including the phone's desktop-inventory frame. Presses stay live-only and use the existing server queue.,
+    //   comment=The one seal control for Programs and the shared Running strip: ⋯ offers Release beside an unsealed program's Seal and Revoke release as the retained successful queue receipt's Undo, never as a fresh release-status claim. Seal / Seal again / Finish / Seal and accept / Unseal, card buttons and status lines keep their existing owners. Progress and refusals share the queue; the optional via records the actual device including the phone's desktop-inventory frame. No release store, new poll or archive-rule change.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Presses need the live list and a running server queue; the marker shows either way.
@@ -1386,6 +1391,8 @@
         }
         if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
         return [press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
+          press('📤 Release','program-release',()=>sealPost({action:'release',via,items:[{core}]},[core]),RELEASE_TITLE),
+          facts.release?press('↩ Revoke release','program-release-revoke',()=>sealPost({action:'release_revoke',via,items:[{core}]},[core]),REVOKE_RELEASE_TITLE):null,
           cardDone(program) || row?.finished?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its record says finished'):null].filter(Boolean);
       }
       if(place==='card') {
@@ -1410,10 +1417,16 @@
         for(const owed of status.owed)line.append(element('span','Owed: '+owed,'program-seal-owed'));
       }
       if(!facts)return line; // 📦 History's own marker only
+      if(live && !facts.sealed && facts.release) {
+        const receipt=element('span','Release recorded here · Undo in ⋯','program-release-receipt');
+        receipt.title=REVOKE_RELEASE_TITLE;line.append(receipt);
+      }
       const active=live && facts.active;
       if(active) {
-        const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen';
-        row.append(element('span',active.state==='running'?(reopen?'Unsealing…':'Sealing…'):(reopen?'Unseal queued':'Queued'),'program-seal-state'));
+        const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen',
+          releasing=active.action==='release',revoking=active.action==='release_revoke';
+        row.append(element('span',active.state==='running'?(reopen?'Unsealing…':releasing?'Releasing…':revoking?'Revoking release…':'Sealing…'):
+          (reopen?'Unseal queued':releasing?'Release queued':revoking?'Revoke release queued':'Queued'),'program-seal-state'));
         if(active.message)row.append(element('span',active.message,'program-seal-message'));
         if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
         line.append(row);
@@ -1434,7 +1447,7 @@
         const data=await json('/api/program-seal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,...body})},Infinity);
         if(data?.schemaVersion!==1)throw Error('invalid seal schema');
         sealUpdate(data);return data;
-      } catch(e) {notice('Seal request was not saved: '+e.message,true);return null;}
+      } catch(e) {notice((body.action==='release' || body.action==='release_revoke'?'Release':'Seal')+' request was not saved: '+e.message,true);return null;}
       finally {for(const core of cores)seals.pending.delete(core);sealRepaint();}
     }
     function sealRepaint() {paintProgramCards(true);inventory();}
@@ -1648,10 +1661,10 @@
     // What each bulk action would do for the ticked programs, from the facts the row's own ⋯ reads: ★ and 📌 from the
     // marks; Seal for every program its ⋯ offers a seal (Finish for a seal missing its index line, Seal again for a
     // lost seal record), none already queued or sealing; Seal and accept only where its ⋯ offers it (cardDone, or the
-    // status scan says finished).
+    // status scan says finished). Release uses the same unsealed, not-queued set, excluding a half-written seal.
     function bulkPlan() {
       const seals=state.seals,live=!state.archive && !!seals.data?.queue;
-      const plan={total:state.select.cores.size,unstar:[],star:[],pin:[],unpin:[],seal:[],accept:[],busy:0};
+      const plan={total:state.select.cores.size,unstar:[],star:[],pin:[],unpin:[],seal:[],release:[],release_revoke:[],accept:[],busy:0};
       for(const core of state.select.cores) {
         if(state.starsAvailable===true)(Object.hasOwn(state.stars,'program:'+core)?plan.unstar:plan.star).push(core);
         if(marks)(Object.hasOwn(state.showcase,'program:'+core)?plan.unpin:plan.pin).push(core);
@@ -1661,6 +1674,7 @@
         if(facts.sealed){if(seals.notes.get(core)?.state==='lost')plan.seal.push({core,outcome:'stopped'});continue;}
         if(row?.finish){plan.seal.push({core,outcome:'auto'});continue;}
         plan.seal.push({core,outcome:'stopped'});
+        plan.release.push({core});if(facts.release)plan.release_revoke.push({core});
         if(cardDone(state.cards.byCore.get(core)) || row?.finished)plan.accept.push({core,outcome:'completed'});
       }
       return plan;
@@ -1669,7 +1683,7 @@
     //   id=opc-pane@bulkRun,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bulk action owner for Programs and the shared Running strip. Unstar uses the cards' exact Clear / Undo; Star and Pin / Unpin use one existing marks batch each. Seal and Seal and accept use one existing SealQueue batch, with progress and Cancel in the same selection bar and the originating host's device label. No confirmation or second action path; ticks stay for another action and each row's Unseal is the seal's Undo.,
+    //   comment=One bulk action owner for Programs and the shared Running strip. Unstar uses the cards' exact Clear / Undo; Star and Pin / Unpin use one existing marks batch each. Seal, Seal and accept, Release and Revoke release use the same SealQueue batch path, progress and Cancel with the host's actual device. Revoke uses retained successful release receipts, not a second store. No confirmation; ticks stay for another action.,
     // ]
     async function bulkRun(what) {
       const select=state.select,targets=bulkPlan()[what];
@@ -1686,7 +1700,9 @@
         } else if(what==='pin' || what==='unpin') {
           await marks.showcase.setMany(Object.fromEntries(targets.map(core=>['program:'+core,what==='pin'?{}:null])));inventory(true);
         } else {
-          const data=await sealPost({action:'seal',via:select.host?.dataset.sealVia || SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
+          const releasing=what==='release' || what==='release_revoke';
+          const data=await sealPost({action:releasing?what:'seal',via:select.host?.dataset.sealVia || SEAL_VIA,batch:true,
+            items:targets.map(({core,outcome})=>releasing?{core}:{core,outcome,clear_star:false})},targets.map(item=>item.core));
           const batch=data?.queued?.find(e=>e.batch)?.batch;if(batch)select.batch=batch;
         }
       } finally {select.busy='';paintSelectBar();}
@@ -1701,7 +1717,7 @@
       const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,drawn=select.host?select.hostDrawn:select.drawn;
       const hidden=[...select.cores].filter(core=>!drawn.has(core)).length;
       const sourceNotice=$('sessions-notice'),problem=select.host && sourceNotice && !sourceNotice.hidden && sourceNotice.dataset.error==='true'?sourceNotice.textContent:'';
-      const kinds=['unstar','star','pin','unpin','seal','accept'];
+      const kinds=['unstar','star','pin','unpin','seal','release','release_revoke','accept'];
       const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy,state.seals.data?.queue?.paused,problem]);
       if(old && (old.dataset.signature===signature || state.actionMenu && old.contains(state.actionMenu.home)))return;
       const bar=element('div',undefined,'program-select-bar');bar.id='sessions-select-bar';bar.dataset.signature=signature;
@@ -1720,22 +1736,27 @@
       item('pin','📌','Pin','Pin these programs to 📌 Pinned · visual only; stars and cards stay unchanged');
       item('unpin','📌','Unpin','Unpin these programs from 📌 Pinned · visual only');
       item('seal','🔒','Seal','Seal each as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on. One at a time on the server; Undo is each row’s ⋯ → 🔓 Unseal.');
+      item('release','📤','Release',RELEASE_TITLE);
+      item('release_revoke','↩','Revoke release',REVOKE_RELEASE_TITLE);
       item('accept','✓','Seal and accept','Seal each as completed: its record says finished. Only the programs whose card says done with nothing owed, or whose status scan says finished. Undo is each row’s ⋯ → 🔓 Unseal.');
       if(items.length) {
         const menu=overflowMenu(items,'Actions for the selected programs','select-bar-menu');
         menu.querySelector('.sidebar-menu-toggle').textContent=select.busy?'Working…':'Actions ▾';line.append(menu);
-      } else if(plan.total)line.append(element('span',plan.busy?'already on their way to a seal':'no action applies to them','select-bar-hint'));
+      } else if(plan.total)line.append(element('span',plan.busy?'already queued or running on the server':'no action applies to them','select-bar-hint'));
       if(plan.total)line.append(cardButton('Select none','select-bar-none',()=>selectTick([...select.cores],false)));
       line.append(cardButton('Done','select-bar-done',()=>selectMode(false)));
       if(entries.length) {
         const row=element('div',undefined,'select-bar-line select-bar-progress'),open=entries.filter(e=>e.state==='queued' || e.state==='running');
+        const action=entries[0].action,releasing=action==='release',revoking=action==='release_revoke',
+          working=releasing?'Releasing':revoking?'Revoking release':'Sealing',
+          done=releasing?'Released':revoking?'Revoked release':'Sealed',failed=releasing?'not released':revoking?'not revoked':'not sealed';
         if(open.length) {
           const started=entries.filter(e=>e.state!=='queued').length,batch=select.batch;
-          row.append(element('span',started?'Sealing '+started+' of '+entries.length:'Queued '+entries.length),
+          row.append(element('span',started?working+' '+started+' of '+entries.length:'Queued '+entries.length),
             cardButton('Cancel','select-bar-cancel',()=>void sealPost({action:'cancel',batch})));
         } else {
           const refused=entries.filter(e=>e.state==='refused' || e.state==='uncertain').length;
-          row.append(element('span','Sealed '+(entries.length-refused)+' of '+entries.length+(refused?' · '+refused+' not sealed: each says why on its row':'')),
+          row.append(element('span',done+' '+(entries.length-refused)+' of '+entries.length+(refused?' · '+refused+' '+failed+': each says why on its row':'')),
             cardButton('✕','select-bar-dismiss',()=>{select.batch=null;paintSelectBar();}));
         }
         bar.append(row);
