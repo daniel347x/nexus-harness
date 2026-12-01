@@ -5973,7 +5973,8 @@
         readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':'claude');return data;},
         validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
         keepReading:()=>!!state.roundsShown,
-        changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();}};
+        changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();},
+        offerUndo:(button,o)=>globalThis.opcSeenLatest?.offerUndo?.(doc,button,o) || null};
     }
     // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
     // (managerConversation; D1), watched by the first stamped item key on the page; null anywhere else, so nothing there
@@ -5996,8 +5997,8 @@
     async function historyOutline(background=false) {
       return roundsOwner?.start({background});
     }
-    // Mark all read's existing gate, which U27 removes: the outline reached the window once, or its last read ended (failed included). Whether a count is complete is roundsOwner.total().complete, never this.
-    const outlineSettled=()=>{const o=roundsOwner?.outline();return !!o && (o.ready || o.tried && !o.reading);};
+    // The outline's own repaint identity: both pass keys change whenever its state, end, reach or read progress moves.
+    const outlineKey=()=>{const o=roundsOwner?.outline();return o?[o.state,o.end,o.ready,o.tried,o.reading].join(':'):'';};
     const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.
     function trackRows(rows,live) {
@@ -6018,7 +6019,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. The pill's total reaches its Programs row only when the owner says it is complete; the owner's outline notification recounts it at once, with new rows or none. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline settling, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
+    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. The pill's total reaches its Programs row only when the owner says it is complete; the owner's outline notification recounts it at once, with new rows or none. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline's own state, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
     function latestBadge() {
       const keys=state.passKeys || (state.passKeys={});
@@ -6029,7 +6030,7 @@
       let ledgerRan=false,listRan=false;
       // The ledger: the window, the outline's view and state, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
       const ledgerKey=()=>[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,roundsOwner?.outlineView(),roundsOwner?.outline()?.state,
-        state.liveState?.background_tasks,outlineSettled(),state.readsRev,state.cueRev,...geo];
+        state.liveState?.background_tasks,outlineKey(),state.readsRev,state.cueRev,...geo];
       if(!samePass(ledgerKey(),keys.ledger)) {
         const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
         state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
@@ -6063,10 +6064,10 @@
           {epoch:state.epoch,outline:roundsOwner?.outlineView(),notes:globalThis.opcItemStars}));
       }
       // The open list is rewritten only when something it shows moved: its rounds' version, membership, stars, the round last
-      // opened, a stale or blocked banner, the outline settling, the conversation itself, its own width or height.
+      // opened, a stale or blocked banner, the outline's own state, the conversation itself, its own width or height.
       const list=state.roundsShown?$('history-rounds-list'):null;
       const listKey=[state.rounds?.version,state.roundsShown,state.roundsStarred,state.starsRev,state.roundsOpened?.key,state.roundsOpened?.id,
-        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineSettled(),state.session,list?.clientWidth,list?.clientHeight];
+        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineKey(),state.session,list?.clientWidth,list?.clientHeight];
       if(state.roundsShown && !samePass(listKey,keys.list)) { keys.list=listKey; paintRoundsPanel(); listRan=true; }
       roundsHost(listRan);
     }
@@ -6113,7 +6114,7 @@
       const list=$('history-rounds-list');if(open)list.replaceChildren();
       // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
       state.roundsUnsubscribe?.();state.roundsUnsubscribe=open?globalThis.opcItemStars?.subscribe?.(()=>{if(state.roundsShown)paintRoundsPanel();}) || null:null;
-      if(open)void historyOutline();  // also before the first paint: Mark all read waits for it
+      if(open)void historyOutline();  // the outline starts here; nothing waits for it
       latestBadge();  // paints the open panel; the rounds not on the page join the list as their outline arrives
       if(open) {
         // Place only the list; the pop-up focuses the placed row or Latest if no target was found.
@@ -6194,8 +6195,8 @@
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
         hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource}):0;
-      // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
-      const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !outlineSettled() || !s.total;}
+      // Mark all read: only with a store; it acts from the tap and never waits for the outline.
+      const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !s.total;}
       $('history-rounds-empty').hidden=shown>0;roundsHead(s);
       // Red while any round is unread, and then a click target (Enter too) that brings the first unread round into view.
       const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
@@ -7427,10 +7428,9 @@
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
-        // Mark all read keeps the panel open (Dan, 2026-11-21): its Undo is the inline control beside this button for
-        // ten seconds — no floating toast over the conversation.
-        $('history-rounds-seen').onclick=()=>{const reads=roundReads(),s=state.rounds;
-          if(state.session)void globalThis.opcSeenLatest?.markAllRead?.(document,s,reads,seen(),$('history-rounds-seen'));};
+        // Mark all read keeps the panel open (Dan, 2026-11-21): its Undo stays beside the button while the operation
+        // runs and about ten seconds after its last change — no floating toast over the conversation.
+        $('history-rounds-seen').onclick=()=>{if(state.session){seen()?.quiet?.();void roundsOwner?.markAllRead({button:$('history-rounds-seen')});}};
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
         // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
         // round while any is unread, else at your place (seen-latest.js placeOpening).
