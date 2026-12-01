@@ -453,6 +453,127 @@ def test_a_finish_rings_once_however_soon_its_session_goes_through_a_real_keeper
         assert verdicts[-1]["said"] == "its session is gone after its Result"
 
 
+# ------------------------------------------------------------------------- a finish rings once ([ap:3TFNU7])
+
+RESULT2 = "[ap:RES0L2]"
+
+
+def listed(monkeypatch, records) -> None:
+    """The records feed's children through the production adapter (WorkflowyRecords.children) over the cache
+    listing's own rows (oc_common.cached_children: uuid, name, created, depth), as the live keeper reads a root."""
+    import asyncio
+
+    import oc_common
+    from engine.meta.feeds import WorkflowyRecords
+
+    async def cached_children(wf, handle):
+        return handle, [dict(r) for r in records.roots[handle]["listing"]]
+    monkeypatch.setattr(oc_common, "cached_children", cached_children)
+    adapter = WorkflowyRecords()
+    adapter._run = lambda work: asyncio.run(work(None))
+    records.children = adapter.children
+
+
+def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_still_rings_through_a_real_keeper(
+        monkeypatch):
+    """[ap:3TFNU7] through the real path ([ap:RVDI86]): a real keeper pass, a real Switchboard, the shipped table,
+    the inbox's real ring and a scripted host record, replaying Read Aloud [ap:PS9E2E] on 12-01. Its finish rang with
+    its Result socket read from the note (landed, its marker, its For the human pointer). Later a write under the
+    root made Meta index the program's sockets from the root's listing, titles only (no marker), and a message from
+    inside its program woke its Conductor, which recorded it and stopped: that turn end read the socket as not landed
+    and rang the same Result again (📥631, B0196.1). Now the same finish is no news (seat.rested, peer, log only),
+    and a real new finish, a second leg's Result, still rings once."""
+    import oc_inbox_agent as ia
+    from engine.switchboard import watches as W
+    from test_engine_watches import CLAUDE, QUICK, card, row
+    s, _ = wired()
+    monkeypatch.setattr(ia, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=T0 - 3600)
+    s.hand_over("primary", to=P, title="Manager-Session-348", ending="adopted", tell=False, now=T0 - 3600)
+    record = dict(ENDED_DONE)
+    feeds = {**memory_feeds(), "claude": scripted_host(record)}
+    records = feeds["records"]
+    root = {"name": f"{PROG} ⚡ QUICK · Demo #prog", "note": QUICK.format(state="working", more=""),
+            "id": "root-demo", "registry": [row(1, COND)], "listing": []}
+    records.roots[PROG] = root
+    listed(monkeypatch, records)
+    rings: list = []
+    k = keeper(s, meta={"feeds": feeds},
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+                            "settle": lambda now: {}, "restarts": lambda: [],
+                            "stall": lambda target, now: {"stalled": False, "why": "active"}})
+    host = feeds["claude"]
+
+    def write(target, parent=None, kind="edit"):
+        feeds["journal"].append({"kind": kind, "outcome": "accepted", "target": target, "parent": parent})
+
+    def lands(socket, node, leg, human, at):
+        """A leg's Result: its socket's note gains the heading, then the Conductor's quick_state and 📇 card."""
+        records.sockets[socket] = {"name": f"{socket} ⚖️ RESULT · Demo · Leg {leg} · done #prog-result",
+                                   "note": "the task\n" + "\n" * 8 + f"## Result\n\nFor the human → {human}\n"}
+        write(node, "root-demo")
+        root["note"] = QUICK.format(state="done", more=f"  result: '{socket}'\n")
+        records.cards[PROG] = {"result": {"state": "done", "at": at, "text": f"Leg {leg} is done."},
+                               "owed": {"items": ["Dan: reload the App"]}}
+        write("root-demo")
+
+    def turn(uuid, stamp, at):
+        """An input wakes the Conductor; it works, then stops (its turn on that input ended cleanly)."""
+        host.take_input(COND, uuid, stamp, busy=True)
+        k.run_pass(at)
+        record["last_input_uuid"] = uuid
+        host.put({**host.session(COND), "busy": False})
+        k.run_pass(at + 60)
+        k.run_pass(at + 60 + W.HANDOVER_GRACE + 1)            # a Conductor's turn end waits out the handover grace
+
+    def verdicts():
+        return [(e["kind"], e["cause"], e["delivery"]) for e in s.store.events()
+                if e["module"] == "sb" and e["kind"].startswith(("seat.", "socket."))]
+
+    k.run_pass(T0 - 20)                                       # the process's first pass: its table read, Meta's cursors
+    W.register(s.store, key="DEMO01", target=COND, program=PROG, conductor=True, by="oc.sh quick", now=T0 - 15)
+    host.receipts[(COND, "u1")] = {"stamp": CLAUDE["launch"]}
+    host.put(card(COND, PROG, T0 - 10, busy=True, last_input_uuid="u1"))
+    write("root-demo")
+    k.run_pass(T0)                                            # it started on its launch
+    lands(RESULT, "sock1-uuid", 1, "[ap:HUMAN1]", T0 + 50)
+    host.put({**host.session(COND), "busy": False})           # its turn ends: the finish
+    k.run_pass(T0 + 60)
+    k.run_pass(T0 + 60 + W.HANDOVER_GRACE + 1)
+    assert [(r["kind"], r["event"]) for r in rings] == [("result", "socket.landed")]
+    assert ia.load()["items"]["1"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT} · For the human "
+                                                         f"→ [ap:HUMAN1]")
+
+    # a note filed under the root: Meta reads the root's listing and indexes the sockets it has not seen, titles only
+    root["listing"] = [{"uuid": "sock1-uuid", "depth": 1, "created": T0 - 30,
+                        "name": records.sockets[RESULT]["name"]},
+                       {"uuid": "note-uuid", "depth": 1, "created": T0 + 500, "name": "📝 a peer's landing report"}]
+    write("note-uuid", "root-demo", kind="create")
+    k.run_pass(T0 + 500)
+    turn("u2", CLAUDE["Conductor's steer"], T0 + 600)        # another program's Conductor reports to it (peer)
+    assert len(rings) == 1 and verdicts()[-1] == ("seat.rested", "peer", "log only")
+    watch = W.find(s.store, PROG)
+    assert (watch["facts"]["landed"], watch["facts"]["finish"]["marker"]) == ("none", "9:## Result")   # read titles only,
+    assert len(ia.load()["items"]) == 1                       # yet the finish it said is held: nothing reached the inbox
+
+    # a real new finish: Leg 2's socket is filed under the root, its worker lands there, the Conductor names it
+    root["listing"].append({"uuid": "sock2-uuid", "depth": 1, "created": T0 + 700,
+                            "name": f"{RESULT2} ⚖️ DISPATCHED · Demo · Leg 2 #prog-result"})
+    records.sockets[RESULT2] = {"name": root["listing"][-1]["name"], "note": "the task\n"}
+    write("sock2-uuid", "root-demo", kind="create")
+    host.take_input(COND, "u3", CLAUDE["Manager's Dan rules"], busy=True)   # Dan's go for Leg 2
+    k.run_pass(T0 + 700)
+    lands(RESULT2, "sock2-uuid", 2, "[ap:HUMAN2]", T0 + 900)
+    k.run_pass(T0 + 900)                                      # its landing, then the Conductor's records
+    record["last_input_uuid"] = "u3"
+    host.put({**host.session(COND), "busy": False})
+    k.run_pass(T0 + 960)
+    k.run_pass(T0 + 960 + W.HANDOVER_GRACE + 1)
+    assert [(r["kind"], r["event"], r["class"]) for r in rings] == [("result", "socket.landed", "batch")] * 2
+    assert verdicts()[-1] == ("socket.landed", "dan", "batch")
+    assert ia.load()["items"]["2"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT2}")
+
+
 # ---------------------------------------------------------------------------------- a turn that ended on an error
 
 OC = "ses_dcf66a5a9ffeQSWKm9kCwfHjJm"   # [ap:FEJ9TL]-004 (Grok 4.7): its turn ended on this error at 10:07:59 UTC

@@ -419,6 +419,26 @@ def test_after_a_relay_a_stop_with_new_information_still_rings_and_one_without_i
         assert kinds(store)[-1] == ("seat.rested", "relay")
 
 
+def test_the_same_finish_read_without_its_landing_rings_nothing_either_way_and_a_second_landing_still_rings():
+    """[ap:3TFNU7] (Read Aloud [ap:PS9E2E], JT1JA8 and EU5RD2 on 12-01): a finish rings once, whatever woke its
+    Conductor and whatever its socket's reading shows. After it rang, a wake whose reading of the Result socket shows
+    no landing (Meta's row from the root's listing, titles only) rings nothing and never unsays it; the landing read
+    again later rings nothing either; a second landing on the same socket (its marker line moved) still rings."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result"), T0)
+    run(sb, world.turn("running", "2:peer", CLAUDE["Conductor's steer"]), T0 + 600)
+    run(sb, world.turn("done", landed="none", heading=None), T0 + 700)          # read without its landing
+    assert [r["kind"] for r in world.rings] == ["result"] and kinds(store)[-1] == ("seat.rested", "peer")
+    run(sb, world.turn("running", "3:ask", CLAUDE["worker question"]), T0 + 800)
+    run(sb, world.turn("done", landed="Result", heading="9:## Result"), T0 + 900)   # read whole again
+    assert [r["kind"] for r in world.rings] == ["result"] and kinds(store)[-1] == ("seat.rested", "ask")
+    run(sb, world.turn("running", "4:steer", CLAUDE["fork's steer"]), T0 + 1000)
+    run(sb, world.turn("done", heading="30:## Result"), T0 + 1100)                 # a second landing
+    assert [r["kind"] for r in world.rings] == ["result", "result"] and kinds(store)[-1] == ("socket.landed", "manager")
+
+
 # ------------------------------------------------------------------ doubt rings; a stall rings once
 
 def test_an_input_of_unknown_cause_rings_and_unreadable_facts_ring():

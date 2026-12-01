@@ -1239,8 +1239,10 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   at each watched Conductor or seat every pass, follows a handover to the program's newest Conductor, and journals each
   new input with its **cause**, read from its send stamp: the inbox's relay, a question (`oc.sh ask`), Dan's ruling, a
   Manager's steer, a launch or resume, a notice, a message from inside the program, or unknown. A turn end **rings only
-  when the program's facts changed**: a new Result, a changed Result heading or a new Owed entry (`[ap:X] finished,
-  Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death (gone). After
+  when the program's facts changed**: a finish the watch has not said (a new Result, a rewritten card Result, a second
+  landing on its socket; the same finish read again, however its socket reads, rings once only) or a new Owed entry
+  (`[ap:X] finished, Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death
+  (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
   after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
   (logged). In doubt (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the

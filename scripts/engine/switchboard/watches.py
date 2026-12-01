@@ -14,7 +14,8 @@ What a caller learns:
   ``lapse_claims``); a waiter's row (``open_row``, ``close_row``). ``on_duty(w)``: unit 1's rows (owner ``manager``,
   delivered), the only ones these watches ring, re-register, find or claim: a mirrored row is the doorbell rule's.
 - ``cause(stamp)``: a send stamp → relay · ask · dan · manager · resume · notice · peer · unknown (Meta's rule).
-- ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff).
+- ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff); a finish is compared
+  as ``finish`` names it, against the one the watch holds (``held``, kept with its facts), so it rings once.
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
 
 What it hides: the turn's cause (the most-ringing of the inputs since its last turn end), the handover grace (a
@@ -267,10 +268,41 @@ def derived(s: dict) -> str | None:
 
 
 # @beacon[
+#   id=engine-sb@finish,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A finish rings once ([ap:3TFNU7]): the finish a facts snapshot shows, as its identity (None: it shows none): the Result's handle, the card's Result part (its state and when it was written) and the Result socket's landing marker, None when the reading did not see a landing (Meta indexes a program's older sockets from its root's listing without reading their notes). Two readings are one finish when handle and card part agree and their markers do not both show and differ (a second landing on one socket moves its marker; a reading that saw no landing moves nothing). The watch holds the finish it said (held): a new one replaces it, the same one keeps the marker either reading saw, and a reading that shows none never unsays it.,
+# ]
+def finish(s: dict | None) -> dict | None:
+    """The finish ``s`` shows: {result, card: [state, at], marker}, or None."""
+    if not s or not _finished(s):
+        return None
+    return {"result": s.get("result"), "card": [s.get("card_state"), s.get("card_at")], "marker": s.get("heading")}
+
+
+def _said(base: dict | None) -> dict | None:
+    """The finish a watch holds: the one its facts keep, else (facts kept before they held one) the one they showed."""
+    return (base["finish"] if "finish" in base else finish(base)) if base else None
+
+
+def _same(said: dict, seen: dict) -> bool:
+    return ((said.get("result"), said.get("card")) == (seen.get("result"), seen.get("card"))
+            and not (said.get("marker") and seen.get("marker") and said["marker"] != seen["marker"]))
+
+
+def held(base: dict | None, now: dict) -> dict | None:
+    """The finish a watch holds once it decided on ``now`` (see ``finish``)."""
+    seen, said = finish(now), _said(base)
+    if seen is None or said is None:
+        return seen or said
+    return {**seen, "marker": said.get("marker") or seen.get("marker")} if _same(said, seen) else seen
+
+
+# @beacon[
 #   id=engine-sb@facts_changed,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (a HALT, or its question changed), partial, result (a new Result, or a Result whose heading, handle or card changed; the heading is the socket's marker line, so a second landing rings), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
+#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (a HALT, or its question changed), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
 # ]
 def facts_changed(base: dict | None, now: dict) -> list[str]:
     """→ the changes that ring, in order (empty: nothing the facts hold changed)."""
@@ -287,8 +319,8 @@ def facts_changed(base: dict | None, now: dict) -> list[str]:
     if now.get("landed") == "PARTIAL" and (base is None or (now["landed"], now["heading"], now["result"])
                                            != (base.get("landed"), base.get("heading"), base.get("result"))):
         found.append("partial")
-    key = ("result", "landed", "heading", "card_state", "card_at")
-    if _finished(now) and (base is None or tuple(now.get(k) for k in key) != tuple(base.get(k) for k in key)):
+    seen, said = finish(now), _said(base)
+    if seen is not None and (said is None or not _same(said, seen)):
         found.append("result")
     if now.get("question") and "halt" not in found and (base is None or now["question"] != base.get("question")):
         found.append("question")
@@ -310,7 +342,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer; a session gone after its program finished rings what this watch has not said yet (a finish first seen at its end, even after a newer turn end replaced the pending one, is socket.landed) and rests once its finish has rung. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold, so a turn end of a finished program whose Result is unchanged is no news whatever woke it), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer; a session gone after its program finished rings what this watch has not said yet (a finish first seen at its end, even after a newer turn end replaced the pending one, is socket.landed) and rests once its finish has rung. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -536,6 +568,7 @@ class Watches:
         facts = self._facts(w)
         snap = snapshot(facts)
         found = facts_changed(w.get("facts"), snap)
+        snap["finish"] = held(w.get("facts"), snap)   # kept with the facts: the finish this watch has said
         why = self._cause(w, mark, pending)
         phase, reasons = pending.get("phase"), pending.get("reasons") or []
         mark["classified"] = pending["event"]
