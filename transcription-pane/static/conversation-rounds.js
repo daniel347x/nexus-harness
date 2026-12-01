@@ -27,7 +27,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, captured receipts restored even after leaving); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
+  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, captured receipts restored even after leaving, Undo offered until submitted writes settle and through its final close window); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -277,7 +277,8 @@
       const text = 'Marked ' + op.marked + ' read' +
         (op.status === 'running' ? ' · finding older rounds…' : endings[op.reason] || '') +
         (op.uncertain ? ' (completion uncertain)' : '');
-      const settled = op.status !== 'running';
+      // Leaving or outline failure stops discovery, not writes already submitted to the marks client's lane.
+      const settled = op.status !== 'running' && !op.chunks.some(chunk => chunk.state === 'inFlight');
       if (state.offer) state.offer.say(text, {settled});
       else if (!state.offered && op.chunks.some(chunk => chunk.receipt?.chunks.some(part =>
         part.state === 'confirmed' || part.state === 'uncertain'))) {
