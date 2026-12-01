@@ -65,10 +65,13 @@ The excerpt budget does not limit explicit Progress. Halted and running Results
 leave an omitted Progress alone.
 
 Reports lists the program's HTML reports and is written only by their door, `oc.sh html`:
-newest first, at most `REPORT_LINES` (5) report lines, the ones that leave counted on one
+newest creation first, at most `REPORT_LINES` (10) report lines, the ones that leave counted on one
 closing line (each report keeps its page, its folder in Git and its address; the `#prog-html`
-tag is the complete list). A report landed again moves to the top; a line Dan edits by hand
-is kept as he wrote it. `oc.sh card` has no flag that adds a line. A Result ends with one line
+tag is the complete list). A report landed again keeps its known creation order; undated legacy
+reports keep their relative order after dated reports (a new undated line still leads the undated
+ones). A line Dan edits by hand is kept as he wrote it. Existing folded counts are retained, not
+expanded by a historical scan; later report writes can fill the ten available slots. `oc.sh card`
+has no flag that adds a line. A Result ends with one line
 when its call names a report or says why there is none: `HTML report → ‹name› · [ap:‹ID›] ·
 ‹address›` (with ` (being written)` until the report lands; the landing removes the mark and
 leaves the Result's stamp) or `HTML report: none — ‹why›`. An older reader (a process that
@@ -142,7 +145,7 @@ pass `kind='quick'` before oc_quick writes the root policy. Subsequent sync read
 policy through the existing `oc_common.quick_policy`; promotion changes kind to
 full without moving/replacing the card.
 
-**HTML reports:** `report_add={id, name, address | since}` (the door's only; `since` is
+**HTML reports:** `report_add={id, name, address | since, created_at?}` (the door's only; `since` is
 the Eastern `HH:MM` it was opened, epoch seconds are formatted so) puts that report first
 in Reports, replacing a line with the same identifier; a program with no card is refused
 as a new card without Purpose is. `report='[ap:ID]'` (a report on this card, landed or
@@ -162,7 +165,7 @@ neither and may carry either. It ships `False` and is switched on by one line at
  purpose: {text, at, by, rev},
  progress: {text, at, by} | null,
  result: {text, at, by, state: done|halted|running} | null,
- reports: {items: [{id, name, address} | {id, name, since} | {earlier: N} | {text}], at, by} | null,
+  reports: {items: [{id, name, address, created_at?} | {id, name, since, created_at?} | {earlier: N} | {text}], at, by} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
  resumed_at, workflowy_modified, written_at, source: write|sync|fresh}
@@ -175,6 +178,18 @@ first Purpose has rev 1. `items: []` is Owed none. `state_seen` is an observatio
 of quick_state, not another owner of its state or a second Owed record.
 Its `updated` stamp may be minute-, second- or ISO-precision (including a YAML
 datetime); the recorded precision is retained, not rounded to the minute.
+
+`created_at` is optional report creation metadata in epoch seconds, from that report Anchor
+Point's own `createdAt`, never the opener/reuse clock, publication, file mtime, the Reports stamp
+or the time-of-day `since`. The HTML door reads it once from the existing cache when updating
+cards, including reports opened under another page. Card writes and syncs also heal it from the
+direct report children already loaded by `_terrain`, retaining known prior values by ID when
+the node is not a direct child. It survives replacing `since` with a landed address. Creation
+metadata alone does not alter the Reports part's precise clock.
+The note grammar stays unchanged for older readers. Losing the local projection can therefore
+lose this metadata until the next heal (direct children) or report publication (other placements);
+the App says **Creation time unavailable** meanwhile. No date is guessed, no folded report is
+restored automatically, and there is no second inventory.
 
 Writes hold `‹lock_dir›/program-cards/CORE.lock` in WSL (fcntl flock; separate stable file, never
 the replaced JSON inode), read the live note before editing, then write the
@@ -275,11 +290,12 @@ confirmation dialog or stale-cache refusal.
 
 - `GET /api/program-cards`:
   `{schemaVersion, as_of, groups: [{key, programs: [{core, title, kind, group,
-  reason, live, sealed, mark, purpose, progress, result, owed, card, root,
-  from_workflowy_at}]}]}`. All favorites, including tucked-away ones; local-only.
+  reason, live, sealed, mark, purpose, progress, result, reports, owed, card, root,
+  from_workflowy_at}]}], reports: {CORE: [items]}}`. All favorites, including tucked-away
+  ones; the report index includes all loaded local cards, starred or not; local-only.
 - `GET /api/program-cards/progress?cores=A,B,…`: the listed programs' progress
   lines from local cards, `{schemaVersion: 1, as_of, progress: {CORE: {text, at,
-  by}}}`; a core with no card or no progress is absent. At most 64 cores; a bad
+  by}}, reports: {CORE: [items]}}`; each map omits a missing part. At most 64 cores; a bad
   core or any other query key is refused with 400. Local-only, never Workflowy.
 - `GET /api/program-cards?core=CORE[&fresh=1]`: one program, starred or not;
   single fresh daemon re-read/heal. Never refresh every favorite from Workflowy

@@ -1108,16 +1108,50 @@ def test_an_older_reader_folds_reports_into_the_result_and_files_the_program_the
     assert pc.group(folded, **facts) == pc.group(original, **facts) == pc.group(complete, **facts)
 
 
-def test_reports_keep_five_lines_newest_first_and_count_the_rest():
-    card = with_reports(parts(), *(landed(f'RPT00{n}') for n in range(1, 8)))
+def test_reports_keep_ten_lines_newest_first_and_count_the_rest():
+    card = with_reports(parts(), *(landed(f'RPT{n:03d}') for n in range(1, 13)))
     items = card['reports']['items']
-    assert [i.get('id') for i in items[:5]] == ['RPT007', 'RPT006', 'RPT005', 'RPT004', 'RPT003']
-    assert items[5:] == [{'earlier': 2}]
-    assert pc.render_note(card).count('\n- ') == 6
+    assert [i.get('id') for i in items[:10]] == [f'RPT{n:03d}' for n in range(12, 2, -1)]
+    assert items[10:] == [{'earlier': 2}]
+    assert pc.render_note(card).count('\n- ') == 11
     assert '- +2 earlier, tagged #prog-html under this program\n\n' in pc.render_note(card)
-    card = with_reports(card, landed('RPT008'))
+    card = with_reports(card, landed('RPT013'))
     assert card['reports']['items'][-1] == {'earlier': 3}
     assert pc.parse_note(pc.render_note(card))['reports'] == card['reports']
+
+
+def test_reports_creation_order_survives_relanding_and_keeps_legacy_text():
+    card = with_reports(parts(), landed('OLD001'), landed('OLD002'))
+    card['reports']['items'] += [{'text': 'A hand-edited report line stays.'}, {'earlier': 4}]
+    for n in (7, 2, 9, 1, 6, 3, 10, 4, 8, 5):
+        card = with_reports(card, {**landed(f'RPT{n:03d}'), 'created_at': AT + n})
+    assert [i['id'] for i in card['reports']['items'] if 'id' in i] == [f'RPT{n:03d}' for n in range(10, 0, -1)]
+    assert card['reports']['items'][-2:] == [{'text': 'A hand-edited report line stays.'}, {'earlier': 6}]
+    card = with_reports(card, landed('RPT006', 'The renamed report, landed again'))
+    assert [i['id'] for i in card['reports']['items'] if 'id' in i] == [f'RPT{n:03d}' for n in range(10, 0, -1)]
+    assert card['reports']['items'][4]['created_at'] == AT + 6
+    assert card['reports']['items'][-1] == {'earlier': 6}
+
+
+def test_report_creation_metadata_preserves_note_grammar_and_precise_part_clock():
+    card = with_reports(parts(), {**landed('RPT001'), 'created_at': AT - 86400}, at=AT + 300.125)
+    note = pc.render_note(card)
+    assert 'created_at' not in note and ' · created ' not in note
+    parsed = pc.parse_note(note)
+    assert 'created_at' not in parsed['reports']['items'][0]
+    healed = pc._retain_precision(parsed, card, modified=AT + 400)
+    assert healed['reports'] == card['reports']
+    rebuilt = pc._retain_precision(pc.parse_note(note), None, children=[
+        {'name': '[ap:RPT001] 🖼️ HTML report', 'createdAt': AT - 86400, 'modifiedAt': AT + 86400}])
+    assert rebuilt['reports']['items'][0]['created_at'] == AT - 86400
+    missing = pc._retain_precision(pc.parse_note(note), None)
+    assert 'created_at' not in missing['reports']['items'][0]
+
+
+@pytest.mark.parametrize('created', [True, '2026-01-15', float('nan'), float('inf')])
+def test_report_creation_metadata_rejects_non_timestamp_values(created):
+    with pytest.raises(ValueError, match='creation time in epoch seconds'):
+        with_reports(parts(), {**landed('RPT001'), 'created_at': created})
 
 
 def test_the_same_report_is_replaced_and_moved_first_never_repeated():

@@ -1191,12 +1191,13 @@
     //   id=opc-pane@programReports,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one Reports list for cards and both row icons: report names are ordinary new-tab links to their stored addresses, View opens their Anchor Points through the existing host bridge, and IDs copy. Missing addresses stay visible and explicit, with unfinished start times; earlier and hand-edited lines stay text. An anchor opens the native popover in its visible document, never the hidden inventory frame or Running details card; no read or store.,
+    //   comment=The one Reports list for cards and both row icons: full wrapping names link directly to stored addresses, creation metadata is shown in New York with ET and an honest unknown for old items, View uses the existing host bridge, and IDs copy. Missing addresses and unfinished start times stay explicit; earlier and hand-edited lines stay text. An anchor opens the wide responsive native popover in its visible document; no read or store.,
     // ]
     function programReports(reports,anchor=null) {
       if(anchor && !anchor.isConnected)return null;
       const host=anchor?.ownerDocument || doc,win=host.defaultView || view;
       const list=host.createElement('ul');list.className='program-reports-list';list.setAttribute('data-opc-no-handles','');
+      const createdFormat=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
       for(const item of reports || []) {
         const row=host.createElement('li');
         if(item.id) {
@@ -1230,7 +1231,11 @@
               area.remove();
             }
           };
-          row.prepend(name);row.append(id,record);
+          const date=Number.isFinite(item.created_at)?new Date(item.created_at*1000):null,known=date && Number.isFinite(date.getTime());
+          const created=host.createElement(known?'time':'span');created.className='program-report-created';
+          created.textContent=known?'Created '+createdFormat.format(date)+' ET':'Creation time unavailable';
+          if(known)created.dateTime=date.toISOString();
+          row.prepend(name,created);row.append(id,record);
         } else row.textContent=Object.hasOwn(item,'earlier')?'+'+item.earlier+' earlier, tagged #prog-html under this program':item.text;
         list.append(row);
       }

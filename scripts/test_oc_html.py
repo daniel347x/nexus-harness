@@ -215,7 +215,8 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     assert rest.endswith('## Result: what you read, whom you asked, what you checked yourself, what you inferred.')
     assert (world['repo'].path / quick).is_dir()
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '17:29'}]
+    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '17:29', 'created_at': page['createdAt']}]
+    assert page['createdAt'] == T0 != world['clock']['now'], 'creation is not the opener clock'
 
 
 @pytest.mark.parametrize('change,message', [
@@ -434,7 +435,7 @@ def test_a_landing_end_to_end(world):
     assert page.endswith(f'## Result\n\n{line}')
     assert note(world, '[ap:HUMAN1]') == f'What changed, in plain words.\n\n{line}\n\nFull record → [ap:SUBJ01]'
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001')}]
+    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001'), 'created_at': T0}]
 
 
 def test_a_second_landing_changes_nothing(world):
@@ -448,7 +449,30 @@ def test_a_second_landing_changes_nothing(world):
     assert not tree.writes() and tree.nodes == snapshot
     assert int(world['repo'].git('rev-list', '--count', 'HEAD')) == count
     assert 'commit   none: nothing changed since the last one' in lines
-    assert 'card     [ap:PROGAA] already shows it first' in lines and 'linked   For the human [ap:HUMAN1] (already)' in lines
+    assert 'card     [ap:PROGAA] already lists it' in lines and 'linked   For the human [ap:HUMAN1] (already)' in lines
+
+
+def test_creation_metadata_is_the_report_node_not_reuse_or_publication(world):
+    opened(world)
+    page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
+    created = page['createdAt']
+    world['clock']['now'] += 86400
+    opened(world, reuse='[ap:RPT001]')
+    assert ProgramCards().load('PROGAA')['reports']['items'][0]['created_at'] == created
+    write_page(world)
+    world['clock']['now'] += 86400
+    landed(world)
+    assert ProgramCards().load('PROGAA')['reports']['items'][0]['created_at'] == created
+
+
+def test_under_report_creation_metadata_survives_a_card_sync(world):
+    opened(world, under='[ap:SUBJ01]')
+    page = world['tree'].nodes[world['tree'].resolve('[ap:RPT001]')]
+    assert page['parent_id'] == 'result'
+    cards = ProgramCards()
+    assert cards.load('PROGAA')['reports']['items'][0]['created_at'] == page['createdAt']
+    healed = run(cards.sync(world['tree'], '[ap:PROGAA]'))
+    assert healed['reports']['items'][0]['created_at'] == page['createdAt']
 
 
 def test_a_frozen_for_the_human_page_is_skipped_with_no_write_attempted(world):

@@ -680,6 +680,14 @@ its visible identifier copies on tap. A report without an address stays visible 
 and its start time when recorded; View and copying still work, and no address is guessed. `+N earlier` and
 hand-edited lines stay text. The card's Reports section uses the same list. View shows the report's record,
 not an embedded HTML page; it is an alternative, not a step on the external-tab path.
+The pop-up grows to 720 px when space permits, otherwise fits the viewport; every full report name gets
+its own wrapping row, with no ellipsis or line clamp. The phone list scrolls with Close kept reachable.
+The card retains up to ten reports, newest known creation first, then its earlier count; old undated
+entries retain their relative order after dated entries. Each report shows its actual creation date and
+time in America/New_York, labelled **ET** and correct across daylight-saving time, or **Creation time
+unavailable**. The optional `created_at` comes from the report Anchor Point's own metadata through the
+existing card projection, never from publication or file clocks. Reports already folded into an earlier
+count are not automatically restored; a single-card heal can enrich the retained direct report children.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
 The same **✓ Keep / ↩ Remove Keep** is in a starred program's **⋯** menu in Programs and Running,
 desktop and phone, and in the selection bar's **Actions ▾** with eligible counts. This is the card's existing
