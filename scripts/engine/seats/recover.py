@@ -6,7 +6,8 @@ already keeps.
   ``archived`` with nothing to resume, OpenCode's 404 or archive), or when its model's family is at its wall. Never on
   quietness: a holder that is merely silent is the duties' business (a wake, a reminder, then overdue on the listings).
 - **An unreadable source decides nothing.** Liveness unknown (a backend that cannot be read): nothing happens; the next
-  look tries again.
+  look tries again. So too a hand-over that could not reach Workflowy under the keeper's deadline before it wrote
+  anything (its template page, its new page): no attempt is recorded and nobody is told.
 - **At most one recovery per role per 30 minutes.** The recovery is a ``hand_over`` (the ladder's seat, a page from the
   role's template, the start, the predecessor's stand-down line) ending ``recovered``, a compare-and-swap on the tenure
   read, so a holder the Manager installed meanwhile is never retired. Then one line reaches the primary in the next
@@ -21,6 +22,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import time
+
+from workflowy_invocation import WorkflowyUnreachable
 
 from . import tenures
 
@@ -79,7 +82,7 @@ class Walls:
 #   id=engine-seats@recover,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing; a stood-down role is left alone.,
+#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing, nor does a hand-over that could not reach Workflowy under the keeper's deadline before it wrote anything (it waits for the next look); a stood-down role is left alone.,
 # ]
 def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None, dry_run: bool = False) -> list[str]:
     """One recovery look over the held roles → what it did (``dry_run``: what it would do, writing and sending
@@ -125,6 +128,10 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
         try:
             done = seats.hand_over(name, expect=holder.number, ending="recovered", starter=starter, now=now)
         except Exception as error:  # noqa: BLE001 — a failed start changes nothing; the Manager hears of it at once
+            if isinstance(error, WorkflowyUnreachable) and not error.outcome_unknown:
+                # the keeper's deadline before anything was written: no attempt, nobody told; the next look tries again
+                did.append(f"{name}: {holder.title} {reason}; recovery waits: {error}")
+                continue
             why_not = " ".join(str(error).split())[:300]
             text = (f"The {name} could not be recovered: {holder.title} ({holder.session}): {reason}; the "
                     f"successor's start failed ({why_not}). Nothing changed: run `oc.sh standing hand-over {name}` "

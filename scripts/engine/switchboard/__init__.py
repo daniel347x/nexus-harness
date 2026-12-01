@@ -24,6 +24,8 @@ import json
 import re
 import time
 
+from workflowy_invocation import missed_since, pass_mark
+
 from ..store import Store
 from . import actions, checks, commitments, death, digest, mirror
 from . import rules as _rules
@@ -213,12 +215,22 @@ class Switchboard:
 
         part("reconcile", lambda: actions.reconcile(self.store, now))
         events, last = self._events()
+        matched, held = None, None
         for e in events:                                   # MATCH, then CHECK and ACT, one event at a time
+            mark = pass_mark()
             part(f"event {e['id']}", lambda e=e: self._match(e, now, world))
-        duty = self.watches.step(now, events, world=world)   # the Manager on duty's watches, on Meta's events (§19)
-        report["did"].extend(duty.get("did") or [])
+            if missed_since(mark):   # a rule read for it and could not reach Workflowy (the keeper's deadline): never
+                held = e["id"]       # decided from that; it and the events after it are matched again next pass
+                report["errors"].append(f"events from {held} wait for the next pass: Workflowy could not be reached")
+                break
+            matched = e["id"]
+        duty = self.watches.step(now, events, world=world)   # the Manager on duty's watches, on Meta's events (§19):
+        report["did"].extend(duty.get("did") or [])         # read from Meta's index, each taken once per watch
         report["errors"].extend(duty.get("errors") or [])
-        if last is not None:                               # after every reader took them: a crash replays, never skips
+        if held is not None:                               # the cursor stops before the held event
+            if matched is not None:
+                self._set_cursor("events", matched, now)
+        elif last is not None:                             # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
         part("hang", lambda: self._hang_check(now, world))
         part("tell", lambda: self._tell(now, world))

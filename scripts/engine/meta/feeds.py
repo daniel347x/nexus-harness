@@ -568,6 +568,8 @@ class WorkflowyRecords:
         return asyncio.run(go())
 
     def root(self, handle: str) -> dict | None:
+        from workflowy_invocation import WorkflowyUnreachable
+
         async def work(wf):
             import json
             text = await wf.read_note_text(handle)
@@ -577,6 +579,8 @@ class WorkflowyRecords:
             uuid = None
             try:   # the node's UUID, which the write journal names (node.resolve: a read)
                 uuid = (json.loads(await wf.call("node", "resolve", {"node_handle": handle})) or {}).get("uuid")
+            except WorkflowyUnreachable:   # the keeper's deadline: no answer, so no root read at all this pass
+                raise
             except Exception:  # noqa: BLE001 — unresolved: its journal lines are not matched until it is
                 uuid = None
             return {"name": first, "note": note, "id": uuid}

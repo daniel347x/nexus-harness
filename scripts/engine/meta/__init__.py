@@ -41,6 +41,8 @@ import os
 import re as _re
 import time
 
+from workflowy_invocation import missed_since, pass_mark
+
 from ..store import Store
 from . import feeds as _feeds
 from . import index, rules
@@ -125,7 +127,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -181,7 +183,12 @@ class Meta:
         plan = self._plan(changed, now, report, silent, looked)
         self._pending = plan.sessions                  # this pass's sessions count as known before they are written
         if journal is not None:
+            mark = pass_mark()
             plan.merge(self._records(journal.items, now, report))
+            if missed_since(mark):   # a read the lines asked for could not reach Workflowy (the keeper's deadline):
+                moved.pop("workflowy", None)   # they are read again next pass, never skipped (each re-read is idempotent)
+                report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
+                                        "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report))
         plan.merge(self._conductors_gone(plan, now))
 

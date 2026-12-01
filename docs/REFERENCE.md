@@ -1329,7 +1329,11 @@ coverage changes, and **recovers** a standing seat proved dead: a holder its bac
 gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
 a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
-decides nothing. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
+decides nothing. Each call a pass makes into the Workflowy daemon gets 25 s (`WORKFLOWY_DEADLINE`, its retries
+included): the first with no answer (the daemon sitting through its own retries of Workflowy's 502s, or hung, or down)
+makes the rest of that pass go on without Workflowy. The duties that need no Workflowy answer still run in it (a wake,
+a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
+decided from the missing answer, and the pass's errors say `workflowy: unreachable`. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
 engine check's last look, alarm and recovery; `oc.sh engine pass` runs one pass by hand; `oc.sh engine install` writes
 the system units (sudo -n: the keeper's, and the engine check's service and timer), reloads systemd, enables the keeper
 at boot without starting it and starts the check's timer (`--print` shows the units and the commands); `sudo systemctl

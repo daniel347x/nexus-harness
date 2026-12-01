@@ -69,7 +69,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
     extract_yaml_block as _extract_yaml_block,
     _mcp_url,
 )
-from workflowy_invocation import RPCFailure, TransportFailure  # noqa: E402
+from workflowy_invocation import CANCEL_GRACE, RPCFailure, TransportFailure  # noqa: E402
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
@@ -750,17 +750,31 @@ async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
 # ----------------------------------------------------------------------------- Workflowy helpers
 
 
+def _shut(*socks) -> None:
+    """Shut sockets down: a thread blocked reading one returns at once (closing alone may not wake it). None (still
+    connecting) or one already gone: nothing to do."""
+    import socket
+    for sock in socks:
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 # @beacon[
 #   id=oc-common@WorkflowyHTTP,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stdlib Streamable-HTTP client with capability-negotiated invocation recovery and fresh sessions after restart; JSON/SSE framing stays serialized and cancelled waiters leave the in-flight transaction owned until it drains.,
+#   comment=Stdlib Streamable-HTTP client with capability-negotiated invocation recovery and fresh sessions after restart; JSON/SSE framing stays serialized and cancelled waiters leave the in-flight transaction owned until it drains. One made inside a keeper pass (its PassDeadline) is the exception: its connect and socket reads are bounded by the deadline, and a waiter that gives up shuts the socket down so its reading thread returns at once and no DELETE waits on the daemon.,
 # ]
 class WorkflowyHTTP(Workflowy):
     """The Workflowy call interface without importing FastMCP's server stack on every short command.
 
     Requests share one HTTP connection and MCP session. The lock serializes HTTP framing, not Workflowy writes;
     the daemon remains the sole write/governance authority. Lost keyed replies recover receipts, never fresh writes.
+    A client made inside a keeper pass (``self._deadline``) never outlives the pass's deadline: its socket reads
+    cannot be cancelled, so a waiter that gives up shuts the socket down instead (``_abandon``).
     """
     def __init__(self):
         super().__init__(lightweight=True)
@@ -775,7 +789,9 @@ class WorkflowyHTTP(Workflowy):
         from urllib.parse import urlsplit
         url = urlsplit(_mcp_url())
         connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        self._http = connection(url.hostname, url.port, timeout=3600)
+        # A keeper pass's client connects within its deadline (a socket a shutdown cannot reach yet); else an hour.
+        timeout = 3600 if self._deadline is None else max(1.0, self._deadline.seconds)
+        self._http = connection(url.hostname, url.port, timeout=timeout)
         self._path = url.path or "/"
         if url.query:
             self._path += "?" + url.query
@@ -790,18 +806,36 @@ class WorkflowyHTTP(Workflowy):
             await self._rpc("notifications/initialized", {}, notification=True)
             self._session_generation += 1
         except BaseException:
+            if self._deadline is not None:   # a handshake given up on: its reading thread returns now
+                self._shut()
             self._http.close()
             raise
 
     async def _close_session(self):
         if self._pending:
+            if self._deadline is not None:   # a keeper pass's reconnect: a read nobody waits for ends now
+                self._shut()
             await asyncio.gather(*self._pending, return_exceptions=True)
         self._http.close()
         self._invocation_capable = False
 
+    def _shut(self):
+        """The socket this client reads, shut down (the connection's, and the one a closing reply took over)."""
+        _shut(getattr(getattr(self, "_http", None), "sock", None), getattr(self, "_reading", None))
+
+    async def _abandon(self):
+        """A keeper pass's deadline gave up on this client's in-flight request: its socket is shut down, so the thread
+        reading it returns at once and nothing waits behind it; the daemon's session is left to expire (no DELETE)."""
+        self._abandoned = True
+        self._headers.pop("Mcp-Session-Id", None)
+        self._shut()
+        if self._pending:
+            await asyncio.wait(set(self._pending), timeout=CANCEL_GRACE)
+
     def _post(self, body):
         had_session = "Mcp-Session-Id" in self._headers
         self._http.request("POST", self._path, json.dumps(body).encode("utf-8"), self._headers)
+        self._reading = getattr(self._http, "sock", None)   # a reply that closes its connection takes the socket away
         response = self._http.getresponse()
         session = response.getheader("Mcp-Session-Id")
         if session:
@@ -866,6 +900,9 @@ class WorkflowyHTTP(Workflowy):
 
     async def __aexit__(self, *exc):
         if self._pending:
+            if self._deadline is not None:   # a keeper pass's waiter gave up (its deadline, or its caller's own bound):
+                self._headers.pop("Mcp-Session-Id", None)   # the read ends now and no DELETE waits on the daemon
+                self._shut()
             await asyncio.gather(*self._pending, return_exceptions=True)
         def close():
             try:

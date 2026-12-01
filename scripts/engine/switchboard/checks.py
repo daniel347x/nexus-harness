@@ -2,7 +2,9 @@
 
 Each is a pure function of one ``Ctx`` (Meta's answers, the store, the event that matched, the commitment it serves)
 and returns ``Check(ok, found)``. **Doubt fails**: a check that cannot read what it needs fails (the Conductor is then
-woken, naming it), never passes. ``run(names, ctx)`` runs them in order and stops at the first failure.
+woken, naming it), never passes; but a read that could not reach Workflowy under the keeper's deadline decides nothing
+at all (``WorkflowyUnreachable``: the event is matched again next pass). ``run(names, ctx)`` runs them in order and
+stops at the first failure.
 
 What it hides: each check's source (Meta's ``program``/``socket``, the journal, the socket's note, the launcher's
 refusals), read through ``ctx.world`` where a test replaces it.
@@ -156,13 +158,21 @@ CHECKS = {f.__name__: f for f in (ended_normally, report_landed, report_says_cle
 
 
 def run(names, ctx: Ctx) -> tuple[str | None, Check]:
-    """The checks in order, stopping at the first that fails → (the failing check's name or None, its Check)."""
+    """The checks in order, stopping at the first that fails → (the failing check's name or None, its Check). A
+    check whose read could not reach Workflowy under the keeper's deadline decides nothing, neither pass nor fail: it
+    raises WorkflowyUnreachable, and its event is matched again next pass."""
+    from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
     last = Check(True, "")
     for name in names:
+        mark = pass_mark()
         try:
             last = CHECKS[name](ctx)
+        except WorkflowyUnreachable:
+            raise
         except Exception as error:  # noqa: BLE001 — doubt fails, never passes (D63)
             last = Check(False, f"could not be read ({type(error).__name__}: {' '.join(str(error).split())[:160]})")
+        if missed_since(mark):   # a read below it met the pass's deadline, even one a reader turned into "silent"
+            raise WorkflowyUnreachable(f"the check {name} could not reach Workflowy: decided next pass", what=name)
         if not last.ok:
             return name, last
     return None, last

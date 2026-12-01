@@ -18,7 +18,8 @@ A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → 
 
 Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
 the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
-``replied`` never send it again. Every window the batch opens (items found waiting without one, carried over, or
+``replied`` never send it again. A relay that could not reach Workflowy under the keeper's deadline sent nothing and
+leaves the batch ``replied``, settled again next pass; one that went out and could only not be recorded counts as sent. Every window the batch opens (items found waiting without one, carried over, or
 unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
@@ -33,10 +34,13 @@ import hashlib
 import re
 import time
 
+from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
+
 from . import policy, queue
 from .address import Unheld
 from .clock import RETRY_AFTER
 
+DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
 TARGET = r"\[ap:[A-Za-z0-9]+\]|(?:role:)?[a-z][a-z0-9_]*"
@@ -357,7 +361,9 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
 
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
-    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key."""
+    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A relay that met the
+    keeper's deadline: delivered with only its record missing, it counts as sent; else nothing went out, and it raises
+    WorkflowyUnreachable so the batch is settled again next pass."""
     target = line["target"]
     entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
              **({"adds": line["adds"]} if line.get("adds") else {})}
@@ -386,10 +392,19 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             return {**entry, "rc": 1, "sid": sid, "output": "a relay of this line began and its outcome is unknown: "
                                                            "never sent again"}
         act.intend({"target": target, "text": line["text"]})
+        mark = pass_mark()
         rc, out = (relay or _relay)(target=target, sid=sid, text=line["text"], kind=line["kind"],
                                     under=line.get("under"), number=batch.get("number"), via=via,
                                     adds=line.get("adds"))
-        if rc == 0:
+        unreachable = rc != 0 and missed_since(mark)   # a Workflowy read or write of the relay met the pass's deadline
+        if unreachable and DELIVERED in (out or ""):   # delivered; only its record could not be written
+            act.done("sent", {"rc": rc, "record": "not written: Workflowy unreachable"})
+            rc = 0
+        elif unreachable:   # nothing was delivered: the batch is settled again next pass, never this line dropped
+            act.release()
+            raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles next pass",
+                                       what=f"relay to {target}")
+        elif rc == 0:
             act.done("sent", {"rc": rc})
         else:
             act.release()   # nothing was sent: the item rides the next batch

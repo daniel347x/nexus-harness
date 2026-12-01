@@ -247,11 +247,15 @@ from workflowy_invocation import (  # noqa: E402
     call_with_recovery,
     capable,
     connect_with_retry,
+    current_pass_deadline,
+    finish,
     reply_too_large_message,
     result_text,
 )
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
+CLOSE_GRACE = 12.0   # seconds a keeper pass's client may take to close its session (FastMCP bounds its own at about 5 s
+                     # and then cancels; a clean SDK close takes well under one); past it the close is cancelled
 RULE = "=" * 96
 THIN = "-" * 96
 
@@ -449,7 +453,7 @@ def _lift_sse_limit() -> None:
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling. Replies read up to SSE_EVENT_LIMIT (16 MiB); a larger one raises ReplyTooLarge at once.,
+#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling. Replies read up to SSE_EVENT_LIMIT (16 MiB); a larger one raises ReplyTooLarge at once. One made while a keeper pass is open carries its PassDeadline: every call bounded (WorkflowyUnreachable), an abandoned session closed without waiting on the daemon.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -465,9 +469,13 @@ class Workflowy:
         self._reconnect_lock = asyncio.Lock()
         self._session_generation = 0
         self.calls = 0
+        # A keeper pass's bound on every call this client makes (workflowy_invocation.PassDeadline), when one is
+        # open as it is made; None everywhere else, where calls stay unbounded.
+        self._deadline = current_pass_deadline()
+        self._abandoned = False
 
     async def __aenter__(self) -> "Workflowy":
-        await connect_with_retry(self._open_once)
+        await connect_with_retry(self._open_once, client=self)
         return self
 
     async def _open_once(self) -> None:
@@ -533,25 +541,36 @@ class Workflowy:
         try:
             if self._lightweight and self._session_task:
                 self._session_stop.set()
-                await self._session_task
+                if self._deadline is None:
+                    await self._session_task
+                else:   # a keeper pass's client: an abandoned session is cancelled at once, a clean one in a moment
+                    await finish(self._session_task, 0 if self._abandoned else CLOSE_GRACE)
             elif self._client:
-                await self._client.__aexit__(None, None, None)
+                if self._deadline is None:
+                    await self._client.__aexit__(None, None, None)
+                else:   # FastMCP bounds its own disconnect (about 5 s, then it cancels): given that long, no more
+                    await finish(asyncio.ensure_future(self._client.__aexit__(None, None, None)), CLOSE_GRACE)
         except Exception:
             pass  # transport teardown must not hide a retained reply or prevent reopening
         finally:
             self._client, self._session_task = None, None
             self._invocation_capable = False
 
+    async def _abandon(self) -> None:
+        """A keeper pass's deadline gave up on this client's in-flight work: its session ends without waiting on the
+        daemon (its own cancellation cannot hang on a daemon that no longer answers)."""
+        self._abandoned = True
+
     async def _wait_connected(self):
         async with self._reconnect_lock:
             pass
 
-    async def _reopen(self, generation=None) -> None:
+    async def _reopen(self, generation=None, *, until=None) -> None:
         async with self._reconnect_lock:
             if generation is not None and generation != self._session_generation:
                 return  # another failed call already reopened this generation
             await self._close_session()
-            await connect_with_retry(self._open_once)
+            await connect_with_retry(self._open_once, client=self, until=until)
 
     async def __aexit__(self, *exc: Any) -> None:
         await self._close_session()

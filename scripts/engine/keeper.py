@@ -30,7 +30,14 @@ simply run again:
    reads it: a pass older than five minutes makes every role read ``unknown``.
 
 It tolerates OpenCode, the host or Workflowy being down: a step that cannot read says so in its errors and the next
-pass runs it again; nothing is decided from an unreadable source.
+pass runs it again; nothing is decided from an unreadable source. **Workflowy has a deadline:** every call a pass makes
+into the Workflowy daemon gets ``WORKFLOWY_DEADLINE`` seconds (``workflowy_invocation.PassDeadline``), and the first
+that gets no answer (a daemon sitting through its own retries of Workflowy's 502s, a hung or a dead daemon) makes every
+later call of that pass fail at once. The pass goes on without Workflowy, so every duty that does not need it still
+runs (the allocator's wake, the inbox's nudge and its batch to the last adopted primary, the coverage notice, the
+watches' rings from Meta's index); what does need it waits whole for the next pass (Meta's journal lines, a
+Switchboard event a rule must read for, a relay, the mirror, a recovery), and the pass's errors say ``workflowy:
+unreachable``.
 """
 from __future__ import annotations
 
@@ -38,12 +45,20 @@ import json
 import os
 import time
 
+from workflowy_invocation import PassDeadline, pass_deadline
+
 from .meta import Meta
 from .seats import Seats, health, policy
 from .store import Store
 from .switchboard import Switchboard, actions, commitments, watches
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
+# One Workflowy daemon call of a pass, its reconnects and retries included, gets this long: a healthy call takes about a
+# second, and the daemon retries a Workflowy 502 ten times from 2 s doubling (about 17 minutes) before it answers. It is
+# under the 30 s the keeper's own page reads allow themselves (adopt_primary, the status page), so the pass's bound is
+# the one that fires and trips the rest of the pass.
+WORKFLOWY_DEADLINE = 25.0
+WORKFLOWY = "workflowy"   # the pass's error key while Workflowy cannot be reached
 JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
 SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
 RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this often
@@ -74,14 +89,16 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. Every Workflowy daemon call of the pass carries one PassDeadline (WORKFLOWY_DEADLINE s each): the first without an answer trips the rest of the pass, which runs on without Workflowy and reports workflowy: unreachable; the next pass tries again.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
-    ``gone(session) → bool`` and ``seats`` (Seats.step's world: recover, batch, wake, nudge)."""
+    ``gone(session) → bool`` and ``seats`` (Seats.step's world: recover, batch, wake, nudge). ``deadline``: the
+    seconds one Workflowy daemon call of a pass may take (``WORKFLOWY_DEADLINE``)."""
 
     def __init__(self, store: Store, seats: Seats | None = None, *, boot_at=READ, world: dict | None = None,
-                 clock=time.time):
+                 clock=time.time, deadline: float = WORKFLOWY_DEADLINE):
+        self.deadline = float(deadline)
         self.store = store
         self.seats = seats if seats is not None else Seats(store)
         self.world = dict(world or {})
@@ -102,26 +119,35 @@ class Keeper:
     # ------------------------------------------------------------------ the interface
 
     def run_pass(self, now: float | None = None) -> dict:
-        """One pass (§5's order) → {pass, started_at, ended_at, steps: {name: [what it did]}, errors: {name: [...]}}."""
+        """One pass (§5's order) → {pass, started_at, ended_at, steps: {name: [what it did]}, errors: {name: [...]}}.
+        Its Workflowy daemon calls share one PassDeadline: when one gets no answer, the rest of the pass runs without
+        Workflowy and ``errors["workflowy"]`` says so."""
         now = self.clock() if now is None else now
         start = time.monotonic()
         self.number += 1
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._step(report, health.TABLE, self._table)   # before the first beat: both beats of every pass say it
         self._beat(now, None, report)
-        self._step(report, "intents", lambda: self._settle(now))
-        self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
-        self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
-        recover = self._is_ready(now) and now >= self.next_recovery
-        if recover:
-            self.next_recovery = now + RECOVERY_EVERY
-        self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at, recover_=recover,
-                                                            world=self.world.get("seats")))
-        if not self.ready and self.waiting:
-            report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
-        if now >= self.next_housekeeping:
-            self.next_housekeeping = now + HOUSEKEEPING_EVERY
-            self._step(report, "housekeeping", lambda: self._housekeeping(now))
+        reach = PassDeadline(self.deadline)
+        with pass_deadline(reach):
+            self._step(report, "intents", lambda: self._settle(now))
+            self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
+            self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
+            recover = self._is_ready(now) and now >= self.next_recovery
+            if recover:
+                self.next_recovery = now + RECOVERY_EVERY
+            self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at, recover_=recover,
+                                                                world=self.world.get("seats")))
+            if not self.ready and self.waiting:
+                report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
+            if now >= self.next_housekeeping:
+                self.next_housekeeping = now + HOUSEKEEPING_EVERY
+                self._step(report, "housekeeping", lambda: self._housekeeping(now))
+        if reach.first:
+            later = reach.misses - 1
+            report["errors"][WORKFLOWY] = [f"unreachable: {reach.first}"
+                                           + (f"; {later} later call(s) this pass not made" if later else "")
+                                           + "; what needs it waits for the next pass"]
         report["ended_at"] = now + (time.monotonic() - start)
         self._beat(now, report["ended_at"], report)
         return report
