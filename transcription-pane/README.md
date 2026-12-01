@@ -5864,6 +5864,13 @@ pass runs and it sends exactly once; the pill a recording began on is never swep
 may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
 (`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`).
 
+**The Manager at the 📤 tap stays the destination.** Finish and send captures the selected composer
+Manager synchronously, before the remaining chunks drain. Later chunk Refines, the final structure pass
+and the ordinary bound Send use that same Manager even while another conversation or Manager is on screen;
+returning before completion is fine too. The native journal witness names that destination, not the later
+selection, so new bound records remain valid after reload. Older mismatched records already set aside stay
+set aside: no replay, resend or new hold. The unapplied-chunk downgrade to a plain Finish is unchanged.
+
 **Finish-and-send diagnostics:** the last 200 stage events are kept in this page's memory from load: recording and draft
 identity, selected Manager, chunk Refine outcomes, the finish choice, and whether the ordinary Send returned a stop or
 handed delivery to its receipt. No audio, dictated words or provider keys are recorded, and no dispatch behavior changes.
