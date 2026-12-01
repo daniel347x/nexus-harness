@@ -395,6 +395,76 @@ def test_report_freeze_and_continuation_pointer(tmp_path):
     assert runtime.notes[human][1] == old_human_note
 
 
+def _dry_run_capture(runtime):
+    """A hand-captured dry-run plan under Working notes: no effects, frozen.
+
+    Its printed plan carries this session's sample ``conductor_report`` fence,
+    exactly like the P6 dry-run page the live hand-over once continued.
+    """
+    note = ("Dry run: no effects.\n\nreport\n" + fenced({"conductor_report": {
+        "schema_version": 1, "program": "[ap:PROG]", "session_number": 3,
+        "opencode_session_id": "cc-conductor", "recorded_at": "2026-12-01T19:54:19Z",
+        "author": "Conductor -003", "reconstructed": False, "occasion": "handoff",
+        "observed_state": "in_progress", "conductor_state": "[ap:STATE]"}})
+            + "\nDry-run sample. No acceptance is claimed.\n")
+    add_node(runtime, "[ap:DRY]", "🧾 dry run · handoff-003-dry · no effects #frozen", note, "[ap:WORK]")
+    runtime.frozen.add("[ap:DRY]")
+    return note
+
+
+def test_dry_run_capture_is_not_continued_as_the_report(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    dry = _dry_run_capture(runtime)
+    request = request_for(runtime)
+    result = execute(runtime, request)
+    report, human = result["produce"]["report"], result["produce"]["human"]
+    # A fresh Report is created at the program root, titled per the recipe.
+    assert report != "[ap:DRY]" and "Conductor Report · 003" in runtime.notes[report][0]
+    assert runtime.parents[report] == "[ap:PROG]"
+    assert result["registry_link"]["report"] == report
+    # The captured dry-run page stays byte-identical and frozen.
+    assert runtime.notes["[ap:DRY]"] == ("[ap:DRY] 🧾 dry run · handoff-003-dry · no effects #frozen", dry)
+    assert "[ap:DRY]" in runtime.frozen
+    assert not any(verb == "unfreeze" and "[ap:DRY]" in p["handles"] for _, verb, p, _ in runtime.calls)
+    # The Report the run created is still the report a later stop continues.
+    continued = request_for(runtime, id="handoff-003-continuation")
+    continued["occasion"] = "halt"
+    continued["card"] = {"result": "Waiting for the human.", "owed": "Dan: answer the question."}
+    second = execute(runtime, continued)
+    assert second["produce"]["report"] == report
+    assert "Continuation · 2026-12-01" in runtime.notes[report][1]
+    assert runtime.notes["[ap:DRY]"][1] == dry and "[ap:DRY]" in runtime.frozen
+
+
+def test_linked_dry_run_page_is_refused_before_effects(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    _dry_run_capture(runtime)
+    name, note = runtime.notes["[ap:PROG]"]
+    runtime.notes["[ap:PROG]"] = name, note.replace("report: null", 'report: "[ap:DRY]"')
+    request = request_for(runtime)
+    with pytest.raises(B.BookkeepingError, match="not this numbered session's Conductor Report"):
+        execute(runtime, request)
+    assert not runtime.calls and not runtime.launched
+    assert "[ap:DRY]" in runtime.frozen
+
+
+def test_unlinked_report_page_at_the_root_is_still_continued(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    add_node(runtime, "[ap:RPT]", "Conductor Report · 003 #frozen", fenced({"conductor_report": {
+        "schema_version": 1, "program": "[ap:PROG]", "session_number": 3,
+        "opencode_session_id": "cc-conductor", "recorded_at": "2026-12-01T06:00:00Z",
+        "author": "Conductor -003", "reconstructed": False, "occasion": "handoff",
+        "observed_state": "in_progress", "conductor_state": "[ap:STATE]"}})
+             + "The earlier stop's account.\n", "[ap:PROG]")
+    runtime.frozen.add("[ap:RPT]")
+    request = request_for(runtime)
+    result = execute(runtime, request)
+    assert result["produce"]["report"] == "[ap:RPT]"
+    assert result["registry_link"]["report"] == "[ap:RPT]"
+    assert "The earlier stop's account." in runtime.notes["[ap:RPT]"][1]
+    assert "Continuation · 2026-12-01" in runtime.notes["[ap:RPT]"][1]
+
+
 @pytest.mark.parametrize("occasion", ["handoff", "halt", "work_complete", "seal"])
 def test_terminal_card_keeps_html_report_rule(tmp_path, occasion):
     runtime = HandoffRuntime(tmp_path)

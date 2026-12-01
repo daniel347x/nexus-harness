@@ -1616,7 +1616,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 #   id=conductor-bookkeeping@plan_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; use the existing self-resume dry run without writes or starts.,
+#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts.,
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     """Print the complete proposed stop while the existing launch owner supplies its own dry run."""
@@ -1811,14 +1811,24 @@ async def _complete_handoff_plan(plan, *, runtime):
                  "Development artifacts" in n["title"]]
     _require(len(artifacts) <= 1, "The program's development artifacts list is ambiguous.")
     plan["artifacts_home"] = tree.ref(artifacts[0]) if artifacts else None
+    # The Report identity is the recipe's ([ap:USCX03]): one ordinary AP at the
+    # program root per numbered session, titled "Conductor Report · NNN". A
+    # registry link or a same-numbered conductor_report fence alone does not
+    # make a page this session's Report — a captured dry-run plan carries both —
+    # so only the Report page itself is ever continued.
+    report_title = f"Conductor Report · {request['session_number']:03d}"
     reports = [n for n in tree.nodes if (_record(n["note"], "conductor_report") or {}).get(
-        "session_number") == request["session_number"] and tree.administrative(n)]
+        "session_number") == request["session_number"] and tree.administrative(n)
+        and n["parent_id"] == tree.root["id"] and n["title"] == report_title]
     linked = sessions[0].get("report")
     if linked:
         name, note = await runtime.wf.read_note(linked)
         header = _record(note, "conductor_report", required=True)
         _require(header.get("session_number") == request["session_number"],
                  "The existing registry report belongs to another numbered session.")
+        _require(_ordinary(name) == report_title,
+                 "The registry row's report link is not this numbered session's Conductor Report "
+                 f"'{report_title}': '{_ordinary(name)}'. Reconcile the registry link before filing the account.")
         plan["existing_report"] = {"handle": linked, "name": name, "note": note}
     else:
         _require(len(reports) <= 1, "This numbered session has several Conductor Reports; reconcile its registry link.")
