@@ -151,6 +151,7 @@
         };
         strip.tick(true);
         // Use the desktop's own divider setting so the enlarged tracks still leave room for the unchanged controls.
+        const originalGaugeTrack = root.style.getPropertyValue('--rs-gauge-track');
         d.getElementById('pane-layout').style.setProperty('--main-split', '65%');
         for (const width of [1400, 1000]) {
           frame.style.width = width + 'px'; await sleep(25);
@@ -181,6 +182,7 @@
         }
         for (const node of all()) node.querySelector('.rs-span').style.width = '';
         d.getElementById('pane-layout').style.removeProperty('--main-split');
+        root.style.setProperty('--rs-gauge-track', originalGaugeTrack);
         frame.style.width = '1400px'; strip.tick(true); await sleep(25);
         row('p:FULLAA').querySelector('.rs-entry').dispatchEvent(new w.FocusEvent('focus')); await sleep(10);
         check('Desktop focus still opens the Programs details card', !card.hidden && card.textContent.includes('Fixture Programs details'));
@@ -205,7 +207,9 @@
       }
       const measuredRows = root.querySelectorAll('.rs-recent-list .rs-line'), measuredCharts = root.querySelectorAll('.rs-recent-list .rs-gauge');
       timings.push({surface: label, rows: measuredRows.length, charts: measuredCharts.length, synchronousMs, settledMs, warmTickMs});
-      check(label + ' shows 100 finished entries with 100 drawn gauges and no horizontal overflow',
+      check(label + ' shows 100 finished entries with 100 drawn gauges and no horizontal overflow ' +
+        JSON.stringify({scrollWidth: root.querySelector('.rs-list').scrollWidth, clientWidth: root.querySelector('.rs-list').clientWidth,
+          gaugeTrack: root.style.getPropertyValue('--rs-gauge-track')}),
         measuredRows.length === 100 && measuredCharts.length === 100 && [...measuredCharts].every(chart => chart.dataset.state === 'data') &&
         root.querySelector('.rs-list').scrollWidth <= root.querySelector('.rs-list').clientWidth + 1);
       check(label + ' 100-row rendering reuses the existing cached gauge reads and adds no page errors', calls.length === 2 && !errors.length);
