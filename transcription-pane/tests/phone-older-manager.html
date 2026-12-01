@@ -236,6 +236,9 @@
       await until(()=>box.value==='','the OpenCode draft clearing');
       await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');el('send').click();await until(()=>box.value==='','the OpenCode Send');await settle();await sleep(80);
       record('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 302'&&/Nothing is sent/.test(move.title));
+      // A previous Send's cosmetic ✓ chip can retire during navigation. Capture the no-staging
+      // baseline only after that real store event, not while its unrelated deletion is pending.
+      await until(()=>api.drafts().list().every(draft=>api.drafts().live(draft.id)?.mark!=='sent'),'the preceding sent chips retire');
       const counts=[fx.claudePosts.length,fx.intentPosts.length,fx.sendPosts.length],drafts=api.drafts().list().length;
       await tap(move);await until(()=>api.state.target?.sessionId===OC_NEWEST.id,'the OpenCode current Manager');await settle();await sleep(80);
       record('Go to after an OpenCode delivery switches without any POST or staged draft',
