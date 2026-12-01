@@ -7,7 +7,7 @@
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,name)=>{for(let i=0;i<400;i++){if(fn())return;await sleep(25);}throw Error(name+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
-  const f=window.dictationSwitchFixture={errors:[],sends:[],chunks:0,refines:[],notices:[],requests:[]};
+  const f=window.dictationSwitchFixture={errors:[],sends:[],chunks:0,refines:[],notices:[],requests:[],receipts:new Map(),admissions:[]};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const files=['m.html','m.css','older-manager.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
@@ -23,13 +23,13 @@
       const f=parent.dictationSwitchFixture;
       addEventListener('error',event=>f.errors.push(event.message));
       addEventListener('unhandledrejection',event=>f.errors.push(String(event.reason?.message||event.reason)));
-      const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
+       const store=new Map(f.seed || [['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
       // The two quarantined shapes Dan's label can name: broken JSON and a complete-looking record with an invalid witness.
       f.badKeys=['pane_m_v1:send:99999999-9999-4999-8999-999999999999','pane_m_v1:send:88888888-8888-4888-8888-888888888888'];
-       store.set(f.badKeys[0],'{broken\\n'+'A complete raw record line for copying.\\n'.repeat(60));
-      store.set(f.badKeys[1],JSON.stringify({schemaVersion:1,target:f.managers[0],messageUuid:f.badKeys[1].slice('pane_m_v1:send:'.length),
-        original:'An old malformed record.',submitted:'An old malformed record.',createdAt:Date.now(),state:'accepted',
-        witness:{page:'old page',executionId:f.managers[0].executionId,draftRevision:0}}));
+       if(!f.seed){store.set(f.badKeys[0],'{broken\\n'+'A complete raw record line for copying.\\n'.repeat(60));
+       store.set(f.badKeys[1],JSON.stringify({schemaVersion:1,target:f.managers[0],messageUuid:f.badKeys[1].slice('pane_m_v1:send:'.length),
+         original:'An old malformed record.',submitted:'An old malformed record.',createdAt:Date.now(),state:'accepted',
+         witness:{page:'old page',executionId:f.managers[0].executionId,draftRevision:0}}));}
       f.storage=store;
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
         getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
@@ -55,7 +55,9 @@
         f.requests.push({path:u.pathname,method:options.method||'GET'});
         if(String(url).startsWith('https://openrouter.ai/')){
           const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');
-          f.refines.push({structure});await wait(80);
+           const call={structure};f.refines.push(call);
+           if(structure?f.holdStructure:f.holdRefine)await new Promise(resolve=>{call.release=resolve;call.held=true;});
+           await wait(80);
           if(!structure&&f.failRefine){f.failRefine=false;return new Response(JSON.stringify({error:{message:'Injected Refine refusal'}}),{status:400});}
           const passage=f.faultControl?'a complete dictated message for this manager um':'A complete dictated message for this Manager.';
           const text=structure?JSON.stringify([{op:'heading',find:passage,replace:'## Dictated message\\n'+passage}]):'A complete dictated message for this Manager.';
@@ -72,11 +74,15 @@
         if(u.pathname==='/api/claude/context')return json(env({...row,...pin,status:'stored',targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text:'[USER] Earlier context.',bytes:new TextEncoder().encode('[USER] Earlier context.').length,leafUuid:null,historyBoundaries:[]}));
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
           events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
-        if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({receipt:null,controlReceipt:null}));
-        if(u.pathname==='/api/claude/send'){
-          const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
-          return json(env({...recipient,receipt:{execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
-            original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged'}}));
+         if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({...row,
+           receipt:f.receipts.get(q.get('messageUuid'))||null,controlReceipt:null}));
+         if(u.pathname==='/api/claude/send'){
+           const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
+           const saved=JSON.parse(store.get('pane_m_v1:send:'+body.messageUuid));
+           f.admissions.push({messageUuid:body.messageUuid,target:saved.target.executionId,witness:saved.witness.executionId,origin:saved.witness.origin,state:saved.state});
+           const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
+             original:body.original,submitted:body.submitted,durable:true,acknowledged:!f.pendingAck,status:f.pendingAck?'accepted':'acknowledged'};
+           f.receipts.set(body.messageUuid,receipt);return json(env({...recipient,receipt}));
         }
         if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
         throw Error('No live transport permitted: '+u.pathname);
@@ -257,12 +263,53 @@
     check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
       lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
       !lastTurn.some(row=>row.phase==='automatic Send entered'));
-    check('The trace includes target and draft identity but no dictated words or provider key',
-      lastTurn.every(row=>row.draftId&&row.managerId===current.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
-    check('No page errors',f.errors.length===0);
+     check('The trace includes target and draft identity but no dictated words or provider key',
+       lastTurn.every(row=>row.draftId&&row.managerId===current.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
+     el('strip-log-close').click();f.faultControl=false;
+     // The real origin-bound RA&S path: A's provider is held while B becomes selected and receives a new draft.
+     await choose(older);api.switchDraft(null);
+     box.value='An origin-bound message for Manager A.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+     const originDraft=api.drafts().activeId(),beforeBound=f.sends.length;
+     f.holdRefine=true;f.pendingAck=true;
+     const bound=api.refineSend('refine');await until(()=>f.refines.at(-1)?.held&&!f.refines.at(-1).structure,'held origin Refine');
+     const heldRefine=f.refines.at(-1);await choose(current);api.switchDraft(null);
+     const unrelated='Unsent words for Manager B.';box.value=unrelated;box.dispatchEvent(new w.Event('input',{bubbles:true}));
+     f.holdRefine=false;heldRefine.release();await bound;
+     check('An origin-bound Send reaches A once while B is selected, and keeps B’s independent draft',
+       f.sends.length===beforeBound+1&&f.sends.at(-1).executionId===older.executionId&&box.value===unrelated&&api.state.selected===current.executionId);
+     const boundUuid=f.sends.at(-1).messageUuid,boundKey='pane_m_v1:send:'+boundUuid;
+     const admitted=JSON.parse(f.storage.get(boundKey));
+     check('The origin-bound journal was saved before transport and retains its pending receipt',
+       f.admissions.at(-1).state==='pending'&&admitted.state==='accepted'&&admitted.witness.origin===true&&!admitted.receipt.acknowledged);
+     await choose(older);const heldCount=f.sends.length;await api.send();
+     check('A known unresolved origin-bound Send holds the next A attempt without reposting it',
+       f.sends.length===heldCount&&api.state.journals.get(boundUuid)?.state==='accepted'&&el('send').disabled);
+     f.receipts.get(boundUuid).acknowledged=true;f.receipts.get(boundUuid).status='acknowledged';f.pendingAck=false;
+     await api.pollReceipts();
+     const settled=JSON.parse(f.storage.get(boundKey));
+     check('An exact later receipt settles the same UUID and clears only its origin draft',
+       settled.state==='settled'&&settled.handledAck&&api.drafts().live(originDraft)?.mark==='sent'&&box.value===unrelated&&f.sends.length===heldCount);
+     const legacyUuid='fb7212c5-3c1e-4f98-a58e-9f395339cb93',legacyKey='pane_m_v1:send:'+legacyUuid,
+       legacy={...settled,messageUuid:legacyUuid,createdAt:1795167968971,original:'Already delivered legacy message.',submitted:'Already delivered legacy message.',
+         witness:{...settled.witness,executionId:current.executionId,origin:true},state:'settled',handledAck:true,
+         receipt:{durable:true,acknowledged:true,queued:true,status:'acknowledged'}};
+     f.seed=[...f.storage.entries(),[legacyKey,JSON.stringify(legacy)]];
+     const boot=document.createElement('iframe');boot.hidden=true;document.body.append(boot);boot.srcdoc=frame.srcdoc;
+     await until(()=>f.api!==api&&f.api.state.target?.executionId===older.executionId,'reloaded origin target');
+     const restored=f.api;await restored.pollReceipts();await sleep(100);
+     check('Boot never replays or re-holds the old settled origin-mismatch record',
+       restored.state.badJournals.has(legacyKey)&&!restored.state.journals.has(legacyUuid)&&
+       !boot.contentDocument.getElementById('m-send').disabled&&f.sends.length===heldCount);
+     const verdict=api.rules.phoneJournalReport('phone Send',boundKey,JSON.stringify(settled)).data.validation;
+     f.boundEvidence={admission:f.admissions.at(-1),settledState:settled.state,handledAck:settled.handledAck,
+       validator:verdict,newRecordQuarantined:restored.state.badJournals.has(boundKey),posts:f.sends.length-heldCount};
+     check('A newly written origin-bound witness names its actual Send target and survives boot validation',
+       settled.witness.executionId===settled.target.executionId&&verdict.valid&&!restored.state.badJournals.has(boundKey));
+     boot.remove();delete f.seed;
+     check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,
-    checks,evidence:{sends:f.sends,chunks:f.chunks,refines:f.refines,notices:f.notices,errors:f.errors}},null,2);
+     checks,evidence:{sends:f.sends,chunks:f.chunks,refines:f.refines,notices:f.notices,errors:f.errors,bound:f.boundEvidence}},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(check=>check.passed));
 })();
 </script>
