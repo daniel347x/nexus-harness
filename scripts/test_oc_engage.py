@@ -74,8 +74,22 @@ def host(monkeypatch):
     return records
 
 
+def meta_for(lk, win):
+    """The real Meta (in-memory adapters, test_engine_meta.meta_over) over this look's registry and this window's
+    sessions: its Claude ones as the host's cards, its OpenCode ones on the server; a source the window could not read
+    is silent (no window at all: both)."""
+    from test_engine_meta import card, meta_over
+    roots = {lk["ap"]: {"name": f"{lk['ap']} {lk.get('title') or ''}", "note": "", "registry": lk.get("rows") or []}}
+    if win is None:
+        return meta_over(roots=roots, silent=("claude", "opencode"))
+    claude = [card(s["id"], program=lk["ap"], title=s.get("title") or "") for s in win.claude]
+    silent = tuple(k for k in ("claude", "opencode") if win.source_status.get(k) != "ok")
+    return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent)
+
+
 def card_for(lk, win, *, rooms=None, asked=()):
-    return e.build_card(lk, win, rooms=rooms or Rooms(), questions=lambda uuid: list(asked))
+    return e.build_card(lk, win, rooms=rooms or Rooms(), questions=lambda uuid: list(asked),
+                        view=meta_for(lk, win).program(lk["ap"]))
 
 
 def moves(card):
@@ -153,6 +167,23 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     assert m["follow-up"]["command"] == m["resume"]["command"] and m["follow-up"]["first"] == "a Brief carrying his request"
 
 
+def test_a_closed_newest_row_whose_session_idles_is_nobody_home(host):
+    """R9 of [ap:IPTGJH], C3 moved onto Meta: -003 is closed (stopped) while its session still idles on the host, and
+    -002 is closed too: nobody is home, so tell and offer stay closed, ask reaches a worker by its id, and resume opens.
+    The old newest-bound rule showed -003 idle and offered to ask and tell a retired Conductor."""
+    card = card_for(look(rows=[row(2, OLD, "stopped"), row(3, COND, "stopped")]), standard_window())
+    c, m = card["conductor"], moves(card)
+    assert (c["status"], c["number"], c["why"]) == ("none", None, "no open registry row has a live session")
+    assert "conductor: none · no open registry row has a live session" in e.card_lines(card)
+    assert m["ask"]["command"] == f"{e.OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300"
+    assert not m["tell"]["open"] and not m["offer"]["open"] and m["resume"]["open"]
+    assert card["state"]["text"] == "running · no live Conductor"
+    both = window(session(OLD, f"{PROG}-002 · Program engagement", updated=2),
+                  session(COND, f"{PROG}-003 · Program engagement", updated=9))
+    live = card_for(look(rows=[row(2, OLD, "running"), row(3, COND, "stopped")]), both)
+    assert (live["conductor"]["status"], live["conductor"]["number"]) == ("idle", 2)   # the older OPEN row is home
+
+
 def test_a_mid_turn_conductor_is_asked_with_when_idle(host):
     host[COND] = dict(MID_TURN)
     card = card_for(look(), standard_window())
@@ -173,9 +204,10 @@ def test_a_company_facing_program_boom_carries_no_chinese(host):
 
 
 def test_an_unreadable_source_is_unknown_never_a_guess(host):
-    card = e.build_card(look(card={"parts": None, "source": "unknown", "error": "cache read failed"}), None,
-                        rooms=Rooms(), window_error="the session inventory could not be read (boom)",
-                        questions=lambda uuid: (_ for _ in ()).throw(OSError("disk")))
+    blind_look = look(card={"parts": None, "source": "unknown", "error": "cache read failed"})
+    card = e.build_card(blind_look, None, rooms=Rooms(), window_error="the session inventory could not be read (boom)",
+                        questions=lambda uuid: (_ for _ in ()).throw(OSError("disk")),
+                        view=meta_for(blind_look, None).program(PROG))
     lines, m = e.card_lines(card), moves(card)
     assert card["conductor"]["status"] == "unknown"
     assert "workers: unknown (the session inventory could not be read (boom))" in lines
@@ -277,6 +309,8 @@ def test_one_unreadable_handle_prints_one_line_and_the_others_print(host, monkey
     monkeypatch.setattr(e, "read_programs", programs)
     monkeypatch.setattr(e, "inventory", lambda aps: (standard_window(), None))
     monkeypatch.setattr(e, "Rooms", Rooms)
+    import oc_meta
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta_for(look(), standard_window()))   # the real Meta
     import oc_view_cache
     monkeypatch.setattr(oc_view_cache.Cache, "questions", lambda self, **k: [])
     assert e.main(["PROG01", "NOSUCH", "abcd1234"]) == 1

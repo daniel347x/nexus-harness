@@ -22,10 +22,12 @@ Each source is read once; one that cannot be read shows `unknown` with its reaso
   seal      oc_seal_status.sealed_now: the seal index, else the note the root pointer names.
   card      the root's 📇 Card child (cache-only), else the Library's local copy (program_cards).
   sessions  the NOW inventory, once for every program (oc_view_now.window_inventory: both backends, any age, one fast
-            Claude host attempt). The Conductor is the NEWEST registry row's session: on the host or the server it is
-            mid-turn, background or idle (oc_steer.claude_gate on the host record; OpenCode's busy list); not there,
-            or a failed launch, it is gone, even while its row still says running. Workers are the program's other
-            sessions still there, newest first.
+            Claude host attempt). Workers are the program's other sessions still there, newest first.
+  conductor Meta's one answer, from its index (engage only shows; each command it prints decides again when it runs):
+            the newest OPEN registry row whose session is live, UNKNOWN while an open row's backend cannot be read
+            (engine.meta.rules.acting_conductor, R9). On the host or the server it is mid-turn, background or idle
+            (oc_steer.claude_gate on the host record; OpenCode's busy list). With nobody home the newest open row
+            reads gone, even while its row still says running; a closed row is history, its session idle or not.
   room      oc_ask.context_reading, the reading `oc.sh ask` guards on: the Claude host's context report (one fast
             attempt per session) or the OpenCode session's newest messages. Past its land-by line a session is not
             askable without --force-context.
@@ -36,10 +38,11 @@ Which moves are open (round 1's B4 and B7, [ap:FBXR55]; PROGRAM ENGAGEMENT §3�
 ask with a live Conductor inside its land-by line, else a live worker by its id; tell, follow-up and offer only on a
 live, unsealed root, tell and offer only with a live Conductor (a follow-up with none goes through the resume);
 resume only on a live, unsealed root with no live Conductor (UNKNOWN is not none); reopen only while sealed with the
-root live. A dead Conductor (its row says running, its session is gone) closes ask, tell and offer and opens resume.
-Every printed command is the launcher's, checked against its script's own parser by test_oc_engage.py; ‹…› marks what
-the fork fills in. `[ap:PROG]` reaches the program's current Conductor only when that is the newest row's session, so
-every other case prints the session id.
+root live. A dead Conductor (its row says running, its session is gone) closes ask, tell and offer and opens resume; so
+does a closed row whose session still idles (nobody is home: R9). Every printed command is the launcher's, checked
+against its script's own parser by test_oc_engage.py; ‹…› marks what the fork fills in. `[ap:PROG]` reaches the
+program's current Conductor (the same rule, decided again when the command runs), so it is printed only while that
+Conductor is live; every other case prints the session id.
 
 Exit: 0 every program printed · 1 one or more handles could not be read as a program root (each prints one line
 saying why; the others print whole) · 2 bad use (argparse).
@@ -272,24 +275,41 @@ def is_conductor(session: dict, numbers: dict) -> bool:
             or bool(CONDUCTOR_RE.match(str(session.get("title") or ""))) and md.get("kind") not in ("seat", "helper"))
 
 
-def conductor_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> dict:
-    """The newest registry row's session and its state ([ap:FBXR55] B7's dead-Conductor rule)."""
-    from oc_common import row_binding
-    rows = [r for r in look.get("rows") or [] if row_binding(r)]
-    if not rows:
+def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
+    """The card's Conductor. Who it is: Meta's one answer (``rules.acting_conductor`` over the program's view: the
+    newest open registry row whose session is live; UNKNOWN while an open row's backend cannot be read); never a rule
+    of engage's own. Its state on the host or the server: live_status over the NOW window; its room; the model and
+    level of its registry row, for the resume. With nobody home the newest open bound row reads gone ([ap:FBXR55]
+    B7), even while its row still says running; with no open row (every row closed), none."""
+    from engine.meta.rules import acting_conductor, backend_of, open_tenure
+    from oc_common import row_session_id
+    if view is None:
+        return {"status": "unknown", "number": None, "session": None,
+                "why": f"Meta could not answer ({view_error or 'not read'})"}
+    current, why = acting_conductor(view)
+    seat = current or max((t for t in view.tenures if open_tenure(t)), key=lambda t: int(t.get("number") or 0),
+                          default=None)
+    if seat is None:
         return {"status": "none", "number": None, "session": None,
-                "why": "no registry row is bound to a session" + (f" ({look['rows_error']})" if look.get("rows_error")
-                                                                  else "")}
-    row = max(rows, key=lambda r: int(r.get("number") or 0))
-    backend, sid = row_binding(row)
+                "why": why + (f" ({look['rows_error']})" if look.get("rows_error") else "")}
+    sid, number = seat["session"], int(seat.get("number") or 0)
+    row = next((r for r in look.get("rows") or [] if row_session_id(r) == sid), {})
     execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
     session = next((s for s in sessions if s["id"] == sid), None)
-    status, why = live_status(window, session, sid)
-    if status == "gone" and str(row.get("state") or "").strip() not in ("", "stopped"):
-        why += f" (its row still says {row.get('state')})"
+    if current:
+        status, said = live_status(window, session, sid)
+    elif why.startswith("UNKNOWN"):
+        status, said = "unknown", why
+    else:   # Meta's answer decides: nobody is home, so the newest open row's session is not live
+        status, said = live_status(window, session, sid)
+        if status != "gone":
+            status, said = "gone", f"its session is not live ({why})"
+        state = next((t.get("state") for t in view.tenures if t.get("session") == sid), None)
+        if str(state or "").strip() not in ("", "stopped"):
+            said += f" (its row still says {state})"
     room = room_of(*rooms.reading(session)) if session is not None and status in LIVE else None
-    return {"session": sid, "backend": backend, "number": int(row.get("number") or 0), "status": status, "why": why,
-            "row_state": row.get("state"), "model": execution.get("model") or row.get("model"),
+    return {"session": sid, "backend": backend_of(sid), "number": number, "status": status, "why": said,
+            "row_state": seat.get("state"), "model": execution.get("model") or row.get("model"),
             "variant": execution.get("variant") or row.get("variant"), "room": room}
 
 
@@ -480,15 +500,16 @@ def moves_of(card: dict) -> list[dict]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look and the shared NOW inventory: the newest registry row's session as the Conductor (gone when the host or server no longer has it, even while its row says running), its workers with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
+#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest open registry row whose session is live; with nobody home the newest open row reads gone, even while its row says running; UNKNOWN while a backend cannot be read), its workers with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
-               questions=None) -> dict:
-    """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records."""
+               questions=None, view=None, view_error: str | None = None) -> dict:
+    """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records; `view` is
+    Meta's ProgramView of the program (None, with `view_error`, when Meta could not answer)."""
     from oc_view_research import company_facing
     rooms = rooms or Rooms()
     sessions = program_sessions(window, look["ap"]) if window is not None else []
-    conductor = conductor_of(look, window, sessions, rooms)
+    conductor = conductor_card(view, look, window, sessions, rooms, view_error)
     if window is None and window_error:
         conductor["why"] = window_error
     workers, more = workers_of(look, window, sessions, rooms) if window is not None else ([], 0)
@@ -597,6 +618,13 @@ def main(argv: list[str] | None = None) -> int:
         looks = [{"handle": h, "error": f"could not be read (Workflowy: {crop(error, 200)})"} for h in handles]
     resolved = [look for look in looks if not look.get("error")]
     window, window_error = inventory([look["ap"] for look in resolved]) if resolved else (None, None)
+    meta, meta_error = None, None
+    if resolved:
+        try:   # Meta's index (the reader contract: engage shows; the commands it prints decide when they run)
+            import oc_meta
+            meta = oc_meta.open_meta()
+        except Exception as error:  # noqa: BLE001 — every card's Conductor then reads unknown, with why
+            meta_error = crop(error, 160)
     rooms = Rooms()
     out, failed = [], 0
     for look in looks:
@@ -604,7 +632,14 @@ def main(argv: list[str] | None = None) -> int:
             failed += 1
             out.append({"handle": look["handle"], "resolved": False, "error": look["error"]})
             continue
-        out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error)})
+        view, view_error = None, meta_error
+        if meta is not None:
+            try:
+                view = meta.program(look["ap"])
+            except Exception as error:  # noqa: BLE001 — this program's Conductor reads unknown, with why
+                view_error = crop(error, 160)
+        out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error, view=view,
+                                                   view_error=view_error)})
     if a.json:
         print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
     else:

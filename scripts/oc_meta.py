@@ -168,7 +168,7 @@ def compare(meta, reader: str, handle: str) -> dict:
         found, why = acting_conductor(meta.program(handle, fresh=True))
         new = (found["session"], found["number"]) if found else ("UNKNOWN" if why.startswith("UNKNOWN") else None)
     elif reader == "newest":
-        # the newest-bound rule (oc_launch's self-resume predecessor before M1a; oc_engage.conductor_of's row): the
+        # the newest-bound rule (before M1a, oc_launch's self-resume predecessor and oc_engage.conductor_of, both gone): the
         # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now
         from engine.meta.feeds import WorkflowyRecords
         from engine.meta.rules import acting_conductor
