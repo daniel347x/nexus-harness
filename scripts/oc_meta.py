@@ -131,6 +131,7 @@ def _gather(handles, meta, question: str) -> tuple[set, list]:
 
 def _ask(handles, meta, question: str) -> tuple[set, list]:
     from engine.meta import NoSuchProgram, NoSuchSocket
+    from engine.meta.views import unread as coverage_unread
     found, unread = set(), []
     try:
         meta = meta or open_meta()
@@ -145,8 +146,8 @@ def _ask(handles, meta, question: str) -> tuple[set, list]:
             unread.append([handle])
             continue
         found.update(view.members if question == "program" else (s.id for s in view.sessions))
-        if any(str((view.coverage or {}).get(b, "")).startswith("silent") for b in ("claude", "opencode")):
-            unread.append([handle])   # a backend Meta read silent: these sessions are a lower bound
+        if coverage_unread(view.coverage):
+            unread.append([handle])   # silent, or OpenCode history not whole: a lower bound, never none
     return found, unread
 
 
