@@ -269,6 +269,21 @@ def test_a_programs_sessions_are_metas_members_each_read_by_id(monkeypatch):
     assert w.source_status["opencode"] == "unavailable" and any("UNKNOWN" in n for n in w.notes)
 
 
+def test_a_program_whose_every_source_is_silent_is_a_lower_bound_never_none(monkeypatch):
+    """Point 3 of [ap:XIQ2GU], through the real Meta: a program whose every source is silent comes back with that
+    coverage (never NoSuchProgram), so NOW reads its members as a lower bound, never as none; a program no source has
+    (every source answering) is none, with nothing unread."""
+    import oc_meta
+    from test_engine_meta import meta_over
+    silent = meta_over(silent=("claude", "opencode", "records"))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: silent)
+    failed = []
+    assert N.program_sessions(["[ap:AAAAAA]"], [], failed=failed) == [] and failed == [["[ap:AAAAAA]"]]
+    meta_of(monkeypatch)
+    failed = []
+    assert N.program_sessions(["[ap:AAAAAA]"], [], failed=failed) == [] and failed == []
+
+
 def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
     monkeypatch.setattr(N, "DB", tmp_path / "missing.db")
     import oc_client

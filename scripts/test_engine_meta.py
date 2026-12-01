@@ -490,6 +490,28 @@ def test_no_such_only_when_no_source_has_it_and_the_questions_never_write(tmp_pa
     assert not index.present(Store.open(path))                     # nothing was created on the read-only path
 
 
+def test_a_handle_whose_sources_are_silent_answers_with_its_coverage_never_no_such():
+    """Point 3 of [ap:XIQ2GU] (§3 Errors: only when no source has the handle; a dead source is coverage), through the
+    real Meta: a program, a session and a socket whose sources are silent answer UNKNOWN with that coverage, never the
+    exception, so a reader never mistakes "unread" for "none"; one silent source is enough (it might hold the handle)."""
+    every = ("claude", "opencode", "records")
+    view = meta_over(silent=every).program(P, fresh=True)
+    assert (view.status, view.members, view.conductor) == ("UNKNOWN", (), None)
+    assert all(view.coverage[s].startswith("silent") for s in ("claude", "opencode", "workflowy"))
+    assert rules.acting_conductor(view)[1].startswith("UNKNOWN: its registry could not be read")
+    assert meta_over(silent=every).program(P).coverage["opencode"].startswith("silent")      # unindexed: the same read
+    assert meta_over(silent=("opencode",)).program("[ap:NOPE01]").coverage["opencode"].startswith("silent")
+    session = meta_over(silent=every).session(C1)
+    assert (session.state.value, session.program, session.place) == ("UNKNOWN", None, "UNKNOWN")
+    assert session.coverage["claude"].startswith("silent")
+    sock = meta_over(silent=every).socket("[ap:SOCK01]")
+    assert (sock.status, sock.sessions) == ("UNKNOWN", ()) and sock.coverage["workflowy"].startswith("silent")
+    with pytest.raises(NoSuchProgram):                  # every source answered, and none has it
+        meta_over().program("[ap:NOPE01]")
+    with pytest.raises(NoSuchSocket):
+        meta_over().socket("[ap:NOPE02]")
+
+
 def test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))

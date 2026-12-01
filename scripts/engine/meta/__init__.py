@@ -788,7 +788,16 @@ class Meta:
         row = index.session(self.store, sid)
         coverage = self._coverage()
         if row is None:
-            row = self._fresh_session(sid)
+            backend = rules.backend_of(sid)
+            try:
+                row = self._fresh_session(sid)
+            except NoSuchSession:
+                raise
+            except Exception as error:  # noqa: BLE001 — its backend unread: an answer with its coverage (§3)
+                coverage = {**coverage, backend: f"silent: {type(error).__name__}",
+                            "index": "not indexed: its backend could not be read now"}
+                return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
+                                          self._holds().get(sid), coverage)
             coverage = {**coverage, row["backend"]: "ok: read now", "index": "not indexed: read from its backend now"}
             if row.get("socket"):           # its line and leg from its socket's title, read now (one read)
                 try:
@@ -805,14 +814,20 @@ class Meta:
         problems = []
         on = index.sessions(self.store, socket=_core(socket))
         if leg is None:
-            found = self.feeds["records"].socket(socket)
+            try:
+                found, read = self.feeds["records"].socket(socket), {"workflowy": "ok: read now"}
+            except Exception as error:  # noqa: BLE001 — its records unread: coverage, never an exception (§3)
+                found, read = None, {"workflowy": f"silent: {type(error).__name__}"}
             if not on:
-                on = self._fresh_on_socket(socket)
-                coverage = {**coverage, "claude": "ok: read now", "opencode": "ok: read now"}
-            if found is None and not on:
+                on, said = self._fresh_on_socket(socket)
+                read.update(said)
+            coverage = {**coverage, **read}
+            if found is None and not on and not _any_silent(read):
                 raise NoSuchSocket(f"no source has the socket {handle}")
             title = rules.parse_title((found or {}).get("name"))
             status, heading = rules.leg_status((found or {}).get("note"), (found or {}).get("name"), started=bool(on))
+            if found is None and _any_silent({"workflowy": read["workflowy"]}):
+                status, heading = UNKNOWN, None        # its note unread: never dispatched or running by default
             marks = rules.socket_marks((found or {}).get("note"))
             leg = {"socket": socket, "program": None, "line": title["line"], "leg": title["leg"], "status": status,
                    "heading": heading, "marker": marks["marker"], "human": marks["human"]}
@@ -960,18 +975,22 @@ class Meta:
         row = _claude_row(found) if backend == "claude" else _opencode_row(found, set())
         return _own(row, self._owners({sid: row}, fetch=True).owner(sid), self._holds().get(sid))
 
-    def _fresh_on_socket(self, socket: str) -> list[dict]:
-        out = []
+    def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
+        """The sessions both backends hold on this socket now, judged by the one ladder → (rows, each backend's read:
+        ``ok: read now`` or ``silent: why``)."""
+        out, read = [], {}
         for backend in ("claude", "opencode"):
             try:
                 found = self.feeds[backend].select("socket", socket)
-            except Exception:  # noqa: BLE001 — that backend reads silent for this answer
+                read[backend] = "ok: read now"
+            except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
+                read[backend] = f"silent: {type(error).__name__}"
                 continue
             out.extend(_claude_row(s) if backend == "claude" else _opencode_row(s, set()) for s in found)
         owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
             _own(r, owners.owner(r["id"]))
-        return out
+        return out, read
 
     # @beacon[
     #   id=engine-meta@_fresh_program,
@@ -999,15 +1018,20 @@ class Meta:
                 read[backend] = "ok: read now"
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
-        if root is None and not rows:
+        if root is None and not rows and not _any_silent(read):    # every source answered, and none has it (§3)
             raise NoSuchProgram(f"no source has the program {handle}")
         plan, now = _Plan(), self.clock()
         row = {"handle": handle, "name": None, "kind": UNKNOWN, "registry": [], "version": 0}
         if root is not None:
-            row = self._program_row(handle, root, plan, now, first=True)
-            self._read_children(handle, plan, now)
+            try:
+                row = self._program_row(handle, root, plan, now, first=True)
+                self._read_children(handle, plan, now)
+            except Exception as error:  # noqa: BLE001 — its records half read: coverage, never an exception (§3)
+                read["workflowy"] = f"silent: {type(error).__name__}"
         rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
-        for sid in (rules.row_session_id(r) for r in row.get("registry") or []):
+        # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
+        registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
+        for sid in (rules.row_session_id(r) for r in registry):
             backend = rules.backend_of(sid)
             if not sid or sid in rows or str(read.get(backend, "")).startswith("silent"):
                 continue
@@ -1028,7 +1052,7 @@ class Meta:
                 leg["worker"] = sorted(on, key=lambda m: m.get("created") or 0)[0]["id"]
             if leg["status"] in OPEN_LEGS and notes < FRESH_NOTES:   # the title cannot say: its note decides
                 notes += 1
-                found = self.feeds["records"].socket(leg["socket"])
+                found = _quiet(self.feeds["records"].socket, leg["socket"])   # unread: its title's status stands
                 if found is not None:
                     leg["status"], leg["heading"] = rules.leg_status(found.get("note"), found.get("name"),
                                                                      started=bool(on))
@@ -1168,6 +1192,11 @@ def _quiet(read, *args):
         return read(*args)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _any_silent(read: dict) -> bool:
+    """Whether a cold read found any source silent (§3: then "no source has it" cannot be said)."""
+    return any(str(said).startswith("silent") for said in (read or {}).values())
 
 
 def _load(text):

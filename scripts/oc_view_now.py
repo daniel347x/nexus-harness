@@ -234,8 +234,8 @@ def _members_of(handles) -> tuple[set, list]:
     for handle in handles:
         try:
             view = meta.program(handle)
-        except NoSuchProgram:   # no source has it: no sessions, not an unread answer
-            continue
+        except NoSuchProgram:   # every source answered and none has it (§3): no sessions; silent sources come back
+            continue            # as the view's coverage, read just below as a lower bound
         except Exception:  # noqa: BLE001 — this program's members unread: said, never none
             failures.append([handle])
             continue
