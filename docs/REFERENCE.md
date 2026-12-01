@@ -1243,9 +1243,10 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
   after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
-  (logged). In doubt (an unknown cause, unreadable facts, a session needing attention) it rings. A relay, an `oc.sh
-  ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. Each turn end is one
-  journal event (`socket.landed`, `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.stalled`,
+  (logged). In doubt (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
+  cause: a turn that ended on an error (a provider's refusal, a context overflow) needs it, its error named. A relay,
+  an `oc.sh ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. Each turn end
+  is one journal event (`socket.landed`, `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.stalled`,
   `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question or
   death of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at once (an urgent
   item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's wait on it; any

@@ -268,6 +268,25 @@ def wake_result(record: dict) -> dict | None:
                 None)
 
 
+# @beacon[
+#   id=oc-claude@turn_error,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The one reader of a Claude turn that ended on an error (oc_ask's answer window, Meta's turn end): the newest result (a background-task wake-up's when it is the newest of all, wake_result, else the receipt's own, last_result) is an error when the host marked it is_error or terminal_error; → one line naming the host's category (supervision.classify_result) and the native terminal reason, with the result's text cut to one line, or None for a clean end or no result. The error's words never decide.,
+# ]
+def turn_error(receipt: dict | None, record: dict | None = None) -> str | None:
+    """How the newest turn ended, when on an error: ``its turn ended on an error (category · reason): text``, one line;
+    None when it ended cleanly or no result is recorded. With ``record`` (the host's ``state``), a background-task
+    wake-up's result counts when it is the newest of all: it has no input, so it is on no receipt."""
+    result = (wake_result(record) if record else None) or last_result(receipt)
+    if not result or not (result.get("is_error") or result.get("terminal_error")):
+        return None
+    why = " · ".join(dict.fromkeys(str(k) for k in (result.get("category"), result.get("terminal_reason")) if k))
+    text = " ".join(str(result.get("result") or "").split())
+    return (f"its turn ended on an error ({why or result.get('subtype') or 'unknown'})"
+            + (f": {text[:300]}" if text else ""))
+
+
 def _recovery(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
     rid = record.get("pending_recovery")
     if not rid:

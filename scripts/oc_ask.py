@@ -286,7 +286,7 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
 #   id=oc_ask@claude_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The window rule on Claude, one look at the question's receipt: the question's turn (it opened it; a legacy mid-turn steer receipt, the turn it landed in) ends at the receipt's result, and the answer is every reply text of the window (turn_answer: the transcript's texts after the question's own message, a background-task notification being a step, up to the receipt's result, the result last; the result alone when the transcript holds nothing more), labelled by combined. No first-reply rule. Ended without a reply → attention; never resends.,
+#   comment=The window rule on Claude, one look at the question's receipt: the question's turn (it opened it; a legacy mid-turn steer receipt, the turn it landed in) ends at the receipt's result, and the answer is every reply text of the window (turn_answer: the transcript's texts after the question's own message, a background-task notification being a step, up to the receipt's result, the result last; the result alone when the transcript holds nothing more), labelled by combined. No first-reply rule. Ended on an error (oc_claude.turn_error, the one reader) or without a reply → attention; never resends.,
 # ]
 def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple[str, str] | None:
     """One look → ("answered", text) · ("attention", why) · None (the turn on the question is still open)."""
@@ -295,11 +295,10 @@ def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple
         return "attention", f"the question's receipt is {status} before any reply (it was not resent)"
     if not receipt.get("completed"):
         return None
-    result = oc_claude.last_result(receipt) or {}
-    text = str(result.get("result") or "").strip()
-    if result.get("is_error") or result.get("terminal_error"):
-        return "attention", (f"its turn ended on an error ({result.get('terminal_reason') or result.get('subtype')})"
-                             + (f": {text[:300]}" if text else ""))
+    error = oc_claude.turn_error(receipt)        # the question's own turn: the receipt's result, never a wake-up's
+    if error:
+        return "attention", error
+    text = str((oc_claude.last_result(receipt) or {}).get("result") or "").strip()
     answer = turn_answer(read_messages, mid or receipt.get("message_uuid"), text)
     return ("answered", answer) if answer else ("attention", "its turn ended with no text in chat")
 

@@ -252,20 +252,43 @@ IDLE_ON_A_BACKGROUND_TASK = {"owner": "host", "state": "ready", "generation": 3,
                              "native_state_required": True}   # the host's record of a turn ended on a background task
 
 
-def scripted_host(record: dict):
+def scripted_host(record: dict, receipts: dict | None = None):
     """The host's Catalog in memory, a session's phase read the production way (feeds.HostClaude.phase: the host's
-    `state` record through oc_claude.seat_phase; idle with background tasks is waiting) over the record a test scripts."""
+    `state` record through oc_claude.seat_phase; idle with background tasks is waiting; a turn end it reads done or
+    attention asks for the newest input's `receipt` too, how that turn ended) over the record a test scripts.
+    ``receipts`` by input uuid: the receipt the host answers, None for none, or the exception it answers with; an input
+    not named has a receipt whose turn ended cleanly."""
     from engine.meta.feeds import HostClaude, MemoryClaude
+
+    def call(verb, **kw):
+        if verb == "state":
+            return dict(record)
+        if verb != "receipt":
+            pytest.fail(f"host verb {verb}")
+        found = (receipts or {}).get(kw["message_uuid"], turn_receipt(CLEAN, mid=kw["message_uuid"]))
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     class ScriptedHost(MemoryClaude):
         def __init__(self):
             super().__init__()
             self.host = HostClaude()
-            self.host._call = lambda verb, **kw: dict(record) if verb == "state" else pytest.fail(f"host verb {verb}")
+            self.host._call = call
 
         def phase(self, sid):
             return self.host.phase(sid)
     return ScriptedHost()
+
+
+# a receipt's result as the host classified it (supervision.classify_result): a turn that ended cleanly
+CLEAN = {"subtype": "success", "is_error": False, "terminal_reason": "completed", "result": "Leg 2 runs; I wait on it.",
+         "category": "turn_receipt", "handler": "retain", "terminal_error": False}
+
+
+def turn_receipt(*results: dict, mid: str = "u2") -> dict:
+    """An input's receipt once its turn has ended: completed, with its results (oldest first)."""
+    return {"message_uuid": mid, "completed": True, "status": "completed", "results": [dict(r) for r in results]}
 
 
 def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None):
@@ -428,6 +451,158 @@ def test_a_finish_rings_once_however_soon_its_session_goes_through_a_real_keeper
         assert items["1"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT}")
     if "seat.rested" in logged:
         assert verdicts[-1]["said"] == "its session is gone after its Result"
+
+
+# ---------------------------------------------------------------------------------- a turn that ended on an error
+
+OC = "ses_dcf66a5a9ffeQSWKm9kCwfHjJm"   # [ap:FEJ9TL]-004 (Grok 4.7): its turn ended on this error at 10:07:59 UTC
+INPUT_TOO_LARGE = {"type": "provider.invalid-request",
+                   "message": "gRPC error: Failed to start sampling: [input_too_large] The prompt is too long for this "
+                              "model's context window (501974 tokens > 500000 tokens)"}   # as `oc_seat.sh info` read it
+PROMPT_TOO_LONG = {"subtype": "success", "is_error": True, "result": "Prompt is too long", "category": "context",
+                   "handler": "continuation_needed", "terminal_error": True}
+ENDED_ON_U2 = {**ENDED_DONE, "last_input_uuid": "u2"}   # the host's record: the turn on its newest input, u2, ended
+ESCALATED = ("1 pending escalation(s) awaiting a disposition (a follow-up is still accepted and records them on its "
+             "receipt)")   # oc_claude.seat_phase's own line for an error the host escalated
+
+
+def transcript(start: float, error: dict | None = None) -> list[dict]:
+    """OpenCode's messages as wait_phase reads them at the turn end: the launch, a message from inside the program, the
+    turn's newest assistant message (a provider's refusal on it, when ``error``) and the server's idle marker."""
+    def message(mid, kind, at, **fields):
+        return {"id": mid, "type": kind, "time": {"created": at * 1000}, **fields}
+    return [message("m1", "user", start - 10), message("a1", "assistant", start - 5, finish="tool-calls"),
+            message("m2", "user", start + 30),
+            message("a2", "assistant", start + 31, **({"finish": "error", "error": dict(error)} if error else
+                                                      {"finish": "stop"})),
+            message("i1", "idle", start + 59, outcome="failed" if error else "succeeded",
+                    **({"error": dict(error)} if error else {}))]
+
+
+def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends):
+    """A keeper process on a memory store with a real Switchboard (each pass: Meta.step, then Switchboard.step): one
+    watched Conductor of a quick program, started on its launch, takes a message from inside its program (cause peer,
+    as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it, read by its backend's production
+    phase reader: OpenCode's ServerOpenCode.phase over oc_seat.wait_phase, the server's API faked at its edge (``ends``:
+    the messages); Claude's HostClaude.phase over the host's record and receipts (``ends``: {record, receipts}). Every
+    ring through the inbox's real ring, with the shipped table. → (seats, rings)."""
+    import oc_inbox_agent as ia
+    import oc_seat
+    from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
+    from engine.switchboard import watches as W
+    from test_engine_watches import CLAUDE, QUICK, card, row, session, user
+    claude = target.startswith("cc-")
+    s, _ = wired()
+    monkeypatch.setattr(ia, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=start - 3600)
+    s.hand_over("primary", to=P, title="Manager-Session-348", ending="adopted", tell=False, now=start - 3600)
+    feeds = memory_feeds()
+    if claude:
+        feeds["claude"] = scripted_host(ends["record"], ends["receipts"])
+    else:
+        from test_oc_doorbell import shell_world
+        shell_world(monkeypatch, shells=[])                   # idle on the server, no shell of its own running
+        monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [dict(m) for m in ends])
+        monkeypatch.setattr(MemoryOpenCode, "phase", lambda self, sid: ServerOpenCode().phase(sid))
+    feeds["records"].roots[PROG] = {"name": f"{PROG} ⚡ QUICK · Demo #prog", "id": "root-demo",
+                                    "note": QUICK.format(state="working", more=""), "registry": [row(1, target)],
+                                    "children": []}
+    rings: list = []
+
+    def ring(w, r, now):
+        rings.append(r)
+        return ia.ring(w, r, now=now, words=lambda t: (0, ""))
+    k = keeper(s, meta={"feeds": feeds}, switchboard={"ring": ring, "settle": lambda now: {}, "restarts": lambda: [],
+                                                      "stall": lambda target, now: {"stalled": False, "why": "active"}})
+    k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
+    W.register(s.store, key="DEMO01", target=target, program=PROG, conductor=True, by="oc.sh quick", now=start - 15)
+    host, server = feeds["claude"], feeds["opencode"]
+    if claude:
+        host.receipts[(target, "u1")] = {"stamp": CLAUDE["launch"]}
+        host.put(card(target, PROG, start - 10, busy=True, last_input_uuid="u1"))
+    else:
+        server.messages[target] = [user("m1", start - 10, CLAUDE["launch"])]
+        server.write(session(target, PROG, start - 10, start - 10))
+        server.busy.add(target)
+    feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-demo", "parent": None})
+    k.run_pass(start)                                         # it started on its launch
+    if claude:
+        host.take_input(target, "u2", CLAUDE["worker's report"], busy=True)
+    else:
+        server.messages[target].append(user("m2", start + 30, CLAUDE["worker's report"]))
+        server.write(session(target, PROG, start - 10, start + 30))
+    k.run_pass(start + 30)                                    # a message from inside its program, while it works
+    if claude:
+        host.put({**host.session(target), "busy": False})
+    else:
+        server.busy.discard(target)
+        server.write(session(target, PROG, start - 10, start + 60))
+    k.run_pass(start + 60)                                    # its turn ends
+    k.run_pass(start + 60 + W.HANDOVER_GRACE + 1)             # a Conductor's turn end waits out the handover grace
+    return s, rings
+
+
+def told(s) -> tuple[list, list]:
+    """Meta's turn ends (phase, reasons) and the watches' verdicts (kind, cause, delivery) in the journal."""
+    events = s.store.events()
+    return ([(e["phase"], e["reasons"]) for e in events if e["kind"] == "seat.ended"],
+            [(e["kind"], e["cause"], e["delivery"]) for e in events
+             if e["module"] == "sb" and e["kind"].startswith(("seat.", "socket."))])
+
+
+@pytest.mark.parametrize("target, ends, reasons", [
+    pytest.param(OC, transcript(T0, INPUT_TOO_LARGE),
+                 ["its turn ended on an error: provider.invalid-request: gRPC error: Failed to start sampling: "
+                  "[input_too_large] The prompt is too long for this model's context window (501974 tokens > 500000 "
+                  "tokens)"], id="opencode: the live event, a provider's refusal (input_too_large)"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}},
+                 ["its turn ended on an error (context): Prompt is too long"],
+                 id="claude: its newest input's result is_error, Prompt is too long"),
+    pytest.param(COND, {"record": {**ENDED_ON_U2, "last_result_cursor": "host-1:90",
+                                   "last_synthetic_result": {**PROMPT_TOO_LONG, "origin": {"kind": "task-notification"},
+                                                             "cursor": "host-1:90"}},
+                        "receipts": {"u2": turn_receipt(CLEAN)}},
+                 ["its turn ended on an error (context): Prompt is too long"],
+                 id="claude: a background-task wake-up's turn (on no receipt) ended on the error"),
+    pytest.param(COND, {"record": {**ENDED_ON_U2, "pending_escalations": ["incident-1"]},
+                        "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}},
+                 [ESCALATED, "its turn ended on an error (context): Prompt is too long"],
+                 id="claude: the host escalated it (attention already): the error is named after its own line"),
+])
+def test_a_turn_that_ended_on_an_error_is_attention_and_rings_through_a_real_keeper(monkeypatch, target, ends, reasons):
+    """[ap:SWMJNK] through the real path ([ap:RVDI86]): a Conductor took a message from inside its program (cause
+    peer) and its turn ended on an error, so every later input fails the same way: a stop without a next step. Meta's
+    turn end is attention with the error as its reason, never done; the watch rings it as attention (seat.stalled,
+    batch), never seat.rested. The live event ([ap:FEJ9TL]-004, 10:07:59 UTC) replayed: it was done, then rested, log
+    only, and nothing rang for 45 minutes."""
+    import oc_inbox_agent as ia
+    s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
+    ended, verdicts = told(s)
+    assert ended == [("attention", reasons)] and verdicts == [("seat.stalled", "peer", "batch")]
+    (ring,) = rings
+    assert (ring["kind"], ring["event"], ring["class"], ring["cause"]) == ("attention", "seat.stalled", "batch", "peer")
+    item = ia.load()["items"]["1"]
+    short = target[:11] if target.startswith("cc-") else target
+    assert item["summary"].startswith(f"{PROG}'s Conductor {short} needs attention: {reasons[0][:120]}")
+    assert all(f"- attention: {reason}" in item["text"] for reason in reasons)
+
+
+@pytest.mark.parametrize("target, ends", [
+    pytest.param(OC, transcript(T0), id="opencode: a clean turn"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(CLEAN)}}, id="claude: a clean turn"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": ConnectionError("the host is restarting")}},
+                 id="claude: its receipt cannot be read"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": None}}, id="claude: the host has no receipt"),
+])
+def test_a_clean_turn_after_a_peers_message_rests_and_an_unread_receipt_decides_nothing(monkeypatch, target, ends):
+    """RT unchanged ([ap:5IBD5M]): a turn that ended cleanly after a message from inside its program rests, logged and
+    never rung; a receipt the host cannot give leaves the turn end as the record reads it (UNKNOWN decides nothing,
+    never attention from doubt)."""
+    import oc_inbox_agent as ia
+    s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
+    ended, verdicts = told(s)
+    assert ended == [("done", [])] and verdicts == [("seat.rested", "peer", "log only")]
+    assert rings == [] and ia.load()["items"] == {}
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
