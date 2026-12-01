@@ -7,13 +7,14 @@ in-memory adapter (tests and the budgets).
   On a change only: every input since the last seen (the host's ``replay`` of the session's events lists each
   one's ``stdin_intent``; its ``receipt`` gives its send stamp) and one ``state`` read (``oc_claude.seat_phase``).
 - **OpenCode** (``OpenCodeFeed``): the session list newest-updated first, page by page until ``time.updated`` reaches
-  the cursor, and the active set once; on a change only: the newest user messages and ``oc_seat.wait_phase``.
+  the cursor, and the active set once; the older pages a long list left, a few a pass (``read_backfill``); on a
+  change only: the newest user messages and ``oc_seat.wait_phase``.
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
   ``file:offset`` cursor, across the month's file boundary.
 - **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note, its 📇 card
   (the Library's local file): the reads a journal line (or a fresh question) triggers.
 
-``read_claude`` · ``read_opencode`` · ``read_journal`` hold the cursor rules; each returns a ``FeedRead``. A feed
+``read_claude`` · ``read_opencode`` · ``read_backfill`` · ``read_journal`` hold the cursor rules; each returns a ``FeedRead``. A feed
 that raises is the caller's to mark ``silent`` (it decides nothing). Nothing here writes anywhere.
 """
 from __future__ import annotations
@@ -24,6 +25,8 @@ from typing import Any
 CLAUDE_LIMIT = 200          # cards per Catalog page (§6)
 CLAUDE_PAGES = 5            # pages per pass at most: a cold start catches up over passes, never one long one
 OPENCODE_PAGES = 3          # session-list pages per pass at most (200 each)
+OPENCODE_BACKFILL_PAGES = 2  # older pages a pass reads at most while a backfill drains (§6: a cold start reads every
+                             # session, over passes; each pass stays within its 1 s budget)
 INPUT_WALK = (5, 20, 100)   # newest user messages read to find the last one seen, widening (OpenCode)
 # Claude's inputs between two passes (§30.2): the host's replay of one session's events, every stream frame included
 # (about 20 a second while a turn streams), so a walk starts as late as is safe and stops at the newest input.
@@ -68,7 +71,9 @@ def read_claude(port, cursor: dict | None, *, limit: int = CLAUDE_LIMIT, pages: 
 
 def read_opencode(port, cursor: float | None, *, pages: int = OPENCODE_PAGES) -> FeedRead:
     """Every session written since the cursor (its newest ``time.updated`` seen, ms), newest first, stopping at the
-    first one at or before the cursor; the active set once (``extra['active']``)."""
+    first one at or before the cursor; the active set once (``extra['active']``). A list longer than ``pages`` (a cold
+    start: every session; a long outage) leaves the rest to ``read_backfill``: ``extra['backfill']`` is the page token
+    it starts from and ``extra['floor']`` the cursor it stops at (None: the list's end, as on a cold start)."""
     floor = float(cursor or 0)
     newest, out, token, stopped = floor, [], None, False
     for _ in range(pages):
@@ -82,7 +87,31 @@ def read_opencode(port, cursor: float | None, *, pages: int = OPENCODE_PAGES) ->
             newest = max(newest, updated)
         if stopped or not token:
             break
-    return FeedRead(out, newest, complete=stopped or not token, extra={"active": set(port.active())})
+    rest = token if token and not stopped else None
+    return FeedRead(out, newest, complete=rest is None,
+                    extra={"active": set(port.active()), "backfill": rest, "floor": floor if cursor else None})
+
+
+# @beacon[
+#   id=engine-meta@read_backfill,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The OpenCode list's older pages (spec VXED27 §6: the index holds every session, whatever its age): from a page token (where a newest-first read stopped; None, the list's first page) at most OPENCODE_BACKFILL_PAGES a call, newest updated first, down to the floor (the cursor that read began from; None, the list's end). Meta._backfill keeps the token in meta_cursors (opencode.backfill), so a drain resumes across a keeper restart. → FeedRead (cursor: the next token, None when drained).,
+# ]
+def read_backfill(port, token: str | None, floor: float | None = None, *,
+                  pages: int = OPENCODE_BACKFILL_PAGES) -> FeedRead:
+    out, stopped = [], False
+    for _ in range(pages):
+        sessions, token = port.page(token)
+        for s in sessions:
+            if floor is not None and float(((s.get("time") or {}).get("updated")) or 0) < floor:
+                stopped = True
+                break
+            out.append(s)
+        if stopped or not token:
+            break
+    rest = token if token and not stopped else None
+    return FeedRead(out, rest, complete=rest is None)
 
 
 def read_journal(port, cursor: str | None) -> FeedRead:

@@ -11,18 +11,22 @@ What a caller learns:
     meta.overview()         -> Overview    # every program as a card, and every session outside programs
     meta.changes(since=None)-> Changes     # journal events after a cursor, and what to ask again
     meta.step(now)          -> {did, errors}   # the keeper's: the one look (§6); not part of a caller's interface
+    meta.backfill(now)      -> {did, errors, …} # oc.sh meta backfill: the step's history drain, now; likewise
 
 Invariants (part of the interface): one answer per question, from the rules (``meta.rules``, the authority table);
 sources that disagree become a ``problem`` naming both, never a silent pick; UNKNOWN is a value and every view lists
 its ``coverage`` (a silent backend is never idle, gone or live for ever); state is a ``Reading`` with its time; a
 singular question never guesses (``running`` is a list); cost follows the answer (the index, or ``fresh=True``'s cold
 read of one program's sources); **read-only**: the five questions never write anything, ``step`` writes only Meta's
-``meta_*`` tables and Meta's journal kinds, and nothing here writes Workflowy or starts, steers or stops a session.
+``meta_*`` tables and Meta's journal kinds, ``backfill`` only the session rows the index lacks and the history's two
+cursor rows, and nothing here writes Workflowy or starts, steers or stops a session.
 Errors: ``NoSuchProgram`` · ``NoSuchSession`` · ``NoSuchSocket``, only when no source has the handle; a dead source
 is coverage, never an exception. **A listing is whole only when its coverage says so:** an answer that lists sessions
 from the index (``program(p).members``, ``socket(s).sessions``, the overview) carries ``backfill incomplete`` in its
 OpenCode coverage until the index's record (``HISTORY``) says a read reached the beginning of OpenCode's list;
-``unread(view.coverage)`` names the backends a reader must then show as a lower bound, never none.
+``unread(view.coverage)`` names the backends a reader must then show as a lower bound, never none. The step fills that
+history itself (``_backfill``): the older pages a read left, or the whole list while the index is not known whole,
+drain a few a pass as history (never announced), the record's floor lowering as they go to "0" at the list's end.
 
 What it hides: the feeds and their cursors (``feeds``), the index (``index``), the ownership ladder and the other rules
 (``rules``), the fold, its renderers and the Library export (``fold``, ``render``, ``export``).
@@ -50,6 +54,9 @@ FEEDS = ("claude", "opencode", "workflowy")
 # meta_cursors' row for the OpenCode history: its cursor is the floor (ms) since which the index holds every OpenCode
 # session ("0": from the beginning; NULL or no row: not known, so incomplete). The feed's own record, never a source.
 HISTORY = "opencode.history"
+# meta_cursors' row for the drain of the OpenCode list's older pages (_backfill): its cursor is JSON {token, stop,
+# below} while one is held, NULL when none is. The feed's own record, never a source.
+BACKFILL = "opencode.backfill"
 STALE_AFTER = 300.0          # the keeper's heartbeat older than this: every answer's coverage reads stale (D0 §13.2)
 FRESH_PER_PASS = 1           # programs first seen, read from their records, per pass at most (live: ~1-3 s each)
 FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
@@ -118,7 +125,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); an OpenCode read that left older pages unread records the floor since which the index is whole (HISTORY, the oldest session it read), and a read from no cursor that reached the list's end records the beginning, so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -160,10 +167,7 @@ class Meta:
                 if row["id"] not in active and row["id"] not in changed:
                     changed[row["id"]] = {**row, "busy": 0}
             moved["opencode"] = (str(opencode.cursor), None)
-            if not opencode.complete:      # older pages left unread: whole only since the oldest session it read
-                moved[HISTORY] = (_oldest(opencode.items), None)
-            elif not prior:                # a read from no cursor that reached the list's end: whole from the start
-                moved[HISTORY] = ("0", None)
+            self._backfill(opencode, cursors, active, changed, moved, report)
         for row in index.sessions(self.store, phase=UNREAD):   # a turn end whose phase was unread: read it again
             backend = "claude" if row.get("backend") == "claude" else "opencode"
             if row["id"] not in changed and backend not in silent:
@@ -220,10 +224,139 @@ class Meta:
         pruned = index.prune(self.store, self.clock() if now is None else now)
         return f"meta: {pruned} old session row(s) pruned" if pruned else ""
 
+    # @beacon[
+    #   id=engine-meta@backfill,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The OpenCode history filled now, beside the running keeper (oc.sh meta backfill; spec VXED27 §6): one _backfill read (the drain held, or from the list's top while the index is not known whole), its sessions planned as the step plans them (history: never announced, touching no program), then added with HISTORY and the drain's token in one meta transaction. A row the keeper wrote meanwhile is never replaced, sessions written since the keeper's cursor are left to its next pass, and a record that moved under the read writes nothing. write=False plans only. → {did, errors, read, indexed, wrote, drained, failed, history}.,
+    # ]
+    def backfill(self, now: float | None = None, *, pages: int = _feeds.OPENCODE_BACKFILL_PAGES,
+                 write: bool = True) -> dict:
+        """One pass of the OpenCode history's drain outside the keeper's pass: the same reads and rows as the step's
+        ``_backfill``, written alone (``meta_sessions`` rows the index lacks, ``HISTORY`` and ``BACKFILL``; nothing
+        else). Refused with nothing read on a store the keeper's Meta step has not read OpenCode on (its first pass
+        reads the history itself)."""
+        now = self.clock() if now is None else now
+        out = {"did": [], "errors": [], "read": 0, "indexed": 0, "wrote": 0, "drained": False, "failed": False,
+               "history": None}
+        if not index.present(self.store):
+            out["errors"].append("no index on this store: the keeper's first pass, a cold start, reads the history")
+            return out
+        cursors = index.cursors(self.store)
+        feed = cursors.get("opencode") or {}
+        out["history"] = (cursors.get(HISTORY) or {}).get("cursor")
+        keeper = _num(feed.get("cursor"))
+        if keeper is None:
+            out["errors"].append("the keeper has not read OpenCode on this store yet: its first read fills the history")
+            return out
+        try:
+            active = set(self.feeds["opencode"].active())
+        except Exception as error:  # noqa: BLE001 — OpenCode unreadable: nothing read, nothing written
+            out["errors"].append(f"opencode: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+            out["failed"] = True
+            return out
+        changed: dict[str, dict] = {}
+        moved: dict[str, tuple] = {}
+        out.update(self._backfill(None, cursors, active, changed, moved, out, news_after=keeper, pages=pages))
+        if not moved:
+            return out
+        plan = self._plan(changed, now, out, {}, {"opencode": feed.get("at")})
+        if plan.events or plan.touched or plan.programs or plan.legs or plan.tenures:
+            out["errors"].append("the backfill planned more than history rows: nothing written")
+            return out
+        out["history"] = moved.get(HISTORY, (out["history"],))[0]
+        if not write:
+            return out
+        with self.store.write("meta") as tx:
+            now_held = index.cursors(self.store)
+            if any((now_held.get(k) or {}).get("cursor") != (cursors.get(k) or {}).get("cursor")
+                   for k in (HISTORY, BACKFILL)):
+                out["errors"].append("the history record moved under this read (the keeper wrote it): nothing "
+                                     "written; read again")
+                out["history"] = (now_held.get(HISTORY) or {}).get("cursor")
+                return out
+            out["wrote"] = index.put_sessions(tx, list(plan.sessions.values()), replace=False)
+            for name, (cursor, identity) in moved.items():
+                index.set_cursor(tx, name, cursor, store_identity=identity, now=now)
+        return out
+
     # ------------------------------------------------------------------ the step's parts
 
     def _busy_opencode(self) -> list[dict]:
         return [r for r in index.sessions(self.store, busy=True) if r.get("backend") == "opencode"]
+
+    def _backfill(self, read, cursors: dict, active, changed: dict, moved: dict, report: dict, *,
+                  news_after: float | None = None, pages: int = _feeds.OPENCODE_BACKFILL_PAGES) -> dict:
+        """The OpenCode history (§6: the index holds every session, whatever its age) and its record ``HISTORY``, the
+        floor (ms) since which the index holds every OpenCode session ("0": from the beginning; NULL or no row: not
+        known). ``read`` is the step's newest-first read this pass (None: ``backfill``, outside the pass).
+
+        A read that ran past its pages opens a gap below what it read: ``HISTORY`` moves up to the oldest session it
+        read, and ``BACKFILL`` holds the drain (``token``, where its read resumes; ``stop``, the cursor that read began
+        from, where the gap ends, None on a cold start: the list's end; ``below``, the floor held before the gap); a
+        later gap joins the drain held (its token, the older end). A read from no cursor that reached the list's end
+        records the beginning. Otherwise, while a drain is held, or while the index is not known whole and none is
+        (an index built before the record: a drain from the list's top), the next ``pages`` older pages are read:
+        sessions the index lacks join ``changed`` as history (``backfill``: never announced, touching no program), and
+        ``HISTORY`` lowers to the oldest session read as it goes; drained, it is "0" at the list's end and, at a gap's
+        end, the floor held before that gap (never the beginning unless that was it). A failed read keeps the drain
+        and marks nothing silent. ``news_after``: sessions written since this cursor are the newest-first read's,
+        never the backfill's. → {read, indexed, drained, failed}."""
+        said = {"read": 0, "indexed": 0, "drained": False, "failed": False}
+        history = (cursors.get(HISTORY) or {}).get("cursor")
+        held = _load((cursors.get(BACKFILL) or {}).get("cursor"))
+        drain = held if isinstance(held, dict) else None
+        if read is not None and read.extra.get("backfill"):      # past its pages: a gap opens below what it read
+            floor = read.extra.get("floor")
+            if drain:       # joins the drain held: its end stands while it is the older one, else the list's end
+                stop = _num(drain.get("stop"))
+                drain = {"token": read.extra["backfill"], "below": drain.get("below"),
+                         "stop": stop if stop is not None and floor is not None and stop <= floor else None}
+            else:
+                drain = {"token": read.extra["backfill"], "stop": floor, "below": history}
+            moved[HISTORY] = (_oldest(read.items), None)
+            moved[BACKFILL] = (json.dumps(drain), None)
+            return said                                         # a pass that ran past its own pages reads no older
+        if read is not None and read.extra.get("floor") is None:    # from no cursor to the list's end: whole
+            moved[HISTORY] = ("0", None)
+            if drain:
+                moved[BACKFILL] = (None, None)
+            return {**said, "drained": True}
+        if drain is None:
+            if _num(history) == 0:
+                return {**said, "drained": True}                # whole from the beginning: nothing to read
+            drain = {"token": None, "stop": None, "below": None}    # not known whole: the list's top to its end
+        try:
+            older = _feeds.read_backfill(self.feeds["opencode"], drain.get("token"), _num(drain.get("stop")),
+                                         pages=pages)
+        except Exception as error:  # noqa: BLE001 — the drain is kept: the next pass reads it again
+            report["errors"].append(f"opencode backfill: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+            return {**said, "failed": True}
+        ids = [s["id"] for s in older.items if s.get("id")]
+        known = {r["id"] for r in index.sessions(self.store, ids=ids)} if ids else set()
+        for s in older.items:
+            sid = s.get("id")
+            if not sid or sid in changed or sid in known:
+                continue
+            if news_after is not None and (_num((s.get("time") or {}).get("updated")) or 0) > news_after:
+                continue                                        # written since the keeper's cursor: its next read's
+            changed[sid] = {**_opencode_row(s, active), "backfill": True}
+            said["indexed"] += 1
+        said["read"] = len(older.items)
+        if older.cursor is None:        # drained: the list's end, or the gap's (what held below it holds again)
+            whole = "0" if drain.get("stop") is None else drain.get("below")
+            moved[HISTORY] = (whole, None)
+            if held:
+                moved[BACKFILL] = (None, None)
+            said["drained"] = True
+        else:
+            floors = [f for f in (_num(history), _num(_oldest(older.items))) if f]
+            whole = str(min(floors)) if floors else history
+            moved[HISTORY] = (whole, None)
+            moved[BACKFILL] = (json.dumps({**drain, "token": older.cursor}), None)
+        if said["indexed"] or said["drained"]:
+            report["did"].append(f"opencode history: {said['indexed']} older session(s) indexed; {_whole(whole)}")
+        return said
 
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -256,12 +389,13 @@ class Meta:
             if not row["tracked"]:
                 continue
             program = row["program"]
-            if program:
+            if program and not row.get("backfill"):            # history read late (a backfill) touches no program
                 plan.touched.add(program)
             who = {"program": program, "session": sid, "subject": row.get("socket")}
             backend = "claude" if row["backend"] == "claude" else "opencode"
             previous = looked.get(backend)
-            baseline = old is None and (previous is None or float(row.get("created") or 0) < float(previous))
+            baseline = old is None and (bool(row.get("backfill")) or previous is None
+                                        or float(row.get("created") or 0) < float(previous))
             if (old is None and not baseline) or (old is not None and not old.get("tracked")):
                 plan.events.append(("seat.started", now, {**who, "backend": row["backend"], "place": row["place"],
                                                           "role": row.get("role"), "session_kind": row.get("kind"),
@@ -975,6 +1109,12 @@ def _oldest(sessions) -> str | None:
     """The oldest ``time.updated`` (ms) among OpenCode sessions read, as ``HISTORY``'s floor; None when none says."""
     found = [u for u in (_num((s.get("time") or {}).get("updated")) for s in sessions) if u]
     return str(min(found)) if found else None
+
+
+def _whole(floor) -> str:
+    """``HISTORY``'s reading in words."""
+    n = _num(floor)
+    return "whole from the beginning" if n == 0 else f"whole since {_iso(n / 1000)}" if n else "not known whole"
 
 
 def calling_session() -> str | None:

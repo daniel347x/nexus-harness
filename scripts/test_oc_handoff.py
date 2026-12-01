@@ -142,6 +142,98 @@ def test_dry_run_prints_full_plan_without_effects(tmp_path, quick):
     assert not (tmp_path / "journal").exists()
 
 
+@pytest.mark.parametrize("command", ["handoff", "step"])
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("message,wire_text", [
+    ("SCRY size (336) exceeds limit (0)", False),
+    ("TypeError: '<' not supported between instances of 'NoneType' and 'int'", True),
+])
+def test_scry_refusal_reaches_both_command_errors(
+        tmp_path, monkeypatch, capsys, command, dry_run, json_output, message, wire_text):
+    """Use the real runtime inventory and CLI error path, not a mocked planner."""
+    from contextlib import nullcontext
+    import oc_view
+    from test_conductor_bookkeeping_forms import ReadRuntime
+
+    adapter = importlib.import_module("oc_" + command)
+    wf = ReadRuntime()
+    before = copy.deepcopy(wf.notes)
+    calls = []
+    refusal = {"success": False, "operation": "node.scry",
+               "error": {"code": "operation_failed", "message": message}}
+
+    async def scry_only(family, verb, params, **kwargs):
+        assert (family, verb) == ("node", "scry")
+        calls.append(copy.deepcopy(params))
+        return json.dumps(refusal) if wire_text else copy.deepcopy(refusal)
+
+    monkeypatch.setattr(wf, "call", scry_only)
+    monkeypatch.setattr(oc_view, "Workflowy", lambda: nullcontext(wf))
+    runtime_type = B.BookkeepingRuntime
+    directory = tmp_path / "journal"
+    monkeypatch.setattr(adapter, "BookkeepingRuntime",
+                        lambda client: runtime_type(client, journal_directory=directory))
+    if command == "handoff":
+        path = tmp_path / "request.yaml"
+        path.write_text(yaml.safe_dump({"handoff_request": handoff_request()}), encoding="utf-8")
+        argv = ["[ap:PROG]", "--file", str(path)]
+    else:
+        argv = ["[ap:PAGE]"]
+    argv += ["--dry-run"] if dry_run else []
+    argv += ["--json"] if json_output else []
+
+    assert adapter.main(argv) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    if json_output:
+        error = json.loads(captured.err)
+        assert error["code"] == "operation_failed"
+        assert error["step"] == "check" and error["outcome"] == "failed"
+        rendered = error["message"]
+    else:
+        assert captured.err.startswith(f"{command}: check: ")
+        rendered = captured.err
+    assert message in rendered and "operation_failed" in rendered
+    assert "node.scry" in rendered and "[ap:PROG]" in rendered
+    assert "missing scry root" not in rendered and "Traceback" not in captured.err
+    assert len(calls) == 1 and wf.notes == before and not wf.writes
+    assert not directory.exists()
+
+
+def test_runtime_inventory_requests_complete_archive_inclusive_scry():
+    from types import SimpleNamespace
+    calls = []
+    reply = {"root": {"id": "root", "name": "Program", "note": "The root note."},
+             "children": [{"id": "child", "parent_id": "root", "name": "Record",
+                           "note": "The whole record.", "children": [], "children_status": "complete"}],
+             "node_count": 2, "export_root_children_status": "complete"}
+
+    async def scry(family, verb, params):
+        calls.append((family, verb, copy.deepcopy(params)))
+        return json.dumps(reply)
+
+    runtime = B.BookkeepingRuntime(SimpleNamespace(call=scry))
+    inventory = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
+                                     "include_archives": True})]
+    assert inventory["root"] == "root"
+    assert [row["id"] for row in inventory["nodes"]] == ["root", "child"]
+    assert inventory["nodes"][1]["note"] == "The whole record."
+
+
+def test_runtime_inventory_still_validates_successful_scry_completeness():
+    from types import SimpleNamespace
+    from oc_archive_inventory import InventoryIncomplete
+
+    async def scry(family, verb, params):
+        return {"success": True, "root": {"id": "root", "name": "Program", "note": ""},
+                "children": [], "node_count": 2, "export_root_children_status": "complete"}
+
+    with pytest.raises(InventoryIncomplete, match="node_count mismatch"):
+        asyncio.run(B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
+
+
 @pytest.mark.parametrize("quick", [False, True])
 def test_long_next_step_survives_dry_run_and_execution(tmp_path, quick):
     import oc_handoff

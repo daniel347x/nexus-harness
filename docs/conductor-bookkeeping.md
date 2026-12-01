@@ -50,6 +50,11 @@ failed preflight; `3` incomplete or uncertain work requiring reconciliation;
 adapter. The receipt retains raw child exits and text. A native wait's `2` or
 `5` is not a successful completion.
 
+Both commands read the complete archive-inclusive cached inventory before
+planning. If Workflowy refuses `node.scry`, preflight reports the daemon's error
+code and message, not a missing inventory root. A refusal during initial
+preflight makes no bookkeeping write or launch.
+
 ## The return page and HOME
 
 After any recipe-required dispatch or gate header, write these headings once,

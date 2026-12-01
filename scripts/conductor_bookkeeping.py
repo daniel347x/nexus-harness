@@ -3864,19 +3864,25 @@ def _send_evidence(target, socket, *, before=None):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs with the existing self-resume dry run HTML and registry owners; retain launch evidence without replacing a doubtful worker or successor or adding a routing service.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service.,
 # ]
 class BookkeepingRuntime:
-    """Production step and stop boundaries reuse the existing transport, launch, registry and card owners."""
+    """Reuse existing step and stop owners; preserve inventory refusals and doubtful-launch evidence."""
     def __init__(self, wf, *, journal_directory=None):
         self.wf = wf
         self.journal_directory = journal_directory
         self.launcher = str(Path(__file__).with_name("oc.sh"))
 
     async def inventory(self, program):
+        """Read the complete archive-inclusive tree; surface daemon refusals before projection."""
         from oc_archive_inventory import inventory_from_scry
         value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
-                                                        "size_limit": 0, "include_archives": True}))
+                                                        "include_archives": True}))
+        if value.get("success") is False or value.get("error"):
+            error = value.get("error") or {}
+            code = error.get("code", "inventory_unreadable") if isinstance(error, dict) else "inventory_unreadable"
+            message = (error.get("message") or str(error)) if isinstance(error, dict) else str(error)
+            raise BookkeepingError(f"Workflowy node.scry failed for {program} ({code}): {message}", code=code)
         terrain = inventory_from_scry(value)
         return {"root": terrain["root"]["id"], "nodes": terrain["rows"]}
 

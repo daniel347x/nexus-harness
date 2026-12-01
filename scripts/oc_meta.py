@@ -9,6 +9,7 @@
     oc.sh meta socket "[ap:S]"              the leg on a socket and every session ever on it
     oc.sh meta changes [--since N]          Meta's journal events after a cursor
     oc.sh meta rebuild [--dry-run]          empty Meta's index and cursors (the keeper's next pass rebuilds them)
+    oc.sh meta backfill [--dry-run] [--pages N]   fill the index's OpenCode history now, beside the running keeper
     oc.sh meta export "[ap:P]" [--library DIR]   rewrite that program's diary and shape in the Library
     oc.sh meta compare ‹reader› ‹handle›    each old reader's answer beside Meta's, on the live fleet (M1's check)
 
@@ -16,9 +17,10 @@ A count of listed sessions (a program's members, a socket's sessions, the overvi
 ‹backends›`` when Meta lists them only in part (``engine.meta.unread``: a backend silent, or the index's OpenCode
 history not whole: ``backfill incomplete`` in the coverage), never 0 as if there were none.
 
-Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Every verb but ``rebuild`` opens the store
-read-only (``Store.reader``): it never writes it; ``export`` writes only the Library's files; ``rebuild`` is the one
-writer (``--dry-run`` says what it would empty).
+Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Every verb but ``rebuild`` and ``backfill``
+opens the store read-only (``Store.reader``): it never writes it; ``export`` writes only the Library's files;
+``rebuild`` empties the index (``--dry-run`` says what it would empty); ``backfill`` adds only the OpenCode sessions the
+index lacks and the history's record, pass after pass until drained (``--dry-run`` says what it would add).
 """
 from __future__ import annotations
 
@@ -201,13 +203,62 @@ def compare(meta, reader: str, handle: str) -> dict:
     return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}
 
 
+# ------------------------------------------------------------------ the history fill
+
+BACKFILL_PASSES = 10_000     # passes one backfill runs at most (the live list drains in a few: a guard, never a budget)
+
+
+def _history(floor) -> str:
+    """The index's OpenCode history record (``HISTORY``'s floor, ms) in words."""
+    try:
+        n = float(floor) if floor not in (None, "") else None
+    except (TypeError, ValueError):
+        n = None
+    return ("history whole from the beginning" if n == 0 else f"history whole since {_at(n / 1000)}" if n else
+            "history not known whole")
+
+
+# @beacon[
+#   id=oc-meta@backfill,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh meta backfill (spec VXED27 §6): the index's OpenCode history filled now, beside the running keeper and without waiting on it: Meta.backfill pass after pass (the keeper's own page budget each; one meta transaction a pass of the sessions the index lacks, HISTORY and the drain's token) until drained, the floor printed as it goes; --dry-run reads to the end and says what it would add, writing nothing. Exit 0 drained, 3 OpenCode unreadable, 1 refused or stopped.,
+# ]
+def backfill(meta, *, dry_run: bool = False, pages: int | None = None, as_json: bool = False) -> int:
+    """Drain the OpenCode history now (``Meta.backfill`` until drained). Its sessions are tracked as the keeper's own
+    Meta tracks them (the Switchboard's live watches); a dry run reads the whole drain in one pass and writes nothing."""
+    from engine.meta import feeds
+    if not dry_run:
+        from engine.switchboard import watches
+        meta.watched = lambda: {w["target"] for w in watches.live(meta.store) if w.get("target")}
+    budget = 10 ** 6 if dry_run else (pages or feeds.OPENCODE_BACKFILL_PAGES)
+    total = passes = 0
+    said: dict = {}
+    while passes < BACKFILL_PASSES:
+        said = meta.backfill(pages=budget, write=not dry_run)
+        passes += 1
+        added = said["indexed"] if dry_run else said["wrote"]
+        total += added
+        print(json.dumps(said, default=str) if as_json else
+              f"pass {passes}: read {said['read']}, {'would index' if dry_run else 'indexed'} {added} · "
+              f"{_history(said['history'])}" + "".join(f"\n  ⚠️ {e}" for e in said["errors"]), flush=True)
+        if dry_run or said["drained"] or said["errors"] or not said["read"]:
+            break
+    if not as_json:
+        print(f"{'Would index' if dry_run else 'Indexed'} {total} OpenCode session(s) in {passes} pass(es): "
+              f"{_history(said.get('history'))}" + ("" if said.get("drained") else " (not drained)"))
+    if said.get("failed"):
+        return 3
+    return 0 if said.get("drained") and not said.get("errors") else 1
+
+
 # ------------------------------------------------------------------ the command
 
 # @beacon[
 #   id=oc-meta@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh meta (spec VXED27 §3): the overview, me, session, program (--now, --shape with --svg or --mermaid, --fresh), socket, changes --since, rebuild (--dry-run), export and compare ‹reader› ‹handle›, every verb --json; read-only on the live engine store (Store.reader) except rebuild; exit 0 known, 3 a source silent, 4 not found.,
+#   comment=oc.sh meta (spec VXED27 §3): the overview, me, session, program (--now, --shape with --svg or --mermaid, --fresh), socket, changes --since, rebuild (--dry-run), backfill (--dry-run, --pages), export and compare ‹reader› ‹handle›, every verb --json; read-only on the live engine store (Store.reader) except rebuild and backfill; exit 0 known, 3 a source silent, 4 not found.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -235,6 +286,10 @@ def main(argv=None) -> int:
     r = verbs.add_parser("rebuild")
     r.add_argument("--dry-run", action="store_true")
     r.add_argument("--json", action="store_true")
+    b = verbs.add_parser("backfill")
+    b.add_argument("--dry-run", action="store_true")
+    b.add_argument("--pages", type=int, default=None, help="older pages a pass (default: the keeper's own budget)")
+    b.add_argument("--json", action="store_true")
     e = verbs.add_parser("export")
     e.add_argument("handle")
     e.add_argument("--library", help="write under this folder instead of the Library's engine/programs (a check)")
@@ -258,6 +313,9 @@ def main(argv=None) -> int:
             print(json.dumps(said) if args.json else ("Would empty " if args.dry_run else "Emptied ")
                   + ", ".join(f"{t} ({n})" for t, n in counts.items()) + ": the keeper's next pass rebuilds them")
             return 0
+        if verb == "backfill":
+            return backfill(open_meta(write=not args.dry_run), dry_run=args.dry_run, pages=args.pages,
+                            as_json=args.json)
         meta = open_meta()
         if verb == "export":
             from engine.meta import export

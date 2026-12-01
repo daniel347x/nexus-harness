@@ -1,7 +1,8 @@
 """A Conductor forks itself on Claude Code, offline: `oc_seat fork --self` (contract [ap:CCKOJZ] §9.2-§9.6 with the
 LOCK's and the pre-pass's rulings R1-R12): the call proof by --return/--note words, room, in-lock one-call-one-fork,
 the §9.4 labels and title (R5, R9), its Conductor context target (R6), §9.6's first message for a full and a quick
-program (R7, R12), the beside line, every refusal with Nothing started (OpenCode dark, R3), the seat cap left out
+program (R7, R12), the beside line, every refusal with Nothing started (OpenCode released with U3 P2's doors: the
+dark refusal is proven behind a flipped-back flag, R3), the seat cap left out
 (R2), its bell and account, `wait --fork` and `forks`. Fakes only: no host, Workflowy, stdin or network."""
 import io
 import re
@@ -442,8 +443,10 @@ def test_every_other_refusal_says_nothing_started(conducting, monkeypatch):
 
 
 def test_an_opencode_conductor_is_refused_and_oc_manager_fork_is_never_called(conducting, monkeypatch):
-    """R3/R12: the refusal sits at the runtime split, behind CONDUCTOR_FORK_OPENCODE_RELEASED = False."""
-    assert oc_seat.CONDUCTOR_FORK_OPENCODE_RELEASED is False
+    """R3/R12: the release sits at the runtime split (CONDUCTOR_FORK_OPENCODE_RELEASED, flipped True with U3 P2's
+    tested doors, spec [ap:1AJIEE] §6.3); a build that re-darkens it restores this refusal by flipping it back."""
+    assert oc_seat.CONDUCTOR_FORK_OPENCODE_RELEASED is True
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", False)
     monkeypatch.setitem(sys.modules, "oc_manager_fork", None)   # any import of it would raise ImportError
     monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env, pid=None: "opencode")
     for env in ({"OPENCODE_SESSION_ID": "ses_conductor"},      # an OpenCode shell, or the nearer of the two runtimes

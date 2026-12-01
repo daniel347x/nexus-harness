@@ -497,3 +497,173 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
         print("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
               "background (the `shell` tool's `background: true`) so that its end wakes you", flush=True)
     return oc_seat.ConductorFork(sid, call, background)
+
+
+# ------------------------------------------------------------------------------------ the return door
+
+
+# @beacon[
+#   id=oc-manager-fork@start_conductor_return,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=An OpenCode Conductor's return-triggered fork (U3 P2, spec [ap:1AJIEE] §6.3-§6.4), reached through oc_seat.start_return_conductor_fork from the engine's armed action: admits only its program's live registry-bound Conductor with a completed turn and an unchanged boundary, then the Manager door's native transaction with the action key as the call (start lock, one action one fork with adoption on replay and an input conflict on a different candidate, allocate before the settled history, the boundary/metadata readback with the source-input race retained never replayed, --variant by set_model, first send of the stored packet through the common prompt, launch PATCH) with the return identity metadata (fork_point return, fork_action/fork_attempt/fork_creation_key/fork_return_ids; no fabricated fork_call or fork_entry). A base whose turn is open raises conductor_fork_return.Pending: the action stays pending, no attempt spent.,
+# ]
+def start_conductor_return(*, record, seat=None):
+    """Fork an OpenCode Conductor at a worker's return, on the engine's proved return action (oc_seat fork
+    --return-action; spec [ap:1AJIEE] §6.3). The base (`record["base"]["id"]`) must be a top-level OpenCode session
+    labelled `kind: conductor`, not a fork, carrying the arm's program and conductor_n, and the live Conductor its
+    program's registry binds; its turn must be completed (not busy, no pending inbox input) and its last message
+    must still be the arm's completed-history boundary. The fork keeps its base's agent, model, level (the action's
+    stored variant changes only the level), agent and location; its metadata is the return identity
+    (fork_source conductor, fork_point return, fork_action/fork_attempt/fork_creation_key and the JSON-encoded
+    fork_return_ids — no fabricated fork_call, the manual door's call identity) over the copied Conductor keys, with
+    launched_by, quick_program and manager_session cleared. The first message is the action's stored packet through
+    the common return prompt. The existing claims survive reply loss: a lost native fork reply keeps the action's
+    claim starting and is never replayed, and a fork already carrying the action and attempt is adopted on replay
+    (a different candidate is an input conflict). Returns the door's result dict. Raises SystemExit (Nothing
+    started), or conductor_fork_return.Pending when the base's turn is open or the boundary moved: the action stays
+    pending with the engine, no attempt spent."""
+    import conductor_fork_return
+    if seat is None:
+        import oc_seat as seat
+    oc_seat = seat  # CLI __main__ owns its module state; never import a second copy of it.
+    from oc_pack import set_model
+    refuse = lambda why: conductor_fork_return.refuse(why, record["action"])  # noqa: E731
+    me = str(record["base"]["id"])
+    boundary = record["base"].get("message")
+    if not isinstance(boundary, str) or not boundary:
+        raise refuse("the arm names no completed-history boundary for an OpenCode base")
+    try:
+        session = oc_get(f"/api/session/{me}", timeout=20)
+    except (OpenCodeError, OSError) as e:
+        raise refuse(f"the action's base {me} could not be read ({_first_line(e)})") from None
+    if not isinstance(session, dict):
+        raise refuse(f"the action's base {me} could not be read")
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    if md.get("kind") == "fork" or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
+        raise refuse(f"{me} is a fork, and a fork never forks")
+    if not (md.get("kind") == "conductor" or (session.get("agent") == "conductor" and not md.get("kind"))):
+        raise refuse(f"{me} is a {md.get('kind') or session.get('agent') or 'unlabelled'} session, not a Conductor")
+    core, n = oc_seat.ap_core(str(md.get("program") or "")), md.get("conductor_n")
+    if core != oc_seat.ap_core(record["program"]) or n != record["base"].get("number"):
+        raise refuse(f"{me}'s metadata does not carry the arm's program and conductor_n")
+    program = record["program"]
+    try:
+        bound = asyncio.run(oc_seat.current_conductor(program))
+    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
+        raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
+    if not bound or bound[0] != me:
+        raise refuse(f"{me} is not the live Conductor {program}'s registry binds ("
+                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else "it has no live row") + ")")
+    try:
+        used, tokens, window = context_reading(session)
+    except (OpenCodeError, OSError) as e:
+        raise refuse(f"the Conductor's context could not be read ({_first_line(e)})") from None
+    oc_seat.check_fork_room(used, allow_high_context=bool(record.get("allow_high_context")),
+                            instead=oc_seat.CONDUCTOR_FORK_ROOM_INSTEAD, who="Conductor")
+    if not isinstance(used, (int, float)):
+        print("⚠️  the Conductor's context reading is unknown (no measured model call); forking anyway", flush=True)
+    try:
+        ok, status = oc_status()
+        busy = bool(ok and me in status)
+        inbox = oc_inbox(me)
+        newest = (oc_recent_messages(me, 1) or [{}])[0].get("id")
+    except (OpenCodeError, OSError) as e:
+        raise refuse(f"OpenCode could not be read for the base's boundary ({_first_line(e)})") from None
+    if busy or inbox:
+        raise conductor_fork_return.Pending(f"{me} is still working or holds a pending input; the base's turn must "
+                                            "settle first")
+    if newest != boundary:
+        raise conductor_fork_return.Pending(f"{me}'s history moved past the armed boundary {boundary} (its newest "
+                                            f"message is {newest}); the base's turn must settle and the arm re-bind")
+    model = dict(session.get("model") or {})
+    if record.get("variant"):
+        model["variant"] = record["variant"]
+    import gpt62_launch_guard
+    try:
+        gpt62_launch_guard.check_launch(model, agent=session.get("agent"))
+    except SystemExit as e:
+        raise refuse(str(e.code).removeprefix("❌ ").rstrip(".")) from None
+    from oc_common import context_profile, profile_target
+    target = md.get("context_target")
+    if not isinstance(target, (int, float)) or isinstance(target, bool):   # R6: the base's Conductor target
+        target = profile_target(context_profile(model.get("id") or ""),
+                                 window if isinstance(window, int) and window > 0 else 1_000_000, role="conductor")
+    metadata = {"kind": "fork", "fork_source": "conductor", "forked_from": me, "conductor_sid": me, "conductor_id": me,
+                "conductor_n": n, "program": program, "program_core": core,
+                "fork_point": "return", "fork_action": record["action"], "fork_attempt": record["attempt"],
+                "fork_creation_key": record["candidate"], "fork_return_ids": json.dumps(record["returns"]),
+                "fork_mode": "background", "variant": model.get("variant") or "",
+                "model_ref": model_ref_str(model), "context_target": target, "fork_launch_pending": True,
+                # The base's own Conductor keys, copied by the native fork, would mislead here: cleared explicitly.
+                "launched_by": None, "quick_program": None, "manager_session": None}
+    # Every launch-stamp key explicitly (fork_session merges the Conductor's copied metadata and its CONDUCTOR stamp).
+    metadata = {**oc_seat.launch_stamp_for(launcher="oc_seat.fork_return_conductor", program=program,
+                                           default="CONDUCTOR.fork"), **metadata}
+    title = conductor_fork_return.fork_title(program=program, n=n, record=record)
+    akey = f"return:{record['action']}:{record['attempt']}"
+    import oc_kimi_seats
+    with start_lock(me) as (claims, save):
+        try:
+            rows = oc_sessions()
+        except (OpenCodeError, OSError) as e:
+            raise refuse(f"OpenCode's sessions could not be read ({_first_line(e)})") from None
+        adopted = _one_return_call(me, record, akey, claims, rows)
+        if adopted:
+            print(f"🍴 CONDUCTOR FORK {adopted} already carries return action {record['action']} "
+                  f"(attempt {record['attempt']}); adopting it", flush=True)
+            return {"execution_id": adopted, "adopted": True}
+        try:
+            with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
+                sid = allocate(me, akey, None, title, metadata, None, claims, save)
+                print(f"🍴 CONDUCTOR FORK {sid} · fork of {me} (Conductor -{n:03d} of {program}) · "
+                      f"{model_ref_str(model)} · return action {record['action']} (attempt {record['attempt']}, "
+                      f"{len(record['returns'])} return(s))", flush=True)
+                readback = oc_get(f"/api/session/{sid}", timeout=20)
+                copied = (readback or {}).get("fork") or {}
+                got_md = (readback or {}).get("metadata") if isinstance((readback or {}).get("metadata"), dict) else {}
+                if copied.get("sessionID") != me or got_md.get("fork_action") != record["action"]:
+                    print(f"⚠️ the fork {sid} exists but its readback does not carry this action's copy "
+                          f"(fork {copied.get('sessionID')}); retained, never replayed: reconcile this action.",
+                          flush=True)
+                    raise conductor_fork_return.Pending(
+                        f"the fork {sid} exists but its copied boundary/metadata did not read back as this action's; "
+                        "the id is retained and never replayed")
+                newest = (oc_recent_messages(me, 1) or [{}])[0].get("id")
+                if newest != boundary:   # a source-input race won between the fork and the boundary witness
+                    print(f"⚠️ the fork {sid} exists but {me}'s history moved past the armed boundary (a source-input "
+                          f"race); retained, never replayed: reconcile this action.", flush=True)
+                    raise conductor_fork_return.Pending(
+                        f"a source input raced the fork {sid}; the id is retained and never replayed")
+                if record.get("variant"):
+                    set_model(sid, model)
+                prompt = conductor_fork_return.conductor_fork_return_prompt(sid=sid, base=me, n=n, program=program,
+                                                                            record=record, runtime="opencode")
+                mid = send_first(sid, prompt, oc_seat.send_stamp_for("launch", leg=1))
+                settle_start(sid, akey, mid, metadata, claims, save)
+        except oc_kimi_seats.SeatLimit:
+            raise refuse("the Kimi Code plan has no open seat for the fork (above)") from None
+    print(f"   first message {mid} · boundary {boundary} · the engine's action {record['action']} is launched as "
+          f"{sid}; the engine watches it", flush=True)
+    return {"execution_id": sid}
+
+
+def _one_return_call(base, record, akey, claims, rows):
+    """One return action makes one fork: a fork on the server stamped with this action and attempt is the replay's
+    adoption (the same candidate) or an input conflict (a different one), and the action's retained claim names the
+    id to inspect, never a second launch. → the adopted fork's id, or None when this call may launch."""
+    md_of = lambda s: s.get("metadata") if isinstance(s.get("metadata"), dict) else {}  # noqa: E731
+    made = next((s for s in rows if md_of(s).get("forked_from") == base
+                 and md_of(s).get("fork_action") == record["action"]
+                 and md_of(s).get("fork_attempt") == record["attempt"]), None)
+    if made is not None:
+        if md_of(made).get("fork_creation_key") == record["candidate"]:
+            return made["id"]
+        raise SystemExit(f"❌ fork --return-action {record['action']}: a different candidate "
+                         f"({md_of(made).get('fork_creation_key')}) already forked for attempt "
+                         f"{record['attempt']}: an input conflict, never a second fork. Nothing started.")
+    if akey in claims:
+        known = claims[akey].get("id") or "outcome unknown (inspect this source/server)"
+        raise SystemExit(f"❌ fork --return-action {record['action']}: this action already made a fork: {known}; "
+                         "the claim is retained, never replayed. Nothing started.")
+    return None
