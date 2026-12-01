@@ -1358,3 +1358,61 @@ def test_the_inbox_seats_of_an_earlier_test_were_closed_when_it_ended():
     if not _EARLIER_STORE:
         pytest.skip("runs after its pair, test_the_inbox_seats_a_test_opens_are_on_its_own_store")
     assert _open_under(_EARLIER_STORE[-1]) == []
+
+
+# ------------------------------------------------------------------------------------ the inbox's store across threads
+
+_EXECUTOR_STORE: list = []
+
+
+def test_the_inbox_seats_opened_on_an_executor_thread_admit_on_the_event_loops(tmp_path, monkeypatch):
+    """(1 of 2) The steer crash at the inbox's own seam (KAGHVA's post-release hotfix): seats() keeps one Seats per
+    store path for the process; oc_managers reads the inbox on an executor thread (asyncio.to_thread) and run_inbox
+    admits on the event loop's. A steer's first seats() opened the store on the executor thread, so admit's write raised
+    sqlite3.ProgrammingError and nothing was sent. Status, admission and delivery now work on either thread, on the one
+    cached Seats; threads asking for it at once, before it exists, get one between them."""
+    import asyncio
+    import threading
+    from engine.seats import Seats, health
+    monkeypatch.setattr(health, "_alive", alive)   # the holder's liveness, never a backend read
+    Seats.open().hand_over("inbox", to=ONE, page=PAGE, tell=False, now=T0)   # seated through a store of its own
+    assert inbox._SEATS == {}
+    now = T0 + MIN
+
+    async def steer():
+        before = await asyncio.to_thread(inbox.status, now=now)   # manager_state's read: the store opens here
+        n = inbox.admit(session=ONE, sender="Conductor -004 of [ap:PROGA1]", sender_kind="conductor",
+                        program="[ap:PROGA1]", reply='oc.sh steer "[ap:PROGA1]"', sid=None, verb="writes", under=None,
+                        text="May I add one test file outside my write list?", now=now, state_dir=tmp_path)
+        inbox.arrived(n, message_id="msg_1", conversation=ONE, now=now, state_dir=tmp_path)   # once delivered
+        after = await asyncio.to_thread(inbox.status, now=now)
+        return before, n, after
+    before, n, after = asyncio.run(steer())
+    assert (before["status"], before["unhandled"], n) == ("starting", 0, 1)
+    assert (after["status"], after["unhandled"]) == ("starting", 1)
+    assert inbox.load()["items"]["1"]["state"] == "new"   # read back on this thread too
+
+    [cached] = inbox._SEATS.values()
+    inbox._SEATS.clear()
+    gate, got = threading.Barrier(6), []
+
+    def ask():
+        gate.wait(10)
+        got.append(inbox.seats())
+    askers = [threading.Thread(target=ask) for _ in range(6)]
+    for t in askers:
+        t.start()
+    for t in askers:
+        t.join(30)
+    assert len(got) == 6 and len({id(s) for s in got}) == 1 and got[0] is not cached
+    cached.store.close()
+    _EXECUTOR_STORE.append(tmp_path.resolve())
+
+
+def test_the_inbox_seats_opened_on_an_executor_thread_were_closed_when_its_test_ended():
+    """(2 of 2) A store an executor thread opened is closed with its test like any other (conftest), never left to
+    the collector, whose next full pass may come a thousand descriptors later."""
+    from test_engine_store import _open_under
+    if not _EXECUTOR_STORE:
+        pytest.skip("runs after its pair, test_the_inbox_seats_opened_on_an_executor_thread_admit_on_the_event_loops")
+    assert _open_under(_EXECUTOR_STORE[-1]) == []

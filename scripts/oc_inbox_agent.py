@@ -73,6 +73,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -126,16 +127,20 @@ def _dir(state_dir) -> Path:
 
 
 _SEATS: dict = {}
+_SEATS_LOCK = threading.Lock()
 
 
 def seats():
-    """Seats on the engine's store (one per store path in this process)."""
+    """Seats on the engine's store: one per store path in this process, made once (under a lock) and shared by every
+    thread. A steer reads the inbox on an executor thread (oc_managers.manager_state's asyncio.to_thread) and admits on
+    the event loop's (oc_steer.run_inbox); the Store's one lock lets either use a store the other opened."""
     from engine.seats import Seats
     from engine.store import default_path
     key = str(default_path())
-    if key not in _SEATS:
-        _SEATS[key] = Seats.open()
-    return _SEATS[key]
+    with _SEATS_LOCK:
+        if key not in _SEATS:
+            _SEATS[key] = Seats.open()
+        return _SEATS[key]
 
 
 def _frozen(value):

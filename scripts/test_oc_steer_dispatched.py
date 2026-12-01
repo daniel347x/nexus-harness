@@ -490,6 +490,54 @@ def test_current_allocators_inbox_notice_carries_its_role_route_without_a_pinned
     assert item["program"] is None and item["reply"] == "role:allocator"   # answered to the role, resolved at delivery
 
 
+@pytest.mark.parametrize("caller", ["Conductor", "allocator"])
+def test_a_message_to_the_manager_on_duty_reaches_the_covering_inbox_through_the_real_manager_state(env, monkeypatch,
+                                                                                                    caller):
+    """KAGHVA's post-release outage: `oc.sh steer --manager …` crashed whenever the inbox covered, before anything was
+    sent (sqlite3.ProgrammingError). manager_state reads the inbox through asyncio.to_thread(read_inbox_agent), so a
+    steer's first oc_inbox_agent.seats() opened and cached the engine's store on an executor thread, and run_inbox's
+    admit then wrote it on the event loop's thread. Only the world outside is faked here (the Workflowy pages, the
+    conversations, the holder's liveness, the send): manager_state, the inbox's status, admit and arrived are real."""
+    import threading
+    import oc_inbox_agent
+    from engine.seats import Seats, health
+    inbox_id = "ses_inbox00000000000000001"
+    mgr = {"id": "ses_mgr0000000000000260", "agent": "manager", "title": "Manager-Session-260",
+           "time": {"created": 1, "updated": 2}}
+    env.sessions = [mgr, dispatched(sid=inbox_id, program=None)]
+    convs = {mgr["id"]: {"id": mgr["id"], "backend": "opencode", "numbers": ["260"], "title": mgr["title"],
+                         "status": "idle", "busy": False, "active_at": 2}}
+
+    async def pages():
+        return oc_common.newest_session_row([{"name": "Manager-Session-260 #wfy-ns--local", "uuid": "dock-260"}]), []
+    monkeypatch.setattr(oc_managers, "read_pages", pages)
+    monkeypatch.setattr(oc_managers, "read_conversations", lambda: (convs, {"claude": True, "opencode": True}, []))
+    monkeypatch.setattr(health, "_alive", lambda session: (True, "alive (OpenCode)"))
+    if caller == "Conductor":
+        monkeypatch.setattr(oc_managers, "caller_identity", lambda *a, **k: dict(CONDUCTOR))
+
+    async def home(program):
+        return "wn-uuid", f"📁 Working notes of {program}"
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+    read_on: list = []
+    real_read = oc_managers.read_inbox_agent
+
+    def read_inbox_agent():   # where the steer's inbox read runs, and what the process had cached by then
+        read_on.append((threading.current_thread() is threading.main_thread(), dict(oc_inbox_agent._SEATS)))
+        return real_read()
+    monkeypatch.setattr(oc_managers, "read_inbox_agent", read_inbox_agent)
+    Seats.open().hand_over("inbox", to=inbox_id, page="[ap:INBX01]", tell=False)   # through a store of its own
+
+    code, out = ask_manager(env, allocator=caller == "allocator")
+    assert code == 0, out
+    assert read_on == [(False, {})]   # an executor thread opened the inbox's store; the loop's thread admitted on it
+    label = "Seat allocator" if caller == "allocator" else f"Conductor -003 of {PROG}"
+    [(target, body, _)] = env.sent
+    assert target == inbox_id and body.startswith(f"{label} writes: 📥1 · {TEXT} (from {label}, not Dan"), body
+    item = oc_inbox_agent.load()["items"]["1"]
+    assert (item["state"], item["sender"], item["text"]) == ("new", label, TEXT)   # admitted, then marked delivered
+
+
 def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reaches_the_primary(env, monkeypatch):
     mgrs = manager_world(env, monkeypatch, CONDUCTOR, second=True)    # two open pages still carry the retired tag
     code, out = ask_manager(env)

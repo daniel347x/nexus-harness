@@ -1,13 +1,15 @@
 """The engine's one store (spec [ap:D0GOY0] §3): once-only acts across a crash, each module writing only its own tables,
-the in-memory adapter, and two processes sharing one file."""
+the in-memory adapter, two processes sharing one file, and threads sharing one store."""
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -268,3 +270,163 @@ def test_a_store_dropped_without_close_lets_go_of_its_file_at_once(tmp_path):
     finally:
         if collecting:
             gc.enable()
+
+
+# ------------------------------------------------------------------------------------ threads sharing one store
+
+def on_another_thread(work):
+    """``work()`` run on a thread of its own, as asyncio.to_thread and executors run it → its value (or its error)."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = work()
+        except BaseException as error:  # noqa: BLE001 — handed back to the caller's thread
+            box["error"] = error
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(60)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+@pytest.mark.parametrize("kind", ["file", "memory"])
+def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
+    """KAGHVA's post-release outage: oc_managers.manager_state reads the inbox on an executor thread
+    (asyncio.to_thread), which opened and cached the engine's store there; run_inbox's admit then wrote it on the
+    event loop's thread, and SQLite refused (sqlite3.ProgrammingError: objects created in a thread can only be used in
+    that same thread), so nothing reached the inbox. Every verb works on any thread, whichever thread opened the store."""
+    folder = tmp_path / "engine"
+    store = on_another_thread((lambda: Store.open(folder / FILE_NAME)) if kind == "file" else Store.memory)
+    assert store.schema("seats.t", ["CREATE TABLE seats_t(v TEXT)"]) == 1
+    with store.write("seats") as tx:
+        tx.execute("INSERT INTO seats_t(v) VALUES ('loop')")
+        assert tx.event("seat.waiting", program="[ap:PROG01]", why="threads") > 0
+    assert store.event("seats", "seat.rested", program="[ap:PROG01]") > 0
+    assert [e["kind"] for e in store.events()] == ["seat.waiting", "seat.rested"]
+    with store.once("wake:inbox:1") as act:
+        act.intend({"session": "cc-one"})
+    assert [p.key for p in store.intents_pending()] == ["wake:inbox:1"]
+    with store.once("wake:inbox:1") as act:
+        assert act.done("delivered", {"by": "this thread"}) == "delivered"
+    with store.once("wake:inbox:2") as act:
+        act.intend({"session": "cc-two"})
+        act.release()
+
+    def worker_turn():   # and back again: a third thread writes and reads the same store
+        with store.write("seats") as tx:
+            tx.execute("INSERT INTO seats_t(v) VALUES ('executor')")
+        with store.once("wake:inbox:3") as act:
+            act.intend({"session": "cc-three"})
+        return [r["v"] for r in store.read("SELECT v FROM seats_t ORDER BY rowid")]
+    assert asyncio.run(asyncio.to_thread(worker_turn)) == ["loop", "executor"]
+    assert [p.key for p in store.intents_pending()] == ["wake:inbox:3"]
+    copy = store.backup(tmp_path / "copies" / f"{kind}.sqlite3")
+    assert [r["v"] for r in Store.open(copy).read("SELECT v FROM seats_t ORDER BY rowid")] == ["loop", "executor"]
+    store.close()   # closed here, though another thread opened it
+    if kind == "file":
+        assert _open_under(folder.resolve()) == []
+
+
+def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
+    """One connection, one transaction at a time: a write begun on another thread while this one is open waits for its
+    end (as another process's write does), never nests into it (rolled back with it, though its own block ended
+    cleanly) and is never refused as a second module's transaction."""
+    store = Store.memory()
+    store.schema("seats.t", ["CREATE TABLE seats_t(v TEXT)"])
+    store.schema("meta.t", ["CREATE TABLE meta_t(v TEXT)"])
+    outcome: dict = {}
+
+    def theirs(module: str, trying: threading.Event):
+        trying.set()
+        try:
+            with store.write(module) as tx:
+                tx.execute(f"INSERT INTO {module}_t(v) VALUES ('theirs')")
+            outcome[module] = "committed"
+        except Exception as error:  # noqa: BLE001 — reported to the assertion below
+            outcome[module] = f"{type(error).__name__}: {error}"
+
+    for module in ("seats", "meta"):
+        trying = threading.Event()
+        worker = threading.Thread(target=theirs, args=(module, trying))
+        with pytest.raises(RuntimeError, match="abandoned"):
+            with store.write("seats") as tx:
+                tx.execute("INSERT INTO seats_t(v) VALUES ('mine')")
+                worker.start()
+                assert trying.wait(10)
+                time.sleep(0.3)   # the other thread has reached write() and waits there
+                raise RuntimeError("abandoned")   # this transaction rolls back; theirs then runs on its own
+        worker.join(10)
+        assert outcome[module] == "committed"
+    assert [r["v"] for r in store.read("SELECT v FROM seats_t")] == ["theirs"]
+    assert [r["v"] for r in store.read("SELECT v FROM meta_t")] == ["theirs"]
+
+
+def test_threads_sharing_one_store_see_only_whole_transactions_and_one_intent_wins(tmp_path):
+    """Writers, readers and once-only racers on one shared file store: every write lands, no read ever sees inside
+    another thread's open transaction, and of eight threads intending one key exactly one wins, as across processes.
+    The racers all hold their act at once (a barrier): once() never locks the act itself, only its reads and records."""
+    store = Store.open(tmp_path / "engine" / FILE_NAME)
+    store.schema("seats.t", ["CREATE TABLE seats_t(writer INTEGER, n INTEGER, half INTEGER)"])
+    torn: list = []
+    winners: list = []
+    errors: list = []
+    gate = threading.Barrier(8)
+
+    def writer(w):
+        for n in range(40):
+            with store.write("seats") as tx:
+                tx.execute("INSERT INTO seats_t VALUES (?,?,0)", (w, n))
+                time.sleep(0.0005)   # room for another thread to come in mid-transaction
+                tx.execute("INSERT INTO seats_t VALUES (?,?,1)", (w, n))
+
+    def reader():
+        for _ in range(80):
+            [(first, second)] = [tuple(r) for r in store.read(
+                "SELECT COALESCE(SUM(half = 0), 0), COALESCE(SUM(half = 1), 0) FROM seats_t")]
+            if first != second:
+                torn.append((first, second))
+            time.sleep(0.0003)
+
+    def racer(r):
+        with store.once("batch:B0141") as act:
+            gate.wait(10)   # all eight hold the key's act, read before any intent
+            try:
+                act.intend({"by": r})
+                winners.append(r)
+            except OnceRefused:
+                pass
+
+    def guarded(work, arg):
+        try:
+            work(arg) if arg is not None else work()
+        except BaseException as error:  # noqa: BLE001 — every thread's failure reaches the assertion
+            errors.append(f"{work.__name__}: {type(error).__name__}: {error}")
+
+    threads = ([threading.Thread(target=guarded, args=(writer, w)) for w in range(4)]
+               + [threading.Thread(target=guarded, args=(reader, None)) for _ in range(2)]
+               + [threading.Thread(target=guarded, args=(racer, r)) for r in range(8)])
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert errors == [] and torn == []
+    assert store.read("SELECT COUNT(*) FROM seats_t")[0][0] == 4 * 40 * 2
+    assert len(winners) == 1
+    assert [(p.key, p.intent) for p in store.intents_pending()] == [("batch:B0141", {"by": winners[0]})]
+
+
+def test_a_thread_kept_waiting_on_the_store_is_refused_never_hung(monkeypatch):
+    """A thread that holds the store and waits on another thread that needs it would wait forever; the waiting thread
+    is refused after LOCK_SECONDS instead (nothing done), as SQLite refuses a process after its busy timeout."""
+    import engine.store as engine_store
+    monkeypatch.setattr(engine_store, "LOCK_SECONDS", 0.3)
+    store = Store.memory()
+    store.schema("seats.t", ["CREATE TABLE seats_t(v TEXT)"])
+    with store.write("seats") as tx:
+        tx.execute("INSERT INTO seats_t(v) VALUES ('held')")
+        with pytest.raises(StoreError, match="in use by another thread for 0.3 s"):
+            on_another_thread(lambda: store.read("SELECT v FROM seats_t"))
+    assert [r["v"] for r in store.read("SELECT v FROM seats_t")] == ["held"]   # committed; the store is free again
+    assert on_another_thread(lambda: [r["v"] for r in store.read("SELECT v FROM seats_t")]) == ["held"]

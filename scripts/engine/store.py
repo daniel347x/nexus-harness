@@ -27,10 +27,17 @@ What a caller learns:
   reads them. ``kind`` is one of ``EVENT_KINDS``, the closed list (P7). The store writes the row for the module that
   records it, as it writes ``engine_once`` for every module: no module's SQL ever names the journal, so the prefix rule
   has no exception.
+- Any thread may use a store, whichever thread opened it (``asyncio.to_thread``, an executor, the event loop's own): a
+  thread waits for another thread's statement or transaction as a process waits for another process's, and is refused
+  (``StoreError``) after ``LOCK_SECONDS``, never hung.
 
 What it hides: the path and its private folder, WAL and ``synchronous=FULL`` (the host store's house pattern), the busy
 timeout that lets CLI verbs, the keeper and readers share one file, the prefix rule's enforcement (an SQLite authorizer,
-so no SQL is parsed here), the version table ``engine_schema``, the once-only table ``engine_once`` and the journal.
+so no SQL is parsed here), the version table ``engine_schema``, the once-only table ``engine_once`` and the journal; and
+the one connection every thread shares (``check_same_thread=False``) under the store's one re-entrant lock, held around
+each statement and its rows, each transaction from ``BEGIN`` to ``COMMIT``, the mode the authorizer reads, the schema
+versions, ``once``'s own reads and records, ``backup`` and ``close``. A once-only act itself runs unlocked (a Door send
+can take seconds): the database keeps it once-only, across threads as across processes.
 """
 from __future__ import annotations
 
@@ -41,6 +48,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any, Iterator, Sequence
 import weakref
@@ -49,6 +57,8 @@ MODULES = ("engine", "seats", "meta", "sb")   # each writes only tables named "<
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
+LOCK_SECONDS = 2 * BUSY_SECONDS   # how long a thread waits for another thread's use of the store (one transaction that
+                                  # waited the busy timeout to begin, then ran) before it is refused: never a hang
 
 # The engine's own tables (module "engine"). The keeper (S-B) and the journal (S-C) append their steps here.
 ENGINE_SCHEMA: tuple = (
@@ -143,12 +153,14 @@ def _dump(value: Any) -> str:
 #   id=engine@Store,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); close() (or dropping the store: its authorizer holds it weakly) closes the file at once; schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy.,
+#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); close() (or dropping the store: its authorizer holds it weakly) closes the file at once; schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy. Any thread may use it, whichever opened it: one connection (check_same_thread=False) under one re-entrant lock around each statement and its rows, each transaction, the authorizer's mode, the schema versions, once()'s reads and records (never the act), backup and close; a thread waits up to LOCK_SECONDS, then StoreError, never a hang.,
 # ]
 class Store:
-    """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts."""
+    """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
+    shared by every thread of the process under the store's one lock (``_held``)."""
 
     def __init__(self, db: sqlite3.Connection, path: Path | None):
+        self._lock = threading.RLock()   # the one lock: the connection and every piece of state below (``_held``)
         self.db = db
         self.path = path
         self.db.row_factory = sqlite3.Row
@@ -174,7 +186,8 @@ class Store:
                              "locks are unreliable on the Windows drive; its backups reach the Manager Library")
         resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(resolved.parent, 0o700)
-        db = sqlite3.connect(resolved, isolation_level=None, timeout=BUSY_SECONDS, cached_statements=0)
+        db = sqlite3.connect(resolved, isolation_level=None, timeout=BUSY_SECONDS, cached_statements=0,
+                             check_same_thread=False)   # any thread, one at a time: the store's lock (_held)
         try:
             db.execute(f"PRAGMA busy_timeout={int(BUSY_SECONDS * 1000)}")
             db.execute("PRAGMA journal_mode=WAL")
@@ -188,19 +201,23 @@ class Store:
     @classmethod
     def memory(cls) -> "Store":
         """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
-        return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0), None)
+        return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False),
+                   None)
 
     def close(self) -> None:
-        self.db.close()
+        """Close the connection, from any thread; another thread's open transaction ends first."""
+        with self._held():
+            self.db.close()
 
     def __del__(self) -> None:
-        # A store dropped without close() (Seats.open().holder(…)) closes its file now, as a file object does. Its
-        # connection alone never would before a full garbage collection (CPython's sqlite3 keeps each connection in a
-        # cycle with its own statement cache), so a long-lived process or a long test run would hold every such store's
-        # file, -wal and -shm open until then.
+        # A store dropped without close() (Seats.open().holder(…)) closes its file now, as a file object does, from
+        # whichever thread drops it. Its connection alone never would before a full garbage collection (CPython's
+        # sqlite3 keeps each connection in a cycle with its own statement cache), so a long-lived process or a long
+        # test run would hold every such store's file, -wal and -shm open until then. No lock: with the last reference
+        # gone, no thread is using the store.
         try:
             self.db.close()
-        except Exception:  # noqa: BLE001 — another thread's connection, or none: the collector closes it, as before
+        except Exception:  # noqa: BLE001 — never raise from the collector (a half-built store, interpreter shutdown)
             pass
 
     def __enter__(self) -> "Store":
@@ -217,63 +234,73 @@ class Store:
         is left as it is (its extra tables and columns do not disturb older code)."""
         module = _module_of(name)
         wanted = len(steps)
-        if self._versions.get(name, -1) >= wanted:
+        with self._held():
+            if self._versions.get(name, -1) >= wanted:
+                return self._versions[name]
+            with self.write(module) as tx:
+                row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
+                version = row[0] if row else 0
+                for step in steps[version:]:
+                    for statement in ([step] if isinstance(step, str) else step):
+                        tx.execute(statement)
+                if version < wanted:
+                    self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
+                              "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
+                              (name, wanted, time.time()))
+            self._versions[name] = max(version, wanted)
             return self._versions[name]
-        with self.write(module) as tx:
-            row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
-            version = row[0] if row else 0
-            for step in steps[version:]:
-                for statement in ([step] if isinstance(step, str) else step):
-                    tx.execute(statement)
-            if version < wanted:
-                self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
-                          "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
-                          (name, wanted, time.time()))
-        self._versions[name] = max(version, wanted)
-        return self._versions[name]
 
     # ------------------------------------------------------------------ write and read
 
     @contextmanager
     def write(self, module: str) -> Iterator["Tx"]:
-        """One transaction for ``module``; it commits when the block ends and rolls back on any exception."""
+        """One transaction for ``module``; it commits when the block ends and rolls back on any exception. The store's
+        lock is held from ``BEGIN`` to ``COMMIT``: another thread's statement never joins this transaction, and another
+        thread's write waits for it (as another process's does) instead of nesting into it or being refused."""
         if module not in MODULES:
             raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
-        if self._tx is not None:
-            if self._tx.module != module:
-                raise StoreError(f"a {module} write inside the open {self._tx.module} transaction: one module's "
-                                 "transaction at a time")
-            yield self._tx   # the same module nests into the open transaction
-            return
-        self._run("BEGIN IMMEDIATE")
-        tx = self._tx = Tx(self, module)
-        try:
-            yield tx
-        except BaseException:
+        with self._held():
+            if self._tx is not None:   # this thread's own open transaction: no other thread holds the lock now
+                if self._tx.module != module:
+                    raise StoreError(f"a {module} write inside the open {self._tx.module} transaction: one module's "
+                                     "transaction at a time")
+                yield self._tx   # the same module nests into the open transaction
+                return
+            self._run("BEGIN IMMEDIATE")
+            tx = self._tx = Tx(self, module)
+            try:
+                yield tx
+            except BaseException:
+                self._tx = None
+                self._rollback()
+                raise
             self._tx = None
-            self._rollback()
-            raise
-        self._tx = None
-        try:
-            self._run("COMMIT")
-        except BaseException:
-            self._rollback()
-            raise
+            try:
+                self._run("COMMIT")
+            except BaseException:
+                self._rollback()
+                raise
 
     def read(self, sql: str, args: Sequence = ()) -> list[sqlite3.Row]:
         """Rows of one statement; any write through it is refused."""
-        return self._execute(_READ_ONLY, sql, args, "read() never writes").fetchall()
+        with self._held():   # the rows are fetched under the lock too: fetching steps the statement on the connection
+            return self._execute(_READ_ONLY, sql, args, "read() never writes").fetchall()
 
     # ------------------------------------------------------------------ once-only acts
 
     @contextmanager
     def once(self, key: str) -> Iterator["Act"]:
-        """The once-only act for ``key``: its recorded intent and outcome, and the three ways to change them."""
+        """The once-only act for ``key``: its recorded intent and outcome, and the three ways to change them. The lock
+        covers this read and each of ``intend``, ``done`` and ``release`` (one short transaction each), never the act
+        between them: an act may take seconds (a Door send), and the database keeps it once-only (the intent's primary
+        key, ``outcome IS NULL``), across threads exactly as across processes."""
         if not isinstance(key, str) or not key.strip():
             raise StoreError("a once-only key is a non-empty string")
-        if self._tx is not None:
-            raise StoreError("once() inside an open write transaction: an intent commits on its own, before the act")
-        yield Act(self, key, self._once_row(key))
+        with self._held():
+            if self._tx is not None:
+                raise StoreError("once() inside an open write transaction: an intent commits on its own, before the act")
+            act = Act(self, key, self._once_row(key))
+        yield act
 
     # ------------------------------------------------------------------ the journal
 
@@ -311,30 +338,48 @@ class Store:
 
     def intents_pending(self) -> list[Pending]:
         """Every intent with no outcome, oldest first: an act that may or may not have happened."""
-        rows = self._run("SELECT key, intent, intent_at FROM engine_once WHERE outcome IS NULL "
-                         "ORDER BY intent_at, key").fetchall()
+        with self._held():
+            rows = self._run("SELECT key, intent, intent_at FROM engine_once WHERE outcome IS NULL "
+                             "ORDER BY intent_at, key").fetchall()
         return [Pending(r["key"], json.loads(r["intent"]), r["intent_at"]) for r in rows]
 
     # ------------------------------------------------------------------ backup
 
     def backup(self, dest: str | os.PathLike) -> Path:
         """SQLite's online copy into ``dest`` (written beside it, then renamed into place); never the live file."""
-        if self._tx is not None:
-            raise StoreError("backup() inside an open write transaction")
-        dest = Path(dest).expanduser()
-        if self.path is not None and dest.resolve() == self.path:
-            raise StoreError("a backup never overwrites the live store")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        partial = dest.with_name(f"{dest.name}.partial-{os.getpid()}")
-        target = sqlite3.connect(partial)
-        try:
-            self.db.backup(target)
-        finally:
-            target.close()
-        os.replace(partial, dest)
-        return dest
+        with self._held():
+            if self._tx is not None:
+                raise StoreError("backup() inside an open write transaction")
+            dest = Path(dest).expanduser()
+            if self.path is not None and dest.resolve() == self.path:
+                raise StoreError("a backup never overwrites the live store")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            partial = dest.with_name(f"{dest.name}.partial-{os.getpid()}")
+            target = sqlite3.connect(partial)
+            try:
+                self.db.backup(target)
+            finally:
+                target.close()
+            os.replace(partial, dest)
+            return dest
 
     # ------------------------------------------------------------------ hidden machinery
+
+    @contextmanager
+    def _held(self) -> Iterator[None]:
+        """The store's one lock, around every use of its connection and of the state beside it (the authorizer's
+        ``_mode`` and ``_denied``, the open ``_tx``, the schema ``_versions``): any thread may use the store, one at a
+        time. Re-entrant, so a write nests and a schema step writes on the thread that holds it. A thread waits for
+        another's statement or transaction as a process waits for another process's, and after ``LOCK_SECONDS`` is
+        refused (nothing done), never hung: a thread that holds the store while it waits on another thread that needs
+        it would otherwise wait forever."""
+        if not self._lock.acquire(timeout=LOCK_SECONDS):
+            raise StoreError(f"the store stayed in use by another thread for {LOCK_SECONDS:g} s: refused, nothing done "
+                             "(a thread holding the store must never wait on another thread that needs it)")
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     def _authorize(self, action, arg1, arg2, db_name, source):
         mode = self._mode
@@ -365,44 +410,53 @@ class Store:
         return sqlite3.SQLITE_DENY
 
     def _execute(self, mode, sql: str, args: Sequence, refused: str, many: bool = False):
-        """Every statement runs here, under ``mode``'s rule; SQLite's own errors (a duplicate key …) pass unchanged."""
-        previous, self._mode, self._denied = self._mode, mode, None
-        try:
-            return self.db.executemany(sql, args) if many else self.db.execute(sql, args)
-        except sqlite3.DatabaseError:
-            if self._denied:
-                raise WriteRefused(f"{refused}: {self._denied}") from None
-            raise
-        finally:
-            self._mode = previous
+        """Every statement runs here, under ``mode``'s rule and the store's lock; SQLite's own errors (a duplicate key
+        …) pass unchanged. A caller that fetches rows from the cursor holds the lock across the fetch as well (``read``,
+        ``_once_row``; a ``Tx``'s rows are fetched inside its transaction, which holds it)."""
+        with self._held():
+            previous, self._mode, self._denied = self._mode, mode, None
+            try:
+                return self.db.executemany(sql, args) if many else self.db.execute(sql, args)
+            except sqlite3.DatabaseError:
+                if self._denied:
+                    raise WriteRefused(f"{refused}: {self._denied}") from None
+                raise
+            finally:
+                self._mode = previous
 
     def _run(self, sql: str, args: Sequence = ()):
         """The store's own statements (its tables, transaction control): trusted."""
         return self._execute(_TRUSTED, sql, args, "the store")
 
     def _rollback(self) -> None:
-        if self.db.in_transaction:
-            self._run("ROLLBACK")
+        with self._held():
+            if self.db.in_transaction:
+                self._run("ROLLBACK")
 
     def _once_row(self, key: str) -> sqlite3.Row | None:
-        return self._run("SELECT * FROM engine_once WHERE key=?", (key,)).fetchone()
+        with self._held():
+            return self._run("SELECT * FROM engine_once WHERE key=?", (key,)).fetchone()
 
     @contextmanager
     def _own(self) -> Iterator[None]:
-        """One short trusted transaction of the store's own (an intent, an outcome, a release)."""
-        if self._tx is not None:
-            raise StoreError("a once-only record inside an open write transaction")
-        self._run("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self._rollback()
-            raise
-        self._run("COMMIT")
+        """One short trusted transaction of the store's own (an intent, an outcome, a release), under the lock from
+        ``BEGIN`` to ``COMMIT``."""
+        with self._held():
+            if self._tx is not None:
+                raise StoreError("a once-only record inside an open write transaction")
+            self._run("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._rollback()
+                raise
+            self._run("COMMIT")
 
 
 class Tx:
-    """One module's open transaction: ``execute``/``executemany`` under the module's prefix rule."""
+    """One module's open transaction: ``execute``/``executemany`` under the module's prefix rule. It belongs to the
+    thread that opened it (which holds the store's lock until it ends); used from another thread, it waits for that
+    end and is then refused as ended."""
 
     def __init__(self, store: Store, module: str):
         self.store = store
@@ -410,24 +464,27 @@ class Tx:
         self.prefix = module + "_"
 
     def execute(self, sql: str, args: Sequence = ()) -> sqlite3.Cursor:
-        self._open()
-        return self.store._execute(self.prefix, sql, args, f"{self.module} write refused")
+        with self.store._held():
+            self._open()
+            return self.store._execute(self.prefix, sql, args, f"{self.module} write refused")
 
     def executemany(self, sql: str, rows: Sequence[Sequence]) -> sqlite3.Cursor:
-        self._open()
-        return self.store._execute(self.prefix, sql, rows, f"{self.module} write refused", many=True)
+        with self.store._held():
+            self._open()
+            return self.store._execute(self.prefix, sql, rows, f"{self.module} write refused", many=True)
 
     def event(self, kind: str, *, at: float | None = None, program: str | None = None, session: str | None = None,
               subject: str | None = None, **fields) -> int:
         """Append one journal event inside this transaction, recorded as this module's (§21). The store writes the
         row, never the module's SQL, so the prefix rule stays exceptionless. ``kind``: one of EVENT_KINDS. → its id."""
-        self._open()
-        if kind not in EVENT_KINDS:
-            raise StoreError(f"{kind!r} is not an event kind (the closed list: {', '.join(EVENT_KINDS)})")
-        cursor = self.store._run(
-            "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
-            (time.time() if at is None else float(at), kind, self.module, program, session, subject, _dump(fields)))
-        return int(cursor.lastrowid)
+        with self.store._held():
+            self._open()
+            if kind not in EVENT_KINDS:
+                raise StoreError(f"{kind!r} is not an event kind (the closed list: {', '.join(EVENT_KINDS)})")
+            cursor = self.store._run(
+                "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
+                (time.time() if at is None else float(at), kind, self.module, program, session, subject, _dump(fields)))
+            return int(cursor.lastrowid)
 
     def _open(self) -> None:
         if self.store._tx is not self:

@@ -71,12 +71,10 @@ def _private_engine_store(tmp_path, monkeypatch):
     (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise.
 
     The store is the test's own, so the inbox's Seats on it (oc_inbox_agent.seats(), kept one per store path for the
-    life of a process) are too: they are closed when the test ends. Kept, every such test would leave its store open
-    (three descriptors: the file, -wal and -shm) to the end of the run; a long run passes descriptor 1023, and select()
-    refuses a socket numbered above it (the payload proxy's tests then fail, spin and hang). A store opened on a worker
-    thread (oc_managers reads the inbox through asyncio.to_thread) may be closed only by that thread: it is dropped
-    here, and the collector closes it."""
-    import sqlite3
+    life of a process) are too: they are closed when the test ends, whichever thread opened them (oc_managers reads the
+    inbox through asyncio.to_thread; any thread may use or close an engine store). Kept, every such test would leave its
+    store open (three descriptors: the file, -wal and -shm) to the end of the run; a long run passes descriptor 1023,
+    and select() refuses a socket numbered above it (the payload proxy's tests then fail, spin and hang)."""
     import oc_inbox_agent
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
@@ -85,10 +83,7 @@ def _private_engine_store(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_inbox_agent, "_SEATS", opened)
     yield
     for seats in opened.values():
-        try:
-            seats.store.close()
-        except sqlite3.ProgrammingError:   # another thread's connection (see above)
-            pass
+        seats.store.close()
     opened.clear()
 
 
