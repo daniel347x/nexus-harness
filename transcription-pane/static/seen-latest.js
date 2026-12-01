@@ -986,21 +986,41 @@
   }
   // Mark all read's Undo (Dan, 2026-11-21: no floating rounds toast — it sat over the phone's view buttons and the
   // desktop's conversation): a small inline Undo control right beside the command's own button, inside the rounds
-  // surface the press happened in, for about UNDO_MS. One offer at a time; a later press replaces it.
-  function armUndoRow(doc, button, text, undo) {
-    if (!button || !button.isConnected) return;
+  // surface the press happened in. One offer per button; a later offer closes the one it replaces.
+  // @beacon[
+  //   id=opc-rounds@offerUndo,
+  //   slice_labels=opc-pane,opc-rounds,opc-marks,
+  //   kind=ast,
+  //   comment=The inline Undo offer beside a rounds command's own button (no floating toast): one row per button, no close timer while the operation can still change marks (settled false), and one UNDO_MS close timer from its last settled call; Undo closes it and runs its captured action once. Both the phone's Mark all read and the desktop's boundary operation draw it.,
+  // ]
+  function offerUndo(doc, button, { text, undo, settled = true } = {}) {
+    if (!button || !button.isConnected) return null;
     try { button._opcRoundsUndo?.(); } catch (_) { /* a replaced page */ }
     const row = doc.createElement('span');
     row.className = 'rounds-undo-row'; row.setAttribute('role', 'status');
     const label = doc.createElement('span'); label.textContent = text;
     const act = doc.createElement('button'); act.type = 'button'; act.textContent = 'Undo'; act.className = 'rounds-undo-act';
-    const close = () => { clearTimeout(timer); row.remove(); button._opcRoundsUndo = null; };
-    const timer = setTimeout(close, UNDO_MS);
+    let timer = null, closed = false;
+    const stop = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+    const close = () => {
+      if (closed) return;
+      closed = true; stop(); row.remove();
+      if (button._opcRoundsUndo === close) button._opcRoundsUndo = null;
+    };
+    // Each settled call clears any timer and starts the one close timer; an unsettled one only clears it.
+    const arm = isSettled => { stop(); if (isSettled) timer = setTimeout(close, UNDO_MS); };
     act.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); close(); void undo(); });
     row.append(label, act);
     button.after(row);
     button._opcRoundsUndo = close;
+    arm(settled);
+    return {
+      say(next, { settled: still = true } = {}) { if (closed) return; label.textContent = next; arm(still); },
+      close,
+    };
   }
+  // The ten-second row the phone's Mark all read and today's desktop one keep: one settled offer.
+  function armUndoRow(doc, button, text, undo) { return offerUndo(doc, button, { text, undo }); }
   // @beacon[
   //   id=opc-rounds@markAllRead,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
@@ -1647,6 +1667,6 @@
     on(scroller, 'contextmenu', clear);
     return () => listeners.abort();
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, firstLine,
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, offerUndo, firstLine,
     readReplies, roundOf, nextUnread, unreadBelow, wireMessageDoubleTap, roundNoteFolds, noteDisclosure, noteSummary, PULSE_MS, UNDO_MS});
 })();
