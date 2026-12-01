@@ -47,6 +47,10 @@ def _items(value):
     return [] if value is None else value if isinstance(value, list) else [value]
 
 
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
 def _reference(value):
     if isinstance(value, str):
         handle = AP.search(value)
@@ -347,7 +351,7 @@ def decision_inventory(context: dict) -> list[dict]:
     identities, including those referenced by live memory and legacy baton fields.
     Locators become whole notes. Absorbed history is not another input.
     """
-    inputs = context.get("decision_inputs", {})
+    inputs = _mapping(context.get("decision_inputs"))
     result, seen = [], set()
     for kind in ("policy", "adoption", "contract_locks", "last_decision", "unabsorbed", "live_sources"):
         for value in _items(inputs.get(kind)):
@@ -361,8 +365,9 @@ def decision_inventory(context: dict) -> list[dict]:
 
 def _roles(context):
     result = list(_items(context.get("seats")))
+    original = _mapping(context.get("original_job"))
     for key in ("role", "stands_for"):
-        result += _items(context.get(key))
+        result += _items(context.get(key, original.get(key)))
     try:
         hint = parse_on_return(context.get("on_return"), job=context.get("job", "main"))
         result += _items(hint.get("seat"))
@@ -373,7 +378,7 @@ def _roles(context):
 
 def _recorded_rows(context, manifest):
     """Read exact canonical rows only for roles/clauses the authored job names."""
-    documents, result = context.get("sources", {}), {"role": [], "clause": []}
+    documents, result = _mapping(context.get("sources")), {"role": [], "clause": []}
     card = manifest["card"]
     requests = [(card["role_source"], card["role_header"], "role", _roles(context))]
     named = _items(context.get("named_clauses"))
@@ -399,22 +404,21 @@ def _recorded_rows(context, manifest):
 
 
 def _bindings(context, manifest):
-    bindings = deepcopy(context.get("bindings", {}))
-    policy = context.get("policy", {})
-    if not isinstance(policy, dict):
-        policy = {}
+    bindings = deepcopy(_mapping(context.get("bindings")))
+    policy = _mapping(context.get("policy"))
+    recorded = {**_mapping(context.get("original_job")), **_mapping(context.get("facts")), **context}
     pointers = {
         "program_root": context.get("program_root"), "policy": context.get("policy_source"),
-        "briefs": context.get("registry_row", {}).get("briefs"), "purpose": context.get("purpose_sources"),
+        "briefs": _mapping(context.get("registry_row")).get("briefs"), "purpose": context.get("purpose_sources"),
         "state": context.get("state_source"), "standing_inputs": policy.get("standing_inputs"),
-        "target_recipe": context.get("target_recipe"), "target_guidance": context.get("target_guidance"),
-        "project_maps": context.get("project_maps"), "project_procedures": context.get("project_procedures"),
-        "scope_recipe": manifest["binding_recipes"]["scope_recipe"].get(context.get("scope_kind")),
-        "spec_recipe": manifest["binding_recipes"]["spec_recipe"].get(context.get("spec_kind", context.get("target_kind"))),
+        "target_recipe": recorded.get("target_recipe"), "target_guidance": recorded.get("target_guidance"),
+        "project_maps": recorded.get("project_maps"), "project_procedures": recorded.get("project_procedures"),
+        "scope_recipe": manifest["binding_recipes"]["scope_recipe"].get(recorded.get("scope_kind")),
+        "spec_recipe": manifest["binding_recipes"]["spec_recipe"].get(recorded.get("spec_kind", recorded.get("target_kind"))),
         "decisions": decision_inventory(context),
     }
     clauses = _items(policy.get("required_conductor_worker_clauses"))
-    pointers["required_clauses"] = [value["handle"] if isinstance(value, dict) else value for value in clauses]
+    pointers["required_clauses"] = [value.get("handle") if isinstance(value, dict) else value for value in clauses]
     pointers["required_guidance"] = [value["guidance"] for value in clauses if isinstance(value, dict) and value.get("guidance")]
     bar = policy.get("audit_bar") or {}
     standing_bar = bar.get("bar") if isinstance(bar, dict) else None
@@ -571,6 +575,9 @@ def _delivery(requirements, documents, retained, manifest):
             if document is not None:
                 delivered = _span(requirement, document, start, end, selector=span["selector"])
                 delivered["evidence"] = span["evidence"]
+                for field in ("commit", "blob"):
+                    if field in span:
+                        delivered[field] = span[field]
                 result.append(delivered)
             else:
                 result.append(span)
@@ -578,7 +585,7 @@ def _delivery(requirements, documents, retained, manifest):
 
 
 def _resolve(rows, context, retained, manifest, unavailable):
-    documents = context.get("sources", {})
+    documents = _mapping(context.get("sources"))
     requirements = []
     for row in rows:
         requirement = deepcopy(row)
@@ -595,7 +602,7 @@ def _resolve(rows, context, retained, manifest, unavailable):
 
 def _material_facts(context):
     """Project only structured policy/job/current-owner facts, never prose."""
-    facts = deepcopy(context.get("facts", {}))
+    facts = deepcopy(_mapping(context.get("facts")))
     policy = context.get("policy")
     if isinstance(policy, dict):
         facts.setdefault("tests_present", policy.get("tests") is not None)
@@ -627,7 +634,7 @@ def _material_facts(context):
 #   id=conductor-loads@select_chunk,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Matches all ordered additive rules using explicit structured policy job and outcome facts; expands exact bindings before version-witnessed residency subtraction and exposes unknown specialization and whole-note duties without choosing work.,
+#   comment=Matches all ordered additive rules from structured policy job and outcome facts; null optional metadata remains a visible backstop while exact bindings and file witnesses survive source-version residency subtraction without choosing work.,
 # ]
 def select_chunk(context: dict, manifest: dict, retained: list[str]) -> dict:
     """Return ordered selectors, rule ids, logical requirements and source gaps.
@@ -687,21 +694,21 @@ def profile_selectors(context: dict, manifest: dict) -> dict:
 #   id=conductor-loads@resident_set,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Projects the PMDZD7 resident-set addition beside unchanged profiles; fixed relay or audit pages are separate from instance bodies whose current whole-copy witnesses must match actual base inventory before packet carriage can be omitted.,
+#   comment=Projects the PMDZD7 resident-set addition beside unchanged profiles; fixed pages remain separate from instance bodies and only matching current whole-copy witnesses omit packet carriage while absent metadata stays unavailable.,
 # ]
 def resident_set(context: dict, manifest: dict) -> dict:
     rule = manifest["resident_sets"]["decision_pmdzd7"]
     rows, unavailable = _expand(rule["fixed_pages"].get(context.get("return_family"), []), context, manifest)
     instances, packet_required = [], []
-    established = context.get("resident_instances", {})
+    established = _mapping(context.get("resident_instances"))
     for kind in rule["instance_bodies"]:
         witnesses = _witnesses(_items(established.get(kind)))
-        current = context.get("instance_sources", {}).get(kind)
+        current = _mapping(context.get("instance_sources")).get(kind)
         spans = []
         if current is not None:
             try:
                 ref = {**_reference(current), "select": {"kind": "note"}}
-                spans = resolve_selector(ref, context.get("sources", {}).get(_key(ref)))
+                spans = resolve_selector(ref, _mapping(context.get("sources")).get(_key(ref)))
             except ForkPolicyError as exc:
                 unavailable.append({"source": kind, "reason": str(exc)})
         if spans and all(any(_same_version(span, witness) and witness["start_line"] <= span["start_line"]

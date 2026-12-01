@@ -179,6 +179,11 @@ def test_replay_inventory_and_exact_selectors():
                for span in actual_symbols)
     assert all(name in span["text"] for name, span in zip(
         ["heading_rows","findings_complete","run_audit_pair"], actual_symbols))
+    actual_delivery = select_chunk({"wake":"check_failed: audit_partial", "sources":{
+        "scripts/oc_relay.py":{"text":parser_bytes.decode("utf-8"), "identity":"scripts/oc_relay.py",
+                              "revision_or_modified":consumed_commit, "commit":consumed_commit}}}, manifest, [])["delivery"]
+    assert all(span.get("blob") == actual_symbols[0]["blob"] for span in actual_delivery
+               if span["source"] == "scripts/oc_relay.py")
     b11 = selected({"wake": "return", "act": "RULE", "seats": ["IMPLEMENTER"], "tests_present": True}, manifest)
     assert {"[ap:72KKU5]", "[ap:N4EQ7F]", "[ap:OM45NJ]", "[ap:XJNC7N]", "[ap:9SMN82]",
             "[ap:POY55E]", "[ap:QC2M3Z]"} <= handles(b11)
@@ -269,6 +274,11 @@ def test_replay_inventory_and_exact_selectors():
 
 def test_chunk_dependencies_and_whole_note_duties():
     manifest = load_manifest()
+    nullable = select_chunk({"bindings":None, "sources":None, "facts":None, "registry_row":None}, manifest, [])
+    assert nullable["missing_specialization"] and nullable["selectors"]
+    nested_job = selected({"act":"CONSOLIDATE", "original_job":{"scope_kind":"UNIT"}}, manifest)
+    assert "[ap:OQZPRN]" in handles(nested_job)
+    assert any(row["id"] == "scope_recipe" and row.get("handle") == "[ap:OQZPRN]" for row in nested_job)
     header = manifest["card"]["role_header"]
     table = "| " + " | ".join(header) + " |\n|" + "---|" * len(header) + "\n"
     table += "| IMPLEMENTER (stage 0) | [ap:MANUAL] | [ap:XJNC7N] | Locked. | Socket. | Notes. | [ap:GUIDE] |\n"
