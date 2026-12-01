@@ -43,9 +43,10 @@ function fixture({snapshot = null, recent = null, entries = {}, mode = true, ope
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, recent, entries, actions: [], programs: [], reveals: [], opens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
+  const state = {snapshot, recent, entries, actions: [], programs: [], reveals: [], opens: [], reportOpens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
   const sidebar = {running: () => { state.reads++; if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
     openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent,
+    openReports: (core, anchor) => state.reportOpens.push([core, anchor]),
     runningEntry: key => state.entries[key] || null,
     runningAction: async (key, action) => { state.actions.push([key, action]); if (action === 'star') state.entries[key].starred = !state.entries[key].starred; if (action === 'pin') state.entries[key].pinned = !state.entries[key].pinned; }};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
@@ -687,4 +688,25 @@ test('Recently finished gauges sync only the shown rows, keep their slots throug
   assert.equal(f.gauges.slots.get(one.key), slot, 'returning to running transfers its slot without dropping it');
   assert.equal(entry(f.list.children[0]).firstChild, slot);
   assert.ok(!f.gauges.drops.includes(one.key));
+});
+
+for (const phone of [false, true]) test('Reports delegate for ' + (phone ? 'phone' : 'desktop') + ' uses the same icons in both lists without a row open or detail card', () => {
+  const reports = [{id: 'RPT001', name: 'A report', address: 'https://example.invalid/r/RPT001/'}], now = 100_000_000;
+  const f = fixture({phone, now, snapshot: live([program('p:FULL01', 'full', 'Running', {reports})]),
+    recent: live([{...finished('p:DONE01', 'quick', 'Finished', now / 1000 - 60), reports}])});
+  const rows = [f.list.children[0], f.list.querySelector('.rs-recent-list').firstChild];
+  for (const [index, row] of rows.entries()) {
+    const icon = row.querySelector('.rs-reports'); assert.equal(icon.hidden, false);
+    assert.equal(entry(row).contains(icon), false, 'native buttons never nest');
+    let stopped = false; icon.onclick({stopPropagation() { stopped = true; }});
+    assert.equal(stopped, true); assert.deepEqual(f.state.reportOpens.at(-1), [index ? 'DONE01' : 'FULL01', icon]);
+    assert.equal(f.card.hidden, true); assert.equal(f.state.opens.length + f.state.mobileOpens.length, 0);
+  }
+  const icon = rows[0].querySelector('.rs-reports'), before = f.state.reportOpens.length;
+  rows[0].onpointerenter(); icon.onpointerenter({pointerType: 'mouse'});
+  f.advance(119); assert.equal(f.state.reportOpens.length, before);
+  f.advance(1); assert.equal(f.state.reportOpens.length, before + (phone ? 0 : 1));
+  assert.equal(f.card.hidden, true, 'Reports hover does not reveal the separate Details card');
+  f.state.snapshot = live([program('p:FULL01', 'full', 'Running', {reports: []})]); f.strip.tick(true);
+  assert.equal(rows[0].querySelector('.rs-reports').hidden, true, 'a removed Reports part hides the same kept button');
 });

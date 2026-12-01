@@ -68,18 +68,19 @@
         .replace('</body>',()=>[mock,assets['../tests/marks-legacy-shim.js']+'\nwindow.fetch=legacyMarks(window.fetch);',
           assets['manager-order.js'],assets['marks.js'],assets['conversation-row.js'],assets['conversation-reader.js'],assets['conversation.js'],
           assets['conversation-selection.js'],assets['conversation-rounds.js'],assets['conversation-presenter.js'],
-          'document.currentScript.conversationDependencies={observe:history=>fixture.api=history};\n'+assets['sessions.js']
+          'document.currentScript.conversationDependencies={observe:history=>fixture.api=history};\n'+assets['sessions.js'],assets['handle-links.js']
         ].map(s=>'<script>'+safe(s)+'</script>').join('')+'</body>');
       const frame=document.getElementById('report-page');frame.style.width=phone?'390px':'1400px';frame.style.height='1000px';
       const ready=new Promise(resolve=>frame.onload=resolve);
       frame.srcdoc=assets[phone?'m.html':'index.html'].replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+assets[phone?'m.css':'style.css']+assets['running-strip.css']+assets['program-reports.css']+'</style></head>')
-        .replace('</body>',()=>'<script>window.setInterval=()=>0;Date.now=()=>top.reportFixture.now;window.opcOpenInView=handle=>top.reportFixture.opens.push(handle);Object.defineProperty(navigator,"clipboard",{value:{writeText:async value=>top.reportFixture.copies.push(value)},configurable:true});<\/script></body>');
+        .replace('</body>',()=>'<script>window.setInterval=()=>0;Date.now=()=>top.reportFixture.now;window.opcOpenInView=handle=>top.reportFixture.opens.push(handle);Object.defineProperty(navigator,"clipboard",{value:{writeText:async value=>top.reportFixture.copies.push(value)},configurable:true});<\/script><script>'+safe(assets['handle-links.js'])+'</script></body>');
       await ready;
       const w=frame.contentWindow,d=frame.contentDocument;d.body.classList.add('claude-mode');
       if(phone){d.body.dataset.view='running';d.getElementById('m-running').hidden=false;}
       const source=d.getElementById(phone?'running-source':'claude-sessions-frame');
       source.style.cssText='position:absolute;width:0;height:0;border:0;visibility:hidden';
+      for(let ancestor=source;ancestor;ancestor=ancestor.parentElement)ancestor.hidden=false;
       const sourceReady=new Promise(resolve=>source.onload=resolve);source.srcdoc=sourcePage(assets['sessions.html']);await sourceReady;
       const api=fx.api;await api.list();await api.ocList();await api.loadStars();await api.loadBookmarks();await api.loadProgramCards();api.inventory(true);
       const hiddenView=source.contentDocument.getElementById('desktop-view-frame');hiddenView.src='about:blank';
@@ -88,6 +89,11 @@
       const script=d.createElement('script');script.textContent=assets['running-strip.js'];d.body.append(script);
       const strip=w.opcRunningStrip.mount(d,{rootId:root.id,frame:()=>source,enabled:()=>true,touch:phone,storage:null,gauges:null,openEntry:()=>{throw Error('Report tap opened the row');}});
       const row=core=>root.querySelector('.rs-line[data-key="p:'+core+'"]'),popup=()=>d.getElementById('program-reports-popup');
+      const mouse=async(action,node)=>{
+        const outer=frame.getBoundingClientRect(),at=node.getBoundingClientRect(),token=label+'-'+Math.random();
+        window.mouseRequest={action,x:outer.left+at.left+at.width/2,y:outer.top+at.top+at.height/2,token};
+        await until(()=>window.mouseApplied===token,'trusted mouse input');
+      };
       const before=fx.calls.length;
       check(label+' snapshot supplies reports for running, finished and old unstarred programs',
         api.runningItems().items[0].reports.length===4 && api.recentItems().items.find(p=>p.key==='p:DONEAA').reports.length===4 && api.state.cards.reports.get('OLDROW').length===4);
@@ -103,8 +109,10 @@
           popup().querySelector('.program-report-writing').textContent.includes('being written since 05:45')&&!popup().querySelector('.program-report-writing button.program-report-name'));
         check(label+' earlier reports remain a text line',popup().querySelectorAll('li')[2].textContent==='+3 earlier, tagged #prog-html under this program');
         const r=popup().getBoundingClientRect();check(label+' popup fits its visible host',r.left>=0&&r.right<=w.innerWidth+1&&r.top>=0&&r.bottom<=w.innerHeight+1);
-        const id=popup().querySelector('.program-report-id');id.click();await sleep(0);
+        const id=popup().querySelector('.program-report-id'),openedBefore=fx.opens.length;
+        await mouse('press',id);await mouse('release',id);await sleep(0);
         check(label+' identifier stays visible and copies on tap',fx.copies.at(-1)==='[ap:RPT001]'&&id.textContent==='[ap:RPT001]');
+        check(label+' clickable handles do not intercept the copy button',fx.opens.length===openedBefore);
         popup().querySelector('button.program-report-name').click();await sleep(20);
         check(label+' report opens through the visible host View bridge, not the hidden inventory View',
           fx.opens.at(-1)==='[ap:RPT001]'&&fx.sourceOpens.length===0);
@@ -135,11 +143,12 @@
       const icon=head('FULLAA').querySelector('.program-reports-open'),expanded=head('FULLAA').getAttribute('aria-expanded');
       icon.click();check(label+' Programs report icon never folds its row',head('FULLAA').getAttribute('aria-expanded')===expanded);
       const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===4);
+      const listMarkup=pp().querySelector('.program-reports-list').outerHTML;
       pp().hidePopover();await sleep(20);
       pApi.openProgramCards('FULLAA');await sleep(30);
       const card=pd.querySelector('.program-card');
       check(label+' card Reports sits between Result and Owed',[...card.querySelectorAll('.program-card-part h3')].map(n=>n.textContent).join(',')==='Purpose,Progress,Result,Reports,Owed');
-      check(label+' card uses the exact same report list',card.querySelector('.program-reports-list').outerHTML===d.querySelector('.program-reports-list')?.outerHTML || card.querySelectorAll('.program-reports-list li').length===4);
+      check(label+' card uses the exact same report list',card.querySelector('.program-reports-list').outerHTML===listMarkup);
       pApi.closeProgramCards();
       // Current local report metadata works in History too; it makes no live read to draw the icon.
       pApi.state.archive={};pApi.inventory(true);

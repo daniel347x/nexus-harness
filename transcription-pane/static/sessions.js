@@ -1194,8 +1194,9 @@
     //   comment=The one Reports list for program cards and both program-row icons. Structured card items only: names open their Anchor Points through the host's existing View opener, IDs copy, unfinished reports stay gray with their start time, and earlier or hand-edited lines stay text. An anchor opens a native popover in its visible document, never the hidden inventory frame or the Running details card; no read or store.,
     // ]
     function programReports(reports,anchor=null) {
+      if(anchor && !anchor.isConnected)return null;
       const host=anchor?.ownerDocument || doc,win=host.defaultView || view;
-      const list=host.createElement('ul');list.className='program-reports-list';
+      const list=host.createElement('ul');list.className='program-reports-list';list.setAttribute('data-opc-no-handles','');
       for(const item of reports || []) {
         const row=host.createElement('li');
         if(item.id) {
@@ -4702,7 +4703,7 @@
           box.classList.toggle('program-selected',state.select.cores.has(p.core));sectionCores.get(groupKey)?.push(p.core);}
         if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
           mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
-        const reports=state.cards.reports?.get(p.core) ?? state.cards.byCore.get(p.core)?.reports?.items;
+        const reports=state.cards.reports ? state.cards.reports.get(p.core) : state.cards.byCore.get(p.core)?.reports?.items;
         if(reports?.length) {
           const button=cardButton('📑','program-reports-open',()=>programReports(reports,button));let timer;
           button.title='HTML reports';button.setAttribute('aria-label','HTML reports for '+p.title);
@@ -7510,7 +7511,7 @@
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
-      openReports:(core,anchor)=>programReports(state.cards.reports?.get(core) ?? state.cards.byCore.get(core)?.reports?.items,anchor),
+      openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),
       selectMode,bulkPlan,bulkRun};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
