@@ -1,6 +1,7 @@
 """P1 contract tests for the relay's own piece checks (U2 [ap:YTGG90] §§5.1, 6.4–6.6):
 plain accept, one cheap repair with a second check, escalation and failure cases,
-same-owner recovery, and the piece-only packet with its explicit context index."""
+same-owner recovery, the piece-only packet with its explicit context index, and the
+prescribed standing-prompt layout (the pieces block before the piece headings)."""
 import contextlib
 import copy
 import json
@@ -56,11 +57,15 @@ PROSE = {
 }
 
 
-def standing_text(pieces):
+def standing_text(pieces, *, fence_first=False):
     value = plan(*pieces)
     text = "S1: [binding] Keep the API\nS2: Ordinary guidance for every leg\n"
-    text += "".join(f"\n### {p['id']}\n\n{PROSE[p['id']]}\n" for p in pieces if p["id"] in PROSE)
-    return text + "\n" + fenced(value), value
+    body = "".join(f"\n### {p['id']}\n\n{PROSE[p['id']]}\n" for p in pieces if p["id"] in PROSE)
+    if fence_first:
+        # The prescribed layout (PROMPT AUTHOR [ap:IULRU4] §5): the pieces block
+        # first, each piece's prose after it.
+        return text + "\n" + fenced(value) + body, value
+    return text + body + "\n" + fenced(value), value
 
 
 def decision_note(pieces=("P1",)):
@@ -93,9 +98,11 @@ class CheckRuntime:
     """No live API, ledger, process launch or git write: legs, checkers and
     follow-ups land from fixture tables, and named one-shot effects kill the owner."""
     def __init__(self, pieces=None, landings=None, check_notes=None, *, delegation=("P1",),
-                 followup_fix=None, die=None, provider_errors=0, unknown_find=False, heads=None):
+                 followup_fix=None, die=None, provider_errors=0, unknown_find=False, heads=None,
+                 fence_first=False):
         self.prompt, self.plan = standing_text(pieces or [
-            piece("P1", check="after"), piece("P2", after=["P1"]), piece("P3")])
+            piece("P1", check="after"), piece("P2", after=["P1"]), piece("P3")],
+            fence_first=fence_first)
         first = header(**R.next_seat(self.plan["pieces"], set()))
         first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
         self.notes = {"[ap:SERIES]": "Series dock", "[ap:SPROMP]": self.prompt,
@@ -349,6 +356,22 @@ def test_standing_delegation_and_plain_accept(process_fixture):
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["outcome"]["reason"] == "check_due"
     assert runtime.check_started == [] and state["piece_check"] is None
+
+
+def test_pieces_block_before_the_headings_still_yields_each_pieces_prose(process_fixture):
+    """The prescribed standing-prompt layout (PROMPT AUTHOR [ap:IULRU4] §5): the
+    pieces block first, each piece's prose after it. The prose window is bounded
+    by a fence only when the fence follows the heading, so arming resolves every
+    piece instead of refusing an empty window."""
+    runtime = CheckRuntime(heads=process_fixture, fence_first=True, delegation=("P1", "P2", "P3"))
+    assert R.start(check_args(), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    sources = state["piece_check"]["sources"]
+    assert [sources[pid]["paragraph"] for pid in ("P1", "P2", "P3")] == [
+        PROSE["P1"], PROSE["P2"], PROSE["P3"]]
+    # The checker packet carries the selected piece's verbatim prose.
+    record = state["piece_checks"][0]
+    assert "## The piece\n\n" + PROSE["P1"] in runtime.notes[record["socket"]]
 
 
 @pytest.mark.parametrize("missing", ["ruling", "agent"])

@@ -101,7 +101,9 @@ def _piece_prose(prompt: str, pid: str, fence_start: int | None) -> str | None:
     for other_line, other_level, _ in R.heading_rows(prompt):
         if other_line > line and other_level <= level:
             end = min(end, other_line)
-    if fence_start is not None:
+    if fence_start is not None and fence_start > line:
+        # A fence that follows the heading bounds the window; one that precedes
+        # the piece headings (the prescribed layout) bounds nothing.
         end = min(end, fence_start)
     window = "\n".join(lines[line + 1:end]).strip("\n")
     return window or None
