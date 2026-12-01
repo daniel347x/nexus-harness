@@ -31,6 +31,7 @@ from usage_db_report import (
     PRELOAD_REWRITE_AT, RATE_METERS, _pool_fits, iso, quota_fits, rate_band,
 )
 from usage_db_store import DEFAULT_DB
+from engine.meta.rules import program_of_row   # one rule for a ledger row's program (spec VXED27 §5 M11)
 
 DAY = 86400
 HALF_LIFE = 7 * DAY
@@ -156,9 +157,7 @@ def _rows(db, since, until):
         # manager:..., job:..., session:... and unattributed:... roots.
         root = r["program_root"]
         r["ownership_root"] = root
-        r["program"] = (r["stamp_program"] or
-                        (root if r["program_kind"] == "program" or
-                         (root or "").startswith("[ap:") else None))
+        r["program"] = program_of_row(r["stamp_program"], root, r["program_kind"])
         r["pool"], r["unit"] = _pool(r["provider"], r["billing_account"], ledgers=ledgers)
     return rows
 
