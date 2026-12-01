@@ -272,10 +272,14 @@
             Math.abs(seal.getBoundingClientRect().left - at.left) < 1 &&
             Math.abs(marker.getBoundingClientRect().left - at.left) < 1 &&
             seal.getBoundingClientRect().right <= node.getBoundingClientRect().right + 1);
-          const programMarker = source.contentDocument.querySelector('.program-seal-line[data-core="' + core + '"] .program-seal-marker');
+          // A Programs section may be folded; render its same shared line in that document to inspect its actual styles.
+          const programLine = source.contentWindow.opcSidebar.runningControls('p:' + core, 'line');
+          source.contentDocument.body.append(programLine);
+          const programMarker = programLine.querySelector('.program-seal-marker');
           check(label + ' Programs keeps the original inline lock and exact marker text' + detail,
             programMarker?.textContent === marker.textContent &&
             source.contentWindow.getComputedStyle(programMarker.querySelector('.program-seal-lock')).display === 'inline');
+          programLine.remove();
         }
       }
       delete fx.seals.sealed.FULLAA;
