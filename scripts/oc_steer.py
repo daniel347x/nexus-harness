@@ -624,7 +624,7 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (program(p, fresh=True) through rules.acting_conductor: the newest registry row whose session its backend reports live; UNKNOWN, nothing sent, while a newer row's backend cannot be read, so with OpenCode down only a Claude newest row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
+#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: the newest registry row whose session its backend reports live; UNKNOWN, nothing sent, while a newer row's backend cannot be read, so with OpenCode down only a Claude newest row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
@@ -658,8 +658,8 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     import oc_meta
     from engine.meta import NoSuchProgram
     from engine.meta.rules import acting_conductor
-    try:   # on a thread: Meta's records adapter runs each Workflowy read in its own event loop
-        view = await asyncio.to_thread(lambda: oc_meta.open_meta().program(program, fresh=True))
+    try:
+        view = await oc_meta.program_now(program)   # on a thread: see program_now
     except NoSuchProgram:
         view = None
     if view is None or not view.tenures:

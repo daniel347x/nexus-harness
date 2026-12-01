@@ -583,6 +583,28 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
     return {**conductor_stamp(program, launcher), **meta}
 
 
+# @beacon[
+#   id=oc-launch@self_resume_predecessor,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The row a self-resume hands over from: the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_row: the newest registry row whose session its backend reports live; UNKNOWN past a newer row whose backend cannot be read), found in the launcher's own read of the registry; a newer bound row whose session is gone is named and never taken (the newest-bound rule's leak). Nothing written.,
+# ]
+async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
+    """The registry row of the Conductor a self-resume replaces: Meta's acting Conductor, matched in ``rows`` (this
+    run's read of the same registry, rules.acting_row). Refuses, nothing written, when Meta names none (or UNKNOWN) or
+    names a row ``rows`` lacks."""
+    import oc_meta
+    from engine.meta.rules import acting_row
+    me, why = acting_row(await oc_meta.program_now(program), rows)
+    if me is None:
+        raise SystemExit(f"--self-resume: no live predecessor to resume from ({why}); nothing written")
+    for r in rows:
+        if row_binding(r) and int(r.get("number") or 0) > int(me.get("number") or 0):
+            print(f"(note: row -{int(r.get('number') or 0):03d} ({row_session_id(r)}) is newer, but its session is not "
+                  f"live: the predecessor is -{int(me.get('number') or 0):03d}, the program's live Conductor)")
+    return me
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -675,8 +697,9 @@ async def run(args: argparse.Namespace) -> int:
             except ValueError as error:
                 raise SystemExit(str(error)) from None
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
-        # seating its own successor at the context threshold. "Me" = the newest row with a bound session id (one
-        # active conductor per program, so the newest bound row is the caller by construction). My own session is
+        # seating its own successor at the context threshold. "Me" = the program's Conductor as Meta answers it now
+        # (self_resume_predecessor: the newest registry row whose session is live, never a newer bound row whose
+        # session is gone, and never past a newer row its backend cannot read). My own session is
         # allowed to be busy (I am running this command inside my turn); any OTHER busy row still refuses, except a
         # stopped Claude predecessor whose own turn is closed and whose only work is background tasks. Authority,
         # briefs and model default to my row's when omitted; my row is marked stopped/handed-off after the bind.
@@ -695,7 +718,7 @@ async def run(args: argparse.Namespace) -> int:
             bound = [r for r in rows if row_binding(r)]
             if not bound:
                 raise SystemExit("--self-resume: no registry row has a bound session id — there is no predecessor to resume from")
-            me = max(bound, key=lambda r: int(r.get("number") or 0))
+            me = await self_resume_predecessor(program, rows)
             if row_backend(me) == "claude":
                 try:
                     me_record = oc_claude.status(row_session_id(me))["record"]

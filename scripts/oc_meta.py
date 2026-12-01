@@ -25,7 +25,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "kind", "socket")
+COMPARE = ("conductor", "newest", "kind", "socket")
 
 
 def _at(ts) -> str:
@@ -49,6 +49,18 @@ def open_meta(*, write: bool = False):
     except Exception:  # noqa: BLE001 — holders unreadable here: sessions read without their standing tenure
         seats = None
     return Meta(store, seats)
+
+
+# @beacon[
+#   id=oc-meta@program_now,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one way an async command-line reader asks Meta about a program now (the steer, a self-resume, the preflight): program(p, fresh=True) on a thread, because Meta's records adapter runs each Workflowy read in its own event loop and would read every root as unreadable on the caller's.,
+# ]
+async def program_now(handle: str):
+    """``open_meta().program(handle, fresh=True)`` from inside a running event loop (on a thread). Raises
+    ``NoSuchProgram`` as the question does."""
+    return await asyncio.to_thread(lambda: open_meta().program(handle, fresh=True))
 
 
 def _silent(coverage: dict) -> bool:
@@ -130,6 +142,19 @@ def compare(meta, reader: str, handle: str) -> dict:
         found, why = acting_conductor(meta.program(handle, fresh=True))
         new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
         old = tuple(old) if old else None
+    elif reader == "newest":
+        # the newest-bound rule (oc_launch's self-resume predecessor before M1a; oc_engage.conductor_of's row): the
+        # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now
+        from engine.meta.feeds import WorkflowyRecords
+        from engine.meta.rules import acting_conductor
+        from oc_binding import row_binding, row_session_id
+        records = WorkflowyRecords()
+        root = records.root(handle) or {}
+        bound = [r for r in records.registry(handle, root.get("note") or "") if row_binding(r)]
+        top = max(bound, key=lambda r: int(r.get("number") or 0)) if bound else None
+        old = (row_session_id(top), int(top.get("number") or 0)) if top else None
+        found, why = acting_conductor(meta.program(handle, fresh=True))
+        new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
     elif reader == "kind":
         import oc_common
         from engine.meta.feeds import WorkflowyRecords

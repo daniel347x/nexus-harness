@@ -530,6 +530,20 @@ def acting_conductor(view) -> tuple[dict | None, str]:
     return dict(current), ""
 
 
+def acting_row(view, rows: list[dict]) -> tuple[dict | None, str]:
+    """``acting_conductor``'s answer as the caller's own registry row (``rows``: its read of the same registry, the
+    row a launcher or a preflight goes on to read and write): (row, "") or (None, why); why also names a Conductor
+    Meta found that ``rows`` lacks (a registry written between the two reads)."""
+    current, why = acting_conductor(view)
+    if current is None:
+        return None, why
+    row = next((r for r in rows if isinstance(r, dict) and row_session_id(r) == current["session"]), None)
+    if row is None:
+        return None, (f"Meta names -{int(current.get('number') or 0):03d} ({current['session']}) as the program's "
+                      "Conductor, but this read of the registry does not hold it")
+    return row, ""
+
+
 def tenures(rows: list[dict], live=None) -> list[dict]:
     """A program's Conductors in order (the registry rows, archive included), each ``{number, session, state}``;
     ``live(session) → bool | None`` (None: its backend cannot say) adds ``live``."""

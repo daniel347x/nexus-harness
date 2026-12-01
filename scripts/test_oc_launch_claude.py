@@ -192,6 +192,12 @@ def env_meta(env, *, silent=()):
     return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)
 
 
+def live_predecessor(env, sid="ses_old1", n=1):
+    """A self-resume runs inside its live predecessor: row -00n's OpenCode session is on the server, stamped with its
+    program as oc_launch stamps every Conductor (opencode_conductor_metadata), so Meta reads it live."""
+    env.sessions.append({"id": sid, "title": f"{PROG}-{n:03d} · x", "agent": "conductor",
+                         "metadata": {"kind": "conductor", "program": PROG, "conductor_n": n}})
+
 
 def args(**kw):
     base = dict(program=PROG, seeded=False, resume=True, brief=[], authority=AUTH, model="anthropic/claude-opus-5-5",
@@ -221,6 +227,7 @@ def test_model_ruling_precedes_registry_writes_for_explicit_and_inherited_conduc
     monkeypatch.setattr(guard, "WARNING_ONLY", False)
     monkeypatch.delenv("OC_ALLOW_GPT62", raising=False)
     env.wf.note = root_note(OLD_ROW.replace("gpt-6.1-sol", "gpt-6.2-sol"))
+    live_predecessor(env)
     code, _ = refused(model=None if inherit else "openai/gpt-6.2-sol", self_resume=inherit, target=0.7)
     assert "openai/gpt-6.1-sol#xhigh" in code
     assert not env.wf.writes and not env.created
@@ -468,6 +475,22 @@ def test_self_resume_falls_back_to_the_host_record_when_the_comment_is_gone(env)
     assert code == 0, out
     assert (env.host.launched["model"], env.host.launched["effort"]) == ("claude-opus-5-5", "xhigh")
     assert oc_binding.row_session_id(rows_of(env.wf.note)[3]) != eid2
+
+
+def test_self_resume_hands_over_from_the_newest_live_row_never_a_newer_row_whose_session_is_gone(env):
+    """The predecessor is the program's Conductor as Meta answers it (the newest LIVE row), never the newest bound row
+    when that row's session is gone: -002's Claude session is archived, -001's OpenCode session runs the command."""
+    assert launch()[0] == 0
+    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    state2 = rows_of(env.wf.note)[2]["state"]
+    del env.host.records[eid2]                                     # -002's session is gone: the host no longer has it
+    live_predecessor(env)                                          # -001's runs the self-resume
+    code, out = launch(self_resume=True, authority=None, target=0.4)
+    assert code == 0, out
+    assert f"(note: row -002 ({eid2}) is newer, but its session is not live: the predecessor is -001" in out
+    rows = rows_of(env.wf.note)
+    assert rows[3]["authority"] == AUTH and oc_binding.row_session_id(rows[3]) not in (eid2, "ses_old1")
+    assert rows[2]["state"] == state2 != "stopped" and oc_binding.row_session_id(rows[2]) == eid2   # never "me"
 
 
 # ------------------------------------------------------------------------------------ one active Conductor
@@ -786,6 +809,8 @@ def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend
     env.pins.set('program:PROG01', False)  # Dan removed it: never infer birth from pin absence.
     before = env.pins.path.read_bytes()
     kw = birth_backend(env, monkeypatch, backend)
+    if mode == 'self-resume':
+        live_predecessor(env)
     code, out = launch(seeded=mode not in ('resume', 'self-resume'), resume=mode == 'resume',
                        self_resume=mode == 'self-resume', target=0.4, **kw)
     assert code == 0, out
@@ -798,6 +823,8 @@ def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend
 def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
     env.wf.note = root_note('') if mode == 'resume' else root_note()
     kw = birth_backend(env, monkeypatch, 'opencode')
+    if mode != 'resume':
+        live_predecessor(env)
     code, out = launch(seeded=mode != 'resume', resume=mode == 'resume', self_resume=mode != 'resume', target=0.4, **kw)
     assert code == 0 and '★' not in out and not env.pins.path.exists()
 
