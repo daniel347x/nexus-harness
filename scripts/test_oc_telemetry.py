@@ -227,6 +227,34 @@ def test_a_programs_sessions_are_metas_members_read_by_id(tmp_path):
         "sid": p, "error": "Meta could not read every source: this program's sessions are a lower bound"}
 
 
+def test_a_sockets_sessions_are_metas_read_by_id(tmp_path):
+    """Spec VXED27 §5 "sessions on a socket": telemetry's sessions on a socket (a session's job family, sid_run) are
+    Meta's socket(s).sessions (the real Meta, meta_over), each read by id from the local records: a Claude seat whose
+    socket the host's record names and an OpenCode one whose stamp names it, not a session merely titled with it; a
+    handle with no [ap:] core names no session (never every one); a socket Meta could not answer whole is unread."""
+    from test_engine_meta import card, meta_over
+    db = tmp_path / "opencode.db"
+    con = sqlite3.connect(db)
+    con.execute("create table session_v2 (id text, title text, agent text, metadata text, parent_id text, "
+                "time_created integer, time_updated integer, directory text)")
+    con.executemany("insert into session_v2 values (?,?,?,?,?,?,?,?)", [
+        ("ses_on", "a worker", "build", json.dumps({"socket": "[ap:SOCK01]"}), None, 1, 2, "/w"),
+        ("ses_off", "notes on [ap:SOCK01]", "build", json.dumps({"socket": "[ap:SOCK02]"}), None, 3, 4, "/w")])
+    con.commit()
+    con.close()
+    inv = T.Inventory(db, tmp_path / "no-host.db")
+    inv.host = {"cc-1": {"execution_id": "cc-1", "socket": "[ap:SOCK01]", "labels": {"title": "a Claude seat"},
+                         "first_launched_at": 5}}
+    opencode = [{"id": "ses_on", "title": "a worker", "metadata": {"socket": "[ap:SOCK01]"}},
+                {"id": "ses_off", "title": "notes on [ap:SOCK01]", "metadata": {"socket": "[ap:SOCK02]"}}]
+    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=None, socket="[ap:SOCK01]")])
+    assert [s["sid"] for s in inv.by_socket({"[ap:SOCK01]"})] == ["ses_on", "cc-1"] and inv.unread == set()
+    assert inv.by_socket({"0123abcd"}) == [] and inv.unread == set()
+    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=None, socket="[ap:SOCK01]")],
+                         silent=("claude",))
+    assert [s["sid"] for s in inv.by_socket({"[ap:SOCK01]"})] == ["ses_on"] and inv.unread == {"[ap:SOCK01]"}
+
+
 # ------------------------------------------------------------------------------------------------ the pane's rows
 
 

@@ -37,7 +37,8 @@ How a command-line reader asks Meta (the reader contract, M1a; every reader move
   fresh=True)`` on a thread: the records adapter runs each Workflowy read in a loop of its own).
 - **A program's members, to show:** ``oc_meta.members(handles)`` (``program(p).members`` on a worker thread, with the
   programs it could not answer whole: a lower bound, never none), each member then read by id from the reader's own
-  records (NOW, telemetry, the doorbells).
+  records (NOW, telemetry, the doorbells, search); a socket's sessions likewise through ``oc_meta.on_sockets(handles)``
+  (``socket(s).sessions``; only an ``[ap:…]`` handle names any).
 - **Index or fresh:** a reader that only shows (a listing, a card, a report) reads the index (``program(p)``,
   ``session(s)``, ``socket(s)``, ``overview()``: what the keeper's last pass saw, with its coverage); a reader that
   acts on the answer (sends, starts, hands over, refuses) reads ``fresh=True`` (``program_now`` from async code).

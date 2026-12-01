@@ -1196,8 +1196,8 @@ class Inventory:
     def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
         self.con = open_ro(oc_db)
         self.host_db = host_db
-        self.meta = None              # the Meta program() asks (None: oc_meta.members opens the live one)
-        self.unread: set[str] = set()   # programs whose members Meta could not answer whole: a lower bound
+        self.meta = None              # the Meta program() and by_socket() ask (None: oc_meta opens the live one)
+        self.unread: set[str] = set()   # programs or sockets Meta could not answer whole: their sessions a lower bound
         self.host = {}
         if host_db.exists():
             try:
@@ -1245,6 +1245,11 @@ class Inventory:
         found, unread = oc_meta.members([prog], meta=self.meta)
         if unread:
             self.unread.add(prog)
+        return self._by_ids(found)
+
+    def _by_ids(self, found) -> list[dict]:
+        """The sessions Meta named, each read here by id from the local records (OpenCode's database, a hundred ids a
+        read; the host's records), oldest first."""
         ids = sorted(s for s in found if not str(s).startswith("cc-"))
         out = []
         for start in range(0, len(ids), 100):
@@ -1276,10 +1281,17 @@ class Inventory:
         hits = self._oc("where id = ?", [sid])
         return hits[0] if hits else None
 
+    # @beacon[
+    #   id=oc-telemetry@Inventory.by_socket,
+    #   slice_labels=opc-basic,opc-engine,
+    #   kind=ast,
+    #   comment=Every session ever on these sockets, both backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Meta's answer (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread), each read here by id from the local records; a socket Meta could not answer whole is added to unread (a lower bound). sid_run reads a session's job family through it.,
+    # ]
     def by_socket(self, sockets: set[str]) -> list[dict]:
-        out = [s for s in self._oc("where instr(metadata, '\"socket\"') > 0", []) if s["socket"] in sockets]
-        out += [self._cc(r) for r in self.host.values() if r.get("socket") in sockets]
-        return out
+        import oc_meta
+        found, unread = oc_meta.on_sockets(sorted(sockets), meta=self.meta)
+        self.unread.update(h for part in unread for h in part)
+        return self._by_ids(found)
 
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:

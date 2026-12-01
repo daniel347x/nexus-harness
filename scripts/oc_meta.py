@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search", "role")
+           "search", "role", "bysocket")
 
 
 def _at(ts) -> str:
@@ -79,32 +79,53 @@ async def program_now(handle: str):
 def members(handles, *, meta=None) -> tuple[set, list]:
     """(the member ids of these programs, ``[[handle], …]`` for each program Meta could not answer whole) from ``meta``
     (default: ``open_meta()``), on a worker thread."""
+    return _gather(handles, meta, "program")
+
+
+# @beacon[
+#   id=oc-meta@on_sockets,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=Which sessions were ever on these sockets, for a command-line reader that shows them (spec VXED27 §5 "sessions on a socket": telemetry's job family): Meta's socket(s).sessions (its index, else both backends read now; oc_seat.socket_rows' rule behind it), asked on a worker thread as members is. → (session ids, the sockets it could not answer whole: a lower bound, never none); a socket no source has is none.,
+# ]
+def on_sockets(handles, *, meta=None) -> tuple[set, list]:
+    """(the ids of every session ever on these sockets, ``[[handle], …]`` for each socket Meta could not answer whole)
+    from ``meta`` (default: ``open_meta()``), on a worker thread. Only an ``[ap:…]`` handle names a socket's sessions
+    (every launch stamps its socket so): any other handle has none here, never every session (``Meta.socket`` reads a
+    handle with no AP core unfiltered, a Meta defect this keeps out of the readers)."""
+    from engine.meta.rules import program_handle
+    return _gather([h for h in handles if str(program_handle(h) or "").startswith("[ap:")], meta, "socket")
+
+
+def _gather(handles, meta, question: str) -> tuple[set, list]:
+    """One of Meta's questions (``program`` → its members, ``socket`` → its sessions) for each handle, off any running
+    event loop (Meta's records reads run loops of their own): (the ids, the handles it could not answer whole)."""
     handles = [h for h in dict.fromkeys(handles) if h]
     if not handles:
         return set(), []
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=1) as pool:   # off any running loop: Meta's records reads run loops of their own
-        return pool.submit(_members, handles, meta).result()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_ask, handles, meta, question).result()
 
 
-def _members(handles, meta) -> tuple[set, list]:
-    from engine.meta import NoSuchProgram
+def _ask(handles, meta, question: str) -> tuple[set, list]:
+    from engine.meta import NoSuchProgram, NoSuchSocket
     found, unread = set(), []
     try:
         meta = meta or open_meta()
-    except Exception:  # noqa: BLE001 — Meta could not be opened: every program's members unread
+    except Exception:  # noqa: BLE001 — Meta could not be opened: every handle unread
         return found, [list(handles)]
     for handle in handles:
         try:
-            view = meta.program(handle)
-        except NoSuchProgram:   # every source answered and none has it (§3): no sessions
+            view = meta.program(handle) if question == "program" else meta.socket(handle)
+        except (NoSuchProgram, NoSuchSocket):   # every source answered and none has it (§3): no sessions
             continue
-        except Exception:  # noqa: BLE001 — this program's members unread: said, never none
+        except Exception:  # noqa: BLE001 — this handle's sessions unread: said, never none
             unread.append([handle])
             continue
-        found.update(view.members)
+        found.update(view.members if question == "program" else (s.id for s in view.sessions))
         if any(str((view.coverage or {}).get(b, "")).startswith("silent") for b in ("claude", "opencode")):
-            unread.append([handle])   # a backend Meta read silent: these members are a lower bound
+            unread.append([handle])   # a backend Meta read silent: these sessions are a lower bound
     return found, unread
 
 
@@ -387,6 +408,28 @@ def compare(meta, reader: str, handle: str) -> dict:
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": not differ,
                 "only_old": [f"{sid} {old[sid]}" for sid in differ],
                 "only_meta": [f"{sid} {new[sid]} (row {next(r[4] for r in rows if r[0] == sid)})" for sid in differ]}
+    elif reader == "bysocket":
+        # telemetry's sessions on a socket (§5 "sessions on a socket"): Inventory.by_socket's own rule before M1a (a
+        # session whose stamped socket, or whose host record's socket, is the handle's exact text) beside what it reads
+        # now (Meta's socket(s).sessions through oc_meta.on_sockets, each read by id), over every socket of the program's
+        # legs as Meta knows them
+        import oc_telemetry
+        from engine.meta.rules import program_handle
+        p = program_handle(handle) or handle
+        sockets = {leg["socket"] for line in meta.program(p).lines for leg in line["legs"] if leg.get("socket")}
+        inv = oc_telemetry.Inventory()
+        inv.meta = meta
+        try:
+            old = {s["sid"] for s in inv._oc("where instr(metadata, '\"socket\"') > 0", []) if s["socket"] in sockets}
+            old |= {sid for sid, r in inv.host.items() if r.get("socket") in sockets}
+            new = {s["sid"] for s in inv.by_socket(sockets)} if sockets else set()
+        finally:
+            if inv.con is not None:
+                inv.con.close()
+        old, new = sorted(old), sorted(new)
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
+                "sockets": len(sockets), **({"unread": sorted(inv.unread)} if inv.unread else {})}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
