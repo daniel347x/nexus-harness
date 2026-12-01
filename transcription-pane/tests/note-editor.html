@@ -583,8 +583,14 @@
       localStorage.setItem('refine_anthropic_api_key','k');type('some words');tap($('.opc-note-refine'));await sleep(10);
       const refineRead=asks[1];
       check('Refine reads its own context as ever, this display read no part of it, and its status line is its own',asks.length===2&&!refineRead.searchParams.has('subject')&&refineRead.searchParams.get('budgetBytes')==='51200'&&/Refining the whole note… with/.test(status()));
-      calls.at(-1).resolve({text:'Some words.'});await sleep(5);tap($('.opc-note-undo'));tap($('.opc-note-refine'));await sleep(10);
-      check('a second Refine reads nothing new',asks.length===2);
+      calls.at(-1).resolve({text:'Some words.'});await sleep(5);tap($('.opc-note-undo'));
+      // U31 [ap:PAEIMO] sections 6 and 14: every job reads fresh context, never a window-lifetime memo.
+      const grownHistory='[USER]\nEarlier.\n\n[ASSISTANT]\nNew conversation words for the next job.';
+      answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n'+MSG,availability:'full',
+        history:grownHistory,historyBytes:new TextEncoder().encode(grownHistory).length,after:'',afterBytes:0});
+      tap($('.opc-note-refine'));await sleep(10);
+      check('a second Refine reads its own fresh context, separate from the display, and sends the new conversation words',
+        asks.length===3&&asks[2].href===refineRead.href&&calls.at(-1).options.user.includes(grownHistory));
       calls.at(-1).resolve({text:'Some words.'});await sleep(5);localStorage.removeItem('refine_anthropic_api_key');tap($('.opc-note-cancel'));
       asks.length=0;openNote(K,{ref:'r1.star'});await sleep(5);
       check('a star still being saved reads by its ref',asks[0]?.searchParams.get('ref')==='r1.star');E.close();
