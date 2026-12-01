@@ -2396,8 +2396,9 @@ programs** (orange), then **quick programs** (yellow), then freestanding **quick
 **forklifts** (violet). Managers are never listed, nor Other rows. **Running** is Programs' own *Running now*: at least one
 session busy or waiting (a background wait on a worker or a shell, an OpenCode Conductor's own shell included), in it or
 under it. New entries append at once; an entry absent from live reads for 30 seconds drops off. Existing entries keep their
-place, including one that returns during the hold, and take their latest data while listed. The right of each entry's first
-line says *busy*, *waiting* or the counts. The section has a
+place, including one that returns during the hold, and take their latest data while listed. On desktop, the right of each entry's first
+line says *busy*, *waiting* or the counts. On `/m`, the name fills the width beside the spark bar; the activity span,
+status, marks, reports and **⋯** sit together below it, followed by any progress and note. The section has a
 height of its own (2026-11-26, Manager-Session-331): a draggable bar under it sets it (remembered), the lines scroll inside
 it, and the strip emptying, refilling or hiding never moves the box below; folded, it is its header line and the bar goes.
 
@@ -2447,7 +2448,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the ledger as the Tokens band does (`tokens-core.js` `nextCheck` on `PROBE`: a small check when one is due, the gauges read
   again only when the build changed). It has no timer of its own (the strip's tick drives it), so folded, empty, hidden or
   with the tab away it asks nothing. A pane server from before the flag: the key says it needs its restart.
-- **First to latest activity:** between the sparkline and the name, a smaller time span shows how long the entry
+- **First to latest activity:** between the sparkline and the name on desktop, or below the name on `/m`, a smaller time span shows how long the entry
   has been going, or how long it took: `2w 3d`, `3d 7h`, `7h 30m`. It floors both units and always keeps the second unit at
   or above an hour (`2w 0d`, `3d 0h`, `1h 0m`); under an hour, whole minutes (`30m`), under a minute, `<1m`.
   The time is right-aligned in a fixed `9ch` box, wide enough for practical spans such as `88w 6d` and `23h 59m`.
@@ -2463,7 +2464,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   read can remove an entry after the hold. While it reads, OpenCode's two-second activity lane keeps running even with Programs
   hidden. The desktop strip is Claude mode only; it hides itself on the legacy OpenCode surface, before the first live read,
   and says *paused* while Programs shows 📦 History. The phone's **Running** view reuses this same component and data below.
-- **On a second line under a program's name:** its Conductor's rough progress from the program's 📇 Card, written at each
+- **Under a program's name** (after the controls on `/m`): its Conductor's rough progress from the program's 📇 Card, written at each
   worker return, as wide as the entry so the name and the progress each have the whole width: a small bar and the number when the line starts with a percentage, else the line's words, ellipsized, then
   how old it is (`· 40m`); hover for the whole line, its writer and its age. It comes from the card's `progress` through
   `GET /api/program-cards/progress?cores=…` (`sessions.js` `loadProgramProgress`), asked on the sidebar's ten-second clock
@@ -5276,7 +5277,9 @@ maximized Chat. If a notice runs past the available width, tap the row (▾) for
 tap it again (▴) to shrink it. Changes to the text never change the height of the collapsed row.
 
 **Running** fills the screen below that view bar with the desktop Dictation strip's same running and Recently finished
-entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
+entries, chart key and range, tinted fixed-width time spans, names and progress. Names use the full width beside a slightly
+taller spark bar; the time span, status, pin/star marks, **📑** and **⋯** sit below, with their existing thumb-sized targets.
+Progress and notes follow only when present. Desktop rows keep their existing layout. The composer and setup are hidden only
 in this view, with their drafts and Manager selection kept. Tap an entry for the desktop hover's full Programs details:
 its uncropped name, status, progress, times and active sessions. **View session** there reads the same chosen session in Chat.
 Every entry has a visible **⋯** (press and hold opens that same menu) for **Details · View session · Star / Unstar ·
