@@ -641,7 +641,8 @@ offline from `quota_readings` in the usage database (`OC_USAGE_DB` supported), n
 `--login default` keeps ordinary default selection; `--login LABEL` deliberately chooses an enrolled,
 logged-in Max login under the existing quota guard, without the parent-room heuristic. Invalid or
 logged-out labels refuse before launch. Nothing changes the selector: fresh seats, helpers, Conductors,
-programs a fork launches and non-fork resumes keep the default. An ended Manager fork follows its
+programs a fork launches and non-fork resumes keep the default. Native seat/pre-pass forks use this
+same affinity rule too; the Conductor's existing unknown-room exception remains. An ended fork follows its
 own recorded login under the same room rule; a live fork stays on its process login. The 90% margin is
 admission only, not a runtime spending limit. An older host without health `fork_login` keeps legacy
 default selection with one line, never receives the new parameters, and needs a warm host restart to

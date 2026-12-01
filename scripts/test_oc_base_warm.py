@@ -1,0 +1,265 @@
+"""Owned fork-base warmth: deterministic clocks and inert native Send, never live inference."""
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+import time
+from types import SimpleNamespace
+import uuid
+
+import pytest
+
+import oc_backend
+import oc_base_warm as warm
+import oc_claude
+from claude_headless import accounts
+from test_claude_default_account import logins
+from test_claude_fork_host import real_builder
+
+BASE = "cc-00000000-0000-4000-8000-000000000001"
+FORK = "cc-00000000-0000-4000-8000-000000000002"
+USAGE = {"input_tokens": 2, "cache_read_input_tokens": 300_000,
+         "cache_creation_input_tokens": 20, "output_tokens": 1}
+
+
+def record(**changes):
+    return {
+        "execution_id": BASE, "owner": "host", "state": "ready", "generation": 1,
+        "primary_turn_open": False, "pending_message_uuids": [], "requested_model": "haiku",
+        "role": "worker", "account": {"identity": "fixture identity", "label": "personal"},
+        "credential_binding": {"mode": "stored_oauth", "label": "personal"},
+        "last_completed_model_call": {"measured_at": 100, "usage": dict(USAGE)},
+        **changes,
+    }
+
+
+class Host:
+    def __init__(self, base=None, child=None):
+        self.socket_path = Path("/fixture/host.sock")
+        self.health = {"send_only_if_idle": 1}
+        self.base, self.child = base or record(), child
+        self.receipt = None
+        self.calls = []
+
+    def call(self, method, **kwargs):
+        self.calls.append((method, kwargs))
+        if method == "state":
+            return deepcopy(self.child if kwargs["execution_id"] == FORK else self.base)
+        if method == "receipt":
+            return self.receipt
+        raise AssertionError(method)
+
+
+@pytest.fixture
+def sender(tmp_path, monkeypatch):
+    sent, guards = [], []
+    monkeypatch.setattr(accounts, "fork_login_room", lambda *a, **kw: (True, "fixture room"))
+    monkeypatch.setattr(accounts, "conductor_fork_room", lambda *a, **kw: (True, "fixture room"))
+    monkeypatch.setattr(oc_claude, "quota_guard", lambda *a, **kw: guards.append(kw))
+
+    def deliver(host, eid, generation, text, **kwargs):
+        # The intent must already be durable before the existing sender receives it.
+        persisted = warm._read(tmp_path / (warm._key(eid) + ".json"))
+        assert persisted["pending"]["message_uuid"] == kwargs["message_uuid"]
+        assert text == warm.PROMPT and kwargs["only_if_idle"] is True and kwargs["budget"] == 0
+        sent.append((eid, generation, kwargs))
+        return {"durable": True}
+
+    monkeypatch.setattr(oc_claude, "deliver", deliver)
+    return sent, guards
+
+
+def retained(tmp_path, host, **kwargs):
+    return warm.arm(BASE, root=tmp_path, host=host, now=100, program="[ap:ABC123]", owner="fixture owner", **kwargs)
+
+
+def check(tmp_path, host, now, **kwargs):
+    return warm.tick_one(BASE, root=tmp_path, host=host, now=now, stopped=lambda _: None, out=lambda _: None, **kwargs)
+
+
+def test_fifty_minute_boundary_persists_one_uuid_and_reconciles_without_resending(tmp_path, sender):
+    host = Host()
+    retained(tmp_path, host)
+    assert check(tmp_path, host, 3099)["reason"] == "cache read is recent"
+    assert not sender[0]
+    sent = check(tmp_path, host, 3100)
+    mid = sent["pending"]["message_uuid"]
+    assert len(sender[0]) == 1 and sender[1][0]["account"]["label"] == "personal"
+    assert "unknown" in check(tmp_path, host, 3160)["reason"]
+    assert len(sender[0]) == 1
+    host.receipt = {"completed": True}
+    host.base["last_completed_model_call"] = {"measured_at": 3101, "usage": dict(USAGE)}
+    settled = check(tmp_path, host, 3161)
+    assert "pending" not in settled and settled["last_ping"]["message_uuid"] == mid
+    assert settled["last_ping"]["usage"] == USAGE
+    assert settled["expires_at"] == 100 + warm.MAX_AGE  # Pings never renew the maximum age.
+    check(tmp_path, host, 6100)
+    assert len(sender[0]) == 1
+    check(tmp_path, host, 6101)
+    assert len(sender[0]) == 2
+
+
+@pytest.mark.parametrize("changes", [
+    {"primary_turn_open": True}, {"pending_message_uuids": ["real input"]},
+    {"native_wake_pending": True}, {"native_retry_active": True}, {"owner": "unknown"},
+    {"setting_control_pending": True}, {"settings_mismatch": True},
+])
+def test_busy_or_unready_bases_are_not_interrupted(tmp_path, sender, changes):
+    host = Host(record(**changes))
+    retained(tmp_path, host)
+    assert "nothing sent" in check(tmp_path, host, 3100)["reason"]
+    assert not sender[0] and not sender[1]
+
+
+def test_a_racing_real_input_uses_the_hosts_existing_idle_only_refusal(tmp_path, sender, monkeypatch):
+    host = Host()
+    retained(tmp_path, host)
+    def busy(*a, **kw):
+        raise oc_backend.SeatBusy("real work won the race", "own_turn")
+    monkeypatch.setattr(oc_claude, "deliver", busy)
+    row = check(tmp_path, host, 3100)
+    assert row["active"] and "pending" not in row and "became busy" in row["reason"]
+
+
+def test_lost_send_outcome_is_receipt_only_even_in_a_new_timer_process(tmp_path, sender, monkeypatch):
+    host = Host()
+    retained(tmp_path, host)
+    attempts = []
+    def lost(*a, **kwargs):
+        attempts.append(kwargs["message_uuid"])
+        raise oc_backend.SeatError("reply lost", lost=True)
+    monkeypatch.setattr(oc_claude, "deliver", lost)
+    first = check(tmp_path, host, 3100)
+    assert len(attempts) == 1 and first["pending"]["message_uuid"] == attempts[0]
+    # No retained Python object is needed to prevent replay.
+    second_host = Host()
+    again = check(tmp_path, second_host, 3200)
+    assert again["pending"]["message_uuid"] == attempts[0] and len(attempts) == 1
+    assert second_host.calls[-1][0] == "receipt"
+
+
+@pytest.mark.parametrize("reason", ["program is done", "program is halted", "program is sealed"])
+def test_program_terminal_state_stops_before_any_host_or_model_call(tmp_path, sender, reason):
+    host = Host()
+    retained(tmp_path, host)
+    row = warm.tick_one(BASE, root=tmp_path, host=host, now=3100, stopped=lambda _: reason)
+    assert not row["active"] and row["reason"] == reason and not host.calls and not sender[0]
+
+
+def test_owner_release_is_sticky_and_real_use_alone_renews_the_horizon(tmp_path, sender):
+    host = Host()
+    retained(tmp_path, host)
+    warm.arm(BASE, root=tmp_path, host=host, now=400, automatic=True, fork=FORK)
+    assert warm._read(tmp_path / (warm._key(BASE) + ".json"))["expires_at"] == 400 + warm.MAX_AGE
+    warm.release(BASE, root=tmp_path, now=500)
+    assert not warm.arm(BASE, root=tmp_path, host=host, now=600, automatic=True)["active"]
+    assert not check(tmp_path, host, 3100)["active"] and not sender[0]
+    assert warm.arm(BASE, root=tmp_path, host=host, now=700, max_age=10)["active"]
+    assert check(tmp_path, host, 710)["reason"] == "maximum age reached"
+    assert not sender[0]
+
+
+@pytest.mark.parametrize("same_route", [True, False])
+def test_real_fork_reads_refresh_only_the_matching_login_model_and_route(tmp_path, sender, same_route):
+    child = record()
+    child["last_completed_model_call"]["measured_at"] = 3000
+    child["last_completed_model_call"]["usage"]["cache_read_input_tokens"] = 310_000
+    if not same_route:
+        child["credential_binding"]["mode"] = "annual_oauth"
+    host = Host(child=child)
+    retained(tmp_path, host, fork=FORK)
+    row = check(tmp_path, host, 3100)
+    assert len(sender[0]) == (0 if same_route else 1)
+    if same_route:
+        assert row["cache_at"] == 3000
+
+
+def test_cold_ping_stops_instead_of_repeatedly_rebuilding_an_unused_cache(tmp_path, sender):
+    host = Host()
+    retained(tmp_path, host)
+    check(tmp_path, host, 3100)
+    host.receipt = {"completed": True}
+    host.base["last_completed_model_call"] = {
+        "measured_at": 3101, "usage": {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 300_020}}
+    row = check(tmp_path, host, 3200)
+    assert not row["active"] and "started cold" in row["reason"]
+    check(tmp_path, host, 6200)
+    assert len(sender[0]) == 1
+
+
+def test_install_is_explicit_enrolls_nothing_and_off_keeps_receipts(tmp_path):
+    commands = []
+    host = Host()
+    units = tmp_path / "units"
+    warm.install(root=tmp_path / "state", socket_path=host.socket_path, unit_dir=units,
+                 run=lambda argv, **kw: commands.append(argv))
+    assert warm._read(tmp_path / "state/config.json") == {"enabled": True, "socket": str(host.socket_path)}
+    assert list((tmp_path / "state").glob("*.json")) == [tmp_path / "state/config.json"]
+    assert "OnUnitActiveSec=60" in (units / "oc-base-warm.timer").read_text()
+    assert "base_warm --root" in (units / "oc-base-warm.service").read_text()
+    assert commands[-1] == ["systemctl", "--user", "enable", "--now", "oc-base-warm.timer"]
+    warm.install(root=tmp_path / "state", enabled=False, unit_dir=units,
+                 run=lambda argv, **kw: commands.append(argv))
+    assert not warm._read(tmp_path / "state/config.json")["enabled"]
+
+
+def test_automatic_enrollment_is_only_for_intended_bases_on_the_commissioned_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path))
+    host = Host()
+    warm.register_start(host, BASE, labels={"pre_pass": True})
+    assert not tmp_path.exists() or not list(tmp_path.glob("*.json"))
+    warm._write(tmp_path / "config.json", {"enabled": True, "socket": str(host.socket_path)})
+    warm.register_start(host, BASE, labels={"kind": "seat"})  # A finished ordinary worker is not a base.
+    assert not (tmp_path / (warm._key(BASE) + ".json")).exists()
+    warm.register_start(host, BASE, labels={"pre_pass": True}, program="[ap:ABC123]", owner="fixture owner")
+    warm.register_start(host, FORK, fork_from=BASE, labels={"fork_source": "conductor"})
+    row = warm._read(tmp_path / (warm._key(BASE) + ".json"))
+    assert row["forks"] == [FORK] and row["owner"] == "fixture owner"
+    second = "cc-" + str(uuid.uuid4())
+    warm.register_start(host, second, fork_from=FORK, labels={"fork_source": "manager"})
+    assert not (tmp_path / (warm._key(FORK) + ".json")).exists()
+
+
+@pytest.mark.parametrize("state", ["done", "halted", "sealed", "resumed"])
+def test_program_off_rule_uses_existing_card_and_seal_owners(monkeypatch, state):
+    import oc_seal_ledger
+    from program_cards import ProgramCards
+    monkeypatch.setattr(oc_seal_ledger, "read", lambda: {"ABC123": {}} if state == "sealed" else {})
+    monkeypatch.setattr(ProgramCards, "load", lambda *a, **kw: {
+        "result": {"state": "done" if state == "resumed" else state, "at": 100},
+        "resumed_at": 101 if state == "resumed" else None})
+    assert warm.program_stop("[ap:ABC123]") == (None if state == "resumed" else "program is " + state)
+
+
+def test_real_native_start_and_idle_send_reuse_the_existing_owner(tmp_path, monkeypatch, real_builder, logins):
+    from test_claude_default_account import start_host, fresh
+    from test_claude_fork_host import turn, ready
+    from test_claude_headless_host import teardown, until
+
+    async def scenario():
+        host, serving, client = await start_host(tmp_path)
+        try:
+            base = await fresh(client, host, tmp_path)
+            await turn(client, host, base, "base reading")
+            eid, sid = base["execution_id"], base["native_uuid"]
+            connection = oc_backend.HostConnection(host.socket_path)
+            connection.health = await client.acall("health")
+            before = host.state(eid)
+            old = {**before["last_completed_model_call"], "measured_at": time.time() - 3001}
+            host.sessions[sid].update(last_completed_model_call=old)
+            root = tmp_path / "retention"
+            warm.arm(eid, root=root, host=connection)
+            monkeypatch.setattr(accounts, "fork_login_room", lambda *a, **kw: (True, "fixture room"))
+            monkeypatch.setattr(oc_claude, "quota_guard", lambda *a, **kw: None)
+            row = await asyncio.to_thread(warm.tick_one, eid, root=root, host=connection, stopped=lambda _: None)
+            mid = row["pending"]["message_uuid"]
+            await until(lambda: (host.store.get("receipts", sid, mid) or {}).get("completed"))
+            after = host.state(eid)
+            assert after["generation"] == before["generation"] and after["pid"] == before["pid"]
+            assert len(host.store.receipts(sid)) == 2
+            receipt = host.store.get("receipts", sid, mid)
+            assert receipt["original"] == warm.PROMPT and receipt["only_if_idle"] is True
+            assert receipt["stamp"]["sender"] == warm.UNIT
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())

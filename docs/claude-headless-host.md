@@ -1796,6 +1796,31 @@ occupancy (input + cache read + cache write of the base's last completed call wh
 (cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
 (exit 8) until Dan's guarded host restart.
 
+**Owned fork-base warmth.** All native seat/pre-pass forks now use the same `capture_fork_account`
+rule as Manager forks: keep the base's identity and monthly/annual route on the same model while its
+recorded weekly meter is below 90% and at most two hours old. The existing Conductor exception for
+unknown/stale room remains. Fresh seats still use the allocator's default. Health `seat_fork_login`
+marks this generalization; an older host warns and uses its legacy default until a **warm host restart**.
+Resumed forks retain their own route under the same rule, not a later generation of the original base.
+
+Commission with `oc.sh base_warm install` from the primary checkout. Its user timer checks once a
+minute. Only subsequent pre-pass starts and sources actually forked by seats or Conductors enroll;
+installation scans/migrates no old sessions. Each has an owner, program and an **eight-hour horizon
+renewed by real fork use, never by maintenance**. Real base calls and matching fork cache reads defer
+the next ping. After **50 quiet minutes**, the existing live owner receives one fixed, tiny idle-only
+Send: reply `OK`, do no work and use no tools. Background waits are not changed. No process is
+started/resumed and no Workflowy record is written. Unknown delivery retains its exact UUID for
+receipt-only reconciliation, never another Send; a cold maintenance rewrite stops further pings.
+
+`oc.sh base_warm release cc-UUID` is the owner's durable off (automatic enrollment cannot undo it);
+`arm cc-UUID [--program '[ap:PROG]'] [--owner ID] [--max-age SECONDS]` explicitly re-arms it.
+`status` reads local state and ping usage; `off` disables the timer without deleting receipts.
+The existing card/seal projections stop it on program done, halted or sealed; age also stops it.
+This is native Claude fork-base retention, **not** blanket OpenCode warming or Conductor cold-wake
+policy. OpenCode's one-time `oc_pack.warm` and global `warming: false` stay unchanged; provider
+retention differs. The callable `arm`, `release` and `tick_one` are reusable by the return loop.
+Design, economics and measured evidence: [ap:ZZ3DRF].
+
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
 [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title T`,
 one background call by a Claude Manager, forks that Manager's whole conversation — this turn's reading

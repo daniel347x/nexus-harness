@@ -1023,7 +1023,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity when the host supports it, fresh work keeps the default, and older seat-fork hosts warn. Preserve self-binding proofs, launch preconditions, the Conductor fork cap exception, one composed first message and query-only handling of lost replies.,
+#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1154,6 +1154,12 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
         ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
         receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
                           clock=clock, stamp=stamp)
+    try:
+        from oc_base_warm import register_start
+        register_start(host, eid, fork_from=fork_from, labels=labels, program=program,
+                       owner=owning_conductor or parent, out=out)
+    except Exception as error:
+        out(f"⚠️ fork base warmth was not armed: {error}")
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "receipt": receipt}
 

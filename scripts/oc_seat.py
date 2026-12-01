@@ -204,6 +204,15 @@ occupancy (warm: no extra cost), else MISS. `dispatch --lead --pre-pass` labels 
 (`fork --base cc-…`), and `resume` refuses it without `--extend`. A fork that ended before its first message is forked
 again by `resume`.
 
+NATIVE FORK WARMTH. Every Claude seat/pre-pass fork uses the existing parent-login and credential-route rule
+(same model, fresh weekly room below 90%; the existing Conductor unknown-room exception stays). Fresh seats still
+use the allocator's default. A host without seat_fork_login warns until the Manager's warm host restart.
+`oc.sh base_warm install` explicitly enables the owned native-base timer: new pre-passes and sources actually
+forked by seats or Conductors are retained for 8 hours from their last real fork use, with one tiny idle-only call
+after 50 quiet minutes. `oc.sh base_warm release cc-UUID` shuts one off; `arm cc-UUID --max-age SECONDS` retains it
+explicitly; `status` reads its receipts; `off` disables the timer. Program done/halted/sealed and age also shut it
+off. No old sessions are enrolled at installation. OpenCode global warming and its one-time park are unchanged.
+
 MANAGER FORKS. Dan's words for the one call: "engage …", "fork it", "forklift …", "fork boom", the Universal Engage
 tool and the Universal Program tool all mean `quick --fork-self`, and he never picks a tool. Either runtime's Manager
 uses the same socketless call and doorbells. OpenCode's native shell exports OPENCODE_SESSION_ID; the public shell

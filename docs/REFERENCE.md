@@ -279,6 +279,14 @@ continue the base's task or write its socket. A job's socket may still require c
 before another fork: later forks inherit it; earlier jobs do not change. Manifest-built `sb-…` snapshots/helpers
 remain a separate path. One pre-pass serves one model; a fork may change thinking level before its first prompt.
 
+Native Claude forks keep their base's login and monthly/annual credential route through the existing
+parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default. After a warm host
+restart for health `seat_fork_login`, commission `oc.sh base_warm install` once: future native pre-passes and
+sources actually forked by seats/Conductors get a fixed tiny idle-only call after 50 quiet minutes, until owner
+release, program done/halted/sealed, or eight hours since real fork use. `base_warm release cc-UUID` stays off
+until explicit `arm`; `status`, `arm --max-age SECONDS` and `off` provide the controls. Installation enrolls no old
+sessions. OpenCode warming stays off. Full operation: `claude-headless-host.md`, *Owned fork-base warmth*.
+
 `wait` and `info` show the same first **NEW model call** account (tools allowed), against the last completed call
 in that fork's copied history: raw input/read/write/full-input, **new-input cached %** and **base-input coverage %**.
 Coverage is approximate and can exceed 100%. OpenCode labels ≥90% coverage HIT, <10% MISS, otherwise PARTIAL;
