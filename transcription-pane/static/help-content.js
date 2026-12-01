@@ -3354,8 +3354,8 @@ window.opcHelpContent = {
       why: [
         '**One wake answers many messages.** Every message that wakes the primary makes it read its whole conversation again, hundreds of thousands of tokens. One batch about every 15 minutes, answered in one reply with no tool call, turns many wakes into one. {{ib-batch|The batch}}',
         '**The inbox decides only what its halt bar clearly answers.** It settles bookkeeping and, best effort, rules on a halt its [[halt bar]] clearly answers, under your standing permission and labelled so. Everything in doubt goes to the primary: holding is the default. {{ib-sorts|What it settles}}',
-        '**Urgent things skip the wait:** a HALT or a question from a critical program, a message for you, the allocator\'s runaway spike. Nothing else. {{ib-batch/ib-b-urgent|Urgent}}',
-        '**When it is not covering, messages go straight to the primary.** It is built, and not yet started. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
+        '**Urgent things skip the wait:** a finish, HALT, question or death of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
+        '**When it is not covering, messages go straight to the primary.** `oc.sh standing health` says whether it covers. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
       ],
     },
     sections: [
@@ -3365,7 +3365,7 @@ window.opcHelpContent = {
         sub: 'what the inbox is, and one message\'s path',
         lead: [
           '**The inbox is one cheap standing session that takes the programs\' messages to the Manager, so that the primary Manager does not wake for each one.** It settles the bookkeeping itself and, best effort, rules on what its [[halt bar]] clearly answers; it holds everything else and sends the primary one batch about every 15 minutes. The primary answers the whole batch in one reply in its own chat, and a script sends each answer to its program, in the primary\'s own words.',
-          'It runs the way the allocator does: its own page and its own job page, outside any Manager Session, started and checked with `oc.sh inbox_agent`. It is not a sub-session. While no `#mgr-watch` page is open, it is also the [[watch]]: about hourly it checks that every program is alive, and quota, and puts what it finds in the batch.',
+          'It runs the way the allocator does: its own page and its own job page, outside any Manager Session, started and checked with `oc.sh standing` and `oc.sh inbox_agent`. It is not a sub-session. While no `#mgr-watch` page is open, it is also the [[watch]]: about hourly it checks that every program is alive, and quota, and puts what it finds in the batch.',
         ],
         cards: [
           {cat: 'ib-in', title: 'What reaches it', lines: [
@@ -3399,14 +3399,15 @@ window.opcHelpContent = {
           {table: {
             columns: ['What', 'Who', 'How'],
             rows: [
-              ['Which messages reach the inbox', '**Code**', 'While it covers or is starting, a program\'s plain `--manager` and the allocator\'s notices go to it (`oc_managers.current_target`).'],
-              ['Whether a message is bookkeeping, needs a decision, or is urgent', '**The inbox**, by its job page', 'Its rules are on its job page [ap:Z08PJ3]. Unsure, it holds: a wrong hold costs one line in a batch; a wrong settle loses a question.'],
+              ['Which messages reach the inbox', '**Code**', 'While it covers or is starting, a program\'s plain `--manager` and the allocator\'s notices go to it (`oc_managers.current_target`); what the delivery table sends at once from its sender goes straight to the primary.'],
+              ['Whether a message is bookkeeping or needs a decision', '**The inbox**, by its job page', 'Its rules are on its job page [ap:Z08PJ3]. Unsure, it holds: a wrong hold costs one line in a batch; a wrong settle loses a question.'],
+              ['Whether a message goes at once', '**Code**: the delivery table', '`config/delivery.toml`, read by `engine.seats.policy`: the [[urgent]] cases go at once, the rest in the batch or only in the log; a message no row names goes in the batch.'],
               ['When a batch goes out', '**Code**', 'The engine\'s keeper: 15 minutes from the first message held, always (the `window` line of `config/delivery.toml`), at once for an urgent one.'],
               ['A program\'s stop', '**Code**: the engine\'s keeper', 'Held for the batch with what the script found, or sent at once as the delivery table says; it wakes the inbox only for a HALT.'],
               ['A halt the halt bar clearly answers', '**The inbox**, under your standing permission', 'Best effort, as `Inbox-NNN rules, under [ap:9YT8P2]:`; in any doubt it holds the halt for the primary.'],
               ['Every other answer, ruling and grant', '**The primary**, with you', 'One line per item, in its own chat.'],
               ['What each program receives', '**Code**', 'Each answer line word for word, under the primary\'s own label. A line the primary did not write is never sent.'],
-              ['Starting, replacing and stopping the inbox', '**The Manager**, with you', '`oc.sh inbox_agent start`; near its context limit the inbox starts its own successor.'],
+              ['Starting, replacing and stopping the inbox', '**The Manager**, with you', '`oc.sh standing hand-over inbox` and `oc.sh standing stop inbox`; at its context target the inbox hands over to its successor itself, and the engine\'s keeper hands over a holder proved gone.'],
             ],
           }},
         ],
@@ -3438,7 +3439,7 @@ window.opcHelpContent = {
           {
             id: 'ib-r-allocator', cat: 'ib-in', name: 'The allocator\'s notices', cmd: 'oc.sh steer --manager primary --allocator',
             in: 'The Seat allocator\'s notice to the Manager: a start worth making, a wall, a login moved, a program stuck.',
-            lives: 'Goes to the inbox while it covers, even though it names `--manager primary`. A runaway spike goes straight through.',
+            lives: 'Goes to the inbox while it covers, even though it names `--manager primary`. Its money warnings and its runaway spike go straight to the primary.',
             back: '**Code** routes it; the inbox holds it.',
             fields: [
               ['How it arrives', '`Seat allocator writes: 📥8 · … (from Seat allocator, not Dan)`.'],
@@ -3556,12 +3557,16 @@ window.opcHelpContent = {
           },
           {
             id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text "…"',
-            in: 'The few things that must not wait for the batch.',
-            lives: 'A HALT or a question from a program whose status-page entry says `class: critical`; a message addressed to you; the allocator\'s runaway spike.',
-            back: '**The inbox**, by its job page\'s list; the keeper sends it.',
+            in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
+            lives: 'A finish, HALT, question or death of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire.',
+            back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',
+            fields: [
+              ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question or death goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
+            ],
             fine: [
-              '- Those three and nothing else: everything else waits for the batch, even when it sounds important.',
-              '- The status page is 🎛️ ALLOCATOR QUEUE [ap:153CP4]; the inbox reads it only for a program whose class it does not know yet.',
+              '- Those and nothing else: everything else waits for the batch, even when it sounds important, and a message no row names goes in the batch.',
+              '- The table is `config/delivery.toml`; `oc.sh standing delivery` prints it in words. Code reads `class: critical` from 🎛️ ALLOCATOR QUEUE [ap:153CP4], at most every five minutes; a program\'s finish sent at once ends your wait on it.',
+              '- Code: `engine.seats.policy.classify`; `oc_inbox_agent.hold` (`delivery_of`).',
             ],
           },
           {group: 'Never', cat: 'ib-answer'},
@@ -3600,9 +3605,9 @@ window.opcHelpContent = {
           },
           {
             id: 'ib-b-urgent', cat: 'ib-batch', name: 'Urgent: at once',
-            in: 'A message the inbox marked [[urgent]].',
-            lives: 'Goes out as `⚡ Urgent B0007` at once, without waiting for the window or for the primary\'s turn to close.',
-            back: '**The inbox** marks it; **code** sends it.',
+            in: 'An [[urgent]] item in the inbox\'s queue: a program\'s stop or a held message the delivery table sends at once.',
+            lives: 'Goes out as `⚡ Urgent B0007` at once, without waiting for the window or for the primary\'s turn to close, nor for an earlier batch\'s reply, with whatever else waits.',
+            back: '**Code**: the delivery table classes it; the keeper sends it.',
           },
           {
             id: 'ib-b-message', cat: 'ib-batch', name: 'What the primary reads',
@@ -3736,9 +3741,9 @@ window.opcHelpContent = {
           {table: {
             columns: ['Status', 'Programs\' messages go to', 'What makes it so'],
             rows: [
-              ['**covering**', 'The inbox', 'It has woken at least once, and nothing is late.'],
-              ['**starting**', 'The inbox', 'Just started and not yet woken: at most 30 minutes.'],
-              ['**overdue**', 'The current primary', 'A message waiting 20 minutes for its disposition; a due batch not out 10 minutes after its time; its session gone; a start not settled within 30 minutes.'],
+              ['**covering**', 'The inbox', 'Past its first 30 minutes, nothing late, and its session alive.'],
+              ['**starting**', 'The inbox', 'Its first 30 minutes after a handover (the role\'s grace).'],
+              ['**overdue**', 'The current primary', 'A message waiting 20 minutes for its disposition; a due batch not out 10 minutes after its time; its session gone (the engine\'s keeper then hands the role over).'],
               ['**stopped**', 'The current primary', 'Stood down, or never started.'],
             ],
           }},
@@ -3759,25 +3764,26 @@ window.opcHelpContent = {
         items: [
           {group: 'Start and check', cat: 'ib-you'},
           {
-            id: 'ib-c-start', cat: 'ib-you', name: 'Start it', cmd: 'oc.sh inbox_agent start --page "[ap:P4IUX5]"',
-            in: 'Starts Inbox-NNN on its session page.',
-            lives: 'An OpenCode session on Grok 4.7, registered as **starting**: `--model kimi` for Kimi, `--model gpt` for GPT-6.1 Sol. Never two at once.',
+            id: 'ib-c-start', cat: 'ib-you', name: 'Start it', cmd: 'oc.sh standing hand-over inbox',
+            in: 'Starts the next Inbox-NNN, or the first, on a new page of its own.',
+            lives: 'The first seat on the inbox\'s ladder that is not hot or at its wall, registered as **starting**; Grok 4.7 when the ladder cannot be read. Never two at once: the handover stands the last holder down.',
             back: '**The Manager**, with you.',
             run: [
-              'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh inbox_agent start --page "[ap:P4IUX5]"',
-              '# then, until it reads covering',
-              'oc.sh inbox_agent status',
+              'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh standing hand-over inbox',
+              '# then: starting for its first 30 minutes, then covering',
+              'oc.sh standing health inbox',
             ],
             fields: [
-              ['Its page', 'Inbox-001 [ap:P4IUX5] in the 📥 INBOX Dock: its note is the launch prompt. Its job page [ap:Z08PJ3] is its whole instruction.'],
-              ['Its first turn', 'It settles what was waiting (or beats once) and arms nothing in the background: the engine\'s [[keeper]] sends its batches, watches the programs and wakes it for its hourly check-in.'],
-              ['Covering', 'From its first wake: once it has settled what was waiting, or beaten once. Not within 30 minutes: it reads overdue.'],
-              ['Never two', 'Refused while another inbox covers or is starting, unless `--successor-of` names it. An overdue or stopped one may be replaced.'],
+              ['Its page', 'A new page in the 📥 INBOX Dock with the next number, `Inbox-NNN`, its note the inbox\'s launch template [ap:MUYUJ9]; `--page "[ap:P]"` names one instead. Its job page [ap:Z08PJ3] is its whole instruction.'],
+              ['Its first turn', 'It reads its job page, checks that it holds the role (`oc.sh standing holder inbox`) and settles what was waiting; it arms nothing in the background: the engine\'s [[keeper]] sends its batches, watches the programs and wakes it for its hourly check-in.'],
+              ['Covering', 'Starting for its first 30 minutes (the role\'s grace), then covering; programs\' messages reach it from the start. It reads overdue only for a message left 20 minutes, a batch not out 10 minutes after its time, or a session its backend calls gone.'],
+              ['Never two', 'The role has one holder at a time: the handover ends the last tenure and sends the old holder one stand-down line. The shim `oc.sh inbox_agent start` refuses while an inbox covers or is starting, unless `--successor-of` names it.'],
+              ['Its shim', '`oc.sh inbox_agent start [--page "[ap:P]"] [--model kimi | --model gpt | --agent quick-…] [--successor-of ID]` runs the same handover.'],
             ],
             fine: [
-              '- An unknown `--model` warns and starts Grok; `--agent quick-…` starts any other seat.',
-              '- A standing quick seat on its own usage row, `MGR_TOOL.inbox`, with a context target of 30%.',
-              '- Code: `oc_inbox_agent.start`, `agent_for`, `launch`.',
+              '- `--agent quick-…` starts another seat, `--carry FILE` hands the successor a short note, `--to SESSION` adopts a session already running, `--dry-run` says what would happen. The shim\'s `--model kimi` is Kimi, `--model gpt` GPT-6.1 Sol; an unknown `--model` warns and leaves the pick to the ladder.',
+              '- The ladder is SEAT LADDERS [ap:UM3CSW]. A standing quick seat on its own usage row, `MGR_TOOL.inbox`, with a context target of 30%.',
+              '- Code: `engine.seats.handover` (`oc.sh standing hand-over`); `oc_inbox_agent.start` (the shim) and `agent_for`; `[role.inbox]` in `config/standing_roles.toml`.',
             ],
           },
           {
@@ -3787,10 +3793,11 @@ window.opcHelpContent = {
             back: '**Code**, from its state and its session\'s liveness.',
             runLabel: 'How it reads',
             run: [
-              'Inbox: covering · Inbox-001 ses_… · page [ap:P4IUX5] · last wake 2026-11-19 14:05 UTC · host: alive (OpenCode)',
+              'Inbox: covering · Inbox-001 ses_… · page [ap:P4IUX5] · Inbox-001 since 14:05 UTC; 2 waiting, batch due 14:27 UTC · host: alive (OpenCode)',
             ],
             fields: [
               ['In the App', 'Programs → Standing agents: its row shows the same status word, and ▤ (on the phone **Chat ›**) opens its conversation.'],
+              ['Every role at once', '`oc.sh standing health` reads the inbox beside the allocator, the primary and the watch. Every role reads **unknown** while the engine\'s keeper has not run for five minutes (`oc.sh managers` says so first); this status then reads stopped.'],
               ['JSON', '`--json`: `status`, `session`, `page`, `title`, `agent`, `last_wake_at`, `next_wake_at`, `due_at`, `wakes`, `host`, `reason`, `open`, `unhandled`, `out` (the batch out with the primary), `watching` (the programs the engine watches).'],
               ['Overdue or stopped', 'Messages go straight to the primary: {{ib-fallback|When it is not covering}}.'],
             ],
@@ -3825,13 +3832,13 @@ window.opcHelpContent = {
               ['In the App', '**Programs → Standing agents → 📥 Inbox → 📜 History** (on the phone **History ›**): **Items** (each message, from in to relayed), **Batches** (each batch as the primary read it, its reply, its relays) and **Log** (every event), over 24 h, 7 days or all.'],
               ['In Workflowy', 'After each batch, the day\'s history is copied under the inbox\'s session page as `📜 Inbox log · YYYY-MM-DD`: open it in the App\'s 📄 View. Each batch is kept there too, as `📨 Steer · for the Manager …`.'],
               ['What is open now', '`oc.sh inbox_agent queue`: the messages the next batch carries.'],
-              ['On disk', '`~/.local/state/opencode-companion/inbox-agent/`: `state.json` (who covers, open messages, batches) and `log.jsonl` (the history, only ever appended to).'],
+              ['On disk', 'The engine\'s store, `~/.local/state/opencode-companion/engine/engine.sqlite3`: who holds the inbox, its queue (open messages, batches, the batch window), the watches and the journal. The history is `~/.local/state/opencode-companion/inbox-agent/log.jsonl`, only ever appended to, read with the store\'s journal.'],
             ],
           },
           {
-            id: 'ib-c-stop', cat: 'ib-you', name: 'Stop or replace it', small: true, cmd: 'oc.sh inbox_agent stop --session ID',
+            id: 'ib-c-stop', cat: 'ib-you', name: 'Stop or replace it', small: true, cmd: 'oc.sh standing stop inbox',
             in: 'A stand-down: messages go straight to the primary at once.',
-            lives: 'Records the stand-down; it ends no process. Near 30% of its context, or after 24 hours, the inbox starts its successor itself (`--successor-of`), and its open messages and the programs it watches move to it.',
+            lives: 'Stands the role down, with no successor; it ends no process. `oc.sh inbox_agent stop --session ID`, naming the holder, is its shim. To replace it instead: `oc.sh standing hand-over inbox`. At its context target (30%) the inbox runs `oc.sh standing hand-over inbox --carry FILE` itself. The queue is the role\'s, so its open messages go on to the next holder; the watches are the Manager on duty\'s and need no moving.',
             back: '**The Manager**; the inbox at its own handoff.',
           },
         ],
@@ -3839,12 +3846,20 @@ window.opcHelpContent = {
       {
         id: 'ib-today',
         title: 'Where it stands',
-        sub: 'all of it built; not yet started',
+        sub: 'whether it covers now, and what follows',
         lead: [
-          '**All of it is built and on `main` (19 November 2026): the inbox, its halt bar, its hourly check-in, and its Standing agents row in the App.** Starting it is the Manager\'s, with you. **Today** is true now and says what ends it.',
+          '**Whether the inbox covers is a reading, never a fact written here.** `oc.sh standing health` reads it beside the other standing roles, `oc.sh inbox_agent status` reads it alone, and in the App **Programs → Standing agents** shows the same word on its 📥 Inbox row. What follows from each reading:',
         ],
         items: [
-          {mark: 'Today', note: '**Not started.** No inbox runs: `oc.sh inbox_agent status` reads stopped, every message goes to the primary, and the Manager arms its own doorbells. *Ends when* the Manager runs the start line with you.'},
+          {table: {
+            columns: ['It reads', 'Programs\' messages go to', 'The batch and the programs\' stops'],
+            rows: [
+              ['**covering** · **starting**', 'The inbox, tagged 📥N', 'The engine\'s keeper sends the batch and watches the programs; a HALT wakes the inbox for its [[halt bar]].'],
+              ['**overdue** · **stopped**', 'The current primary', 'The keeper still sends what the inbox held, and the programs\' stops still reach the primary at once or in the batch.'],
+              ['**unknown**', 'The current primary', 'The keeper has not run for five minutes (`oc.sh inbox_agent status` reads stopped): nothing sends the batch or watches the programs, so each launch prints the 🛎️ line and the Manager arms its own doorbells until it runs again (`oc.sh engine status`).'],
+            ],
+          }},
+          {note: '**Who keeps it covering.** At its context target the inbox hands over to its successor itself; the engine\'s [[keeper]] hands the role over when its holder is proved gone or its seat is at its wall, at most once in 30 minutes, and the primary hears of it in the next batch. A role stood down stays down: starting it again is the Manager\'s, with you. {{ib-start/ib-c-start|Start it}}'},
         ],
       },
       {
@@ -3857,15 +3872,18 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
-              ['`oc.sh inbox_agent start --page "[ap:P]"`', 'Starts the next Inbox-NNN: `--model kimi` or `gpt`, `--successor-of ID`.', 'The Manager, with you; the inbox at its handoff'],
+              ['`oc.sh standing hand-over inbox`', 'Hands the inbox to the next Inbox-NNN: `--agent quick-…`, `--page "[ap:P]"`, `--carry FILE`, `--to SESSION`. `oc.sh inbox_agent start` is its shim (`--model kimi` or `gpt`, `--successor-of ID`).', 'The Manager, with you; the inbox at its handoff'],
+              ['`oc.sh standing stop inbox`', 'A stand-down, no successor (it ends no process); `oc.sh inbox_agent stop --session ID` is its shim.', 'The Manager'],
+              ['`oc.sh standing health` · `holder inbox`', 'Every standing role\'s reading (covering · starting · overdue · stopped · unknown) · who holds the inbox now.', 'You; the Manager'],
               ['`oc.sh inbox_agent status`', 'covering · starting · overdue · stopped (exit 0 · 3 · 4 · 5); `--json`.', 'You; the Manager'],
+              ['`oc.sh standing delivery` · `wait-on "[ap:PROG]"`', 'The delivery table in words · the mark that you are waiting on a program, so its finish, HALT, question or death goes at once (`--clear` ends it).', 'Anyone · the Manager'],
               ['`oc.sh managers`', 'Its `Inbox:` line; `Programs ask:` naming it while it covers.', 'You; the Manager'],
               ['`oc.sh inbox_agent log` · `queue`', 'Its history · what the next batch carries.', 'Anyone'],
               ['`oc.sh inbox_agent watches` · `watch`', 'The engine\'s keeper and the programs it watches · one registered by hand.', 'You; the Manager'],
               ['`oc.sh inbox_agent done` · `reply` · `rule` · `hold`', 'Its dispositions, one per message.', 'The inbox'],
               ['`oc.sh inbox_agent finding`', 'A check-in finding, held for the batch once.', 'The inbox'],
               ['`oc.sh inbox_agent tick`', 'One pass of the batch by hand (send it, read the primary\'s reply, send each answer on); `--now` sends what waits at once. The engine\'s keeper runs the same pass every five seconds.', 'The keeper; by hand, anyone'],
-              ['`oc.sh inbox_agent beat` · `stop`', 'A wake · a stand-down (it ends no process).', 'The inbox; the Manager'],
+              ['`oc.sh inbox_agent beat`', 'Whether this session holds the inbox.', 'The inbox'],
               ['`oc.sh steer --manager inbox`', 'A word to the inbox itself.', 'The primary'],
             ],
           }},
@@ -3874,6 +3892,7 @@ window.opcHelpContent = {
             ['📥 INBOX Dock', 'Under the Manager Sessions root, beside 🎛️ ALLOCATOR: the inbox\'s session pages, each with its `📜 Inbox log` and its batches.'],
             ['The job page [ap:Z08PJ3]', 'The inbox\'s whole instruction: what it settles, its halt bar, what it holds, its bell, its hourly check-in, what it never does.'],
             ['Inbox-001 [ap:P4IUX5]', 'The first session page: its note is the launch prompt (settle the queue, arm the bell, start the check-in).'],
+            ['The launch template [ap:MUYUJ9]', 'Each new Inbox-NNN page\'s note, its number filled in by the handover.'],
             ['The status page [ap:153CP4]', 'Where `class: critical` is read for an urgent message.'],
             ['Programs → Standing agents', 'In the App: its status, its conversation and its 📜 History (Items · Batches · Log).'],
           ]},
@@ -3886,7 +3905,10 @@ window.opcHelpContent = {
             ['`scripts/oc_steer.py`', '`run_inbox` (a message to the inbox), `voice` and `compose` (the relay\'s label), `manager_reply` (the reply route while it covers).'],
             ['`scripts/oc_managers.py`', '`current_target` (who programs reach), `inbox_target` (`--manager inbox`), `current_watch` (the `Watch:` line), the `Inbox:` line.'],
             ['`scripts/oc_launch.py`', '`inbox_watch`: every Conductor start registered with the engine\'s watches.'],
-            ['`~/.local/state/opencode-companion/inbox-agent/`', '`state.json`, `log.jsonl`.'],
+            ['`scripts/oc_standing.py`', '`oc.sh standing`: `holder`, `hand-over`, `stop`, `health`, `delivery`, `wait-on`.'],
+            ['`scripts/engine/seats/`', '`handover` (a handover), `health` (the reading), `policy` (the delivery table), `queue` (the inbox\'s queue); `[role.inbox]` in `config/standing_roles.toml`.'],
+            ['`~/.local/state/opencode-companion/engine/engine.sqlite3`', 'The engine\'s store: who holds the inbox, its queue, the watches, the journal.'],
+            ['`~/.local/state/opencode-companion/inbox-agent/log.jsonl`', 'Its history.'],
           ]},
         ],
       },
@@ -7348,7 +7370,7 @@ window.opcHelpContent = {
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
-        {term: 'Urgent', also: ['straight through'], text: 'A message the inbox sends on at once instead of in the batch: a HALT or a question from a critical program, a message addressed to you, the allocator\'s runaway spike. No other exceptions.'},
+        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question or death of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire. No other exceptions.'},
       ]},
       {title: 'Program shapes', terms: [
         {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},
