@@ -162,6 +162,9 @@ phone, the ⋯ that holds Status messages too): a refused, failed, uncertain, re
 cancelled or failed Refine, every RA&S stop. The mark covers nothing and stays, whatever notes follow,
 until Status messages is opened. The costly-thinking reminder (xhigh/max) is logged with the note it sits
 beneath. This changes presentation only, not receipt ownership, draft clearing or Send/Refine behavior.
+Tap a message's text, or its **Copy** button, to copy that full message; **Copying…**, **Copied** or a
+manual-selection fallback appears beside it. Entries stay mounted through polling, and a new message
+does not move the log while you are selecting text or reading above the end. Copy never writes into the draft.
 **No confirmation toast anywhere (Dan, 2026-11-21):** star/unstar on messages and in the ★ list, Copy for a
 Manager and every other ordinary success are silent — the ☆/★, the note's presence and the clipboard are the
 feedback, and a failure goes to the same Status messages (the red mark) or the owning surface's line, never a floating
@@ -5794,6 +5797,12 @@ cancelled or failed Refine, every RA&S stop) turns the **⋯** red, and **Status
 until you open that log, whatever notes follow; the mark covers nothing, maximized too, where ⋯ stays
 beside the box. **⋯ → Status messages** opens every note from this page load, quiet ones included. The
 log is page-local, not saved across a reload. Programs, View and Context behave the same way.
+The unreadable phone Send and OpenCode Manager records under Refine setup / Last original keep their
+disclosures and taller raw-text boxes mounted while unchanged: opening, inner scroll and text selection
+survive polling, even when another record is added or removed. Each record's **Copy** button copies its
+complete raw text directly in the tap and confirms inline. Setup, New Manager, Sub-session and model-sheet
+status text also copies on a tap or through its adjacent **Copy** button. Credential fields and private
+login-renewal forms do not opt into message copying. Native press-and-hold selection remains available.
 These browser-only changes activate with a page reload after merge, no server restart.
 
 **The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block

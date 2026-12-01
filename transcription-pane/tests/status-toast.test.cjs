@@ -69,11 +69,11 @@ test('Copy writes full message text synchronously in its click, shows pending/su
     const event={target:message,preventDefault(){},stopPropagation(){}};
     pressing=true;message.fire('click',event);pressing=false;
     assert.deepEqual(calls,[{text,pressing:true}]);assert.equal(feedback.textContent,'Copying…');
-    finish();await Promise.resolve();assert.equal(feedback.textContent,'Copied');
+    finish();await new Promise(resolve=>setImmediate(resolve));assert.equal(feedback.textContent,'Copied');
     f.win.navigator.clipboard.writeText=()=>{throw Error('Unavailable');};
     button.fire('click',event);assert.match(feedback.textContent,/Clipboard unavailable.*Select/);
     f.win.navigator.clipboard.writeText=()=>Promise.reject(Error('Denied'));
-    button.fire('click',event);await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable.*Select/);
+    button.fire('click',event);await new Promise(resolve=>setImmediate(resolve));assert.match(feedback.textContent,/Clipboard unavailable.*Select/);
     assert.equal(f.draft.value,'Keep these unsent words.');assert.equal(f.doc.activeElement,f.draft);
     assert.equal(f.status.textContent,text,'feedback is beside the message, never a new status note');
   }
@@ -96,8 +96,8 @@ test('a late clipboard completion cannot overwrite the newer attempt’s feedbac
   f.win.navigator={clipboard:{writeText:()=>new Promise(resolve=>oldDone=resolve)}};
   const control=f.api.copyControl(()=>'{the full raw record}',f.doc),feedback=control.element.childNodes[1];
   control.copy();f.win.navigator.clipboard.writeText=()=>Promise.reject(Error('Denied'));
-  control.copy();await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable/);
-  oldDone();await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable/);
+  control.copy();await new Promise(resolve=>setImmediate(resolve));assert.match(feedback.textContent,/Clipboard unavailable/);
+  oldDone();await new Promise(resolve=>setImmediate(resolve));assert.match(feedback.textContent,/Clipboard unavailable/);
 });
 test('the phone notice writer leaves identical text mounted while still updating its error and quiet marks',()=>{
   const m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8'),start=m.indexOf('  function notice('),

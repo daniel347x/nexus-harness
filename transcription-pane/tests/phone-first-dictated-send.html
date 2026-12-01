@@ -163,6 +163,7 @@
      await sleep(20);f.pressing=true;setup.click();f.pressing=false;await sleep(20);
      check('A setup message copies by tapping its text and confirms inline',f.copied===setup.textContent&&
        setup.parentNode.querySelector('.pane-copy-feedback')?.textContent==='Copied'&&f.copyCalls.at(-1).duringPress);
+     el('status').textContent='A complete Status message for this page.\nThe second line is copied too.';await sleep(20);
      el('more').click();el('status-history').click();await sleep(20);
      const log=d.querySelector('.pane-status-log'),message=log.querySelector('.pane-status-message'),
        logText=message.textContent,logEntry=message.closest('.pane-status-entry');
