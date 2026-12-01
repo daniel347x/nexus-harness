@@ -178,12 +178,16 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     oc usage_db timers --install
     oc strands --install
     oc upgrade_watch --install
+    oc base_warm install
     oc export run
     oc export timer --install
     ```
 
     Backup setup includes History's 15-minute capture. For that pair alone
-    use `oc history install-capture`. `oc export run` creates the nexus-data
+    use `oc history install-capture`. `oc base_warm install` enables
+    `oc-base-warm.timer`, which keeps native Claude fork bases warm (one tiny
+    cache-read call after 50 quiet minutes; it enrolls nothing by itself;
+    [Claude host](claude-headless-host.md)); check it with `oc base_warm status`. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
     word. **Check:** `oc backup units`,
