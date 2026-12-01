@@ -595,10 +595,12 @@ class WorkflowyRecords:
         return self._run(work)
 
     def children(self, handle: str) -> list[dict]:
+        """The root's direct children as the port names them (``id``, like ``root``): the cache listing calls a node's
+        UUID ``uuid``, and a leg indexed without its node is never matched by a write, so never read again."""
         from oc_common import cached_children
 
         async def work(wf):
-            return (await cached_children(wf, handle))[1]
+            return [{**row, "id": row.get("uuid")} for row in (await cached_children(wf, handle))[1]]
         return self._run(work)
 
     def socket(self, handle: str) -> dict | None:

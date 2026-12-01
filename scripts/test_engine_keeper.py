@@ -482,7 +482,8 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     root made Meta index the program's sockets from the root's listing, titles only (no marker), and a message from
     inside its program woke its Conductor, which recorded it and stopped: that turn end read the socket as not landed
     and rang the same Result again (📥631, B0196.1). Now the same finish is no news (seat.rested, peer, log only),
-    and a real new finish, a second leg's Result, still rings once."""
+    and a real new finish, a second leg's Result, still rings once, with its pointer: the listing's node lets the
+    leg's landing write re-read its socket."""
     import oc_inbox_agent as ia
     from engine.switchboard import watches as W
     from test_engine_watches import CLAUDE, QUICK, card, row
@@ -564,14 +565,15 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     host.take_input(COND, "u3", CLAUDE["Manager's Dan rules"], busy=True)   # Dan's go for Leg 2
     k.run_pass(T0 + 700)
     lands(RESULT2, "sock2-uuid", 2, "[ap:HUMAN2]", T0 + 900)
-    k.run_pass(T0 + 900)                                      # its landing, then the Conductor's records
+    k.run_pass(T0 + 900)                                      # the landing write re-reads the socket by its node
     record["last_input_uuid"] = "u3"
     host.put({**host.session(COND), "busy": False})
     k.run_pass(T0 + 960)
     k.run_pass(T0 + 960 + W.HANDOVER_GRACE + 1)
     assert [(r["kind"], r["event"], r["class"]) for r in rings] == [("result", "socket.landed", "batch")] * 2
     assert verdicts()[-1] == ("socket.landed", "dan", "batch")
-    assert ia.load()["items"]["2"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT2}")
+    assert ia.load()["items"]["2"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT2} · For the human "
+                                                         f"→ [ap:HUMAN2]")
 
 
 # ---------------------------------------------------------------------------------- a turn that ended on an error

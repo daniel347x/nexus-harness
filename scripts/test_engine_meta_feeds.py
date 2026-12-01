@@ -88,6 +88,25 @@ def test_the_production_card_reader_reads_the_librarys_local_file_and_never_work
                                              "owed": ["x"], "resumed_at": None}
 
 
+def test_the_production_child_listing_names_each_node_as_the_port_does(monkeypatch):
+    """[ap:3TFNU7]: the cache listing (oc_common.cached_children) calls a node's UUID ``uuid``; the records port, like
+    ``root``, calls it ``id``, which Meta's index keeps as a leg's node, so a write to that socket re-reads it."""
+    import asyncio
+
+    import oc_common
+    from engine.meta.feeds import WorkflowyRecords
+    rows = [{"uuid": "47083d65-c672-4925-bfe3-1be24e6dc744", "depth": 1, "created": 1796080544,
+             "modified": 1796083668, "name": "[ap:J8WCAK] ⚖️ RESULT · Read Aloud live voice switching · Leg 4 · done "
+                                             "#prog-result"}]   # the live row, read 12-01
+
+    async def cached_children(wf, handle):
+        return f"{handle} root", [dict(r) for r in rows]
+    monkeypatch.setattr(oc_common, "cached_children", cached_children)
+    records = WorkflowyRecords()
+    records._run = lambda work: asyncio.run(work(None))
+    assert records.children(P) == [{**rows[0], "id": rows[0]["uuid"]}]
+
+
 def world():
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
              "records": MemoryRecords()}
