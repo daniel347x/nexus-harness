@@ -5798,9 +5798,13 @@ until you open that log, whatever notes follow; the mark covers nothing, maximiz
 beside the box. **⋯ → Status messages** opens every note from this page load, quiet ones included. The
 log is page-local, not saved across a reload. Programs, View and Context behave the same way.
 The unreadable phone Send and OpenCode Manager records under Refine setup / Last original keep their
-disclosures and taller raw-text boxes mounted while unchanged: opening, inner scroll and text selection
-survive polling, even when another record is added or removed. Each record's **Copy** button copies its
-complete raw text directly in the tap and confirms inline. Setup, New Manager, Sub-session and model-sheet
+disclosures and text boxes mounted while unchanged: opening, inner scroll and text selection survive
+polling, even when another record is added or removed. **Copy summary** copies a few-KB investigation report:
+the existing validator's verdict and field checks, identity/state/witness/receipt facts, and message lengths,
+short UTF-8 fingerprints and original/submitted match flags, never the message text. Other bulk is named by
+field, size and shape. Invalid JSON gets its error offset and a bounded structure-only excerpt with all
+other characters masked. The full raw record stays behind a separate **local only** disclosure, not a Copy
+choice. Storage, validation, holds and Send are unchanged. Setup, New Manager, Sub-session and model-sheet
 status text also copies on a tap or through its adjacent **Copy** button. Credential fields and private
 login-renewal forms do not opt into message copying. Native press-and-hold selection remains available.
 These browser-only changes activate with a page reload after merge, no server restart.
@@ -5864,9 +5868,11 @@ may wait at once, and a Send that finds another Send's POST still open waits for
 identity, selected Manager, chunk Refine outcomes, the finish choice, and whether the ordinary Send returned a stop or
 handed delivery to its receipt. No audio, dictated words or provider keys are recorded, and no dispatch behavior changes.
 After a missing automatic Send, before reloading, open **⋯ → Strip diagnostics** once. A tall selectable snapshot opens;
-tap its **Copy** button and wait for **Copied N KB** (or use the visible manual-copy fallback). The default is at most
-30 KiB: the complete retained Finish trace is losslessly packed first, followed by recent interaction summaries and an
-explicit trimming line. **Full log (larger)** is a separate choice, never the default; an unexpectedly oversized trace
+tap its **Copy** button and wait for **Copied N KB** (or use the visible manual-copy fallback). The default aims below
+8 KiB: the complete retained Finish trace is packed losslessly with changed-column masks, one ISO base clock plus
+millisecond offsets, a string table and outcome runs. No retained stage, identity, outcome or timestamp is dropped.
+Interaction and geometry detail is explicitly left for **Full log (larger)**, never the default. The previous 30 KiB
+ceiling remains for unusually diverse traces; an unexpectedly oversized trace
 is offered there rather than silently truncated. The snapshot stays still through polling. Copy starts inside its own
 tap and never pastes or sends anything into the message draft. Keep the approximate time and **Status messages** too. A completed final structure pass
 alone does not prove Send ran: an unapplied chunk Refine deliberately takes a plain Finish, which still structures the draft.
