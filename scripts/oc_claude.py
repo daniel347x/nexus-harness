@@ -942,6 +942,12 @@ def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, set
     return error
 
 
+# @beacon[
+#   id=oc-claude@account_admission_all_forks,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=One account and route capture for quota and launch: plain seat forks use the same parent rule as self-forks on a capable host; older hosts retain their default with a warning. Release bookkeeping never retries an uncertain launch.,
+# ]
 @contextmanager
 def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, model=None, login=None,
                       resume=False, out=print):
@@ -949,11 +955,13 @@ def account_admission(host, eid, *, fork_from=None, fork_self_binding=None, mode
     health = getattr(host, 'health', {}) or {}
     params = {}
     legacy = False
-    if fork_self_binding is not None or resume:
-        if health.get('fork_login'):
+    if fork_from is not None or resume:
+        supported = health.get('fork_login') if fork_self_binding is not None or resume else health.get('seat_fork_login')
+        if supported:
             params = ({'resume': True} if resume else
-                      {'fork_from': fork_from, 'fork_self_binding': fork_self_binding,
-                       'model': model, 'login': login or 'parent'})
+                      {'fork_from': fork_from, 'model': model,
+                       **({'fork_self_binding': fork_self_binding, 'login': login or 'parent'}
+                          if fork_self_binding is not None else {})})
         else:
             legacy = True
             if login not in (None, 'parent', 'default'):
@@ -1015,7 +1023,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one exact quota and credential admission and the existing cap (a Conductor fork, labels fork_source conductor, left out of the cap; its self-fork needs the host's conductor_fork health, else exit 8); a callable first message is composed once after the start lock, from what the precheck read inside it; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity when the host supports it, fresh work keeps the default, and older seat-fork hosts warn. Preserve self-binding proofs, launch preconditions, the Conductor fork cap exception, one composed first message and query-only handling of lost replies.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1044,7 +1052,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
     waits for native startup completion and may finish one confirmed-undelivered own-turn refusal once within the same
     ready budget; definite unsent failures release this exact fork's live-count slot. An accepted or uncertain Send
     never takes that path.
-    A capable host captures one account before quota admission and consumes it at launch. ``login``
+    A capable host captures one account before quota admission and consumes it at launch. All native forks
+    follow their base's login and credential route through the existing affinity rule; ``login``
     is parent (the default), default, or an enrolled label on a Manager self-fork only; its selection
     never changes the default or the account of any fresh launch made from inside the fork.
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this

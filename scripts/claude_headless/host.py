@@ -3595,12 +3595,14 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Self-fork affinity (a Manager's, or a Conductor's: fork_base admits both on the base's live binding) keeps the base's current generation's login; explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
+    #   comment=Capture one account and route before quota admission: every native fork follows its actual base through capture_fork_account, including plain seats and pre-passes; self-forks retain their binding proof and resumed forks follow their own recorded route. Fresh work still takes the selected default; only the expiry owner pins recovery routes.,
     # ]
     def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
                       login=None, resume=False):
-        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection. A self-fork's
-        source is the base's live record (fork_base), so the fork follows the login its base runs on now."""
+        """Capture once BEFORE quota admission; all forks reuse the existing parent affinity rule.
+
+        fork_base supplies the actual source record, including its current generation's route. Its existing
+        ownership, snapshot and self-binding checks still apply; fresh work never inherits the caller's login."""
         from .accounts import capture_selection, capture_fork_account
         sid = native_id(execution_id)
         source, decision = None, None
@@ -3608,12 +3610,14 @@ class Host:
             stored = self.store.get('sessions', native_id(fork_from))
             source = self.fork_base(fork_from, sid=sid, cwd=(stored or {}).get('cwd'), role='worker',
                                     self_binding=fork_self_binding)
+        elif fork_from is not None:
+            stored = self.store.get('sessions', native_id(fork_from))
+            source = self.fork_base(fork_from, sid=sid, cwd=(stored or {}).get('cwd'),
+                                    role=(stored or {}).get('role'))
         elif resume:
             old = self.store.get('sessions', sid)
             if (old or {}).get('forked_from'):
-                base = self.store.get('sessions', native_id(old['forked_from']))
-                if old.get('fork_login') or (base or {}).get('role') == 'Manager':
-                    source = old  # Also retain a Manager fork created before fork_login was recorded.
+                source = old  # A follow-up retains this fork's own route, not a later generation of its base.
         if login is not None and source is None:
             raise ValueError('login belongs only to a Manager self-fork')
         for_launch = not (self.auth_check or self.launch_builder)
@@ -3628,12 +3632,12 @@ class Host:
     #   id=opc@Host.bind_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=One-use launch ticket: captures the label's annual token, or the same-account monthly fallback with its warning. A Manager fork keeping its parent's monthly sign-in (decision route stored_oauth) launches on that verified monthly login instead, with no fallback warning, so its first call reads the parent's cache.,
+    #   comment=One-use launch ticket: captures the label's annual token, or its monthly fallback with a warning. Any fork keeping its parent's stored_oauth route uses that verified monthly login without a fallback warning, preserving the cached request prefix.,
     # ]
     def bind_account(self, sid, account, decision=None, *, recovery_id=None):
         """One-use admission. The private capture or stored recovery override is never accepted over IPC.
 
-        ``decision['route']`` (a Manager fork that keeps its parent's login) is the parent's own credential
+        ``decision['route']`` (a fork that keeps its parent's login) is the parent's own credential
         route. A monthly-sign-in parent's fork stays on that verified monthly login rather than the label's
         annual token: Claude Code renders the two routes as different request bytes, so the token would
         start the fork cold. Only an annual capture that fails is a fallback, and only it warns."""
@@ -3739,8 +3743,8 @@ class Host:
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner.
         admission_id binds the client's quota check to this UUID/account/revision; otherwise
-        admit_account captures before the first await. Only a proven self-fork (a Manager's or a Conductor's) and its
-        resumes get fork login affinity; login overrides are local to that fork, never inherited by new work.
+        admit_account captures before the first await. Every fork and its resumes use the shared parent-login
+        and route rule; self-forks still require their existing proof. Fresh work never inherits this decision.
         A fork's process, and only a fork's, gets the source-alive boundary (claude_headless/fork_notice.py): taken once
         just before a fresh fork's process exists, stored on the record, reused unchanged by every resume, and used only
         while the current binary has passed its proof. A fork from before this has no boundary and keeps today's behaviour."""
@@ -4876,7 +4880,7 @@ class Host:
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                              'quota_checks', 'quota_check_control', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
-                    'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1,
+                    'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.

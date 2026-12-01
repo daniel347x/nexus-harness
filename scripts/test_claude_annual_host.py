@@ -875,3 +875,47 @@ def test_monthly_manager_fork_keeps_the_parent_route_through_a_relabel(native_la
             assert [fact['source'] for fact in observed(lane, 'spawn') if fact['sid'] == fresh_sid] == ['original']
             assert host.state(base_sid)['credential_binding'] == base['credential_binding']
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('route', ['stored_oauth', 'annual_oauth'])
+def test_plain_prepass_fork_and_resume_keep_the_bases_credential_route(native_lane, monkeypatch, route):
+    """The old Manager-only route fix also applies to a completed reading seat, without a self-binding."""
+    lane = native_lane
+    monkeypatch.setattr(accounts, 'fork_login_room', lambda account: (True, 'fixture has matching weekly room'))
+    if route == 'stored_oauth':
+        grant(lane, 'personal')
+        enrolled = accounts._read(accounts.registry_path())
+        accounts._write(accounts.registry_path(), {**enrolled, 'emails': {'work': enrolled['emails']['work']}})
+
+    async def scenario():
+        async with running(lane) as (host, client):
+            base_sid = str(uuid.uuid4())
+            base = await client.acall('launch', **request(base_sid, lane, labels={'pre_pass': True}))
+            await ready(host, base_sid)
+            mid, _ = await send(client, base, 'base reading')
+            await settled_result(host, base, mid)
+            assert host.state(base_sid)['credential_binding']['mode'] == route
+            if route == 'stored_oauth':
+                accounts._write(accounts.registry_path(), enrolled)
+            accounts._write(accounts.selector_path(), {'config_dir': str(lane.work), 'label': 'work', 'epoch': 3})
+            fork_sid = str(uuid.uuid4())
+            admission = await client.acall('admit_account', execution_id=fork_sid, fork_from=base_sid, model='haiku')
+            assert admission['fork_login']['source'] == 'parent'
+            assert admission['fork_login']['route'] == route and admission['account']['label'] == 'personal'
+            row = await client.acall('launch', **request(fork_sid, lane, fork_from=base_sid,
+                                                        admission_id=admission['admission_id']))
+            child = await ready(host, fork_sid)
+            assert child['credential_binding']['mode'] == route
+            assert observed(lane, 'spawn')[-1]['source'] == ('stored' if route == 'stored_oauth' else 'original')
+            mid, _ = await send(client, row, 'fork job')
+            await settled_result(host, row, mid)
+            host.sessions[fork_sid].close_input()
+            await until(lambda: fork_sid not in host.sessions)
+            resumed = await client.acall('resume', execution_id=fork_sid)
+            await ready(host, fork_sid)
+            assert resumed['account']['label'] == 'personal' and resumed['credential_binding']['mode'] == route
+            fresh_sid = str(uuid.uuid4())
+            fresh = await client.acall('launch', **request(fresh_sid, lane))
+            assert fresh['account']['label'] == 'work'
+            assert accounts.selected_account()['label'] == 'work'
+    asyncio.run(scenario())

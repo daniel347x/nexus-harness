@@ -625,7 +625,7 @@ def _weekly_reading(account, now):
 #   id=opc@capture_fork_account,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture a self-fork (a Manager's or a Conductor's) or a Manager fork's resume on its parent's live login, matched by identity so a relabel keeps it, and on the parent's own credential route (monthly sign-in or annual token: the two render different request bytes, so the other route starts cold), for the same model with a monthly sign-in that still admits new work. A Manager's needs fresh weekly room below 90% (fork_login_room); a Conductor base's login is kept unless a current reading is at or above 90%, unknown or stale room alone never moves it (conductor_fork_room, R15). Otherwise the captured default. Explicit overrides still use the enrolled resolver and never change selection.,
+#   comment=The shared parent-login and credential-route decision for every native fork and a resumed fork's own record. Match identity across relabels and keep the same-model monthly or annual route with fresh weekly room below 90%; retain the existing Conductor exception for unknown room (R15). Otherwise use the captured new-work default without changing selection.,
 # ]
 def capture_fork_account(record, model, *, login='parent', root=None, for_launch=False):
     """One fork-only account decision; explicit labels retain ordinary quota admission.
@@ -637,7 +637,7 @@ def capture_fork_account(record, model, *, login='parent', root=None, for_launch
     and its annual token as different request bytes, so a fork on the other route reads none of the
     parent's prompt cache. A parent without a recorded route keeps the label's usual route. A monthly
     sign-in the launch would refuse (inside its end window, or ended) is not kept: a cold fork on the
-    default beats a refused one. ``record`` is the base's live record for a self-fork (Host.fork_base): a
+    default beats a refused one. ``record`` is the actual base record (Host.fork_base), or a resumed fork's own: a
     ``conductor`` one keeps its login on unknown or stale weekly room (conductor_fork_room), a Manager's
     needs fresh room (fork_login_room); a resume's own record keeps the Manager rule."""
     from .controls import compare_model
