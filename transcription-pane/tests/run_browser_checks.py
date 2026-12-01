@@ -71,6 +71,7 @@ SUITES += ('phone-first-dictated-send',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)
+SUITES += ('running-strip',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
@@ -95,6 +96,7 @@ CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
 CDP_SUITES += ('phone-warning-stack',)
 CDP_SUITES += ('program-reports',)
+CDP_SUITES += ('running-strip',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')

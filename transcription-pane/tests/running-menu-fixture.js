@@ -311,11 +311,26 @@
       bulk('seal'); await settle(); request = post('/api/program-seal').at(-1)[2];
       check(label + ' bulk Seal uses one stopped batch and keeps stars', request.batch === true && request.items.length === 3 &&
         request.items.every(item => item.outcome === 'stopped' && item.clear_star === false) && Object.keys(fx.pins).length === 3);
-      if (phone) for (const width of [375, 390, 430]) {
+      if (phone) for (const width of [320, 375, 390, 430]) {
         frame.style.width = width + 'px'; await sleep(15); strip.tick(true);
         check('Phone controls remain thumb-sized and contained at ' + width + ' px',
           [...root.querySelectorAll('.rs-menu, .program-select')].every(node => node.getBoundingClientRect().width >= 44 && node.getBoundingClientRect().height >= 44) &&
           root.getBoundingClientRect().right <= width + 1);
+        check('Phone selected rows keep names above the controls in both lists at ' + width + ' px',
+          [...root.querySelectorAll('.rs-line')].every(node => {
+            const name = node.querySelector('.rs-name').getBoundingClientRect(), dots = node.querySelector('.rs-menu').getBoundingClientRect();
+            return dots.top >= name.bottom - 1 && Math.abs(name.right - node.getBoundingClientRect().right + 5) <= 1;
+          }));
+        check('Phone seal status stays below the name and control rows at ' + width + ' px',
+          [...root.querySelectorAll('.rs-seal:not([hidden])')].every(node =>
+            node.getBoundingClientRect().top >= node.parentElement.querySelector('.rs-menu').getBoundingClientRect().bottom - 1 &&
+            node.scrollWidth <= node.clientWidth + 1));
+        for (const control of root.querySelectorAll('.program-select, .rs-seal:not([hidden]) button')) {
+          control.scrollIntoView({block: 'center'}); await sleep(5);
+          const at = control.getBoundingClientRect(), hit = d.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+          check('Phone shared checkbox or seal control remains reachable at ' + width + ' px',
+            at.width >= 44 && at.height >= 44 && (control === hit || control.contains(hit)));
+        }
       }
       click(bar().querySelector('.select-bar-none')); strip.tick(true);
       check(label + ' Select none keeps the same mode', api.state.select.on && !api.state.select.cores.size && bar().textContent.includes('0 selected'));

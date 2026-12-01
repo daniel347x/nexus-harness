@@ -99,6 +99,7 @@
     await until(()=>state.inventory.some(r=>r.uuid===b.uuid)&&state.managerFamilyRows?.opencode.length&&inert.familyRelease,'the existing inventories');
     await api.browse(state.inventory.find(r=>r.uuid===b.uuid));await frames();
     record('the shown sub-session lists its mixed-backend family in Manager order',hasControl()&&labels()===family,labels());
+    record('the current family has no extra group or divider',entries().length===3&&!menu().querySelector('.manager-family-start')&&entries().filter(n=>n.getAttribute('aria-checked')==='true').length===1);
     const font=node=>{const s=hw.getComputedStyle(node);return [s.fontFamily,s.fontSize,s.fontWeight,s.lineHeight,s.color].join('|');};
     const originalNameCSS=/^#history-session-name \{[^}]+\}/m.exec(css)[0],probe=hd.createElement('span');probe.textContent=b.title;probe.style.cssText=originalNameCSS.slice(originalNameCSS.indexOf('{')+1,-1);name.after(probe);
     const originalFont=font(probe);probe.remove();
@@ -138,20 +139,41 @@
     toggle('sidebar').click();await frames();
     // The unwindowed family read was held since page load. The older primary is not in the ordinary window at all.
     await api.openOpenCode(older);await frames();
-    record('older family initially uses only summaries already known',hasControl()&&labels()==='Manager-Session-225-a',labels());
+    record('older family initially uses only summaries already known, after the current family',hasControl()&&labels()===family+'|Manager-Session-225-a',labels());
     inert.familyRelease();await until(()=>state.managerFamilyRows?.claude.some(r=>r.uuid===old.uuid),'the existing older-family read');await sleep(1100);await frames();
-    record('late unwindowed summaries fill the viewed older family (225-a lists 225 and 225-a)',hasControl()&&labels()==='Manager-Session-225|Manager-Session-225-a',labels());
+    record('late unwindowed summaries fill the viewed older family after the current family',hasControl()&&labels()===family+'|Manager-Session-225|Manager-Session-225-a',labels());
+    const divider=entries().filter(n=>n.classList.contains('manager-family-start'));
+    record('the older family starts across one visible divider and keeps its checked entry',divider.length===1&&divider[0]===entries()[3]&&parseFloat(hw.getComputedStyle(divider[0]).borderTopWidth)>0&&menu().querySelector('[aria-checked="true"]')?.textContent===older.title);
     await choose(old);
     record('older-family choice switches without showing Programs',hasControl()&&state.session?.uuid===old.uuid&&programsHidden());
+    await choose(oa);
+    record('an older-family view can choose the current mixed-backend family through the same opener',state.session?.id===oa.id&&labels()===family&&!menu().querySelector('.manager-family-start')&&programsHidden());
     await api.browse(b);await frames();
     record('duplicate summaries in both inventories produce just one entry per identity',hasControl()&&labels()===family&&entries().length===3,labels());
     state.topManager=old;api.activity();
     record('family is explicitly the shown conversation, not the sticky Programs group',hasControl()&&labels()===family);
-    for(const row of [worker,conductor]){await api.browse(row);await frames();record(row.role+' stays an exact plain name with no drop-down',name.textContent===row.title&&name.title===row.title&&!name.hasAttribute('role')&&!name.hasAttribute('tabindex')&&!menu()?.matches(':popover-open'));}
+    for(const row of [worker,conductor]){
+      await api.browse(row);await frames();
+      record(row.role+' keeps its exact name and offers only the current family',name.textContent===row.title&&name.title===row.title&&hasControl()&&name.getAttribute('tabindex')==='0'&&labels()===family&&!menu().querySelector('[aria-checked="true"]')&&!menu().querySelector('.manager-family-start'));
+      const requests=inert.requests.length,layout=geometry(),buttons=entries();await press(name);await frames();
+      record(row.role+' menu opens without reads or layout changes and focuses the current primary',menu().matches(':popover-open')&&inert.requests.length===requests&&JSON.stringify(geometry())===JSON.stringify(layout)&&hd.activeElement===entries()[0]&&programsHidden());
+      api.activity();api.inventory();await frames();
+      record(row.role+' menu remains mounted and open through clock and list repaints',menu().matches(':popover-open')&&entries().every((n,i)=>n===buttons[i])&&hd.activeElement===buttons[0]);
+      menu().hidePopover();
+      await choose(row===worker?a:oa);
+      record(row.role+' can return to a current Manager without opening Programs',(row===worker?state.session?.uuid===a.uuid:state.session?.id===oa.id)&&programsHidden());
+    }
     state.session={...a,backend:'history',storeRef:'history',key:'archived-manager'};api.activity();
     record('archived Manager keeps its plain name and archived status, no drop-down',name.textContent===a.title&&!name.hasAttribute('role')&&!menu()?.matches(':popover-open')&&he('history-activity').textContent==='📦 Archived conversation · read-only');
     await api.browse(solo);await frames();
-    record('an unnumbered single-member Manager uses the same identity fallback',hasControl()&&labels()===solo.title&&entries().length===1);
+    record('an unnumbered single-member Manager uses the same identity fallback after the current family',hasControl()&&labels()===family+'|'+solo.title&&entries().length===4&&entries()[3].classList.contains('manager-family-start')&&entries()[3].getAttribute('aria-checked')==='true');
+    name.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true,cancelable:true}));await frames();
+    record('keyboard entry can reach the last older-family member',hd.activeElement===entries().at(-1));
+    menu().dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
+    record('keyboard Home reaches the current primary across the divider',hd.activeElement===entries()[0]);
+    menu().dispatchEvent(new hw.KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}));
+    record('keyboard End reaches the viewed older family across the divider',hd.activeElement===entries().at(-1));
+    menu().hidePopover();
     record('all transport is read-only; no source errors',inert.requests.every(r=>r.method==='GET')&&inert.errors.length===0,inert.errors);
     // Remediation phase only: none of the preceding 25 records sees native rows or stale summaries.
     const twin={...a,source:'wsl-history',role:'history',displayRole:'manager',roleSource:'host-twin',hostTwin:true,
@@ -170,15 +192,16 @@
     const hostItem=[...hd.querySelectorAll('#sessions-pinned .session-item')].find(item=>item.querySelector('.name-text')?.textContent===a.title);
     const twinLink=hostItem?.querySelector('.session-twin');
     twinLink?.click();await until(()=>state.session?.sessionRef===twin.sessionRef,'Programs native-transcript link');await frames();
-    // U23 reads the recorded history role, not displayRole manager. Dormant menu children are not available controls.
+    // U23 reads the recorded history role, not displayRole manager. Its name now offers the current family, not the native twin.
     observations.nativeView={source:state.session.source,managerControl:hasControl(),menuOpen:!!menu()?.matches(':popover-open'),
       checked:hasControl()?entries().filter(n=>n.getAttribute('aria-checked')==='true').length:0,entries:hasControl()?menuFamily():[]};
     await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
     observations.loadedTwin={menu:menuFamily(),programs:programsFamily(),nativeLinks:hd.querySelectorAll('#sessions-pinned .session-twin').length,nativeView:observations.nativeView};
     record('loaded native twin: menu identities, labels and order equal Programs; native transcript is only a link',
       !!twinLink&&state.nativeHistoryLoaded&&state.inventory.some(r=>r.hostTwin)&&JSON.stringify(menuFamily())===JSON.stringify(programsFamily())&&
-      observations.nativeView.source==='wsl-history'&&!observations.nativeView.managerControl&&!observations.nativeView.menuOpen&&
+      observations.nativeView.source==='wsl-history'&&observations.nativeView.managerControl&&!observations.nativeView.menuOpen&&
       observations.nativeView.checked===0&&observations.nativeView.entries.every(r=>!r.identity.startsWith('native:')),observations.loadedTwin);
+    record('a native-transcript view offers exactly the current Programs family, with no native twin entry',JSON.stringify(observations.nativeView.entries)===JSON.stringify(programsFamily()),observations.nativeView.entries);
     // At the unfixed base there are two primary-labelled entries. Exercise BOTH without letting the first failure skip the second.
     const copies=entries().filter(n=>n.textContent===a.title).length,choices=[];
     for(let i=0;i<copies;i++){

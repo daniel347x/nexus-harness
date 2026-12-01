@@ -1952,11 +1952,12 @@
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, inventory-first identity precedence over summaries and the viewed fallback, and Programs' shared host-UUID native-twin exclusion in inventory order; members use opcManagerOrder. A mounted popover changes entries only when identities or names change; the checked entry only closes the menu, other choices call openManagerRow. No reads, pane changes or phone control.,
+    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover changes entries only when identities or names change; the checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
-      if(sidebarOnly || !isManagerRow(row)) {
+      const current=sidebarOnly || archived(row)?null:newestManagerRow(),viewed=isManagerRow(row);
+      if(sidebarOnly || !row || !viewed && !current) {
         menu.ontoggle=null;menu.hidePopover();
         for(const attr of ['role','tabindex','aria-haspopup','aria-expanded','aria-controls'])name.removeAttribute(attr);
         name.onclick=null;name.onkeydown=null;name.onpointerdown=null;name.onpointercancel=null;managerFamilyPressOpen=false;return;
@@ -1964,7 +1965,10 @@
       const known=new Map();
       for(const candidate of [...managerRows(),row])if(!known.has(identityOf(candidate)))known.set(identityOf(candidate),candidate);
       const candidates=[...known.values()],twins=hostTranscriptTwins(candidates.filter(r=>!isOpenCode(r) && role(r)!=='subagent').sort(compareClaudeInventoryRows));
-      const rows=candidates.filter(r=>isManagerRow(r) && sameManagerFamily(r,row) && twins.get(r.uuid)!==r).sort(compareManagerRows);
+      const families=current?[current]:[];
+      if(viewed && !sameManagerFamily(row,current))families.push(row);
+      const groups=families.map(family=>candidates.filter(r=>isManagerRow(r) && sameManagerFamily(r,family) && twins.get(r.uuid)!==r).sort(compareManagerRows));
+      const rows=groups.flat(),divider=groups.length>1?groups[0].length:-1;
       const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
       if(menu.dataset.signature!==signature) {
         menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
@@ -1972,6 +1976,7 @@
       }
       for(const [i,button] of [...menu.children].entries()) {
         const checked=identityOf(rows[i])===identityOf(row);
+        button.classList.toggle('manager-family-start',i===divider && i>0);
         button.setAttribute('aria-checked',String(checked));
         button.onclick=()=>{menu.hidePopover();name.focus();if(!checked)openManagerRow(rows[i]);};
       }
@@ -1989,7 +1994,7 @@
         menu.style.maxHeight=Math.max(80,doc.documentElement.clientHeight-box.bottom-12)+'px';
         menu.showPopover({source:name});
         menu.style.left=Math.max(4,Math.min(box.left,doc.documentElement.clientWidth-menu.offsetWidth-4))+'px';
-        menu.querySelector('[aria-checked="true"]')?.focus();
+        (menu.querySelector('[aria-checked="true"]') || menu.firstElementChild)?.focus();
       };
       name.onkeydown=event=>{if(['Enter',' ','ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();managerFamilyPressOpen=false;name.onclick();if(event.key==='ArrowUp')menu.lastElementChild?.focus();}};
       menu.onkeydown=event=>{

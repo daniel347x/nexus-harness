@@ -608,14 +608,27 @@ body[data-view="running"] :is(#m-composer, #m-extras) { display: none; }
 .m-running-hint { flex: none; margin: 0; font-size: 12px; line-height: 1.35; color: var(--dim); }
 #m-running:has(#m-running-strip:not([hidden])) .m-running-loading { display: none; }
 #m-running-strip .rs-list { gap: 4px; }
-#m-running-strip .rs-line { min-height: 44px; }
+/* Phone rows share their tracks with the existing entry button: the name gets every column beside the spark bar.
+   The activity span, state/marks, reports and menu sit below it; optional progress and notes keep their own lines.
+   Subgrids preserve the button, sibling controls and DOM order. Empty progress/note tracks take no height. */
+#m-running-strip .rs-line { min-height: 44px;
+  grid-template-columns: auto var(--rs-gauge-track, 0px) auto minmax(0, 1fr) auto; align-items: center; }
+#m-running-strip .rs-entry { grid-column: 2 / -1; grid-row: 1 / 5; grid-template-columns: subgrid; grid-template-rows: subgrid; align-items: center; }
+#m-running-strip .rs-name { grid-column: 2 / -1; grid-row: 1; }
+#m-running-strip .rs-span { grid-column: 2; grid-row: 2; }
+#m-running-strip .rs-row-marks { grid-column: 4; grid-row: 2; min-width: 0; flex-wrap: wrap; align-items: center; }
+#m-running-strip .rs-menu { grid-column: 5; grid-row: 2; align-self: center; margin: 0; }
+#m-running-strip .rs-select { grid-row: 1 / 5; }
+#m-running-strip .rs-progress { grid-column: 2 / -1; grid-row: 3; }
+#m-running-strip .rs-note { grid-column: 2 / -1; grid-row: 4; }
+#m-running-strip .rs-seal { grid-column: 2 / -1; grid-row: 5; }
 #m-running-strip :is(.rs-menu, .rs-reports, .program-select, .rs-selection button, .rs-selection .sidebar-menu-toggle, .rs-seal button) { min-width: 44px; min-height: 44px; }
 body[data-view="running"] .rs-bulk-menu > [role="menuitem"] { min-height: 44px; }
 #m-running-strip .rs-line { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: pan-y pinch-zoom; }
 #m-running-strip .rs-name { white-space: normal; overflow-wrap: anywhere; }
 #m-running-strip .rs-state { font-size: 11px; }
-/* A 44px chart hit area keeps its content at the existing 14px sparkline height. */
-#m-running-strip .rs-gauge { box-sizing: content-box; padding-block: 15px; cursor: pointer; }
+/* A slightly taller spark bar spans the name and controls, with at least a 44px chart hit area. */
+#m-running-strip .rs-gauge { grid-row: 1 / -1; box-sizing: content-box; min-height: 24px; padding-block: 10px; cursor: pointer; }
 #m-running-strip :is(.rs-toggle, .rs-recent-toggle, .rs-range, .rs-recent-count, .rs-recent-range, .rs-recent-kinds, .rs-key-roles) { min-height: 44px; }
 #m-running-strip .rs-key-roles { align-items: center; cursor: pointer; }
 #m-running-strip .rs-recent-head { gap: 4px; }
