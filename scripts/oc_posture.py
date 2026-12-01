@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import usage_db_quota as quota  # noqa: E402
+from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
 
 QUEUE_PAGE = "[ap:153CP4]"
 AIM = 95.0
@@ -297,15 +298,6 @@ def role_group(row_code, seat_role, agent=None, title=None) -> str:
             return "doing"
         return "other"
     return "other"
-
-
-def program_key(root, stamp_program, kind) -> str | None:
-    """The program a call belongs to (allocator_telemetry's rule): its stamp, else an [ap:] root."""
-    if stamp_program:
-        return str(stamp_program)
-    if root and (kind == "program" or str(root).startswith("[ap:")):
-        return str(root)
-    return None
 
 
 def outside_lane(root) -> str:
@@ -655,7 +647,7 @@ def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, f
         family = spend_family(call["provider"])
         usd = float(call["api_proxy_usd"] or 0.0)
         totals[family] = totals.get(family, 0.0) + usd
-        program = program_key(call["program_root"], call["stamp_program"], call["program_kind"])
+        program = program_of_row(call["stamp_program"], call["program_root"], call["program_kind"])
         if family == "claude":
             claude["h6"] += usd
             claude["h6_programs"] += usd if program else 0.0

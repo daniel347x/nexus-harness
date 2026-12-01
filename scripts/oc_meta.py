@@ -25,7 +25,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "kind", "socket")
+COMPARE = ("conductor", "newest", "ledger", "kind", "socket")
 
 
 def _at(ts) -> str:
@@ -155,6 +155,19 @@ def compare(meta, reader: str, handle: str) -> dict:
         old = (row_session_id(top), int(top.get("number") or 0)) if top else None
         found, why = acting_conductor(meta.program(handle, fresh=True))
         new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
+    elif reader == "ledger":
+        # a usage-ledger session's program: the report's --program filter before M1a (program_root only) beside the
+        # one rule posture and the allocator read (rules.program_of_row: the launch stamp first, then a real root)
+        import sqlite3
+        from contextlib import closing
+        from engine.meta.rules import program_of_row
+        from usage_db_quota import default_db
+        with closing(sqlite3.connect(f"file:{default_db()}?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind FROM sessions s LEFT JOIN programs p "
+                              "ON p.id=s.program_root WHERE s.program_root=? OR s.stamp_program=?",
+                              (handle, handle)).fetchall()
+        old = sorted(r[0] for r in rows if r[1] == handle)
+        new = sorted(r[0] for r in rows if program_of_row(r[2], r[1], r[3]) == handle)
     elif reader == "kind":
         import oc_common
         from engine.meta.feeds import WorkflowyRecords

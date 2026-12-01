@@ -15,6 +15,7 @@ import time
 
 import oc_posture as posture
 from oc_running import program_handle
+from engine.meta.rules import program_of_row
 
 DEFAULT_WINDOW = "6h"
 FAMILY_NAMES = {
@@ -38,7 +39,7 @@ def _table_exists(conn, table):
 
 
 def _program(root, stamp, kind):
-    key = posture.program_key(root, stamp, kind)
+    key = program_of_row(stamp, root, kind)
     return program_handle(key) or (key if key and kind == "program" and key == root else None)
 
 
