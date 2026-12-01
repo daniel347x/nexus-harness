@@ -3601,8 +3601,9 @@ class Host:
                       login=None, resume=False):
         """Capture once BEFORE quota admission; all forks reuse the existing parent affinity rule.
 
-        fork_base supplies the actual source record, including its current generation's route. Its existing
-        ownership, snapshot and self-binding checks still apply; fresh work never inherits the caller's login."""
+        The source is the actual base record, including its current generation's route. Self-forks prove their
+        binding here; plain forks retain launch's existing fork_base checks and error order. Fresh work never
+        inherits the caller's login."""
         from .accounts import capture_selection, capture_fork_account
         sid = native_id(execution_id)
         source, decision = None, None
@@ -3611,9 +3612,9 @@ class Host:
             source = self.fork_base(fork_from, sid=sid, cwd=(stored or {}).get('cwd'), role='worker',
                                     self_binding=fork_self_binding)
         elif fork_from is not None:
-            stored = self.store.get('sessions', native_id(fork_from))
-            source = self.fork_base(fork_from, sid=sid, cwd=(stored or {}).get('cwd'),
-                                    role=(stored or {}).get('role'))
+            base_sid = native_id(fork_from)
+            stored = self.store.get('sessions', base_sid)
+            source = self.sessions[base_sid].record if base_sid in self.sessions else stored
         elif resume:
             old = self.store.get('sessions', sid)
             if (old or {}).get('forked_from'):
