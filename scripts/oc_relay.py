@@ -5,11 +5,23 @@ The standing prompt's sha256 is the hex digest of its note's UTF-8 bytes,
 exactly as the Workflowy API returns them: no newline or whitespace normalization.
 YAML fences are extracted as text, then parsed only with yaml.safe_load.
 
-Each evaluation appends one fenced YAML block whose first key is facts.
-It carries leg/evaluation ids, refresh status, session rows, totals, git facts,
-test runs, receipt availability, last errors, done-when runs and reached checks.
-Facts are gathered at F; the one block is serialized after evaluation, before
-any action. The state retains that exact payload for append-only recovery.
+Each evaluation's facts are serialized after evaluation, before any action,
+and the state retains that exact payload for append-only recovery. Legacy
+format (the persisted state field record_format absent, or 1) appends one full
+fenced YAML block whose first key is facts to the leg. Compact format
+(record_format 2, pinned only by an explicit compact records choice at arming;
+a state without the field is legacy, and resume never upgrades it) keeps every
+byte of evidence once: the complete payload is captured as a canonical
+evidence item inside the series' one 🧾 Evidence Anchor Dock — discovered by its
+relay_evidence identity, never a title match — and the leg receives only a
+compact facts summary carrying the evidence handle, one-line check rows with
+locators, and every red or unknown done-when item. C8's run list and C10's
+integrity entries are canonical at facts.claims and facts.git.value.integrity;
+published checks refer to them instead of serializing them again. Evidence is
+published before the summary that points at it, and both the Dock and each
+item are adopted by key and exact staged body after a lost acknowledgement.
+Facts are gathered at F, including (format 2 only) the eligible done-when item
+metadata used by the compact projection.
 """
 from __future__ import annotations
 
@@ -469,6 +481,7 @@ class Landing:
     prompt_digest: str | None = None
     destructive_ruling: dict | None = None
     reopened: set[str] = field(default_factory=set)
+    record_format: int = 1
 
 
 def evidence_record(value: Evidence) -> dict:
@@ -1641,6 +1654,25 @@ class Runtime:
     def replace_slots(self, handle, replacements):
         return asyncio.run(self._replace_slots(handle, replacements))
 
+    async def _create_dock(self, parent, topic, description):
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            reply = await wf.call("anchor", "dock.create",
+                                  {"parent_handle": parent, "topic": topic, "description": description,
+                                   "local": True})
+        value = json.loads(reply) if isinstance(reply, str) else reply
+        if not isinstance(value, dict) or value.get("success") is False or value.get("error"):
+            raise RuntimeError(f"Evidence Dock creation was not acknowledged: {str(reply)[:300]}")
+        detail = value.get("detail") or {}
+        handle = detail.get("uuid") or (detail.get("root_node_ids") or [None])[0]
+        if not handle:
+            raise RuntimeError(f"Evidence Dock creation returned no handle: {str(reply)[:300]}")
+        return handle
+
+    def create_dock(self, parent, topic, description) -> str:
+        """The one thin Dock adapter: the canonical anchor.dock.create surface, local."""
+        return asyncio.run(self._create_dock(parent, topic, description))
+
     def validate_agent(self, agent: str) -> None:
         import oc_backend
         import oc_quick
@@ -2160,16 +2192,293 @@ def run_command(command: str, worktree: str) -> Evidence:
                   "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
 
 
+# ------------------------------------------------- relay records (U4: evidence once)
+
+EXCERPT_LINES = 12
+EXCERPT_CHARACTERS = 2000
+
+
+def record_format_of(state) -> int:
+    """The persisted format field decides every subsequent writer; a state without it is legacy."""
+    return 2 if isinstance(state, dict) and state.get("record_format") == 2 else 1
+
+
+def relay_identity(note: str, key: str) -> dict | None:
+    """The first relay identity fence of a note, or None; never a loose title match."""
+    for fence in yaml_fences(note):
+        try:
+            value = yaml.safe_load(fence.body)
+        except yaml.YAMLError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get(key), dict):
+            return value[key]
+    return None
+
+
+def closing_excerpt(text: str, *, lines: int, characters: int) -> tuple[str, int, int]:
+    """A source-suffix excerpt with its original counts: (tail, line count, character count).
+
+    Lines are counted with splitlines(), characters with Python string length,
+    and the tail preserves the source's own line endings through
+    splitlines(keepends=True), bounded to the last `lines` lines and at most
+    `characters` characters. The counts describe the retained body, never the
+    tail; this is an excerpt rule for publication, not a read limit.
+    """
+    kept = text.splitlines(keepends=True)
+    tail = "".join(kept[-lines:])
+    if len(tail) > characters:
+        tail = tail[-characters:]
+    return tail, len(text.splitlines()), len(text)
+
+
+def diff_stat_total(stat) -> str:
+    """The one-line diff-stat total; the complete stat and inventory stay in evidence."""
+    lines = [line for line in (stat or "").splitlines() if line.strip()]
+    return lines[-1].strip() if lines else ""
+
+
+def done_when_items(ctx: Landing) -> object:
+    """The eligible C8 items in claim_items order, as projection metadata only.
+
+    With no valid addendum the collection is unavailable, never a guessed list
+    of claimed work. It changes neither which commands run nor which pieces
+    are credited.
+    """
+    if ctx.addendum is None:
+        return {"status": "unavailable", "detail": "The addendum could not be read"}
+    try:
+        claimed = set(ctx.addendum["pieces_done"])
+    except (KeyError, TypeError):
+        return {"status": "unavailable", "detail": "The addendum's claimed pieces could not be read"}
+    return [{"piece": pid, "id": item["id"], "kind": item["kind"], "run": item["run"],
+             "expect": item["expect"]}
+            for pid, item in claim_items(ctx.plan["pieces"], claimed, ctx.done)]
+
+
+def issue_row(item: dict, run: dict | None, state: str, evidence: str) -> dict:
+    """One red or unknown done-when item: exact identities, original counts, closing excerpt.
+
+    An unavailable channel or exit reads unknown, never an empty string or
+    zero; any actually available partial channel is retained. excerpted is
+    false only when no excerpt could be made at all, and it never turns an
+    unknown observation into an available one.
+    """
+    row = {"id": item.get("id"), "piece": item.get("piece"), "kind": item.get("kind"),
+           "run": item.get("run"), "expect": item.get("expect"), "result": state}
+    excerpted = False
+    for channel in ("stdout", "stderr"):
+        text = run.get(channel) if isinstance(run, dict) else None
+        if isinstance(text, str):
+            tail, lines, characters = closing_excerpt(text, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)
+            row[f"{channel}_lines"], row[f"{channel}_chars"], row[f"{channel}_tail"] = lines, characters, tail
+            excerpted = True
+        else:
+            row[f"{channel}_lines"] = row[f"{channel}_chars"] = row[f"{channel}_tail"] = "unknown"
+    exit_code = run.get("exit") if isinstance(run, dict) else None
+    row["exit"] = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else "unknown"
+    row["excerpted"] = excerpted
+    if isinstance(run, dict):
+        row["evidence"] = {"handle": evidence, "section": "facts.claims", "key": item.get("id")}
+    else:
+        # An unavailable run's retained explanation is the C8 record in evidence.
+        row["evidence"] = {"handle": evidence, "section": "facts.checks", "key": "C8"}
+    return row
+
+
+def done_when_summary(facts: dict, result: dict, evidence: str) -> tuple[dict, list]:
+    """Counts plus every red or unknown item, classified with the existing claim_matches.
+
+    An item after C8's early return is explicitly not reached, never green; a
+    valid eligible item with an unavailable run is unknown; when C8 itself was
+    not reached the counts say so instead of inventing green items.
+    """
+    items = facts.get("done_when_items")
+    if not isinstance(items, list):
+        detail = items.get("detail", "") if isinstance(items, dict) else ""
+        return {"status": "unavailable",
+                "detail": detail or "The done-when item collection is unavailable"}, []
+    counts = {"eligible": len(items), "attempted": 0, "green": 0, "red": 0, "unknown": 0, "not_reached": 0}
+    issues = []
+    c8 = next((check for check in result.get("checks") or [] if check.get("id") == "C8"), None)
+    executed = c8 is not None and c8.get("status") != "n/a"
+    claims = {run.get("id"): run for run in facts.get("claims") or [] if isinstance(run, dict)}
+    red_position = None
+    if executed:
+        for position, item in enumerate(items):
+            run = claims.get(item.get("id"))
+            if run is not None and not claim_matches(item, run):
+                red_position = position
+                break
+    for position, item in enumerate(items):
+        if not executed or (red_position is not None and position > red_position):
+            state = "not_reached"
+        else:
+            run = claims.get(item.get("id"))
+            if run is None:
+                state = "unknown"
+            elif claim_matches(item, run):
+                state = "green"
+            else:
+                state = "red"
+        counts[state] += 1
+        if state != "not_reached":
+            counts["attempted"] += 1
+        if state in ("red", "unknown"):
+            issues.append(issue_row(item, claims.get(item.get("id")), state, evidence))
+    if not executed:
+        counts["detail"] = ("C8 was not reached" if c8 is None
+                            else (c8.get("detail") or "C8 was reached but did not execute commands"))
+    return counts, issues
+
+
+def compact_leg_summary(facts: dict, result: dict, evidence: str) -> dict:
+    """The compact facts summary a reading seat gets; never a second evidence authority.
+
+    Base, head and tree preserve their availability; the git row carries a
+    one-line diff-stat total and the changed-file count, with the complete
+    stat and inventory in evidence. Each reached check is one row with its
+    locator, no data body. Sessions and totals are the measured projection,
+    not raw call or tool rows.
+    """
+    git_record = facts.get("git") or {}
+    if git_record.get("status") == "available":
+        value = git_record.get("value") or {}
+        git = {"status": "available", "base": value.get("base"), "head": value.get("head"),
+               "tree": value.get("tree"), "files": len(value.get("files") or []),
+               "diff_stat": diff_stat_total(value.get("diff_stat"))}
+    else:
+        git = {"status": git_record.get("status", "unknown"), "detail": git_record.get("detail", "")}
+    checks = [{"id": check.get("id"), "status": check.get("status"), "reason": check.get("reason", ""),
+               "evidence": {"handle": evidence, "section": "facts.checks", "key": check.get("id")}}
+              for check in result.get("checks") or []]
+    counts, issues = done_when_summary(facts, result, evidence)
+    return {"record_format": 2, "leg": facts.get("leg"), "evaluation": facts.get("evaluation"),
+            "evidence": evidence, "git": git, "sessions": facts.get("sessions"),
+            "totals": facts.get("totals"), "checks": checks, "done_when": counts, "issues": issues}
+
+
+def evaluation_evidence_note(facts: dict, record: dict) -> str:
+    """The canonical evaluation body: relay identity first, then the complete facts payload.
+
+    C8's run list and C10's integrity entries are the only normalized fields:
+    their canonical bodies live at facts.claims and facts.git.value.integrity,
+    and the published checks refer to them instead of serializing them again.
+    The live table object and the operational state keep their values.
+    """
+    body = copy.deepcopy(facts)
+    for check in body.get("checks") or []:
+        if check.get("id") == "C8" and check.get("data") is not None:
+            check["data"] = {"ref": "facts.claims"}
+        elif check.get("id") == "C10" and check.get("data") is not None:
+            check["data"] = {"ref": "facts.git.value.integrity"}
+    return ("```yaml\n" + yaml.safe_dump({"relay_record": record}, sort_keys=False, allow_unicode=True) + "```\n"
+            + "```yaml\n" + yaml.safe_dump({"facts": body}, sort_keys=False, allow_unicode=True) + "```\n")
+
+
+def evidence_dock_description(state: dict) -> str:
+    """The evidence Dock's identity note; bulk evidence and narrative live under it, not on it."""
+    return ("```yaml\n" + yaml.safe_dump(
+        {"relay_evidence": {"record_format": 2, "series": state["series"]}},
+        sort_keys=False, allow_unicode=True) + "```\n")
+
+
+# @beacon[
+#   id=oc-relay@ensure_evidence_home,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Finds or creates the one evidence Dock per compact series under the series lock, adopting the relay_evidence marker match after a lost acknowledgement.,
+# ]
+def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool = True) -> str:
+    """The one LOCAL 🧾 Evidence Anchor Dock of a compact-format series.
+
+    Discovery and creation are serialized by the existing per-series lock; the
+    lock is never held across commands, model starts or waits, and it is
+    released before the later state updates that acquire it again. A lost
+    create acknowledgement is recovered by re-reading the series' children
+    and their identity notes and adopting the matching Dock, never creating a
+    second one. The standalone pre-screen coordinates under the same lock with
+    journal=False, saving neither state nor a revision.
+    """
+    with store.locked() as lock:
+        state = store._load(lock)
+        require(state is not None, "The series has not been armed")
+        home = (state.get("records") or {}).get("evidence_home")
+        if home:
+            return home
+        for child in runtime.children(state["series"]):
+            _, note = runtime.read(child["uuid"])
+            identity = relay_identity(note, "relay_evidence")
+            if identity and identity.get("series") == state["series"] and identity.get("record_format") == 2:
+                home = child["uuid"]
+                break
+        if home is None:
+            home = runtime.create_dock(state["series"], f"🧾 Evidence · S{state['n']}",
+                                        evidence_dock_description(state))
+        if journal:
+            state.setdefault("records", {})["evidence_home"] = home
+            store._save(lock, state)
+        return home
+
+
+def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, body: str) -> str:
+    """Capture one evidence item, or adopt the same key and exact staged body.
+
+    A same-key item with a different body is a publication error, never an
+    overwrite. A lost capture acknowledgement is recovered by reading the
+    home's children back and matching the key.
+    """
+    for child in runtime.children(home):
+        _, note = runtime.read(child["uuid"])
+        identity = relay_identity(note, "relay_record")
+        if identity and identity.get("key") == record["key"]:
+            if note.strip() != body.strip():
+                raise RuntimeError(
+                    f"Evidence publication conflict: {record['key']} is already retained with a different body")
+            return child["uuid"]
+    return runtime.capture(home, name, body)
+
+
+def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict, leg: dict,
+                               pending: dict, facts: dict, result: dict) -> None:
+    """Publish the canonical evidence item first, then the compact leg summary.
+
+    The evaluation is marked written only after both publications are
+    acknowledged or read back as present: a lost acknowledgement anywhere
+    leaves it unwritten with its evidence retained and adoptable by key and
+    exact staged body. A BACK lands another evaluation on the same leg; each
+    keeps its own evidence item and summary, and neither replaces the other.
+    """
+    home = ensure_evidence_home(store, runtime)
+    key = f"evaluation/{series_core(state['series'])}/{leg['leg']}/{pending['number']}"
+    record = {"record_format": 2, "kind": "evaluation", "series": state["series"], "key": key}
+    name = f"🧾 Evidence · S{state['n']} · leg {leg['leg']} · evaluation {pending['number']}"
+    handle = (pending.get("evidence") or {}).get("handle")
+    if not handle:
+        handle = publish_evidence_item(runtime, home, name, record, evaluation_evidence_note(facts, record))
+        pending["evidence"] = {"handle": handle, "key": key}
+        save_leg(store, leg)
+    summary = compact_leg_summary(facts, result, handle)
+    text = "```yaml\n" + yaml.safe_dump({"facts": summary}, sort_keys=False, allow_unicode=True) + "```\n"
+    _, note = runtime.read(leg["socket"])
+    if text not in note:
+        runtime.append(leg["socket"], text)
+    pending["written"] = True
+    leg["facts"] = facts
+    save_leg(store, leg)
+
+
 # @beacon[
 #   id=oc-relay@build_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader.,
+#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader; format 2 adds the eligible done-when item metadata the compact projection reads.,
 # ]
 def build_facts(ctx: Landing, leg: dict) -> dict:
     facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
              "receipts": evidence_record(ctx.receipts), "sessions": None, "totals": None, "tests": None,
              "last_errors": None, "claims": [], "attempts": leg.get("attempts", [])}
+    if ctx.record_format == 2:
+        facts["done_when_items"] = done_when_items(ctx)
     if ctx.ledger.status != "available":
         return facts
     data = ctx.ledger.value
@@ -2199,6 +2508,12 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
     return facts
 
 
+# @beacon[
+#   id=oc-relay@append_evaluation_facts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes one evaluation per landing: legacy appends the full facts fence to the leg, format 2 captures the canonical evidence item once per key and appends only the compact summary.,
+# ]
 def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
     pending = leg["evaluation_pending"]
     if pending.get("written"):
@@ -2207,6 +2522,10 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
     facts.update(evaluation=pending["number"], checks=result["checks"])
     pending.update(facts=facts, result=result)
     save_leg(store, leg)
+    state = store.read()
+    if record_format_of(state) == 2:
+        publish_compact_evaluation(store, runtime, state, leg, pending, facts, result)
+        return
     text = "```yaml\n" + yaml.safe_dump({"facts": facts}, sort_keys=False, allow_unicode=True) + "```\n"
     _, note = runtime.read(leg["socket"])
     if text not in note:
@@ -3051,7 +3370,8 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                               "detail": "A resumed landed leg needs no live stall observation"})),
                           state["spills"], state["pending"], len(state["legs"]), state["options"]["legs"],
                           prompt_digest=state["standing_prompt"]["sha256"], reopened=set(state["reopened"]),
-                          destructive_ruling=leg.get("destructive_ruling"))
+                          destructive_ruling=leg.get("destructive_ruling"),
+                          record_format=record_format_of(state))
             pending_eval = leg.get("evaluation_pending")
             if not pending_eval:
                 pending_eval = {"number": len(leg.get("evaluations", [])) + 1}
