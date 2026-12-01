@@ -793,7 +793,8 @@ class ReadAloudStore:
 
         `voice_id` re-voices this request only: the item's captured model, voice settings and output format still
         decide the sound, and its audio goes in a lazy per-voice variant (keyed by synthesis identity, so identical
-        requests share one flight and one file) instead of the saved part. Nothing about the item changes.
+        requests share one flight and one file) instead of the saved part. Saved words, parts, captured voice and text
+        generation stay unchanged; use/cost metadata still records the request.
         Matching generations use the existing per-part flight/cache; unpinned callers (including cue) are unchanged.
         New items voice saved speech, legacy items their original text. No old-generation MP3 retention is promised.
         """

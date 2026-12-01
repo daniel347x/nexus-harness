@@ -1134,8 +1134,22 @@
   }
 
   // All mounted settings surfaces share successful server reads/writes, not another saved preference.
-  let settingsSnapshot = null, settingsWrites = Promise.resolve(), settingsRevision = 0;
+  let settingsSnapshot = null, settingsWrites = Promise.resolve(), settingsRevision = 0, voiceChannel;
   const settingsListeners = new Set();
+  function voicePreferenceUpdates() {
+    if (voiceChannel !== undefined) return voiceChannel;
+    try { voiceChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('opc-read-aloud-voice') : null; }
+    catch (_) { voiceChannel = null; }
+    // The desktop settings and conversation player live in separate frames. A notice triggers a normal server read,
+    // not another preference store or a live switch in the receiving player. No key or configuration is broadcast.
+    if (voiceChannel) voiceChannel.onmessage = () => {
+      const revision = settingsRevision;
+      void api('GET', '/api/read-aloud/settings').then(got => {
+        if (revision === settingsRevision) publishSettings(got);
+      }, () => {});
+    };
+    return voiceChannel;
+  }
   function publishSettings(got) {
     settingsSnapshot = got;
     for (const listener of settingsListeners) {
@@ -1149,7 +1163,11 @@
     const work = settingsWrites.catch(() => {}).then(() => api('POST', '/api/read-aloud/settings', { schemaVersion: 1, ...payload }));
     settingsWrites = work;
     // Each answer is the actual saved preference at that point in the serialized queue, even if a later save fails.
-    return work.then(publishSettings);
+    return work.then(got => {
+      publishSettings(got);
+      if (Object.hasOwn(payload, 'voiceId')) voicePreferenceUpdates()?.postMessage(null);
+      return got;
+    });
   }
 
   // @beacon[
@@ -1159,6 +1177,7 @@
   //   comment=Direct live voice picker uses the same account catalogue and serialized private settings writer as the save-only settings panels. Selection and inline status distinguish the active reading voice from pending synthesis or a separately saved preference. Catalogue save and switch failures stay explicit without blocking another choice.,
   // ]
   function playerVoiceControl(view) {
+    voicePreferenceUpdates();
     const doc = view.doc, box = element(doc, 'div', null, 'ra-player-voice');
     const select = element(doc, 'select', null, 'ra-voice', { 'aria-label': 'Reading voice' });
     const refresh = element(doc, 'button', '↻', 'ra-voice-refresh', { type: 'button', 'aria-label': 'Reload account voices', title: 'Reload account voices' });
@@ -1226,6 +1245,7 @@
   //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown and shared successful settings updates. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech. Rewrite settings local listening preferences prompt reset and warnings keep their existing owners; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
+    voicePreferenceUpdates();
     const win = doc.defaultView || globalThis;
     const box = element(doc, 'details', null, 'ra-settings');
     const body = element(doc, 'div', null, 'ra-settings-body');

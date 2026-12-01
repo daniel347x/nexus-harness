@@ -813,6 +813,21 @@
     };
     await scenario('phone live voice switching',async()=>{const C=build('off');await liveVoiceChecks('phone',phoneOpen,C);});
     await scenario('desktop live voice switching',async()=>{const C=build('off');await liveVoiceChecks('desktop',deskOpen,C);});
+    await scenario('voice preference across live frames',async()=>{
+      build('off');await blank();
+      const p=await phone();await p.ready();const q=await desktop();await q.open('s1','Delta answer');
+      const P=phoneP(p),Q=deskP(q);P.speak('Alpha');Q.speak('Alpha');
+      await until(()=>P.w.opcReadAloud.current?.player?.playing&&Q.w.opcReadAloud.current?.player?.playing,'both voice frames playing');
+      Q.w.document.querySelector('.ra-gear').click();
+      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v','already open second settings');
+      const original=Q.w.opcReadAloud.current.audio.src,select=P.w.document.querySelector('.ra-voice');
+      await until(()=>select.options.length===2,'first frame account list');
+      select.value='v-other';select.dispatchEvent(new P.w.Event('change'));
+      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other','cross-frame saved preference');
+      check('voice: an already open settings panel in another real frame updates without re-voicing that frame',
+        Q.w.opcReadAloud.current.audio.src===original&&Q.w.opcReadAloud.current.player.voice.voiceId==='v'&&
+        Q.w.document.querySelector('.ra-voice').value==='v'&&/Saved for future readings: Other voice/.test(Q.w.document.querySelector('.ra-voice-status').textContent)&&F.errors.length===0);
+    });
     const continuityChecks=async(dev,open,C)=>{
       const P=await open(),w=P.w,d=w.document;
       RA.content={[contentKey(C,'Alpha')]:Array.from({length:6},(_,i)=>'## Topic '+(i+1)+'\n\nExact words in block '+(i+1)+'.')};

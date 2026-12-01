@@ -2381,6 +2381,32 @@ test('player voice: account refresh and preference save failures retain named ch
 function choosePlayerVoice(rig, id) {
   const select = rig.page.body.querySelector('.ra-voice'); select.value = id; select.onchange();
 }
+test('player voice: an already mounted settings panel in another frame reads the shared saved preference without re-voicing its own reading', async () => {
+  const channels = new Set(), notices = [];
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this); }
+    postMessage(data) { notices.push(data); for (const other of channels) if (other !== this && other.name === this.name) queueMicrotask(() => other.onmessage?.({ data })); }
+  }
+  const globals = { BroadcastChannel: Channel };
+  const first = documentRig({ settingsView: LIVE_VOICES, globals }), second = documentRig({ settingsView: LIVE_VOICES, globals });
+  const server = first.context.fetch, local = second.context.fetch;
+  second.context.fetch = (url, init) => url === '/api/read-aloud/settings' ? server(url, init) : local(url, init);
+  const spec = { ...NATIVE, text: 'Captured voice in two independent frames.' };
+  for (const rig of [first, second]) rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const one = first.api.open({ ...spec, doc: first.page.doc }), two = second.api.open({ ...spec, doc: second.page.doc });
+  const host = new second.page.Node('div'); second.page.body.append(host);
+  second.api.settingsPanel(host, { doc: second.page.doc, open: true });
+  try {
+    await until(() => one.player?.playing && two.player?.playing); await settle();
+    const source = two.audio.src;
+    choosePlayerVoice(first, 'voice-c'); await settle();
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-c');
+    assert.equal(two.player.voice.voiceId, 'voice-a'); assert.equal(two.audio.src, source);
+    assert.match(second.page.body.querySelector('.ra-voice-status').textContent, /Saved for future readings: Gamma/);
+    assert.deepEqual(notices, [null], 'only an invalidation notice crosses frames, never private settings');
+  } finally { first.close(); second.close(); }
+});
+
 function voiceFixture(options = {}) {
   const rig = documentRig({ seconds: 100, voiceSeconds: { 'voice-a': 100, 'voice-b': 200, 'voice-c': 50 },
     settingsView: LIVE_VOICES, ...options });

@@ -3820,11 +3820,28 @@ and read by ElevenLabs in a pop-over player.
   acquires a fresh stream in recording mode; ordinary dictations without intervening playback still reuse their stream.
   **Earpiece requested** uses a genuine labelled receiver output when `enumerateDevices()` exposes one and the audio
   element supports `setSinkId` (newer Safari), with `play-and-record`; it never acquires a microphone for this.
-  Otherwise it makes only a best-effort session request: iOS may keep the loud speaker. The caption distinguishes
+  Otherwise it makes only a best-effort session request: iOS may keep the loud speaker. **Output details** below the
+  player's output/voice row (the ordinary caption in settings) distinguishes
   an accepted receiver sink from a missing or refused one; none of these APIs detects where sound actually comes out.
   **Loud speaker** clears any explicit receiver sink and requests `playback`; connected headphones or Bluetooth can take priority. A missing API or a refused request is
-  stated beside the switch, never disguised as confirmed physical routing and never a refusal to play. Both choices
+  stated in those details, never disguised as confirmed physical routing and never a refusal to play. Both choices
   remain available. Reload `/m` for these browser assets; no server restart is needed.
+- **Live voice audition:** the named account dropdown sits to the right of **Loud speaker / Earpiece requested** on
+  the phone, replacing its caption, and below the transport on desktop. Choose while listening to hear the same saved
+  words in that voice after synthesis, without closing, rewriting or seeking manually. It keeps the current block and
+  maps your fraction through that block onto the new voice's measured duration; old-voice durations are discarded.
+  The selected option and inline line distinguish the active reading voice, a pending switch, a failure and a separately
+  saved future preference. Rapid choices take effect immediately as requests; the newest wins late audio or errors.
+  A paused reading stays paused. Pause, Stop and close win a pending switch. A failed switch restores the previous
+  voice and place paused; choose again or press Play. A failed preference save is reported separately and does not
+  prevent the current audition. No confirmation or cost warning is added.
+  The choice saves through the same private voice preference as all Read Aloud settings and updates mounted settings
+  dropdowns. Only this direct player control re-voices current speech; the global and player's ⚙ settings remain
+  save-only. An explicit audition carries through internal sections, Read & next, Next unread, Auto-play and the ★ items
+  walk, including warmed audio. A fresh player opened on a saved reading still uses its captured voice until an explicit
+  switch. Text, captured voice/generation, other devices and unrelated readings are not replaced. Old-voice MP3s remain
+  available within the existing LRU cache. Reload the pages after the guarded pane-server restart for this update;
+  native iPhone timing and sound still require device acceptance.
 - **Block continuity after an interruption:** normal next blocks request playback on the same unlocked element without
   waiting for a delayed metadata event; nonzero seeks still wait for their exact position. A queued old-source pause
   cannot overwrite the state of a new block already playing. Returning to the foreground or restoring the page retries
@@ -3958,14 +3975,16 @@ and read by ElevenLabs in a pop-over player.
   overrides, not Refine's. Then **↻ Regenerate**; a page reload alone does not update an overridden prompt or saved reading.
   The desktop Prompt editor can still restore/edit each part separately.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
-  its parts, the voice and how it was made; `audio/<id>/<n>.mp3`), keyed by backend + conversation + message + part
+  its parts, the voice and how it was made; `audio/<id>/<n>.mp3`, with explicit voice variants at
+  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend + conversation + message + part
   (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
   incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
   every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
   recently used items lose their audio past `cache_max_mb` (default 2,048 MB), and at most 3,000 items are kept; delete the folder
   to clear it. One lazy in-memory item/audio-size index replaces the per-synthesis disk inventory. Use timestamps update
-  in memory on every read; use-only writes happen at most once a minute per item. Existing parts, voices and MP3s are not migrated.
+  in memory on every read; use-only writes happen at most once a minute per item. The index counts both original and
+  variant audio, including after restart, and item audio eviction removes both. Existing parts, voices and MP3s are not migrated.
 - **ElevenLabs is called by the server only** (`read_aloud.py`), with the widget's request: Multilingual v2,
   stability 0.5, similarity 0.75, speed 1.2. New parts never merge paragraphs; a long paragraph splits at sentence/word
   boundaries up to 600 characters (or `chunk_chars` if smaller), with its headings attached to its first piece. A short
@@ -3993,8 +4012,9 @@ and read by ElevenLabs in a pop-over player.
   `configPath` is shown there: voice id/name are real preferences in `~/.config/opencode-companion/elevenlabs.json`,
   alongside the server-only key, not a second Engine Room settings system or a browser-only default.
   **Speech model:** the account's TTS models, else a fixed list; default `eleven_multilingual_v2`. A new voice or model
-  applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
-  Changing the choice never interrupts current speech, deletes a reading or rewrites it automatically. Newly requested
+  applies to readings made from then on. Opening a saved reading keeps its captured voice; the direct player dropdown
+  can switch that reading live without Regenerate. Changing a settings dropdown never interrupts current speech,
+  deletes a reading or rewrites it automatically. Newly requested
   lead-ins and countdown cues use the current choice through the server's text/voice cache; old legacy cue items stay
   untouched, but no page-global clip can hold their old voice over a successful save. Account reads occur on Test or
   catalogue load/refresh; synthesis occurs only for playback.
@@ -4035,7 +4055,12 @@ and read by ElevenLabs in a pop-over player.
     and rejects replacement across synthesis too. A different timestamp is a different generation even with the same
     id/source hash: HTTP 409 `replaced`, not replacement MP3 bytes. Same-generation appends, ordinary refetch and MP3/cache/
     seconds headers are unchanged. Old unpinned callers, preparation's cache warm and both cue paths keep their existing
-    interfaces; no saved key, part, voice/audio format, index or cache owner changes.
+    interfaces. Optional `voiceId` explicitly re-voices one part with the captured model, voice settings and output format;
+    it does not update the saved voice or text generation. Each synthesis identity has its own cached MP3 and flight;
+    selecting the captured voice reuses its ordinary part. Response duration/cache headers describe the requested voice,
+    while item chunk metadata continues to describe the captured voice. The current player and its warm preparation
+    carry an explicit audition voice; ordinary callers omit it and replay the original. Another device's pinned reading
+    is not invalidated by a voice switch. Both cache paths retain the same LRU owner and genuine replacement checks.
 - **Document sectioner API and player admission:** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
   The phone and desktop conversation pages load it before the existing player for native long-source admission. It owns
   no player, DOM or shell bridge; this does not add a live View opener/host. `section(text, {gatheredTags: false})` synchronously
