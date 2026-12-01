@@ -11,7 +11,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const files=['m.html','m.css','older-manager.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
-      'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','conversation-reader.js','conversation-selection.js','m.js'];
     const [html,css,olderCss,...scripts]=await Promise.all(files.map(read));
