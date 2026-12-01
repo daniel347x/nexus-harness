@@ -213,6 +213,10 @@ class ProgramFilter(unittest.TestCase):
             self.assertEqual({r["program"]: r["round_trips"] for r in whole["programs"]},
                              {"[ap:STAMP1]": 2, "[ap:ROOT01]": 1, "job:x": 1})     # outside any program: its own root
             self.assertIn("| [ap:STAMP1] | 2 |", render(whole))
+            # the program by role by model matrix: the same rule groups it (5b of [ap:AATW97]), one table, one answer
+            self.assertEqual({r["program"]: r["round_trips"] for r in whole["matrix"]},
+                             {"[ap:STAMP1]": 2, "[ap:ROOT01]": 1, "job:x": 1})
+            self.assertIn("| [ap:STAMP1] | implementer |", render(whole))
             clause, params = where_clause(0, 1, sessions=["a", "b"])
             self.assertEqual((clause, params), ("timestamp>=? AND timestamp<? AND session_id IN (SELECT value FROM "
                                                 "json_each(?))", [0, 1, '["a", "b"]']))

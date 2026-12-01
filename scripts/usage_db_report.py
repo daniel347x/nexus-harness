@@ -11,7 +11,8 @@ from usage_db_prices import FAST_MULTIPLIER, glm_cost
 from engine.meta.rules import program_of_row
 
 TOKENS = ("cache_read", "cache_write", "input_uncached", "output", "reasoning", "context_tokens", "total_tokens")
-AXES = ("program_root", "seat_role", "provider", "model", "thinking_level", "service_tier")
+# the matrix's axes: "program" is each row's program by Meta's one rule (make_report fills it: program_of_row)
+AXES = ("program", "seat_role", "provider", "model", "thinking_level", "service_tier")
 
 
 def iso(stamp):
@@ -336,7 +337,7 @@ def conductor_loading(db, since, until, **filters):
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; the per-program totals are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; the per-program totals and the program by role by model matrix are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     asked = dict(filters)          # what the report says it was filtered by: never the resolved session list
@@ -967,7 +968,7 @@ def render(report, detail=True):
         lines += ["", "## Program × seat type × model × thinking level", "", "Cache read, context and total distributions are min / mean / median / p90 / max, in thousands of tokens. Other token columns are totals in millions. Full per-class distributions are also in JSON.", "", "| Program | Seat type | Provider / model | Level | Tier | Trips | Trips / hour | Cache read KT distribution | Context KT distribution | Total KT distribution | Write M | Fresh M | Output M | Reasoning M |", "|---|---|---|---|---|---:|---:|---|---|---|---:|---:|---:|---:|"]
         for r in report["matrix"]:
             dist = lambda k: " / ".join(number(r["tokens"][k][s] / 1000 if r["tokens"][k][s] is not None else None, 1) for s in ("min", "mean", "median", "p90", "max"))
-            lines.append("| " + " | ".join([r["program_root"], r["seat_role"], r["provider"] + "/" + r["model"], r["thinking_level"], r["service_tier"], str(r["round_trips"]), number(r["round_trips_per_seat_hour"]), dist("cache_read"), dist("context_tokens"), dist("total_tokens"), *[number(r["tokens"][k]["total"] / 1e6 if r["tokens"][k]["total"] is not None else None, 3) for k in TOKENS[1:5]]]) + " |")
+            lines.append("| " + " | ".join([r["program"], r["seat_role"], r["provider"] + "/" + r["model"], r["thinking_level"], r["service_tier"], str(r["round_trips"]), number(r["round_trips_per_seat_hour"]), dist("cache_read"), dist("context_tokens"), dist("total_tokens"), *[number(r["tokens"][k]["total"] / 1e6 if r["tokens"][k]["total"] is not None else None, 3) for k in TOKENS[1:5]]]) + " |")
     lines += ["", "## GLM Flash targets", "", f"A {report['weekly_glm_credits']:,.0f}-credit week, each seat running {report['hours_per_seat']:g} hours per week. Fractional seats are duty cycle: 0.1 means one seat for one tenth of those hours. Prices are exact; unchanged workload and cadence are conditional. Calendar-week seats use 20 peak and 148 off-peak hours when each seat runs all 168 hours.", "", "| Seat type | Observed source model | Level | Calls | Flash credits / hour, peak | Off-peak | Parallel seats, peak | Off-peak | Calendar-week seats |", "|---|---|---|---:|---:|---:|---:|---:|---:|"]
     for r in report["glm_targets"]:
         lines.append("| " + " | ".join([r["seat_role"], r["source_provider"] + "/" + r["source_model"], r["thinking_level"], str(r["sample_calls"]), number(r["flash_peak_credits_per_seat_hour"]), number(r["flash_offpeak_credits_per_seat_hour"]), number(r["parallel_seats_peak"], 3), number(r["parallel_seats_offpeak"], 3), number(r["parallel_seats_calendar_week"], 3)]) + " |")
