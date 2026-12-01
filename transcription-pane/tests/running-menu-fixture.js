@@ -530,7 +530,7 @@
       api.state.seals.notes.set(scaleCore(1), {state: 'missing', root_archived: false});
       api.state.seals.notes.set(scaleCore(2), {state: 'ok', note_archived: true, root_archived: true});
       api.inventory(true); strip.tick(true);
-      const held = source.contentWindow.opcSidebar.recent().items, heldPrograms = held.filter(item => ['full', 'quick'].includes(item.kind));
+      const heldRecent = source.contentWindow.opcSidebar.recent().items, heldPrograms = heldRecent.filter(item => ['full', 'quick'].includes(item.kind));
       const sealed = item => item.key.startsWith('p:') && !!fx.seals.sealed[item.key.slice(2)];
       const unsealed = heldPrograms.filter(item => !sealed(item)), activeKeys = runningKeys();
       check(label + ' the existing loaded source supplies more than 100 finished programs without its old pre-filter truncation', heldPrograms.length > 100);
@@ -563,7 +563,7 @@
       await api.loadStars(); await api.loadShowcase(); strip.tick();
       for (const kind of ['Pinned', 'Favorites', 'All', 'Programs']) {
         choose(kind);
-        const matching = held.filter(item => !sealed(item) && (kind === 'Programs' ? ['full', 'quick'].includes(item.kind) :
+        const matching = heldRecent.filter(item => !sealed(item) && (kind === 'Programs' ? ['full', 'quick'].includes(item.kind) :
           kind === 'Pinned' ? api.runningEntry(item.key)?.pinned : kind === 'Favorites' ? api.runningEntry(item.key)?.starred : true));
         expectKeys('Hide sealed composes with ' + kind + ' before the count', matching.slice(0, 100).map(item => item.key));
       }
