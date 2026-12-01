@@ -37,6 +37,10 @@
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
     const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
     if(!init?.method || init.method==='GET'){S.gets.push(url);
+      // One item's saved copy, as /api/item-stars?key= answers: its entry and the whole saved text kept with it. Inert:
+      // it is the index's own excerpt, never a second store, so a ★ entry's Read aloud has a saved reading to open.
+      if(q.key && !q.versions){const entry=S.stars[q.key] || S.retained[q.key] || null;
+        return {status:200,data:{schemaVersion:1,...(entry?{entry}:{}),body:{kind:'message',text:entry?.excerpt || 'Saved copy of this item.'}}};}
       if(q.key)return {status:404,data:{schemaVersion:1,status:'missing',error:'missing'}};
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});}
     const body=JSON.parse(init.body);S.posts.push(body);
@@ -53,6 +57,30 @@
       return ok({...reply(body.key),outcome:'applied',current:words,snapshotRevision:String(S.rev)});
     }
     return {status:400,data:{schemaVersion:1,status:'bad',error:'not in this fixture'}};
+  };
+  // /api/read-aloud/*, as the pane server answers it: every message has a saved, complete one-part reading, and its
+  // audio is inert bytes. No context read, no rewrite and no provider call is ever permitted here, so a player opened by
+  // a rounds row, its menu or the head's Play unread only ever looks up a saved reading. RA.audio counts the platform
+  // Audio elements the actual player made: exactly one per open, so an open that never happened shows as no growth.
+  const RA={itemGets:[],audioPosts:[],cuePosts:[],settingsGets:[],audio:[]};
+  window.RA=RA;
+  window.readAloudDesk=(url,init)=>{
+    const u=new URL(url,location.href);
+    const config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
+    if(u.pathname==='/api/read-aloud/item'&&(!init?.method||init.method==='GET')){
+      const key=Object.fromEntries(u.searchParams);RA.itemGets.push(key);
+      const text='Saved reading of '+key.message+'.';
+      return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+key.message,config,
+        item:{id:'item-'+key.message,key,sourceHash:'0'.repeat(64),text,chunks:[{index:0,text,chars:text.length,seconds:3}],
+          meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};
+    }
+    if(u.pathname==='/api/read-aloud/audio'){const body=JSON.parse(init?.body||'{}');RA.audioPosts.push(body.id);return {audio:3};}
+    if(u.pathname==='/api/read-aloud/cue'&&init?.method==='POST'){const body=JSON.parse(init?.body||'{}');RA.cuePosts.push(body.text||'');return {audio:1,lead:true};}
+    if(u.pathname==='/api/read-aloud/settings'){RA.settingsGets.push(url);return {data:{schemaVersion:1,backend:'read-aloud',configured:true,
+      key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',configPath:'/private-fixture/elevenlabs.json',modelId:'eleven_multilingual_v2',
+      defaultModelId:'eleven_multilingual_v2',voices:null,models:[],rewrite:{provider:null,model:null,thinking:null}}};}
+    if(u.pathname==='/api/read-aloud/settings/catalog')return {data:{schemaVersion:1,backend:'read-aloud',voices:[],models:[]}};
+    return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
   };
   // A Claude-shaped conversation of rounds: Dan's message, a tool call with its result carrier, the final reply, the
   // receipt. Every message with text carries the server's stamped star {key, ref}.
@@ -228,15 +256,17 @@
       const stable=()=>!panel.hidden&&list.scrollTop===snapshot.top&&filter.getAttribute('aria-pressed')===snapshot.filter&&list.children.length===snapshot.rows.length&&
         snapshot.rows.every(([node,words],n)=>list.children[n]===node&&(words===null||node.textContent===words));
       const open=async()=>{show(list,row());await sleep(20);row().querySelector('.round-jump').dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));await until(()=>big()?.querySelector('.opc-stars-reader'),prefix+' whole read');snap();};
-      const returned=()=>!big()&&host.hidden&&!host.children.length&&stable()&&(!desktop||d.activeElement===row().querySelector('.round-jump'));
+      const returned=()=>!big()&&host.hidden&&!host.children.length&&stable()&&(!desktop||d.activeElement!==row().querySelector('.round-jump'));
       await open();const addCloses=closes;edit();type('Saved **whole-message** note');let release;S.holdNote=new Promise(r=>release=r);
       editor().querySelector('.opc-note-save').click();await sleep(10);
       const pending=!!big()&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&closes===addCloses&&stable();
       S.holdNote=null;release();await until(()=>!editor(),prefix+' add accepted');
-      record(prefix+' D: 📝 → Save waits for success, closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and runs Close’s refocus',
+      record(prefix+' D: 📝 → Save waits for success, closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and '+
+        (desktop?'honors the reader’s no-refocus request':'runs Close’s refocus'),
         pending&&returned()&&closes===addCloses+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0&&S.posts.at(-1).text==='Saved **whole-message** note'&&typeof S.posts.at(-1).operationId==='string'&&!('note' in S.posts.at(-1)));
       await open();edit();type('Edited **existing** note');await save();
-      record(prefix+' D: ✎ → Save closes the existing-note full view and repaints that round’s note, with the queue and refocus intact',returned()&&shownNote()==='Edited existing note');
+      record(prefix+' D: ✎ → Save closes the existing-note full view and repaints that round’s note, '+
+        (desktop?'with the queue intact and no row refocus requested':'with the queue and refocus intact'),returned()&&shownNote()==='Edited existing note');
       for(const action of ['Cancel','Escape','failed Save']){
         await open();big().querySelector('[data-mode="source"]').click();big().querySelector('.opc-stars-wrap').click();
         const layer=big(),reader=layer.querySelector('.opc-stars-reader'),wrap=layer.querySelector('.opc-stars-reading').dataset.wrap,oldNote=api.noteOf(key),before=closes,posts=S.posts.length;
@@ -269,7 +299,7 @@
       const edited=big()===layer&&closes===before&&text(conversationRow().querySelector('.opc-item-note'))==='from conversation edit';
       edit();await save();record(prefix+' D: the conversation’s 📝 and ✎ Saves leave the full view open; only its own note Save returns to the queue',added&&edited&&returned()&&closes===before+1);
       // RA&S from the full view's 📝: the window and the full view close at once (its afterSave, as though saved), back to
-      // the unchanged queue with Close's refocus; the refined note then shows on that round's row. The model call is held.
+      // the unchanged queue honoring the reader's focus request; the refined note then shows on that round's row. The model call is held.
       const realCore=w.opcRefineCore,held=[];
       w.localStorage.setItem('refine_provider','anthropic');w.localStorage.setItem('refine_anthropic_api_key','sk-test');
       w.opcRefineCore={...realCore,callWithRetry:options=>new Promise(resolve=>held.push({options,resolve}))};
@@ -354,8 +384,10 @@
           held&&isOpen(b)&&!panel.hidden&&flashes()===0&&!big()&&b.getAttribute('aria-expanded')==='true'&&row.contains(panelOf(b)));
       });
       await step('actions per kind',async()=>{
-        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
-            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']]:
+        // U27 P8 B1: on the desktop the actual player is loaded, so every readable row's ⋯ leads with 🔊 Read aloud;
+        // the actions after it keep their order exactly. The phone arm (no player) is unchanged.
+        const kinds=desktop?[['a starred reply with a note',reply(39),'🔊 Read aloud|Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'🔊 Read aloud|Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'🔊 Read aloud|Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'🔊 Read aloud|☆ Star|Copy text|Copy for Manager|⤢ Large view']]:
           [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy text|Copy for Manager|⤢ Large view'],
             ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy text|Copy for Manager|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy text|Copy for Manager|⤢ Large view']];
         for(const [name,row,want] of kinds){
@@ -750,39 +782,65 @@
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ================================================================ the desktop viewer (sessions.html)
-    const [dhtml,model,viewer,dcss,shared]=await Promise.all([read('sessions.html'),read('conversation.js'),read('sessions.js'),read('sessions.css'),read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js')]);
+    const [dhtml,model,viewer,dcss,shared,raJs,raDoc]=await Promise.all([read('sessions.html'),read('conversation.js'),read('sessions.js'),read('sessions.css'),read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('read-aloud.js'),read('read-aloud-doc.js')]);
     const djs=model+'\n'+viewer;
     const DS=store(),u1='11111111-1111-4111-8111-111111111111';
     const {C:DC,R:DR}=build(DS,u1,'D');
     window.notesDesk=(url,init)=>route(DS,url,init);
-    window.deskFixture={E1:DC.E,errors:[],requests:[],opened:[],copied:[]};
+    window.deskFixture={E1:DC.E,errors:[],requests:[],opened:[],copied:[],audio:RA.audio};
     const dmock=`
       window.fixture=parent.deskFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{fixture.copied.push(text);}}});
+      // A platform Audio element, fake and inert: one per actual player open (fixture.audio), never a sound.
+      class FixtureAudio {
+        constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
+          this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};fixture.audio.push(this);}
+        get src(){return this._src;}
+        set src(value){this._src=value;this.readyState=0;this.currentTime=0;if(!value)return;
+          setTimeout(()=>{if(this._src===value){this.readyState=1;for(const f of (this.listeners.loadedmetadata||[]).slice())f();}},0);}
+        addEventListener(type,f){(this.listeners[type]=this.listeners[type]||[]).push(f);}
+        removeEventListener(type,f){this.listeners[type]=(this.listeners[type]||[]).filter(g=>g!==f);}
+        play(){this.paused=false;this.ended=false;if(this.onplay)this.onplay();return Promise.resolve();}
+        pause(){this.paused=true;if(this.onpause)this.onpause();}
+        removeAttribute(){this._src='';} load(){}
+      }
+      window.Audio=FixtureAudio;
+      const readAloudReply=async(url,init)=>{const r=await parent.readAloudDesk(url,init);
+        if(r&&r.audio){const blob=new Blob(['RA'],{type:'audio/mpeg'});
+          return new Response(blob,{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}});}
+        return new Response(JSON.stringify(r&&r.data!==undefined?r.data:{}),{status:(r&&r.status)||200,headers:{'Content-Type':'application/json'}});};
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
-      const S=[{sessionRef:'s1',uuid:'${u1}',title:'Manager-Session-1',sessionLabel:'Manager-Session-1',cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
-        executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]}];
+      // The one Manager conversation, and the inventory the test may extend with a Conductor's (fixture.sessionList).
+      const A0={sessionRef:'s1',uuid:'${u1}',title:'Manager-Session-1',sessionLabel:'Manager-Session-1',cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
+        executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};
+      fixture.sessionA=A0;
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
         if(url.startsWith('/api/item-stars') || url.startsWith('/api/marks/item-favorites')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/read-aloud/')||url==='/api/note-writer')return readAloudReply(url,init);
+        if(fixture.hold&&url.includes('sessionRef=s1')&&!url.includes('cursor=')&&!url.includes('lean=1')){
+          fixture.hold.calls++;await fixture.hold.promise;
+        }
         if(fixture.u26Reads&&url.startsWith('/api/marks/round-reads')){
           fixture.u26Reads.requests.push({url,method:init?.method||'GET'});
           return new Response(JSON.stringify({schemaVersion:1,kind:'round-reads',session:fixture.u26Reads.session,
-            since:0,revision:'u26',reads:{}}));
+            since:fixture.u26Reads.since || 0,revision:String(fixture.u26Reads.revision || 'u26'),reads:{}}));
         }
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
-        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessionList||[A0],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url==='/api/showcase')data={schemaVersion:1,showcase:{}};
         else if(url.startsWith('/api/history/'))data={schemaVersion:1,backend:'history',status:'complete',claude:[],opencode:[],units:[],hasMore:false};
         else if(url.startsWith('/api/claude/events')){
-          const E=fixture.E1,at=q.cursor==='delta'?E.length:q.cursor?Number(q.cursor.slice('forward-'.length)):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90);
+          // One conversation's rows: the Manager's (fixture.E1) or the Conductor's (fixture.conversationB).
+          const other=q.sessionRef==='s2'&&fixture.conversationB?{E:fixture.conversationB,ref:'s2',scope:'scope-2',epoch:'epoch-2',target:'target-s2',leaf:'leaf-2'}:null;
+          const E=other?other.E:fixture.E1,at=q.cursor==='delta'?E.length:q.cursor?Number(q.cursor.slice('forward-'.length)):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90);
           const end=Math.min(E.length,at+90),more=end<E.length;
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
             text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),
             calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
-          data=envelope({sessionRef:'s1',scopeRef:'scope-1',fileEpoch:'epoch-1',leafRef:'leaf',targetRef:'target-s1',
+          data=envelope({sessionRef:other?other.ref:'s1',scopeRef:other?other.scope:'scope-1',fileEpoch:other?other.epoch:'epoch-1',leafRef:other?other.leaf:'leaf',targetRef:other?other.target:'target-s1',
             events:E.slice(at,end).map(e=>q.lean?lean(e):JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta',
             ...(q.cursor==='delta'&&fixture.u26Update?{eventUpdates:[fixture.u26Update]}:{}),...(q.lean?{lean:true}:{})});
         }
@@ -793,7 +851,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings + '\n' + contextService,raDoc,raJs,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');
@@ -910,8 +968,8 @@
     press(dreader(),'pointerdown');press(dreader(),'pointerup');await sleep(20);
     check('desktop C: a press in the reader is not outside the rounds panel',!dpanel.hidden&&!!dbig());
     const layer=dbig();press(layer,'pointerdown');layer.dispatchEvent(new dw.MouseEvent('click',{bubbles:true,cancelable:true}));await sleep(30);
-    check('desktop C: a press outside the reader\'s panel closes only the reader; the rounds panel stays, the row focused again',
-      !dbig()&&de('item-stars').hidden&&!de('item-stars').children.length&&!dpanel.hidden&&dd.activeElement===dli('D38').querySelector('.round-jump'));
+    check('desktop C: a press outside the reader\'s panel closes only the reader; the rounds panel stays, with no row refocus requested',
+      !dbig()&&de('item-stars').hidden&&!de('item-stars').children.length&&!dpanel.hidden&&dd.activeElement!==dli('D38').querySelector('.round-jump'));
     dp.fire(rp,'pointerdown','mouse');await sleep(520);dp.fire(rp,'pointerup','mouse');await sleep(20);
     check('desktop C: a mouse press-and-hold opens the same reader',!!dbig()&&dreader()?.textContent.includes('answer names QHUADA')&&!dpanel.hidden);
     dd.body.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(30);
@@ -1008,6 +1066,405 @@
       check(name,DS.posts.at(-1)?.key===key&&row.noteItem?.key===key&&
         !!row.querySelector('.round-note, .round-note-add')&&!!row.querySelector('.round-more')&&!dpanel.hidden);
     });
+
+    // ================================================================ U27 · P6 / P8 / P9 on the actual desktop page
+    // The actual page, painter, coordinator, menus and player; the transport is inert and only ever serves a saved
+    // reading. Every check records exactly one named row: a missing base control is a named red, never a stop.
+    const u27ra=()=>dw.opcReadAloud||null;
+    const u27spec=()=>u27ra()?.current?.spec||null;
+    const u27opens=()=>deskFixture.audio.length;            // one platform Audio element per actual player open
+    const u27overlays=()=>dd.querySelectorAll('.ra-overlay').length;
+    const u27close=()=>{try{u27ra()?.close();}catch(_){/* nothing to close */}};
+    const u27flashes=()=>de('history-events').querySelectorAll('.reveal-flash').length;
+    const u27posts=()=>deskFixture.u26Reads?deskFixture.u26Reads.requests.filter(r=>r.method==='POST').length:0;
+    const u27more=row=>row?.querySelector(':scope > .round-more')||null;
+    const u27menuOf=b=>b?dd.getElementById(b.getAttribute('popovertarget')):null;
+    const u27menuLabels=b=>[...(u27menuOf(b)?.children||[])].map(n=>n.textContent).join('|');
+    const u27panel=async()=>{if(dpanel.hidden)badge.click();
+      await until(()=>!dpanel.hidden&&dlist.children.length>0,'the rounds panel');
+      await until(()=>dapi.state.rounds?.rounds?.length===40,'the whole rounds ledger');
+      await sleep(30);};
+    const u27reopen=async(events,settled=true)=>{
+      if(!dpanel.hidden)de('history-rounds-close').click();
+      if(events!==undefined)deskFixture.E1=events;
+      await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s1')||dapi.state.inventory[0],null,null,{reload:true});
+      await until(()=>!dapi.state.loading&&drow('D40 answer'),'the Manager conversation reloaded');
+      badge.click();await until(()=>!dpanel.hidden&&(!settled||dli('D40')),'the rounds panel after a reload');
+      await sleep(40);
+    };
+    const u27check=async(name,fn)=>{try{const out=await fn();record(name,!!out?.ok,out?.evidence);}catch(e){record(name,false,{failureKind:'fixture failure',reason:String(e.stack||e).slice(0,800)});}};
+    // Start from the fixture's one whole conversation (the P4 arms above leave shortened event lists behind).
+    deskFixture.E1=DC.E;
+    await u27reopen(DC.E);
+
+    // -- P6 · one press owner: Whole's close asks for the row, the docked pane never takes it (CV-263), and a whole read
+    //    returns to the list it was opened from, filter and place included. No listening: P6 runs without P7–P9.
+    await u27check('U27 P6 CV-263 Popup Whole close follows refocus',async()=>{
+      await u27panel();
+      const row=()=>dli('D38');
+      if(!row())return {ok:false,evidence:{missing:'the D38 reply row'}};
+      const jump=()=>row().querySelector('.round-jump');
+      show(dlist,row());await sleep(30);
+      const open=async()=>{const b=jump().getBoundingClientRect();dp.fire({x:b.left+24,y:b.top+10},'contextmenu','mouse');
+        await until(()=>dbig(),'the whole reader');
+        await until(()=>dbig().querySelector('.opc-stars-regions'),'the whole reader content');
+        await sleep(20);};
+      const shut=async()=>{await until(()=>!dbig(),'the whole reader closed');await sleep(30);};
+      const ev={dockedHost:dd.documentElement.classList.contains('rounds-on')};
+      await open();
+      ev.openingFocusInside=dbig().contains(dd.activeElement);
+      ev.openingRowNotFocused=dd.activeElement!==jump();
+      // Escape is the close that asks for the row back: in the pop-up host the row takes focus again.
+      dd.body.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      await shut();
+      ev.escapeRefocus=dd.activeElement===jump();
+      // A press outside the reader's panel asks for nothing: the row must not take focus.
+      await open();
+      press(dbig(),'pointerdown');dbig().dispatchEvent(new dw.MouseEvent('click',{bubbles:true,cancelable:true}));
+      await shut();
+      ev.outsideRefocus=dd.activeElement===jump();
+      ev.outsideFocus=dd.activeElement===dd.body?'body':(dd.activeElement?.className||dd.activeElement?.tagName||'');
+      // So does its own Close.
+      await open();
+      dbig().querySelector('.opc-stars-expanded-close').click();
+      await shut();
+      ev.closeRefocus=dd.activeElement===jump();
+      ev.panelStillOpen=!dpanel.hidden;
+      // The docked host needs the editor frame, which this fixture does not build (rounds-pane.html owns that half).
+      ev.dockedMeasured=false;
+      return {ok:ev.openingFocusInside&&ev.openingRowNotFocused&&ev.escapeRefocus&&!ev.outsideRefocus&&!ev.closeRefocus&&ev.panelStillOpen,evidence:ev};
+    });
+
+    await u27check('U27 P6 Whole returns to the same list place and filter',async()=>{
+      await u27panel();
+      const filter=de('history-rounds-starred'),added=[];
+      try{
+        // A genuinely scrollable ★-only list, so "the same place" is measurable.
+        for(const n of [...Array.from({length:18},(_,i)=>i+11),34]){
+          const e=DR[n].reply;
+          if(!DS.stars[e.star.key]){added.push(e.star.key);DS.stars[e.star.key]={...DS.meta[e.star.key],session:e.star.key.slice(5,e.star.key.indexOf('@')),
+            label:{title:'Rounds return'},pinned_at:1760000500,excerpt:e.text.slice(0,40)};}
+        }
+        if(added.length){DS.rev++;await dw.opcItemStars.refresh();await sleep(60);}
+        if(filter.getAttribute('aria-pressed')!=='true'){filter.click();await sleep(80);}
+        show(dlist,dli('D39'));await sleep(30);
+        const before={top:dlist.scrollTop,pressed:filter.getAttribute('aria-pressed'),keys:[...dlist.children].map(n=>n.dataset.key),
+          posts:DS.posts.length,marks:u27posts(),panel:!dpanel.hidden};
+        const b=dli('D39').querySelector('.round-jump').getBoundingClientRect();
+        dp.fire({x:b.left+24,y:b.top+10},'contextmenu','mouse');
+        await until(()=>dbig(),'the whole reader over the filtered list');await sleep(20);
+        dbig().querySelector('.opc-stars-expanded-close').click();
+        await until(()=>!dbig(),'the whole reader closed');await sleep(60);
+        const after={top:dlist.scrollTop,pressed:filter.getAttribute('aria-pressed'),keys:[...dlist.children].map(n=>n.dataset.key),
+          posts:DS.posts.length,marks:u27posts(),panel:!dpanel.hidden};
+        const ok=before.top>0&&before.pressed==='true'&&after.panel&&after.pressed==='true'&&after.top===before.top&&
+          after.keys.join()===before.keys.join()&&after.posts===before.posts&&after.marks===before.marks;
+        return {ok,evidence:{before:{...before,keys:before.keys.length},after:{...after,keys:after.keys.length}}};
+      }finally{
+        if(filter.getAttribute('aria-pressed')==='true')filter.click();
+        for(const key of added)delete DS.stars[key];
+        if(added.length){DS.rev++;await dw.opcItemStars.refresh();}
+        await sleep(40);
+      }
+    });
+
+    // -- P8 · B1: one 🔊 per readable row, the row's ⋯ leading with 🔊 Read aloud, one shared player, and the ★ list's own
+    //    menu untouched. Nothing here marks a round read, jumps or opens the whole reader.
+    await u27check('U27 P8 Readable user and reply rows have one aloud entrance',async()=>{
+      await u27panel();
+      const scan=()=>[...dlist.children].map(li=>{
+        const buttons=[...li.querySelectorAll(':scope > .round-aloud')],more=li.querySelector(':scope > .round-more'),b=buttons[0];
+        return {key:li.dataset.key,uuid:typeof li.whole?.uuid==='string',count:buttons.length,wake:li.dataset.wake||'',state:li.dataset.state||'',
+          label:b?b.getAttribute('aria-label'):null,title:b?b.title:null,text:b?b.textContent:null,type:b?b.type:null,
+          child:b?b.parentNode===li:false,inJump:b?!!li.querySelector('.round-jump')?.contains(b):false,
+          placed:b?(more?b.nextElementSibling===more:li.lastElementChild===b):false,more:!!more};
+      });
+      const rows=scan(),readable=rows.filter(r=>r.uuid);
+      const bad=rows.filter(r=>r.uuid?(r.count!==1||r.label!=='Read this message aloud'||r.title!=='Read this message aloud'||r.text!=='🔊'||
+        r.type!=='button'||!r.child||r.inJump||!r.placed):r.count!==0);
+      const first={rows:rows.length,readable:readable.length,users:rows.filter(r=>r.wake==='you').length,replies:rows.filter(r=>r.state).length,
+        bad:bad.slice(0,4),outside:dpanel.querySelectorAll('.rounds-head .round-aloud,.rounds-foot .round-aloud').length};
+      first.ok=rows.length>20&&readable.length===rows.length&&first.users>5&&first.replies>5&&bad.length===0&&first.outside===0;
+      // The actual-painter Node file separately drives missing uuid/whole
+      // targets and both menu/no-menu placements without inventing native rows.
+      return {ok:first.ok,evidence:first};
+    });
+
+    await u27check('U27 P8 A row aloud press opens its exact message without a read write',async()=>{
+      await u27panel();u27close();await sleep(20);
+      const scroll0=de('history-viewport').scrollTop,posts0=DS.posts.length,marks0=u27posts(),audio0=u27opens();
+      const ev={};
+      // A resident reply: that exact message, its captured native identity and context cut.
+      show(dlist,dli('D38'));await sleep(30);
+      const row38=dli('D38'),button38=row38?.querySelector(':scope > .round-aloud');
+      if(!button38)return {ok:false,evidence:{missing:'.round-aloud on the D38 reply row'}};
+      button38.click();
+      await until(()=>u27spec(),'the player for the D38 reply');await sleep(60);
+      const s38=u27spec();
+      ev.reply={message:s38?.message||null,uuid:DR[38].reply.uuid,time:s38?.time,wantTime:DR[38].reply.time,
+        native:s38?.native?.key||null,itemKey:s38?.native?.itemKey||null,wantItem:DR[38].reply.star.key,
+        readKey:s38?.native?.readKey||null,before:s38?.native?.contextQuery?.before||null,textWhole:s38?.text===DR[38].reply.text};
+      // Dan's own message row.
+      u27close();await sleep(20);
+      const rowYou=dmine('D38'),buttonYou=rowYou?.querySelector(':scope > .round-aloud');
+      ev.message={button:!!buttonYou};
+      if(buttonYou){buttonYou.click();await until(()=>u27spec(),'the player for Dan\'s D38 message');await sleep(50);
+        const sy=u27spec();
+        Object.assign(ev.message,{message:sy?.message||null,uuid:DR[38].you.uuid,speaker:sy?.speaker||'',textWhole:sy?.text===DR[38].you.text,native:sy?.native?.key||null});}
+      // A reply above the loaded window: its whole text is one position read, held at the inert transport before the open.
+      u27close();await sleep(20);
+      show(dlist,dli('D02'));await sleep(30);
+      const button02=dli('D02')?.querySelector(':scope > .round-aloud');
+      ev.above={button:!!button02};
+      if(button02){
+        const opens=u27opens();let release;
+        deskFixture.hold={calls:0,promise:new Promise(r=>{release=r;})};
+        try{
+          button02.click();
+          await until(()=>deskFixture.hold.calls===1,'the held whole text');
+          ev.above.heldBeforeOpen=u27spec()===null&&u27opens()===opens;
+          release();
+          await until(()=>u27spec(),'the player for the D02 reply');await sleep(60);
+          const s2=u27spec();
+          Object.assign(ev.above,{message:s2?.message||null,uuid:DR[2].reply.uuid,complete:String(s2?.text||'').includes(MIDDLE),
+            textWhole:s2?.text===DR[2].reply.text,native:s2?.native?.key||null,before:s2?.native?.contextQuery?.before||null});
+        }finally{release();deskFixture.hold=null;}
+      }
+      const after={posts:DS.posts.length-posts0,marks:u27posts()-marks0,opens:u27opens()-audio0,scroll:de('history-viewport').scrollTop===scroll0,
+        flash:u27flashes(),panel:!dpanel.hidden,reader:!!dbig(),overlays:u27overlays()};
+      const ok=ev.reply.textWhole&&ev.reply.message===DR[38].reply.uuid&&ev.reply.time===DR[38].reply.time&&
+        ev.reply.native?.backend==='claude'&&ev.reply.native?.conversation===u1&&ev.reply.native?.message===DR[38].reply.uuid&&ev.reply.native?.part==='text'&&
+        typeof ev.reply.readKey==='string'&&ev.reply.readKey.length>0&&ev.reply.itemKey===DR[38].reply.star.key&&ev.reply.before===DR[38].reply.uuid&&
+        ev.message.button&&ev.message.message===DR[38].you.uuid&&ev.message.speaker==='the user'&&ev.message.textWhole&&
+        ev.above.button&&ev.above.heldBeforeOpen&&ev.above.complete&&ev.above.textWhole&&ev.above.message===DR[2].reply.uuid&&ev.above.before===DR[2].reply.uuid&&
+        after.posts===0&&after.marks===0&&after.opens===3&&after.scroll&&after.flash===0&&after.panel&&!after.reader&&after.overlays===1;
+      return {ok,evidence:{...ev,after}};
+    });
+
+    await u27check('U27 P8 The first row-menu action reads that message aloud',async()=>{
+      await u27panel();u27close();await sleep(20);
+      show(dlist,dli('D38'));await sleep(30);
+      const more=u27more(dli('D38'));
+      if(!more)return {ok:false,evidence:{missing:'the D38 reply row\'s ⋯'}};
+      if(!u27menuOf(more)?.matches(':popover-open')){more.click();await until(()=>u27menuOf(more)?.matches(':popover-open'),'the row menu');}
+      await sleep(40);
+      const labels=u27menuLabels(more),want='🔊 Read aloud|☆ Star|Copy text|Copy for Manager|⤢ Large view';
+      const posts0=DS.posts.length,marks0=u27posts(),flash0=u27flashes();
+      const first=u27menuOf(more).children[0];
+      const ev={labels,want,first:first?.textContent||null};
+      if(first?.textContent==='🔊 Read aloud'){
+        first.click();
+        await until(()=>u27spec(),'the menu\'s Read aloud');await sleep(60);
+        const s=u27spec();
+        ev.opened={message:s?.message||null,uuid:DR[38].reply.uuid,textWhole:s?.text===DR[38].reply.text,playlist:s?.playlist?.kind||null};
+      }
+      ev.after={posts:DS.posts.length-posts0,marks:u27posts()-marks0,flash:u27flashes(),panel:!dpanel.hidden,reader:!!dbig()};
+      const ok=labels===want&&ev.opened?.message===DR[38].reply.uuid&&ev.opened?.textWhole&&ev.after.posts===0&&ev.after.marks===0&&
+        ev.after.flash===flash0&&ev.after.panel&&!ev.after.reader;
+      return {ok,evidence:ev};
+    });
+
+    await u27check('U27 P8 Row and menu listening share the existing player',async()=>{
+      await u27panel();u27close();await sleep(20);
+      show(dlist,dli('D38'));await sleep(30);
+      const row=dli('D38'),button=row?.querySelector(':scope > .round-aloud'),more=u27more(row);
+      if(!button||!more)return {ok:false,evidence:{missing:!button?'.round-aloud':'.round-more'}};
+      const real=u27ra(),observer=Object.create(real);let calls=0;
+      Object.defineProperty(observer,'open',{value:(...args)=>{calls++;return real.open(...args);}});
+      dw.opcReadAloud=observer;
+      try{
+        button.click();await until(()=>calls===1&&u27spec(),'the row\'s Read aloud');await sleep(60);
+        const firstAudio=u27ra().current.audio,ev={row:{overlays:u27overlays(),calls}};
+        more.click();await until(()=>u27menuOf(more)?.matches(':popover-open'),'the row menu');await sleep(30);
+        const first=u27menuOf(more).children[0];
+        if(first?.textContent!=='🔊 Read aloud')return {ok:false,evidence:{missing:'the menu Read aloud entrance'}};
+        first.click();await until(()=>calls===2&&u27spec()?.message===DR[38].reply.uuid,'the menu\'s Read aloud');await sleep(60);
+        const currentAudio=u27ra().current.audio;
+        ev.menu={overlays:u27overlays(),calls,playing:deskFixture.audio.filter(audio=>!audio.paused&&audio.src).length,
+          panels:dd.querySelectorAll('.ra-panel').length,previousStoppedOrReused:firstAudio===currentAudio||firstAudio.paused};
+        // T18, provisional pending F5: independent entrances require one active
+        // transport, not identical Audio objects or one allocation strategy.
+        return {ok:ev.row.overlays===1&&ev.row.calls===1&&ev.menu.overlays===1&&ev.menu.calls===2&&ev.menu.panels===1&&
+          ev.menu.playing<=1&&ev.menu.previousStoppedOrReused,evidence:ev};
+      }finally{dw.opcReadAloud=real;}
+    });
+
+    await u27check('U27 P8 The Starred list keeps its own existing menu',async()=>{
+      u27close();
+      if(!dpanel.hidden)de('history-rounds-close').click();
+      if(!dd.documentElement.classList.contains('stars-on'))de('pane-stars').click();
+      const entry=()=>de('stars-pane').querySelector('.opc-stars-item[data-key="'+DR[39].reply.star.key+'"]');
+      await until(()=>dd.documentElement.classList.contains('stars-on')&&entry(),'the Starred pane');await sleep(80);
+      const top=entry().querySelector('.opc-stars-entry-more');
+      if(!top)return {ok:false,evidence:{missing:'the Starred entry\'s ⋯'}};
+      top.click();
+      await until(()=>u27menuOf(top)?.matches(':popover-open'),'the Starred entry menu');await sleep(40);
+      const menu=u27menuOf(top),labels=[...menu.children].map(n=>n.textContent);
+      const order=['🔊 Read aloud','Edit note','Remove star','Copy for Manager','⤢ Large view','Delete note','Remove star and delete note'];
+      const at=name=>labels.indexOf(name);
+      const ordered=order.every((name,i)=>at(name)>=0&&(i===0||at(order[i-1])<at(name)));
+      const audio0=u27opens();
+      const ev={labels,ordered,first:labels[0]||null};
+      if(labels[0]==='🔊 Read aloud'){
+        menu.children[0].click();
+        await until(()=>u27spec(),'the Starred entry\'s Read aloud');await sleep(60);
+        const s=u27spec();
+        // The Starred owner's own items playlist: no rounds adapter, no round read key and no conversation context.
+        ev.opened={playlist:s?.playlist?.kind||null,message:s?.message||null,wantMessage:DR[39].reply.star.key.split('@')[1]||null,
+          readKey:s?.native?.readKey??null,contextQuery:s?.native?.contextQuery??null,audio:u27opens()-audio0};
+      }
+      if(dd.documentElement.classList.contains('stars-on'))de('pane-stars').click();await sleep(40);
+      const ok=ev.first==='🔊 Read aloud'&&ordered&&ev.opened?.playlist==='items'&&ev.opened?.readKey===null&&
+        ev.opened?.contextQuery===null&&ev.opened?.message===ev.opened?.wantMessage&&ev.opened?.audio===1;
+      return {ok,evidence:ev};
+    });
+
+    // -- A Conductor's conversation in the inventory: B for the late-text rows, and the non-Manager eligibility row.
+    const u2='22222222-2222-4222-8222-222222222222';
+    const managerRow=deskFixture.sessionA;
+    const conductorRow={...managerRow,uuid:u2,sessionRef:'s2',executionId:'cc-'+u2,targetRef:'target-'+u2,
+      title:'Conductor-Session-1',sessionLabel:'Conductor-Session-1',role:'Conductor',capabilities:{history:true},
+      scopes:[{scopeRef:'scope-2',label:'main'}]};
+    const addB=async()=>{if(deskFixture.sessionList)return;
+      const {C:KC}=build(store(),u2,'K');
+      deskFixture.conversationB=KC.E;deskFixture.sessionList=[managerRow,conductorRow];
+      await dapi.list();await until(()=>dapi.state.inventory.length===2,'two conversations in the inventory');await sleep(60);};
+    const browseTo=async(ref,text)=>{await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef===ref),null,null,{reload:true});
+      await until(()=>dapi.state.session?.sessionRef===ref&&!dapi.state.loading&&drow(text),'the conversation '+ref);await sleep(80);};
+
+    await u27check('U27 P8 R1 late row or menu text cannot open in B',async()=>{
+      await addB();
+      await browseTo('s1','D40 answer');
+      await u27panel();u27close();await sleep(20);
+      const row=dli('D02');
+      if(!row)return {ok:false,evidence:{missing:'the D02 row'}};
+      show(dlist,row);await sleep(30);
+      const more=u27more(row);
+      if(!more)return {ok:false,evidence:{missing:'the D02 row\'s ⋯'}};
+      more.click();await until(()=>u27menuOf(more)?.matches(':popover-open'),'the D02 row menu');await sleep(30);
+      const first=u27menuOf(more).children[0];
+      if(first?.textContent!=='🔊 Read aloud')return {ok:false,evidence:{missing:'the row menu first Read aloud action',actual:first?.textContent||null}};
+      const opens0=u27opens(),posts0=DS.posts.length,marks0=u27posts();
+      let release;deskFixture.hold={calls:0,promise:new Promise(r=>{release=r;})};
+      const ev={first:first?.textContent||null};
+      try{
+        if(first)first.click();
+        await until(()=>deskFixture.hold.calls===1,'the held whole text in A');
+        ev.heldNoOpen=u27spec()===null&&u27opens()===opens0;
+        await browseTo('s2','K40 answer');
+        const scrollB=de('history-viewport').scrollTop;
+        release();deskFixture.hold=null;await sleep(250);
+        ev.afterB={session:dapi.state.session?.sessionRef||null,opens:u27opens()-opens0,current:!!u27spec(),overlays:u27overlays(),
+          flash:u27flashes(),scroll:de('history-viewport').scrollTop===scrollB,marks:u27posts()-marks0,posts:DS.posts.length-posts0};
+      }finally{release();deskFixture.hold=null;}
+      const ok=ev.first==='🔊 Read aloud'&&ev.heldNoOpen&&ev.afterB.session==='s2'&&ev.afterB.opens===0&&!ev.afterB.current&&
+        ev.afterB.overlays===0&&ev.afterB.flash===0&&ev.afterB.scroll&&ev.afterB.marks===0&&ev.afterB.posts===0;
+      return {ok,evidence:ev};
+    });
+
+    // -- P9 · B1: the head's Play unread opens the ledger's earliest unread reply (never the list's own order or filter),
+    //    opens nothing at zero, hides outside a Manager's conversation, and publishes nothing late.
+    await u27check('U27 P9 Play unread starts the earliest ledger reply through the starred filter',async()=>{
+      await addB();
+      deskFixture.u26Reads.since=0;deskFixture.u26Reads.revision='u27-unread';
+      await u27reopen(DC.E);
+      await u27panel();u27close();await sleep(20);
+      const play=de('history-rounds-play');
+      if(!play)return {ok:false,evidence:{missing:'#history-rounds-play'}};
+      const filter=de('history-rounds-starred');
+      if(filter.getAttribute('aria-pressed')!=='true'){filter.click();await sleep(80);}
+      // A fixture DOM permutation: the list's last row moves to the front. The choice must still come from the ledger.
+      if(dlist.lastElementChild&&dlist.children.length>1)dlist.insertBefore(dlist.lastElementChild,dlist.firstChild);
+      await sleep(20);
+      const listed=[...dlist.children].map(n=>n.dataset.key);
+      const summary=de('history-rounds-summary').textContent;
+      const posts0=DS.posts.length,marks0=u27posts(),audio0=u27opens();
+      const ev={button:{hidden:play.hidden,disabled:play.disabled,text:play.textContent,title:play.title},
+        listed:listed.length,permutedFirst:listed[0]||null,filter:filter.getAttribute('aria-pressed'),summary,
+        sortControls:dpanel.querySelectorAll('.rounds-head select,.rounds-head [data-sort]').length};
+      play.click();
+      await until(()=>u27spec(),'the head Play unread');await sleep(80);
+      const s=u27spec();
+      Object.assign(ev,{message:s?.message||null,want:DR[1].reply.uuid,textWhole:s?.text===DR[1].reply.text,
+        playlist:s?.playlist?.kind||null,upcoming:s?.playlist?.state?.()?.upcoming?.message||null,wantUpcoming:DR[2].reply.uuid,
+        after:{posts:DS.posts.length-posts0,marks:u27posts()-marks0,audio:u27opens()-audio0,overlays:u27overlays(),
+          filter:filter.getAttribute('aria-pressed'),summarySame:de('history-rounds-summary').textContent===summary}});
+      const ok=!ev.button.hidden&&!ev.button.disabled&&/Play unread/.test(ev.button.text)&&ev.listed>0&&ev.filter==='true'&&
+        ev.message===ev.want&&ev.textWhole&&ev.playlist==='rounds'&&ev.upcoming===ev.wantUpcoming&&
+        ev.after.marks===0&&ev.after.posts===0&&ev.after.audio===1&&ev.after.overlays===1&&ev.after.filter==='true'&&ev.sortControls===0;
+      return {ok,evidence:ev};
+    });
+
+    await u27check('U27 P9 With nothing unread Play unread opens and writes nothing',async()=>{
+      deskFixture.u26Reads.since=9e9;deskFixture.u26Reads.revision='u27-read';
+      await u27reopen(DC.E);
+      await u27panel();u27close();await sleep(20);
+      const play=de('history-rounds-play');
+      if(!play)return {ok:false,evidence:{missing:'#history-rounds-play'}};
+      const summary=()=>de('history-rounds-summary').textContent;
+      await until(()=>/Nothing unread/i.test(summary()),'the head\'s own Nothing unread');
+      const asked=[],realConfirm=dw.confirm;dw.confirm=text=>{asked.push(text);return false;};
+      try{
+        const posts0=DS.posts.length,marks0=u27posts(),audio0=u27opens();
+        const before={summary:summary(),hidden:play.hidden,disabled:play.disabled,total:dapi.state.rounds?.total??null,
+          rows:dlist.children.length,player:!!u27ra()};
+        play.click();await sleep(400);
+        const after={summary:summary(),hidden:play.hidden,disabled:play.disabled,opens:u27opens()-audio0,current:!!u27spec(),
+          overlays:u27overlays(),marks:u27posts()-marks0,posts:DS.posts.length-posts0,asked:asked.length};
+        const ok=before.hidden===false&&before.disabled===false&&before.player&&before.rows>0&&before.total===0&&
+          /Nothing unread/i.test(before.summary)&&after.summary===before.summary&&after.hidden===false&&after.disabled===false&&
+          after.opens===0&&!after.current&&after.overlays===0&&after.marks===0&&after.posts===0&&after.asked===0;
+        return {ok,evidence:{before,after}};
+      }finally{dw.confirm=realConfirm;}
+    });
+
+    await u27check('U27 P9 Play unread is hidden outside a Manager conversation',async()=>{
+      await addB();
+      await browseTo('s2','K40 answer');
+      badge.click();await until(()=>!dpanel.hidden&&dlist.children.length>0,'the Conductor\'s rounds panel');
+      await until(()=>dapi.state.rounds?.rounds?.length===40,'the Conductor\'s whole ledger');await sleep(60);
+      const play=de('history-rounds-play');
+      const ev={exists:!!play,rows:dlist.children.length,session:dapi.state.session?.sessionRef||null,role:dapi.state.session?.role||null};
+      if(play)Object.assign(ev,{hidden:play.hidden,marksHidden:de('history-rounds-seen')?.hidden??null,overlays:u27overlays()});
+      await browseTo('s1','D40 answer');
+      await u27panel();
+      const managerPlay=de('history-rounds-play');
+      ev.manager={exists:!!managerPlay,hidden:managerPlay?managerPlay.hidden:null};
+      const ok=ev.exists&&ev.hidden===true&&ev.rows>0&&ev.session==='s2'&&ev.marksHidden===true&&!!managerPlay&&managerPlay.hidden===false;
+      return {ok,evidence:ev};
+    });
+
+    await u27check('U27 P9 R1 a held Play unread cannot open after B is chosen',async()=>{
+      await addB();
+      deskFixture.u26Reads.since=0;deskFixture.u26Reads.revision='u27-unread';
+      await u27reopen(DC.E);
+      await u27panel();u27close();await sleep(20);
+      const play=de('history-rounds-play');
+      if(!play)return {ok:false,evidence:{missing:'#history-rounds-play'}};
+      const opens0=u27opens(),posts0=DS.posts.length,marks0=u27posts();
+      let release;deskFixture.hold={calls:0,promise:new Promise(r=>{release=r;})};
+      const ev={};
+      try{
+        play.click();
+        await until(()=>deskFixture.hold.calls===1,'the held Play unread whole text');
+        ev.heldNoOpen=u27spec()===null&&u27opens()===opens0;
+        await browseTo('s2','K40 answer');
+        const scrollB=de('history-viewport').scrollTop;
+        release();deskFixture.hold=null;await sleep(250);
+        ev.afterB={session:dapi.state.session?.sessionRef||null,opens:u27opens()-opens0,current:!!u27spec(),overlays:u27overlays(),
+          flash:u27flashes(),scroll:de('history-viewport').scrollTop===scrollB,marks:u27posts()-marks0,posts:DS.posts.length-posts0};
+      }finally{release();deskFixture.hold=null;}
+      const ok=ev.heldNoOpen&&ev.afterB.session==='s2'&&ev.afterB.opens===0&&!ev.afterB.current&&ev.afterB.overlays===0&&
+        ev.afterB.flash===0&&ev.afterB.scroll&&ev.afterB.marks===0&&ev.afterB.posts===0;
+      return {ok,evidence:ev};
+    });
+
+    // Leave the fixture's own world behind: one Manager conversation, every round read, no held transport.
+    u27close();deskFixture.hold=null;
+    deskFixture.u26Reads.since=0;deskFixture.u26Reads.revision='u26';
+    deskFixture.sessionList=null;deskFixture.conversationB=null;deskFixture.E1=DC.E;
+    await dapi.list().catch(()=>{});await sleep(60);
+    await dapi.browse(deskFixture.sessionA,null,null,{reload:true}).catch(()=>{});await sleep(150);
 
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
