@@ -97,6 +97,21 @@ def _sessions_term(where, params, sessions):
         params.append(json.dumps(list(sessions)))
 
 
+def _stamps(db, rows) -> dict:
+    """{session id: its launch stamp's program} for the sessions these call rows name (one bound JSON list)."""
+    ids = sorted({r["session_id"] for r in rows})
+    return dict(db.execute("SELECT id, stamp_program FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+                           (json.dumps(ids),)).fetchall()) if ids else {}
+
+
+def row_program(row, stamps) -> str | None:
+    """A call row's program by Meta's one rule for a ledger row (``rules.program_of_row``: the stamp, then a real root),
+    as --program, posture and the allocator count; a row outside any program keeps its own root. Every table of this
+    report that names a program names it so."""
+    return program_of_row(stamps.get(row["session_id"]), row["program_root"], row.get("program_kind")) \
+        or row["program_root"]
+
+
 def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None,
                  sessions=None):
     """The report's filters. ``--program`` arrives as ``sessions`` (``program_sessions``, resolved once by
@@ -345,14 +360,11 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
         filters = {**filters, "sessions": program_sessions(db, filters["program"])}
     where, params = where_clause(since, until, **filters)
     rows = [dict(r) for r in db.execute("SELECT * FROM call_details WHERE " + where + " ORDER BY timestamp,id", params)]
-    stamps = dict(db.execute("SELECT id, stamp_program FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-                             (json.dumps(sorted({r["session_id"] for r in rows})),)).fetchall()) if rows else {}
+    stamps = _stamps(db, rows)
     for row in rows:
         row["total_tokens"] = ((row["context_tokens"] or 0) + (row["output"] or 0) + (row["reasoning"] or 0)
                                if row["usage_known"] else None)
-        # the row's program by Meta's one rule (as --program counts it); a row outside any program keeps its own root
-        row["program"] = program_of_row(stamps.get(row["session_id"]), row["program_root"],
-                                        row.get("program_kind")) or row["program_root"]
+        row["program"] = row_program(row, stamps)
     window_hours = (until - since) / 3600
     matrix = aggregate(rows, window_hours=window_hours)
     role_rows = aggregate(rows, ("seat_role",), window_hours)
@@ -1039,7 +1051,7 @@ def _filled(value):
 
 _SPEED_COLUMNS = ("session_id", "timestamp", "provider", "model", "thinking_level", "context_tokens",
                   "output", "reasoning", "streamed_duration_ms", "first_output_ms", "duration_ms",
-                  "program_root", "seat_role", "agent")
+                  "program_root", "program_kind", "seat_role", "agent")
 
 
 def _speed_calls(db, since, until):
@@ -1095,7 +1107,9 @@ def _speed_references(calls):
     return {key: statistics.median(values) for key, values in grouped.items()}
 
 
-def _speed_running(calls, until, references):
+def _speed_running(calls, until, references, stamps=None):
+    """The running seats of the last hour, each labelled with its program by the report's one rule (``row_program``:
+    the stamp first, then a real root), as every other table of the report is."""
     grouped = defaultdict(list)
     cutoff = until - 3600
     for call in calls:
@@ -1112,7 +1126,7 @@ def _speed_running(calls, until, references):
         tokens_per_second = sum(call["tokens"] for call in timed) * 1000.0 / stream_total if stream_total else None
         reference = references.get((_filled(last["provider"]), _filled(last["model"]), band))
         rows.append({"session_id": session_id,
-                     "program": _filled(last["program_root"]), "seat_role": _filled(last["seat_role"]),
+                     "program": _filled(row_program(last, stamps or {})), "seat_role": _filled(last["seat_role"]),
                      "agent": _filled(last["agent"]), "provider": _filled(last["provider"]),
                      "model": _filled(last["model"]), "thinking_level": _filled(last["thinking_level"]),
                      "context_band": band, "context_tokens": max(contexts) if contexts else None,
@@ -1165,7 +1179,8 @@ def make_speed_report(db, since, until, *, by_hour=False, running=False):
                                         row["tokens_per_second"] is None, -(row["tokens_per_second"] or 0.0)))
         report["by_hour"] = hour_rows
     if running:
-        report["running"] = _speed_running(calls, until, _speed_references(calls))
+        recent = [call for call in calls if call["timestamp"] >= until - 3600]
+        report["running"] = _speed_running(calls, until, _speed_references(calls), _stamps(db, recent))
     return report
 
 
