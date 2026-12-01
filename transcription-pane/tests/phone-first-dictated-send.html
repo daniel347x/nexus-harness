@@ -1,9 +1,10 @@
 <!doctype html><meta charset="utf-8"><title>Phone dictation after a Manager switch · actual modules and inert transport</title>
 <style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
-<iframe id="phone"></iframe><pre id="results">running…</pre>
+<iframe id="phone"></iframe><pre id="results">running…</pre><pre id="progress" hidden>starting</pre>
 <script>
 (async()=>{
-  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const phase=name=>{document.getElementById('progress').textContent=name;};
+  const checks=[],check=(name,passed)=>{phase(name);checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,name)=>{for(let i=0;i<400;i++){if(fn())return;await sleep(25);}throw Error(name+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
@@ -271,17 +272,18 @@
      box.value='An origin-bound message for Manager A.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
      const originDraft=api.drafts().activeId(),beforeBound=f.sends.length;
      f.holdRefine=true;f.pendingAck=true;
+     phase('Starting the held origin-bound Refine');
      const bound=api.refineSend('refine');await until(()=>f.refines.at(-1)?.held&&!f.refines.at(-1).structure,'held origin Refine');
      const heldRefine=f.refines.at(-1);await choose(current);api.switchDraft(null);
      const unrelated='Unsent words for Manager B.';box.value=unrelated;box.dispatchEvent(new w.Event('input',{bubbles:true}));
-     f.holdRefine=false;heldRefine.release();await bound;
+     f.holdRefine=false;heldRefine.release();phase('Awaiting the origin-bound Send after the Manager switch');await bound;
      check('An origin-bound Send reaches A once while B is selected, and keeps B’s independent draft',
        f.sends.length===beforeBound+1&&f.sends.at(-1).executionId===older.executionId&&box.value===unrelated&&api.state.selected===current.executionId);
      const boundUuid=f.sends.at(-1).messageUuid,boundKey='pane_m_v1:send:'+boundUuid;
      const admitted=JSON.parse(f.storage.get(boundKey));
      check('The origin-bound journal was saved before transport and retains its pending receipt',
        f.admissions.at(-1).state==='pending'&&admitted.state==='accepted'&&admitted.witness.origin===true&&!admitted.receipt.acknowledged);
-     await choose(older);const heldCount=f.sends.length;await api.send();
+     await choose(older);const heldCount=f.sends.length;phase('Checking the known unresolved hold');await api.send();
      check('A known unresolved origin-bound Send holds the next A attempt without reposting it',
        f.sends.length===heldCount&&api.state.journals.get(boundUuid)?.state==='accepted'&&el('send').disabled);
      f.receipts.get(boundUuid).acknowledged=true;f.receipts.get(boundUuid).status='acknowledged';f.pendingAck=false;
@@ -295,6 +297,7 @@
          receipt:{durable:true,acknowledged:true,queued:true,status:'acknowledged'}};
      f.seed=[...f.storage.entries(),[legacyKey,JSON.stringify(legacy)]];
      const boot=document.createElement('iframe');boot.hidden=true;document.body.append(boot);boot.srcdoc=frame.srcdoc;
+     phase('Booting from the settled journals');
      await until(()=>f.api!==api&&f.api.state.target?.executionId===older.executionId,'reloaded origin target');
      const restored=f.api;await restored.pollReceipts();await sleep(100);
      check('Boot never replays or re-holds the old settled origin-mismatch record',
