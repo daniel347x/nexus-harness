@@ -4,9 +4,15 @@ when one cannot be."""
 from __future__ import annotations
 
 import json
+import os
+import socket
+import tempfile
+import threading
 
-from engine.meta import Meta
-from engine.meta.feeds import (LibraryJournal, MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords,
+import pytest
+
+from engine.meta import Meta, feeds
+from engine.meta.feeds import (HostClaude, LibraryJournal, MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords,
                                read_claude, read_journal, read_opencode)
 from engine.store import Store
 
@@ -129,3 +135,145 @@ def test_an_input_that_cannot_be_read_one_by_one_is_recorded_in_doubt():
     steers = [(e.facts["input"], e.facts["cause"], bool(e.facts.get("doubt"))) for e in meta.changes().events
               if e.kind == "steer.arrived"]
     assert steers == [(None, "unknown", True), ("u3", "resume", False)]   # the unread earlier one rings in doubt
+
+
+# ------------------------------------------------------------------ Claude's every input through the host's replay
+
+class FakeHost:
+    """A scratch Claude host on a Unix socket, spoken to over the real wire (an 8-byte length, then JSON) by the real
+    client: ``health``, ``receipt`` and ``replay`` from an in-memory log, as the host's ``Store.replay`` answers (every
+    session's events in one sequence; a page of one session's events after a cursor). ``refuse`` names verbs it
+    answers with an error."""
+
+    def __init__(self, path: str):
+        self.path, self.events, self.receipts, self.calls, self.refuse = path, [], {}, [], set()
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(path)
+        self.server.listen(16)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def add(self, sid: str, kind: str, at: float, **detail) -> str:
+        self.events.append({"seq": len(self.events) + 1, "sid": sid, "kind": kind, "time": at, "detail": detail})
+        return f"host-1:{len(self.events)}"
+
+    def take(self, sid: str, uid: str, at: float, stamp_: dict | None) -> None:
+        """One input: its stdin_intent journalled and its receipt kept (``intent_cursor`` names the intent)."""
+        cursor = self.add(sid, "stdin_intent", at, intent_kind="user", message_uuid=uid)
+        self.receipts[(sid, uid)] = {"message_uuid": uid, "stamp": stamp_, "intent_cursor": cursor}
+
+    def _answer(self, method: str, params: dict):
+        self.calls.append((method, params))
+        if method in self.refuse:
+            raise ValueError(f"{method} refused")
+        if method == "health":
+            return {"protocol_version": 1}
+        if method == "receipt":
+            return self.receipts.get((params["execution_id"], params["message_uuid"]))
+        if method == "replay":
+            after = int(str(params.get("cursor") or "host-1:0").rpartition(":")[2])
+            mine = [e for e in self.events if e["seq"] > after and e["sid"] == params["execution_id"]]
+            page = mine[:min(int(params.get("limit") or 100), 500)]
+            return {"events": [{"cursor": f"host-1:{e['seq']}", "kind": e["kind"], "time": e["time"],
+                                "detail": e["detail"]} for e in page],
+                    "cursor": f"host-1:{page[-1]['seq'] if page else after}", "has_more": len(mine) > len(page),
+                    "gap": False}
+        raise ValueError(f"no verb {method}")
+
+    def _serve(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            with connection:
+                def exact(n):
+                    data = b""
+                    while len(data) < n:
+                        chunk = connection.recv(n - len(data))
+                        if not chunk:
+                            raise OSError("closed")
+                        data += chunk
+                    return data
+                try:
+                    request = json.loads(exact(int.from_bytes(exact(8), "big")))
+                    reply = {"ok": True, "result": self._answer(request["method"], request.get("params") or {})}
+                except Exception as error:  # noqa: BLE001 — the host's error envelope
+                    reply = {"ok": False, "error": type(error).__name__, "message": str(error)}
+                body = json.dumps(reply).encode()
+                connection.sendall(len(body).to_bytes(8, "big") + body)
+
+
+@pytest.fixture
+def fake_host(monkeypatch):
+    folder = tempfile.mkdtemp(dir="/tmp")     # a Unix socket path stays short
+    host = FakeHost(os.path.join(folder, "host.sock"))
+    monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", host.path)
+    yield host
+    host.server.close()
+    os.unlink(host.path)
+    os.rmdir(folder)
+
+
+def replay_pages(host) -> int:
+    return sum(1 for method, p in host.calls if method == "replay" and p.get("limit") == feeds.REPLAY_LIMIT)
+
+
+def test_claude_reads_every_input_between_two_passes_through_the_hosts_replay(fake_host, monkeypatch):
+    """§30.2, the boom's third case on Claude: two inputs taken between two passes are both read, each with its cause,
+    through the real path (HostClaude over oc_claude.connect and the host client, the host faked at its socket). The
+    walk starts after the card Meta last indexed, never back at the last seen input across a whole streamed turn."""
+    monkeypatch.setattr(feeds, "REPLAY_STEP", 64)
+    meta, f = world()
+    f["claude"].inputs = HostClaude().inputs           # the cards in memory; every input read from the host
+    fake_host.take(C1, "u1", T0, stamp("launch", "manager"))
+    for i in range(3000):                               # the turn streams for five minutes: 3,000 frames
+        fake_host.add(C1, "native_frame", T0 + 1 + i * 0.1, type="stream_event")
+    f["claude"].put(card(C1, last_input_uuid="u1", busy=True, recency=T0 + 301))
+    meta.step(T0 + 302)                                 # u1 seen
+    fake_host.take(C1, "u2", T0 + 310, stamp("steer", "manager"))
+    fake_host.add(C1, "stdin_intent", T0 + 310.5, intent_kind="permission", request_id="r1")   # an answer, no input
+    fake_host.add(C1, "native_frame", T0 + 311, type="assistant")
+    fake_host.take(C1, "u3", T0 + 312, stamp("follow-up", "conductor"))
+    f["claude"].put(card(C1, last_input_uuid="u3", busy=True, recency=T0 + 312))
+    meta.step(T0 + 315)
+    steers = [(e.facts["input"], e.facts["cause"], bool(e.facts.get("doubt"))) for e in meta.changes().events
+              if e.kind == "steer.arrived"]
+    assert steers == [("u2", "manager", False), ("u3", "resume", False)]   # both, in order, none in doubt
+    assert 0 < replay_pages(fake_host) < 3000 // feeds.REPLAY_LIMIT        # not a walk from u1 through the turn
+
+
+def test_claude_inputs_start_where_no_unseen_one_can_precede_and_doubt_what_the_host_cannot_list(fake_host,
+                                                                                                    monkeypatch):
+    sid = "cc-22222222-0000-0000-0000-000000000002"
+    monkeypatch.setattr(feeds, "REPLAY_STEP", 8)
+    fake_host.take(sid, "a", T0, stamp("launch", "conductor"))
+    for i in range(40):
+        fake_host.add(sid, "native_frame", T0 + i, type="assistant")
+    fake_host.take(sid, "b", T0 + 100, stamp("steer", "manager"))       # seen: the card Meta indexed named it
+    fake_host.take(sid, "c", T0 + 101, stamp("ask", "worker"))
+    fake_host.take(sid, "d", T0 + 102, stamp("steer", "dan"))
+    host = HostClaude()
+    taken, complete = host.inputs(sid, "b", "d", after=T0 + 100)
+    assert ([t["id"] for t in taken], complete) == (["c", "d"], True)       # b itself, and a before it, never again
+    assert all(t["read"] and t["stamp"] for t in taken)
+
+    kept = fake_host.receipts.pop((sid, "b"))                               # b's own intent unknown: the walk
+    taken, complete = host.inputs(sid, "b", "d", after=T0 + 100)            # starts at an older frame, and drops b
+    assert ([t["id"] for t in taken], complete) == (["c", "d"], True)
+    fake_host.receipts[(sid, "b")] = kept
+
+    taken, complete = host.inputs(sid, "a", "d", after=None)                # no card time: from a's own intent
+    assert [t["id"] for t in taken] == ["b", "c", "d"] and complete
+
+    fake_host.refuse.add("replay")                                          # the host cannot list them: doubt
+    taken, complete = host.inputs(sid, "b", "d", after=T0 + 100)
+    assert ([t["id"] for t in taken], complete) == (["d"], False) and taken[0]["read"]
+    fake_host.refuse.clear()
+
+    monkeypatch.setattr(feeds, "REPLAY_LIMIT", 10)
+    monkeypatch.setattr(feeds, "REPLAY_PAGES", 2)                           # a walk past its pages: doubt
+    taken, complete = host.inputs(sid, "a", "d", after=None)
+    assert ([t["id"] for t in taken], complete) == (["d"], False)
+
+    taken, complete = host.inputs(sid, "b", "never-received", after=T0)     # no receipt: it reads unknown
+    assert (taken, complete) == ([{"id": "never-received", "stamp": None, "read": False}], True)

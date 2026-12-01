@@ -4,7 +4,8 @@ in-memory adapter (tests and the budgets).
 
 - **Claude** (``ClaudeFeed``): the host Catalog's card versions (``client.ask_changes``), paged while ``has_more``;
   its cursor is the card version and the Catalog's ``store`` identity (a changed store is a reset: resync from 0).
-  On a change only: one input's send stamp (the host ``receipt``) and one ``state`` read (``oc_claude.seat_phase``).
+  On a change only: every input since the last seen (the host's ``replay`` of the session's events lists each
+  one's ``stdin_intent``; its ``receipt`` gives its send stamp) and one ``state`` read (``oc_claude.seat_phase``).
 - **OpenCode** (``OpenCodeFeed``): the session list newest-updated first, page by page until ``time.updated`` reaches
   the cursor, and the active set once; on a change only: the newest user messages and ``oc_seat.wait_phase``.
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
@@ -24,6 +25,13 @@ CLAUDE_LIMIT = 200          # cards per Catalog page (§6)
 CLAUDE_PAGES = 5            # pages per pass at most: a cold start catches up over passes, never one long one
 OPENCODE_PAGES = 3          # session-list pages per pass at most (200 each)
 INPUT_WALK = (5, 20, 100)   # newest user messages read to find the last one seen, widening (OpenCode)
+# Claude's inputs between two passes (§30.2): the host's replay of one session's events, every stream frame included
+# (about 20 a second while a turn streams), so a walk starts as late as is safe and stops at the newest input.
+REPLAY_LIMIT = 500          # events per replay page: the host's own cap
+REPLAY_PAGES = 20           # pages one read walks at most (10,000 events, minutes of streaming): past them, doubt
+REPLAY_STEP = 2048          # the first step back from the newest input's own event, in the host's event numbers (every
+                            # session's), doubled until an older event of this session is found: a few probes
+REPLAY_SLACK = 30.0         # seconds a walk starts before the card Meta last indexed: a wall-clock step on the host
 
 
 @dataclass
@@ -275,14 +283,40 @@ class HostClaude:
         from claude_headless.client import ask_changes
         return ask_changes(self._host(), since, fields="card", limit=limit)
 
+    # @beacon[
+    #   id=engine-meta@HostClaude.inputs,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=Claude's every input between two passes (spec VXED27 §6, §30.2): the host's replay of the session's events lists each input's stdin_intent (its message uuid) from where no unseen one can precede it (the last seen input's own intent, or later: an event older than the card Meta last indexed, found back from the newest input in doubling steps); each one's receipt gives its send stamp. A replay the host cannot give, or a walk past REPLAY_PAGES, is the doubt rule: the newest alone, complete False.,
+    # ]
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
-        # The host keeps one receipt per input, read by its uuid; it lists no inputs between two uuids, so only the
-        # newest is read. Whether an earlier one was taken unseen is S0's to confirm on the live host (§30.2).
+        """Every input taken after ``seen`` through ``newest``, oldest first, each with its send stamp. The host keeps
+        one receipt per input (by its uuid; ``intent_cursor`` names its ``stdin_intent`` event) and lists the inputs
+        only through its ``replay`` of the session's events. ``after``: the recency of the card Meta last indexed,
+        which named ``seen`` as the newest input then, so every input since was taken after it (the walk's start).
+        → (inputs, complete): complete is False when the inputs between could not be read (the doubt rule)."""
+        call = self._host()
         try:
-            receipt = self._host()("receipt", execution_id=sid, message_uuid=newest) or None
+            head = call("receipt", execution_id=sid, message_uuid=newest) or None
         except Exception:  # noqa: BLE001 — its stamp unread: the cause is unknown
             return [{"id": newest, "stamp": None, "read": False}], True
-        return [{"id": newest, "stamp": (receipt or {}).get("stamp"), "read": receipt is not None}], True
+        last = {"id": newest, "stamp": (head or {}).get("stamp"), "read": head is not None}
+        if head is None:
+            return [last], True                   # no receipt to walk from: the newest itself reads unknown
+        try:
+            between = _replayed(call, sid, seen, head, after)
+        except Exception:  # noqa: BLE001 — a replay the host cannot give: the inputs between are in doubt
+            between = None
+        if between is None:
+            return [last], False
+        out = []
+        for uid in between:
+            try:
+                receipt = call("receipt", execution_id=sid, message_uuid=uid) or None
+            except Exception:  # noqa: BLE001 — listed, its stamp unread: its cause is unknown
+                receipt = None
+            out.append({"id": uid, "stamp": (receipt or {}).get("stamp"), "read": receipt is not None})
+        return out + [last], True
 
     def phase(self, sid: str) -> tuple[str, list[str]]:
         import oc_claude
@@ -318,6 +352,58 @@ class HostClaude:
         from oc_claude_view import pages
         # every page of the host's inventory by one key, each card checked against the key it was asked by
         return [c for c in pages(ask_inventory, self._host(), by, value, fields="card") if _matches(c, by, value)]
+
+
+def _durable(cursor) -> tuple[str, int]:
+    """A host durable cursor ``identity:seq`` → (identity, seq); anything else is refused."""
+    identity, _, seq = str(cursor or "").rpartition(":")
+    if not identity or not seq.isdigit():
+        raise ValueError(f"not a durable host cursor: {cursor!r}")
+    return identity, int(seq)
+
+
+def _replayed(call, sid: str, seen: str | None, head: dict, after) -> list[str] | None:
+    """The uuids of the inputs taken after ``seen`` and before ``head`` (the newest input's receipt), oldest first,
+    read from the host's replay of this session's events (``stdin_intent``, ``intent_kind`` user; a permission or
+    control answer is not an input); None when the walk passes REPLAY_PAGES."""
+    identity, top = _durable(head.get("intent_cursor"))
+    floor = None
+    if seen:
+        try:
+            floor = _durable((call("receipt", execution_id=sid, message_uuid=seen) or {}).get("intent_cursor"))[1]
+        except Exception:  # noqa: BLE001 — no floor: the walk starts by the card's time alone, or at the start
+            floor = None
+    cursor = _walk_start(call, sid, identity, top, floor, after)
+    found: list[str] = []
+    for _ in range(REPLAY_PAGES):
+        page = call("replay", execution_id=sid, cursor=cursor, limit=REPLAY_LIMIT) or {}
+        for event in page.get("events") or ():
+            if _durable(event.get("cursor"))[1] >= top:
+                return found[found.index(seen) + 1:] if seen in found else found
+            detail = event.get("detail") or {}
+            if (event.get("kind") == "stdin_intent" and detail.get("intent_kind") == "user"
+                    and detail.get("message_uuid")):
+                found.append(detail["message_uuid"])
+        if not page.get("has_more"):
+            raise ValueError("the replay ended before the newest input's own event")
+        cursor = page.get("cursor")
+    return None
+
+
+def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, after) -> str | None:
+    """Where the walk begins (a durable cursor; None is the session's first event): ``floor``, the last seen input's
+    own intent, or later, the first point back from ``top`` in doubling steps whose next event of this session is
+    older than ``after`` (less REPLAY_SLACK), so no unseen input precedes it."""
+    if after is not None:
+        step, edge = REPLAY_STEP, float(after) - REPLAY_SLACK
+        while top - step > (floor or 0):
+            at = top - step
+            first = ((call("replay", execution_id=sid, cursor=f"{identity}:{at}", limit=1) or {}).get("events")
+                     or [None])[0]
+            if first is not None and _durable(first.get("cursor"))[1] < top and float(first.get("time") or 0) < edge:
+                return f"{identity}:{at}"
+            step *= 2
+    return f"{identity}:{floor}" if floor is not None else None
 
 
 class ServerOpenCode:

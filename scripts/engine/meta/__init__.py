@@ -262,6 +262,7 @@ class Meta:
             if backend == "claude":                    # the card names its newest input
                 newest = row.get("last_input")
                 due = bool(newest and newest != seen) and not baseline
+                after = (old or {}).get("recency")     # the card that named ``seen``: every input since is newer
             else:                                      # the list does not: a changed session's inputs are read
                 newest = None
                 row["last_input"], row["last_input_at"] = seen, (old or {}).get("last_input_at")
@@ -278,8 +279,8 @@ class Meta:
                     report["errors"].append(f"inputs {sid}: {type(error).__name__}")
                 if not complete:
                     plan.events.append(("steer.arrived", now, {**who, "cause": "unknown", "input": None,
-                                                               "doubt": "an earlier input was taken that could "
-                                                                        "not be read one by one"}))
+                                                               "doubt": "an earlier input may have been taken "
+                                                                        "that could not be read one by one"}))
                 for item in taken:
                     why = rules.cause(item.get("stamp")) if item.get("read") else "unknown"
                     plan.events.append(("steer.arrived", now, {**who, "cause": why, "input": item.get("id"),
