@@ -242,6 +242,17 @@ def test_replay_inventory_and_exact_selectors():
         "[ap:ROOT]","[ap:BRIEF1]","[ap:BRIEF2]","[ap:PURPOSE]","[ap:INPUT]",
         "[ap:CLAUSE]","[ap:GUIDANCE]","[ap:BAR]","[ap:BATON]","[ap:ACCEPT]"]
     assert next(r for r in fixture_rows if r["handle"] == "[ap:INPUT]")["select"]["heading"] == "Exact input"
+    paired_context = deepcopy(fixture_context)
+    paired_context["policy"]["required_conductor_worker_clauses"].append({
+        "handle":"[ap:CLAUSE2]", "guidance":"[ap:GUIDANCE2]"})
+    paired_rows = profile_selectors(paired_context, manifest)["selectors"]
+    assert [r["handle"] for r in paired_rows if r["handle"] in {
+        "[ap:CLAUSE]","[ap:GUIDANCE]","[ap:CLAUSE2]","[ap:GUIDANCE2]"}] == [
+            "[ap:CLAUSE]","[ap:GUIDANCE]","[ap:CLAUSE2]","[ap:GUIDANCE2]"]
+    pinned_context = {**fixture_context, "pinned_effective_bar":"[ap:PINNED]"}
+    assert "[ap:BAR]" in handles(profile_selectors(pinned_context, manifest)["selectors"])
+    assert "[ap:PINNED]" not in handles(profile_selectors(pinned_context, manifest)["selectors"])
+    assert "[ap:PINNED]" in handles(selected({**pinned_context, "seats":["ADJUDICATOR"]}, manifest))
     custom_bar = {**fixture_context, "policy":{"audit_bar":{"criterion":"Use [ap:EXACTBAR] whole."}}}
     assert "[ap:EXACTBAR]" in handles(profile_selectors(custom_bar, manifest)["selectors"])
     custom_bar["policy"]["audit_bar"]["criterion"] = "The actual custom criterion, with no bar page."

@@ -418,7 +418,7 @@ def _bindings(context, manifest):
         "decisions": decision_inventory(context),
     }
     clauses = _items(policy.get("required_conductor_worker_clauses"))
-    pointers["required_clauses"] = [value.get("handle") if isinstance(value, dict) else value for value in clauses]
+    pointers["required_clauses"] = clauses
     pointers["required_guidance"] = [value["guidance"] for value in clauses if isinstance(value, dict) and value.get("guidance")]
     bar = policy.get("audit_bar") or {}
     standing_bar = bar.get("bar") if isinstance(bar, dict) else None
@@ -503,7 +503,12 @@ def _expand(refs, context, manifest):
                     continue
                 provided = row["select"]["kind"] == "provided"
                 selector = pointer.get("select", {"kind": "note"}) if provided else row["select"]
+                guidance = pointer.pop("guidance", None) if binding == "required_clauses" else None
                 source({**row, **pointer, "select": deepcopy(selector), "provided": provided})
+                if guidance is not None:
+                    paired = deepcopy(index["required_guidance"])
+                    paired.pop("bind")
+                    source({**paired, **_reference(guidance), "select": {"kind": "note"}})
     for ref in refs:
         visit(ref)
     return result, unavailable
@@ -680,12 +685,13 @@ def select_chunk(context: dict, manifest: dict, retained: list[str]) -> dict:
 #   id=conductor-loads@profile_selectors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Projects the exact non-relay or running-relay startup inventory from recorded fixtures and the existing INIT model choice; the later named resident set is deliberately separate.,
+#   comment=Projects exact startup profiles from recorded fixtures and INIT's existing model rule with required clause-guidance pairs in policy order; the standing bar remains separate from an audit's act-time pinned bar and the later resident-set addition.,
 # ]
 def profile_selectors(context: dict, manifest: dict) -> dict:
     validate_manifest(manifest)
     profile = "running_relay" if context.get("live_relay") is True or context.get("unresolved_stopped_series") is True else "non_relay"
-    rows, unavailable = _expand(manifest["profiles"][profile], context, manifest)
+    standing_context = {key: value for key, value in context.items() if key != "pinned_effective_bar"}
+    rows, unavailable = _expand(manifest["profiles"][profile], standing_context, manifest)
     return {"profile": profile, "selectors": rows, "unavailable": unavailable,
             "generated_card": True, "peeks": deepcopy(manifest["profile_peeks"])}
 
