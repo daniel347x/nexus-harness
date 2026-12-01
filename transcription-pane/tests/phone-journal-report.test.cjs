@@ -32,6 +32,13 @@ test('the summary names every failed phone field without changing the validator 
     assert.equal(p.validation.checks[name],false,name);
   assert.equal(p.messages.submittedEqualsOriginalTrim,false);assert.ok(!JSON.stringify(p).includes('sk-secret-state'));
 });
+test('the investigation identifies a frozen Send witness from a different selected Manager without repairing or releasing it',()=>{
+  const op=record();op.witness.executionId='cc-11111111-1111-4111-8111-111111111111';
+  const raw=JSON.stringify(op),p=JSON.parse(report('phone Send',key,raw).text);
+  assert.equal(p.validation.valid,false);assert.equal(p.validation.checks['witness.executionId'],false);
+  assert.equal(p.target.executionId,'cc-'+uuid);assert.equal(p.witness.executionId,op.witness.executionId);
+  assert.equal(p.state,'accepted');assert.equal(JSON.stringify(op),raw);
+});
 test('invalid JSON copies size, fingerprint, exact error position and a bounded structure-only excerpt',()=>{
   const raw=JSON.stringify({apiKey:'sk-private-fixture-credential',original:'Unnecessary private message.'})+',';
   const p=JSON.parse(report('phone Send',key,raw).text);

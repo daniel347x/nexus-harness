@@ -139,7 +139,7 @@
        f.requests.filter(row=>row.path==='/api/claude/state').length>polls);
      check('The investigation summary is readable and small, with a separate complete local-only raw view',
        rawArea.rows>=12&&rawArea.clientHeight>=180&&new TextEncoder().encode(rawText).length<8192&&
-       record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&record.querySelector('details summary').textContent.includes('local only'));
+       record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&record.querySelector(':scope > details > summary').textContent.includes('local only'));
      const copy=record.querySelector('.pane-copy-button'),feedback=record.querySelector('.pane-copy-feedback');
      f.holdCopy=true;f.pressing=true;copy.click();f.pressing=false;
      check('Record Copy invokes the clipboard synchronously inside its click and shows Copying without toggling the disclosure',
