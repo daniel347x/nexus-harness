@@ -105,11 +105,13 @@ def _caller() -> str:
     return os.environ.get('OC_CARD_BY') or launched_by() or 'a session not recorded'
 
 
-def _exporter(wf=None) -> oc_export.Exporter:
+def _exporter(wf=None, clock=time.time) -> oc_export.Exporter:
+    """The export, on the door's own clock: a page in no program gets its reports/‹yyyy›/‹mm›/ folder from the same
+    clock that stamps its head."""
     settings = oc_export.load_settings()
     repo = oc_export.open_repo(settings, create=False)
     source = oc_export.Source(wf, repo.state_dir() / 'render') if wf is not None else None
-    return oc_export.Exporter(repo, source, settings, journal=None, log=lambda *a: None)
+    return oc_export.Exporter(repo, source, settings, journal=None, clock=clock, log=lambda *a: None)
 
 
 def probe(ident: str) -> bool:
@@ -488,7 +490,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
         raise Refused(f'no report page can sit under its home: {home["why"]}. Add --under "[ap:‹a page that takes a '
                       'write›]" (your own result page, say); its file still goes to the right folder.')
     programs, also_cores = await _programs(wf, home, list(also))
-    exporter = _exporter(wf)                     # the export set up, and the address composable: before any write
+    exporter = _exporter(wf, clock)              # the export set up, and the address composable: before any write
     phone_links_server.address('AAAAAA')
     by = by or _caller()
     now = clock()
@@ -635,7 +637,7 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     if new_name and len(new_name) > NAME_CHARS:
         raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(new_name)} given)')
     title = new_name or _name_of(page_title)
-    exporter = _exporter()
+    exporter = _exporter(clock=clock)
     folder = oc_export.artifact_dir(exporter.repo.path, ident)
     if folder is None:
         raise Refused(f'no folder named {ident} in nexus-data: open made one; `oc.sh export dir "[ap:{ident}]"` '
