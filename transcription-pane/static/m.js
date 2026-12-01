@@ -202,9 +202,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One 🎙 chunk into its draft, strictly in recorded order: append to that draft's current end after a blank line, or to the box's draft with a notice if its original draft is gone. The ordinary phoneRefine refines only that chunk with the earlier draft as context, by forDraft when off screen, and the next chunk waits for its outcome. The keyboard-up caret returns immediately after passage capture so typing or Wispr never replaces the selected chunk. Later edits elsewhere can coexist with the refined chunk under phoneRefine's exact-once, long-enough match; an altered, repeated or short chunk still parks. An existing Refine on that draft is waited out first. ElevenLabs doubted_spans travels as doubtedWords to Refine; raw chunk words are never marked in the box. Chunk ordering, detached-turn routing and structure-pass scheduling stay unchanged.,
+  //   comment=One ordered dictated chunk lands in its own draft and ordinary phoneRefine refines that passage with earlier draft context. A Finish-and-send binding keeps later chunks on the Manager captured at the finish tap even when another is selected. Detached draft routing exact-passage apply keyboard caret preservation doubtedWords ordering and structure scheduling remain unchanged; a missing original draft still says where its words went.,
   // ]
-  async function deliverDictated(text, id, doubted=null) {
+  async function deliverDictated(text, id, doubted=null, binding=null) {
     const words=String(text || '').trim(); if (!words) return 'empty';
     const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
     if (drafts && id && key !== id) notice('🎙 The draft this recording began on is gone: its words went to the end of the draft in the box.',true);
@@ -218,14 +218,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const base=(drafts.get(key)?.text || '').replace(/\s+$/,''), whole=join(drafts.get(key)?.text || '');
         drafts.setText(key,whole);
         const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,
-          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length},doubted))();
+          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length},doubted,binding?.target))();
         return await refining;
       }
       const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
       const typing=document.activeElement === box, a=box.selectionStart, b=box.selectionEnd;
       box.value=join(box.value); changedDraft(); markBreakButton();
       box.setSelectionRange(start,box.value.length); box.scrollTop=box.scrollHeight;  // no focus(): no keyboard
-      const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,null,doubted))();  // it reads its passage (the chunk) at once
+      const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,null,doubted,binding?.target))();  // it reads its passage (the chunk) at once
       // The keyboard up (⌨, Wispr): the selected chunk would be replaced by the next key or by Wispr's words. Dan's caret
       // comes back instead; one at the old end goes past the chunk, so what he says or types next follows it.
       if (typing && document.activeElement === box) {
@@ -237,7 +237,38 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // 🎙's Finish and send (paused, a tap on 📤 beside the box or the hold menu's item), once every chunk is in and refined:
   // the final structure pass (Send waits for it; Send now ends the wait; ✕ Cancel send ends it with nothing sent), then the
   // ordinary Send of that draft.
-  function sendDictated(id) { const send=paneActivity('send',()=>phoneSend(false,id)); return sendGate ? sendGate.dictated(id,send) : send(); }
+  const dictatedTargets=new Map();
+  // @beacon[
+  //   id=opc-pane@captureDictatedTarget,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Capture the composer Manager synchronously at Finish-and-send or Structure-pass-then-Send. The opaque binding lives only through this finish and its pass; it never chooses a conversation or becomes persisted authority. An absent target stays absent rather than following a later selection.,
+  // ]
+  function captureDictatedTarget(id) {
+    const binding={target:state.target ? {...state.target} : {},selectionRevision:state.selectionRevision};
+    dictatedTargets.set(id,binding); return binding;
+  }
+  function releaseDictatedTarget(id,binding,pass) {
+    const done=()=>{if (dictatedTargets.get(id) === binding) dictatedTargets.delete(id);};
+    if (pass) void Promise.resolve(pass).then(done,done); else done();
+  }
+  function finishDictated(id,binding) {
+    if (binding) dictatedTargets.set(id,binding);
+    const pass=structure?.finalPass(id,binding);
+    releaseDictatedTarget(id,binding,pass); return pass;
+  }
+  // @beacon[
+  //   id=opc-pane@sendDictated,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Finish-and-send keeps the Manager captured at the tap through its final structure request then the ordinary origin-bound Send. The gate waits on that same pass with its existing Send now and Cancel semantics. Temporary context retires when the pass settles even if its Send wait was cancelled; nothing retargets the composer.,
+  // ]
+  function sendDictated(id,binding=captureDictatedTarget(id)) {
+    dictatedTargets.set(id,binding);
+    const send=paneActivity('send',()=>phoneSend(false,id,false,binding.target)),pass=structure?.finalPass(id,binding);
+    releaseDictatedTarget(id,binding,pass);
+    return sendGate ? sendGate.dictated(id,send,pass) : pass ? Promise.resolve(pass).then(send) : send();
+  }
   // ✕ Cancel send (#m-send-cancel, in the box's column where 📤 or ⌨ sat; sendGate) while a Send waits: first 🎙's last
   // chunks (dictation.js options.pending: its cancelSend makes that recording's finish a plain Finish), then the final
   // structure pass. Several turns may drain at once: the bar names that one is sending while any does.
@@ -254,15 +285,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStructure,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's 🧱 background structure pass (structure-pass.js opcStructure.lane) on the main box's drafts: busy while a chunk is on its way in (deliverDictated), a Refine runs on that draft (jobs) or a Send is in flight, so a pass neither reads nor edits the draft then and a chunk's own Refine never parks; each landed chunk schedules an idle pass; every 🎙 finish runs the final pass, whatever the length (Finish and send and a Send pressed meanwhile wait for it in the #m-structure bar, ~N s, with Send now, and ✕ Cancel send beside the box ends the wait with nothing sent); its request is the normal Refine's settings, parts (a saved system prompt included) and Manager context plus the fixed STRUCTURE MODE (structureRequest); an applied pass flashes the box and offers ↶ in the bar (structureApplied).,
+  //   comment=The phone structure lane retains its busy chunk Refine and Send exclusions idle scheduling anchored edits and final pass. A Finish-and-send pass uses its explicit captured Manager context rather than whichever conversation is selected later. Idle work during that finish uses the same temporary binding. Existing Send now Cancel send flash and Undo remain the same.,
   // ]
   function phoneStructure() {
     return opcStructure.lane({ active:()=>drafts ? drafts.activeId() : null, text:draftText, busy:structureBusy, write:structureWrite,
       request:structureRequest, applied:structureApplied, say:(text,error)=>notice(text,error,'status',!error) });
   }
   function structureBusy(id) { return chunking > 0 || jobs.has(id) || !!state.sending || drafts?.live(id)?.mark === 'sending'; }
-  async function structureRequest(id, text, signal) {
-    const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), t=state.target;
+  async function structureRequest(id, text, signal, binding=null) {
+    const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(),
+      t=(binding || dictatedTargets.get(id))?.target || state.target;
     if (!apiKey) throw new Error('no Refine key on this phone');
     const omit=noContext() || !t || (!registered(t) && !ocReady(t));
     const ctx=omit ? null : await refineContext(t,state.selectionRevision,signal,resolved.budget*1024).catch(()=>null);
@@ -3840,9 +3872,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft, bound to its starting Manager and activation-time settings. Complete plain output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in that draft's current text, in the box or stored off screen. The replacement and verified current/original tuple are synchronous after the Manager and Claude frozen-pin checks; IME composition finishes first. Its one frozen-pin read carries targetRef, leafRef and fileEpoch, never leafUuid. Focus, mapped caret/selection and scroll stay where Dan put them, and Undo Refine includes his later edits. An altered, repeated or short passage or invalid pin/target still parks as Use Refine result; an edited draft's pin outage also parks, while an unchanged draft's outage fails as before. RA&S still requires an unchanged draft and sends nothing after an edit. Unedited apply keeps today's end caret/scroll or middle-selection cue; After --- uses breakPassage. Genuine whole/budgeted context or explicit no-context and the context View use the same request; no provider deadline is added. Resolves applied, cancelled, failed, discarded or refused. deliverDictated's chunk and forDraft use the same exact-span rule without changing chunk ordering, routing, doubtedWords or unmarkDoubted. Routine progress and success are quiet Status messages.,
+  //   comment=Phone Refine remains one job per draft with its existing pin target exact-passage apply edit parking composition caret Undo and no-context rules. Ordinary jobs bind at start; a chunk arriving after Finish-and-send uses that finish captured Manager. RA&S still sends only after unchanged applied output and the unapplied-chunk downgrade is unchanged. Chunk ordering doubtedWords provider settings and quiet status retain their owners.,
   // ]
-  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null) {
+  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null, origin=null) {
     // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
     // its whole text and the passage's span come in already; every read, guard and apply below is by that id, and the
     // box is touched only if it happens to show that draft again when the result lands.
@@ -3859,10 +3891,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const say=(text,error=false,quiet=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error,'status',quiet);
     const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
     const box=$('draft'), passage=forDraft ? opcRefineCore.passage(forDraft.value,forDraft.start,forDraft.end)
-      : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+      : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=origin || state.target, selection=state.selectionRevision,
       rev=draftRev(id), omit=noContext(), doubt=doubtedWords(transcription,doubted);
-    // With drafts this job is bound to the Manager selected now (t): selecting another never stops or retargets it, and RA&S
-    // sends to t (chain.origin). Without drafts (one box) the selection must still hold, as before.
+    // With drafts this job is bound to t: the explicit Finish Manager for a late chunk, otherwise the selection at start.
+    // Selecting another never stops or retargets it; RA&S sends to t (chain.origin). The one-box selection guard is unchanged.
     const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
     if (chain) chain.origin=t && {...t};
     if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
@@ -6612,7 +6644,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat and restores its drafts and pending controls. Wires the one-line chat status disclosure, the composer and its composition state, notes and Reply, returning the ordinary Send outcome for the staged Reply draft, plus the conversation reader, Rounds, message gestures, Manager controls, six-view navigation and keyboard. Browser visibility also pauses/resumes a mounted Running strip. The draft strip keeps its labelled Delete and Restore controls and diagnostics.,
+  //   comment=Start the phone owners and restore drafts controls and journals. Dictation captures its composer target at Finish-and-send and carries that opaque binding through late chunks structure and ordinary Send. Existing selection conversation Rounds notes Reply composition gestures keyboard view and Running visibility owners remain unchanged; the draft strip keeps its labelled recovery controls and diagnostics.,
   // ]
   async function phoneStart() {
     $('draft').addEventListener('compositionstart',()=>{ state.draftComposing=true; });
@@ -6688,7 +6720,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('send-cancel')?.addEventListener('pointerdown',event=>event.preventDefault());  // the draft keeps its focus
     $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
-      deliver:deliverDictated,send:sendDictated,finished:id=>void structure?.finalPass(id),pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
+      deliver:deliverDictated,send:sendDictated,finished:finishDictated,captureSend:captureDictatedTarget,pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
       targetId:()=>state.selected,  // passive diagnostic identity only; dictation never chooses or validates a target
       targetLifecycle:()=>state.target?.lifecycle ?? null,
       began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),

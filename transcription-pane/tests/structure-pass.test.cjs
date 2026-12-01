@@ -718,3 +718,21 @@ test('Leg 18 · two waiting sends at once: each keeps its own wait, the ✕ foll
   assert.deepEqual(q.log.sends.map(s => s.id), ['d1', 'd2'], 'both turns sent, each exactly once');
   assert.equal(q.log.sends[1].draft, refined(turn2));
 });
+
+test('a queued final pass retains its own opaque request context across another pass',async()=>{
+  const timers={setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){}},calls=[];
+  let release;
+  const lane=S.lane({timers,active:()=>null,text:()=> 'A whole draft with enough words.',busy:()=>false,write(){},
+    request:(id,text,signal,binding)=>{calls.push({id,binding});return id==='first'?new Promise(done=>release=()=>done({text:'[]'})):Promise.resolve({text:'[]'});}});
+  const first=lane.finalPass('first',{manager:'First Manager'}),binding={manager:'Captured Manager'};
+  const second=lane.finalPass('second',binding);
+  await settle();assert.equal(calls.length,1);release();await first;await second;
+  assert.equal(calls[1].id,'second');assert.equal(calls[1].binding,binding);
+});
+test('the dictated gate waits on the supplied final pass without starting another one',async()=>{
+  const timers={setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){}};
+  let release,started=0,sent=0;
+  const pass=new Promise(done=>release=done),lane={finalPass:()=>{started++;return Promise.resolve();},estimate:()=>8000,forget(){},hold:()=>null};
+  const gate=S.gate({lane,timers}),waiting=gate.dictated('draft',()=>{sent++;},pass);
+  assert.equal(started,0);assert.equal(sent,0);release();await waiting;assert.equal(sent,1);
+});

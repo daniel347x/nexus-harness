@@ -89,7 +89,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone microphone owner: the big button starts pauses and resumes; beside the box are ⏎ for another chunk and 📤 for Finish and send. Healthy held streams are reused except when Read Aloud takes playback: finish the current recording without sending flush its chunk stop every track and close the context before speech. Recording requests play-and-record before acquisition or resume; cancelled acquisitions and reconnects stop late streams. Capture stays 16 kHz with ordered chunks Refine and per-draft detached finishes. Busy drafts cancellation focus hold menus retries and the bounded passive diagnostics retain their existing owners.,
+  //   comment=Phone microphone owner with ordered chunks and per-draft detached finishes. Finish-and-send captures an optional opaque host binding at its own tap and carries it through later chunk delivery final structure and Send; the recorder never interprets or selects a Manager. Unapplied chunks still downgrade to plain Finish. Existing pause resume held-stream playback handoff retries cancellation focus menus busy-draft checks and passive diagnostics remain unchanged.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -422,7 +422,7 @@
           trace(item.recording, 'chunk Refine entered', { chunk: item.seq });
           let outcome = 'empty';
           if (item.text) {
-            try { outcome = await deliver(item.text, item.id, item.doubted); }
+            try { outcome = await deliver(item.text, item.id, item.doubted, item.recording.sendContext); }
             catch (error) { outcome = 'failed'; say('🎙 Chunk ' + item.seq + ': ' + (error?.message || error), true); }
             const doubted = item.doubted?.length ? ', ' + item.doubted.length + ' doubted' : '';
             say('🎙 Chunk ' + item.seq + ': ' + words(item.text) + ' words' + doubted + ' (' + clock(item.seconds) + ' of audio, back in ' +
@@ -471,7 +471,7 @@
         trace(f.recording, 'plain Finish entered', { sendStopped: !!stopped });
         if (text) say(text, error);
         if (stopped) try { options.pending?.(id, false); } catch (_) {}  // a Finish and send that will not send
-        try { options.finished?.(id); } catch (_) {}  // the final structure pass (m.js), nothing sent
+        try { options.finished?.(id,f.recording.sendContext); } catch (_) {}  // the final structure pass (m.js), nothing sent
       };
       if (!f.send) return unsent(outcomes.length ? '🎙 Finished: every chunk is in the draft.' : '', false, false);
       if (!outcomes.some(o => o !== 'empty')) return unsent('🎙 Finished; nothing was sent: no chunk had words.', false, true);
@@ -481,7 +481,7 @@
       // (the gate's cancel falls through when cancelSend reports false).
       void Promise.resolve().then(() => {
         trace(f.recording, 'automatic Send entered');
-        return sendDraft?.(id);
+        return sendDraft?.(id,f.recording.sendContext);
       }).then(result => {
         trace(f.recording, 'automatic Send returned', { outcome: result === 'cancelled' ? 'structure wait cancelled' :
           result?.reason ? 'Send stopped' : 'returned to receipt owner', reasonAvailable: !!result?.reason });
@@ -496,6 +496,7 @@
       const r = rec;
       if (!r) return;
       if (r.finishing) return r.finishPromise;
+      if (send) r.sendContext=options.captureSend?.(r.id); // synchronous in 📤, before the last chunks or any selection change
       trace(r, 'finish requested', { sendRequested: !!send, reason: why || 'unspecified' });
       r.finishing = true; setMenu(false);
       r.finishPromise = (async () => {

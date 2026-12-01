@@ -27,7 +27,7 @@ function element(tag = 'BUTTON') {
       preventDefault() { this.defaultPrevented = true; }, ...event }; for (const fn of handlers[type] || []) fn(e); return e; } };
 }
 
-function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', sendResult, sendError, targetError = false } = {}) {
+function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', sendResult, sendError, targetError = false, bind = false } = {}) {
   let clock = 1000;
   const timers = [], log = { notes: [], delivers: [], fetches: [], tracks: [], contexts: [], nodes: [], awake: 0, released: 0, sends: [], gum: 0, inFlight: 0, maxInFlight: 0,
     pending: [], finished: [] };
@@ -89,11 +89,12 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
   root.kids = [finish, send, cancel];
   const recorder = ctx.opcDictation.create({ button: b, menu: { root, finish, send, cancel }, pauseButton: pause, keyboardButton: keyboard,
     notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
-    deliver: (text, id, doubted) => { log.delivers.push({ text, id, doubted, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
+    ...(bind ? {captureSend:id=>{const binding={id,manager:r.manager};(log.captures ||= []).push(binding);return binding;}} : {}),
+    deliver: (text, id, doubted, binding) => { log.delivers.push({ text, id, doubted, at: clock,...(binding === undefined ? {} : {binding}) }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
       return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
-    send: id => { log.sends.push({ id, at: clock }); if (sendError) throw new Error(sendError); return sendResult; },
+    send: (id,binding) => { log.sends.push({ id, at: clock,...(binding === undefined ? {} : {binding}) }); if (sendError) throw new Error(sendError); return sendResult; },
     targetId: () => { if (targetError) throw new Error('diagnostic target unavailable'); return 'manager-fixture'; },
-    pending: (id, on) => log.pending.push([id, on]), finished: id => log.finished.push(id),
+    pending: (id, on) => log.pending.push([id, on]), finished: (id,binding) => {log.finished.push(id);if(binding !== undefined)(log.finishedBindings ||= []).push(binding);},
     awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
     busyDraft: id => !!(r.busy && r.busy(id)),
     timers: timerApi, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
@@ -719,4 +720,22 @@ test('Leg 18 · 🎙 never records into the busy pill: a tap while its turn stil
   q.busy = null;                                          // the wait is over (sent, or ✕ cancelled)
   await q.tap();
   assert.equal(q.recorder.state(), 'recording', 'once done, 🎙 works on that pill again');
+});
+
+test('Finish-and-send captures host binding at its tap and passes it through late delivery and Send unchanged',async()=>{
+  const r=rig({bind:true,replies:[{status:200,body:{text:'Late final chunk.',seconds:1},delay:500}]});
+  r.manager='Manager while recording';await r.tap();r.node().say({rate:16000});r.talk(16000);await r.tap();
+  assert.equal(r.log.captures,undefined,'starting and pausing never capture a Send target');
+  r.manager='Manager at Finish';await r.side();const captured=r.log.captures[0];
+  r.manager='Manager selected later';await r.advance(1000);
+  assert.equal(r.log.captures.length,1);assert.equal(captured.manager,'Manager at Finish');
+  assert.equal(r.log.delivers[0].binding,captured);assert.equal(r.log.sends[0].binding,captured);
+  assert.equal(r.log.sends.length,1);
+});
+test('a failed chunk keeps the captured finish context but still downgrades to plain Finish without Send',async()=>{
+  const r=rig({bind:true,outcome:'failed',replies:[{status:200,body:{text:'A late chunk.',seconds:1},delay:500}]});
+  r.manager='Manager at Finish';await r.tap();r.node().say({rate:16000});r.talk(16000);await r.stop();
+  const captured=r.log.captures[0];r.manager='Another Manager';await r.advance(1000);
+  assert.equal(r.log.sends.length,0);assert.equal(r.log.finishedBindings[0],captured);
+  assert.ok(r.log.notes.some(note=>/nothing was sent: chunk 1.*Refine failed/.test(note.text)));
 });

@@ -161,7 +161,7 @@
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The structure lane for one page's drafts (m.js on /m; app.js on the desktop; reply.js over the Reply view's targets; note-editor.js one per Edit Note window): idle passes (IDLE_MS after the last chunk or region Refine landed, with MIN_NEW new settled characters, MAX_PASSES per draft, one in flight, never restarted; rescheduled after applying when new text came; a draft found shorter than at its last pass, or no longer starting as it did, was cleared or replaced by hand and counts its new text and passes afresh) and the final pass (finalPass: at 🎙 Finish, over the whole draft, after any pass in flight; Send waits for it through hold, sendNow ends the wait). A pass reads the draft only while o.busy(id) is false and applies its anchored edits (plan/apply: a structure edit wording-guarded, a fix or refine not) only while it is false again, synchronously in that moment, so a chunk's own Refine never sees its draft change and never parks; skipped operations are counted. Each applied pass keeps one ↶ record (undo); o.applied reports it for the flash and the bar.,
+  //   comment=One structure lane per host over its drafts: existing idle limits busy exclusions anchored edits skipped counts timing and Undo stay unchanged. Final passes wait for any in-flight pass then use the whole draft. An optional caller-owned request context is carried across that wait into o.request without interpretation so a phone finish keeps its captured Manager. No context changes scheduling wording guards or apply rules.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
@@ -198,13 +198,13 @@
     }
 
     // One pass over draft `id`'s text as it is now (the lane is idle). Resolves when applied, skipped or failed.
-    async function run(id, final) {
+    async function run(id, final, requestContext) {
       const p = of(id), text = o.text(id), controller = new AbortController(), started = now();
       const job = running = { id, final, controller, started, done: null };
       job.done = (async () => {
         try {
           base(p, text);
-          const result = await o.request(id, text, controller.signal);
+          const result = await o.request(id, text, controller.signal, requestContext);
           if (controller.signal.aborted) return { outcome: 'cancelled' };
           durations.push(now() - started); if (durations.length > 3) durations.shift();
           const ops = parseOps(result?.text);
@@ -253,14 +253,14 @@
     }
 
     // 🎙 Finish (and Finish and send): one pass over the whole draft once every chunk is in, after any pass in flight.
-    async function finalPass(id) {
+    async function finalPass(id, requestContext) {
       const mine = of(id);
       if (running) await running.done;
       if (per.get(id) !== mine) return { outcome: 'cancelled' };  // Send now (forget) while it waited
       const p = mine, text = o.text(id);
       timers.clearTimeout(timer); timer = null;
       if (text == null || !text.trim() || text === p.doneText) return { outcome: 'current' };
-      return run(id, true);
+      return run(id, true, requestContext);
     }
     // A Send of draft `id` waits for the pass running on it (sendNow() ends the wait; the pass still lands).
     function hold(id) {
@@ -285,7 +285,7 @@
   //   id=opc-pane@opcStructure.gate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The wait before a Send or Save (m.js on /m; app.js on the desktop; reply.js's Send and RA&S; note-editor.js's Save), over one lane, ONE WAIT PER DRAFT (Leg 18): 🎙's Finish and send (dictated: the final pass once every chunk is in, then send()) and the row's Send (send: it waits for a pass running on its draft; a second Send of that draft meanwhile is Send now, a Send of another draft goes at once) each show their own wait (o.bar 'Structuring the draft … ~N s' with Send now), as does the wait for 🎙's last chunks before it (chunks, from dictation.js options.pending, whose cancel makes that finish a plain Finish). The bar and the ✕ (o.show) follow the pill on screen (o.boxId): the box's own draft's wait when it has one, else the oldest waiting; without o.boxId, always the oldest (one wait at a time, as before). Several turns may wait at once and each sends or is cancelled on its own. Send now ends the wait and drops the pass (nothing lands on a draft being sent); Cancel send ends it with nothing sent, the pass still landing as at a plain Finish. A press on ✕ in its first GUARD_MS (the finger that just tapped 📤, or iOS's late click) is ignored.,
+  //   comment=Existing one-wait-per-draft Send and Save gate with the box draft or oldest wait shown. Dictated finishes may supply their already-started final-pass promise so context stays with that pass and no second pass starts. Default callers still use lane.finalPass. Send now forgets the pass Cancel leaves it landing without Send and the initial Cancel guard chunk handoff ordering and parallel draft waits remain unchanged.,
   // ]
   function gate(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now());
@@ -317,8 +317,8 @@
       } finally { if (waits.get(id) === mine) waits.delete(id); timers.clearInterval(ticker); repaint(); }
     }
     // 🎙's Finish and send, once every chunk is in and refined: the final pass over the whole draft, then send().
-    async function dictated(id, send) {
-      const how = await wait(id, o.lane.finalPass(id));
+    async function dictated(id, send, pass = null) {
+      const how = await wait(id, pass || o.lane.finalPass(id));
       if (waits.get(id)?.phase === 'chunks') { waits.delete(id); repaint(); }  // the last chunks' wait, when no pass needed waiting for
       return how === 'cancel' ? 'cancelled' : send();
     }
