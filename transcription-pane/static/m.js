@@ -547,8 +547,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     text(node,shown()?.damaged ? DAMAGED_ROWS : '');
   }
   // origin (with drafts): a Send bound to the Manager its job began on (RA&S, Reply's automatic Send), not to the selection.
-  function frozenIntent(id=drafts ? drafts.activeId() : null, origin=false) {
-    return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected,
+  // @beacon[
+  //   id=opc-pane@frozenIntent,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Freeze one Send draft and its actual destination identity. Bound sends pass their captured Manager rather than the current selection; ordinary and opening sends keep the selected default. Selection revisions remain separate and origin alone keeps the existing selection-independent draft guard. The strict journal validator is unchanged.,
+  // ]
+  function frozenIntent(id=drafts ? drafts.activeId() : null, origin=false, executionId=state.selected) {
+    return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId,
       ...(drafts ? {draftId:id,draftRev:draftRev(id),draftWitness:drafts.witnessOf?.(id) || null} : {}),...(origin && drafts ? {origin:true} : {})};
   }
   // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now. An origin-bound
@@ -3490,7 +3496,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Ordinary phone Send keeps its existing wait and captured authority checks, then validates, reconnects or steers through one journaled POST (OpenCode uses its adapter). Return a stop or unconfirmed delivery to the staged Reply. Existing receipt wakes and checked release stay in charge.,
+  //   comment=Ordinary phone Send keeps its existing waits authority checks and one journaled POST. Both wait and native journal witnesses name this Send destination even while another Manager is selected. OpenCode retains its adapter and receipts release and draft clearing retain their existing owners. Return stops or unconfirmed delivery to the staged Reply.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false, origin=null, replyCurrent=null) {
     // An origin (RA&S's Refine, Reply's chain at → Send) binds this Send to the Manager its job began on: a later selection
@@ -3504,7 +3510,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const home=()=>!bound ? state.target : state.selected === mid(origin) && mid(state.target) === mid(origin) &&
       (!origin.witness || origin.witness === state.target.witness) ? state.target : origin;
     if (waits) {
-      const original=draftText(id), witness=frozenIntent(id,bound); let announced=false;
+      const original=draftText(id), witness=frozenIntent(id,bound,mid(home())); let announced=false;
       try {
         restoreJournals();
         for (;;) {
@@ -3539,7 +3545,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const prior=pending(t);
     if (prior) { const reason='Earlier Send '+prior.messageUuid.slice(0,8)+' was unresolved; check its receipt before sending again.';
       notice(draftWho(id)+reason,true); if (chained) drafts?.mark(id,'failed',reason); await pollReceipts(); return { reason }; }
-    const witness=frozenIntent(id,bound); let op, posted=false;
+    const witness=frozenIntent(id,bound,mid(t)); let op, posted=false;
     state.sending=true; renderState();
     try {
       if (reconnectable(t)) t=await reconnect(t,witness,original);
