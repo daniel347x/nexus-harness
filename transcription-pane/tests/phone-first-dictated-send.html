@@ -10,11 +10,11 @@
   const f=window.dictationSwitchFixture={errors:[],sends:[],chunks:0,refines:[],notices:[],requests:[]};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const files=['m.html','m.css','older-manager.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+    const files=['m.html','m.css','older-manager.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','conversation-reader.js','conversation-selection.js','m.js'];
-    const [html,css,olderCss,...scripts]=await Promise.all(files.map(read));
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','browser-storage.js','opencode-manager.js','edit-records.js','drafts.js','status-toast.js','structure-pass.js','dictation.js','conversation-reader.js','conversation-selection.js','m.js'];
+    const [html,css,olderCss,statusCss,...scripts]=await Promise.all(files.map(read));
     const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
       return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
         scopes:[{label:'main',scopeRef:'main-'+n}],title,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};};
@@ -24,6 +24,13 @@
       addEventListener('error',event=>f.errors.push(event.message));
       addEventListener('unhandledrejection',event=>f.errors.push(String(event.reason?.message||event.reason)));
       const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
+      // The two quarantined shapes Dan's label can name: broken JSON and a complete-looking record with an invalid witness.
+      f.badKeys=['pane_m_v1:send:99999999-9999-4999-8999-999999999999','pane_m_v1:send:88888888-8888-4888-8888-888888888888'];
+      store.set(f.badKeys[0],'{broken');
+      store.set(f.badKeys[1],JSON.stringify({schemaVersion:1,target:f.managers[0],messageUuid:f.badKeys[1].slice('pane_m_v1:send:'.length),
+        original:'An old malformed record.',submitted:'An old malformed record.',createdAt:Date.now(),state:'accepted',
+        witness:{page:'old page',executionId:f.managers[0].executionId,draftRevision:0}}));
+      f.storage=store;
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
         getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{f.copied=text}}});
@@ -52,6 +59,9 @@
         }
         if(u.pathname==='/api/dictation'){f.chunks++;await wait(80);return json({text:'a complete dictated message for this manager um',seconds:1});}
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:f.managers,hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',sessions:[],status:'complete'});
+        if(u.pathname==='/api/opencode/events')return json({schemaVersion:1,backend:'opencode',sessionRef:q.get('id'),scopeRef:'main',
+          fileEpoch:'grok-epoch',events:[],eventUpdates:[],deltaCursor:'grok-tail',hasMore:false,status:'complete',role:'worker'});
         const row=f.managers.find(row=>row.executionId===q.get('executionId')||row.targetRef===q.get('targetRef')||row.sessionRef===q.get('sessionRef'))||f.managers[0];
         if(u.pathname==='/api/claude/state')return json(env({...row,liveState:{native_session_state:'idle',primary_turn_open:false,
           settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}));
@@ -69,7 +79,7 @@
       };
     `;
     const frame=document.getElementById('phone'),app=scripts.pop();
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+olderCss+'</style></head>')
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+olderCss+statusCss+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts,app+'\nparent.dictationSwitchFixture.api=phoneManager;']
         .map(source=>'<script>'+safe(source)+'<\/script>').join('')+'</body>');
     await new Promise(resolve=>frame.onload=resolve);await until(()=>f.api,'phone boot');
@@ -88,6 +98,7 @@
       el('mic').click();await until(()=>el('mic').dataset.state==='paused',label+' paused');
       check(label+' offers the automatic Send button',!el('mic-pause').hidden&&el('mic-pause').textContent==='📤');
       el('mic-pause').click();
+      await until(()=>box.dataset.sendState==='sending'||f.sends.length>count,label+' Send cue or POST');
       await until(()=>f.sends.length>count,label+' Send POST');
       await until(()=>!api.state.sending&&box.value==='',label+' receipt clearing');
       check(label+' sends exactly once to its selected Manager',f.sends.length===count+1&&f.sends.at(-1).executionId===row.executionId);
@@ -95,7 +106,10 @@
       check(label+' runs one final pass',f.refines.filter(call=>call.structure).length===passes+1);
       check(label+' journals the captured draft identity',[...api.state.journals.values()].some(operation=>operation.witness?.draftId===id));
     };
-    await choose(older);await dictate('Before the switch',older);
+    await choose(older);
+    check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
+      el('unreadable').querySelectorAll('details').length===2&&!el('send').disabled);
+    await dictate('Before the switch with unreadable records present',older);
     f.managers=[current,older];await api.loadManagers();await sleep(100);
     check('The empty-box older-Manager bar offers Go to',!el('older').hidden&&el('older-move').textContent==='Go to 343');
     const sent=f.sends.length;el('older-move').click();
@@ -104,6 +118,21 @@
     await dictate('First message after the bar switch',current);
     await dictate('Second message on the new Manager',current);
     await choose(older);await dictate('First message after a direct chip switch',older);
+    await choose(current);
+    const grok={type:'open-session',schemaVersion:1,session:{backend:'opencode',id:'ses_grok0123456789abcdef',title:'Grok viewed conversation',
+      role:'worker',roleSource:'recorded',scopeRef:'main'}};
+    const revision=api.state.selectionRevision,chosen=api.state.selected;
+    await api.openSession(grok,{readOnly:true});
+    check('Viewing a non-Manager OpenCode conversation leaves the composer Manager selected',
+      api.state.viewing?.backend==='opencode'&&api.state.selected===chosen&&api.state.selectionRevision===revision);
+    await choose(current);
+    await until(()=>!api.state.viewing,'return to the selected primary Manager');
+    await dictate('First message after viewing Grok and returning to the Manager',current);
+    await dictate('Second message after returning to the Manager',current);
+    check('Every ordinary Send journal remains readable after both switch routes',
+      [...api.state.journals.values()].every(operation=>!api.state.badJournals.has('pane_m_v1:send:'+operation.messageUuid)));
+    check('Unreadable records were not pruned or replayed while valid dictated Sends completed',
+      f.badKeys.every(key=>f.storage.has(key))&&api.state.badJournals.size===2);
     // A deliberately failed chunk Refine reproduces the visible ending, not Dan's unknown triggering cause.
     f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length;
     el('mic').click();await until(()=>el('mic').dataset.state==='recording','fault control recording');
@@ -119,7 +148,7 @@
       lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
       !lastTurn.some(row=>row.phase==='automatic Send entered'));
     check('The trace includes target and draft identity but no dictated words or provider key',
-      lastTurn.every(row=>row.draftId&&row.managerId===older.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
+      lastTurn.every(row=>row.draftId&&row.managerId===current.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
     check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,
