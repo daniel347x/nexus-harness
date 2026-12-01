@@ -145,6 +145,47 @@ class DailyRunner(unittest.TestCase):
         self.assertEqual([(p["dock"], p["nodes"], p["working_lane"]) for p in pending], [("d1", 5, 1)])
 
 
+def test_daily_seal_child_read_keeps_the_whole_large_sse_reply(tmp_path, monkeypatch):
+    """The daily passes its own client to Seal: a large child note must not hit the SDK's 16 MiB event cap."""
+    import oc_common
+    import oc_seal
+    import oc_view
+    from types import SimpleNamespace
+    from test_workflowy_invocation import Peer, serving
+
+    note = "x" * (17 * 1024 * 1024) + "\nEnd of the complete child note."
+    payload = {"success": True, "root": {"id": "root", "name": "[ap:PRG001] Program"}, "children": [
+        {"id": "large", "name": "Large finished record", "note": note},
+        {"id": "completed", "name": "Completed record", "note": "Still present in the reply.", "completed": True},
+        {"id": "last", "name": "Last child", "note": "The end of the child list."},
+    ]}
+    peer = Peer(sse=True)
+    peer.reader = lambda request: payload
+    seen = []
+
+    async def archive_batch(wf, args, export_pending):
+        children = await oc_seal.root_children(wf, "PRG001")
+        assert [child["id"] for child in children] == ["large", "last"]
+        assert children[0]["note"] == note
+        assert children[-1]["note"] == "The end of the child list."
+        seen.extend(children)
+        return {"archives": [], "sealed_summary": ""}
+
+    monkeypatch.setattr(D, "archive_batch", archive_batch)
+    monkeypatch.setattr(D, "report_dir", lambda: tmp_path)
+    monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
+    args = SimpleNamespace(apply=False, min_mib=1.0, program=None, export_only=False, sealed_only=True)
+    with serving(peer) as url:
+        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
+        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
+        assert asyncio.run(D.daily(args)) == 0
+    assert len(seen) == 2
+    assert peer.effects == [("node", "scry", {"root_handle": "[ap:PRG001]", "depth": 1,
+                                            "size_limit": 2 ** 63 - 1, "allow_anchor_dock": True})]
+    report, = tmp_path.glob("daily-*.json")
+    assert json.loads(report.read_text())["apply"] is False
+
+
 class FakeWorkflowy:
     def __init__(self, export_count, refresh_ok=True):
         self.calls, self.export_count, self.refresh_ok = [], export_count, refresh_ok

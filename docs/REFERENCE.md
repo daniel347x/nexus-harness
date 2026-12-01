@@ -1428,6 +1428,7 @@ every day, at a wave boundary, and when it is finished*.
 ## Archive daily
 
 `bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run. Bare `oc.sh archive_schedule` runs this same preview.
+The batch shares the seal command's stdlib HTTP client, so large seal child reads do not hit the SDK's 16 MiB SSE event cap; the complete read, quiescence checks and archive policy stay unchanged.
 Its timer stays disabled until the daily archive is commissioned (MasterSpec [ap:NMAS6N] §11; the schedule paragraph below has the checks), and `oc.sh archive_schedule --status` shows whether it is on. With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's

@@ -53,7 +53,7 @@ import oc_freeze_sweep
 from oc_archive_inventory import InventoryIncomplete
 from oc_common import quick_policy
 from oc_archive_sealed import archive_batch
-from oc_view import Workflowy
+from oc_seal import SealClient as Workflowy
 
 MIB = 1024 * 1024
 
@@ -435,7 +435,14 @@ def export_line(row):
     return f"🗄️ {row['dock']} ({row['program']}) · {text}"
 
 
+# @beacon[
+#   id=oc-archive-daily@daily,
+#   slice_labels=opc-basic,opc-archive,opc-history,
+#   kind=ast,
+#   comment=Run the batch through the existing seal HTTP client so large seal child reads stay complete; share it across the unchanged sweep, cut, quiescence and archive paths.,
+# ]
 async def daily(args):
+    """Use the seal's stdlib transport for the whole batch, without the SDK's 16 MiB SSE event cap."""
     started = datetime.now(timezone.utc)
     report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": [],
               "selected": bool(args.program or args.export_only or args.sealed_only)}  # not a whole run
