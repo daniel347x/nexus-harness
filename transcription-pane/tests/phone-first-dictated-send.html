@@ -56,7 +56,7 @@
         f.requests.push({path:u.pathname,method:options.method||'GET'});
         if(String(url).startsWith('https://openrouter.ai/')){
           const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');
-           const call={structure};f.refines.push(call);
+           const call={structure,contextId:raw.match(/CONTEXT-FOR:(cc-[a-f0-9-]+)/)?.[1]||null};f.refines.push(call);
            if(structure?f.holdStructure:f.holdRefine)await new Promise(resolve=>{call.release=resolve;call.held=true;});
            await wait(80);
           if(!structure&&f.failRefine){f.failRefine=false;return new Response(JSON.stringify({error:{message:'Injected Refine refusal'}}),{status:400});}
@@ -64,7 +64,9 @@
           const text=structure?JSON.stringify([{op:'heading',find:passage,replace:'## Dictated message\\n'+passage}]):'A complete dictated message for this Manager.';
           return json({choices:[{finish_reason:'stop',message:{content:text}}]});
         }
-        if(u.pathname==='/api/dictation'){f.chunks++;await wait(80);return json({text:'a complete dictated message for this manager um',seconds:1});}
+         if(u.pathname==='/api/dictation'){f.chunks++;const item={};(f.transcriptions||=[]).push(item);
+           if(f.holdTranscribe)await new Promise(resolve=>{item.release=resolve;item.held=true;});
+           await wait(80);return json({text:'a complete dictated message for this manager um',seconds:1});}
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:f.managers,hasMore:false,status:'complete'}));
         if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',sessions:[],status:'complete'});
         if(u.pathname==='/api/opencode/events')return json({schemaVersion:1,backend:'opencode',sessionRef:q.get('id'),scopeRef:'main',
@@ -72,7 +74,8 @@
         const row=f.managers.find(row=>row.executionId===q.get('executionId')||row.targetRef===q.get('targetRef')||row.sessionRef===q.get('sessionRef'))||f.managers[0];
         if(u.pathname==='/api/claude/state')return json(env({...row,liveState:{native_session_state:'idle',primary_turn_open:false,
           settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}));
-        if(u.pathname==='/api/claude/context')return json(env({...row,...pin,status:'stored',targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text:'[USER] Earlier context.',bytes:new TextEncoder().encode('[USER] Earlier context.').length,leafUuid:null,historyBoundaries:[]}));
+         if(u.pathname==='/api/claude/context'){const text='[USER] CONTEXT-FOR:'+row.executionId;return json(env({...row,...pin,status:'stored',
+           targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text,bytes:new TextEncoder().encode(text).length,leafUuid:null,historyBoundaries:[]}));}
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
           events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
          if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({...row,
@@ -267,6 +270,46 @@
      check('The trace includes target and draft identity but no dictated words or provider key',
        lastTurn.every(row=>row.draftId&&row.managerId===current.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
      el('strip-log-close').click();f.faultControl=false;
+     // Hold actual chunk and structure provider calls while the real U23 owners browse or choose another Manager.
+     f.routes=[];
+     async function finishingAcross(mode) {
+       await choose(older);api.switchDraft(null);
+       const before=f.sends.length,from=f.refines.length;
+       f.holdRefine=true;f.holdStructure=true;f.holdTranscribe=mode==='another Manager';
+       el('mic').click();await until(()=>el('mic').dataset.state==='recording',mode+' recording');
+       const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
+       el('mic').click();await until(()=>el('mic').dataset.state==='paused',mode+' paused');
+       if(f.holdTranscribe)await until(()=>f.transcriptions.at(-1)?.held,mode+' last transcription');
+       else await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' chunk Refine');
+       el('mic-pause').click();await sleep(20); // 📤 is pressed on A before the following choice.
+       if(mode==='view-only Grok') {
+         await api.openSession(grok,{readOnly:true});
+         check('The actual view-only Grok route keeps Manager A as the composer target',
+           api.state.viewing?.backend==='opencode'&&api.state.selected===older.executionId&&api.state.target.executionId===older.executionId);
+       } else {
+         await choose(current);
+         if(mode==='away and back')await choose(older);
+       }
+       if(f.holdTranscribe){f.holdTranscribe=false;f.transcriptions.at(-1).release();}
+       await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' pending chunk Refine');
+       const chunk=f.refines.slice(from).find(call=>!call.structure&&call.held);
+       f.holdRefine=false;chunk.release();
+       await until(()=>f.refines.slice(from).some(call=>call.structure&&call.held),mode+' final structure');
+       const pass=f.refines.slice(from).find(call=>call.structure&&call.held),selectedDuringPass=api.state.selected;
+       f.holdStructure=false;pass.release();
+       await until(()=>f.sends.length>before&&!api.state.sending,mode+' ordinary Send');
+       const actual=f.sends.at(-1),op=JSON.parse(f.storage.get('pane_m_v1:send:'+actual.messageUuid));
+       f.routes.push({mode,targetAtFinish:older.executionId,selectedDuringPass,chunkContext:chunk.contextId,structureContext:pass.contextId,
+         actualTarget:actual.executionId,posts:f.sends.length-before,draftEmpty:box.value==='',witness:op.witness.executionId});
+       check(mode+': the final pass is followed by one actual Send, not a formatted draft left unsent',
+         f.sends.length===before+1&&box.value==='');
+       check(mode+': the chunk Refine, structure pass and Send all retain the Manager chosen at Finish-and-send',
+         chunk.contextId===older.executionId&&pass.contextId===older.executionId&&actual.executionId===older.executionId);
+       if(mode==='view-only Grok')await api.leaveViewer();
+     }
+     await finishingAcross('view-only Grok');
+     await finishingAcross('away and back');
+     await finishingAcross('another Manager');
      // The real origin-bound RA&S path: A's provider is held while B becomes selected and receives a new draft.
      await choose(older);api.switchDraft(null);
      box.value='An origin-bound message for Manager A.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
@@ -312,7 +355,7 @@
      check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,
-     checks,evidence:{sends:f.sends,chunks:f.chunks,refines:f.refines,notices:f.notices,errors:f.errors,bound:f.boundEvidence}},null,2);
+     checks,evidence:{sends:f.sends,chunks:f.chunks,refines:f.refines,notices:f.notices,errors:f.errors,bound:f.boundEvidence,routes:f.routes}},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(check=>check.passed));
 })();
 </script>
