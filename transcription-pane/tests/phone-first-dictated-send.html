@@ -113,7 +113,7 @@
     await choose(older);
     f.pressing=true;el('strip-log').click();f.pressing=false;
     check('The first diagnostics tap opens a visible selectable snapshot, without writing into the draft',
-      el('strip-log-box').open&&el('strip-log-box').getClientRects().length>0&&el('strip-log-text').value.length>0&&box.value==='');
+      el('strip-log-box').open&&el('strip-log-box').getClientRects().length>0&&el('strip-log-text').clientHeight>=180&&el('strip-log-text').value.length>0&&box.value==='');
     f.pressing=true;el('strip-log-copy').click();f.pressing=false;
     await until(()=>el('strip-log-status').textContent.startsWith('Copied'),'diagnostic copy feedback');
     check('Copy starts inside its own press and reports its size visibly',

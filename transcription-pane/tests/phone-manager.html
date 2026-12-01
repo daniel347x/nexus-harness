@@ -1016,7 +1016,7 @@
     await jDrag(-40);
     phoneFixture.clipboardWrites.length=0;el('strip-log').click();el('strip-log-full').click();el('strip-log-copy').click();await until(()=>phoneFixture.clipboardWrites.length===1);
     const jLog=phoneFixture.clipboardWrites[0];
-    check('the next tap copies the log: the device, the columns, and each strip event with the scrollers, window, visual viewport and the shell and strip boxes; it is shown below the setup too ['+
+    check('the explicit Full log copy includes the device, columns and strip events with their geometry, in the diagnostics dialog ['+
       jLog.split('\n').slice(3,6).join(' | ')+']',jLog.includes('Thumb strip diagnostics')&&jLog.includes('\ncolumns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight')&&
       jLog.includes('draftTop draftMax caretStart caretEnd')&&/\n[\d.]+ down 900 /.test(jLog)&&/\n[\d.]+ move 860 /.test(jLog)&&
       /\n[\d.]+ up 860 .* shell [-\d.]+ [-\d.]+ \d+ \d+ \| /m.test(jLog)&&jLog.includes('format 2')&&jLog.includes('"shellState":')&&

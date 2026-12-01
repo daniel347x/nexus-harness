@@ -5854,9 +5854,12 @@ may wait at once, and a Send that finds another Send's POST still open waits for
 **Finish-and-send diagnostics:** the last 200 stage events are kept in this page's memory from load: recording and draft
 identity, selected Manager, chunk Refine outcomes, the finish choice, and whether the ordinary Send returned a stop or
 handed delivery to its receipt. No audio, dictated words or provider keys are recorded, and no dispatch behavior changes.
-After a missing automatic Send, before reloading, open **⋯ → Strip diagnostics** (the first tap starts strip recording),
-then **Copy strip diagnostics** and paste the copy for the Manager. It includes the earlier Finish-and-send trace even
-when strip recording was off. Keep the approximate time and **Status messages** too. A completed final structure pass
+After a missing automatic Send, before reloading, open **⋯ → Strip diagnostics** once. A tall selectable snapshot opens;
+tap its **Copy** button and wait for **Copied N KB** (or use the visible manual-copy fallback). The default is at most
+30 KiB: the complete retained Finish trace is losslessly packed first, followed by recent interaction summaries and an
+explicit trimming line. **Full log (larger)** is a separate choice, never the default; an unexpectedly oversized trace
+is offered there rather than silently truncated. The snapshot stays still through polling. Copy starts inside its own
+tap and never pastes or sends anything into the message draft. Keep the approximate time and **Status messages** too. A completed final structure pass
 alone does not prove Send ran: an unapplied chunk Refine deliberately takes a plain Finish, which still structures the draft.
 
 **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
@@ -6026,8 +6029,10 @@ is an ordinary document again. Pressing the strip never moves the cursor or the 
 has no strip (the keyboard is down there).
 
 **Strip diagnostics**, for a strip that misbehaves on a real phone: ⋯ → **Strip diagnostics** starts
-recording for this page load (or open `/m?thumbdebug=1`); use the strip; then ⋯ → **Copy strip
-diagnostics** copies the log to paste into the Manager chat. **Format 2** keeps interaction milestones
+recording and opens a snapshot on the first tap (or start recording with `/m?thumbdebug=1`); use the strip, then reopen
+the snapshot and tap its **Copy** button. **Copying…**, **Copied N KB**, or a manual-copy fallback appears in that box.
+The bounded default leads with the retained Finish trace, then recent interaction summaries. The explicit
+**Full log (larger)** choice retains **Format 2**, which keeps interaction milestones
 since recording began (focus/blur, input type and length, touch/pointer/mouse/click targets and hit-tests,
 press hold/release, requested/shown view, and the shell's own scroll writes); continuous viewport/scroller
 and frame samples keep the last 10 seconds. Every row keeps the original scroller/caret/viewport columns,
@@ -6042,7 +6047,8 @@ what arrived from what app handlers did. A row on a draft-strip pill names it (`
 `contextmenu` is recorded too, and the strip's chip menu adds `chip-menu-open` (its box, items, whether its first item is on screen and
 can be hit) and `chip-menu-closed`, so a hold that seems to do nothing says whether no menu opened or one opened out of sight.
 No dictated text, input data or clipboard content is recorded.
-The log is also shown under *Strip diagnostics* below the setup; it sends and stores nothing.
+The tall diagnostics dialog is independent of the refreshing message lines; its text and selection stay until you close
+or explicitly reopen it. Neither opening nor copying writes into the message draft or sends anything.
 For the first Programs tap after Wispr Flow, reload `/m?thumbdebug=1`, dictate into the focused box,
 use Wispr's checkmark, hide the keyboard, tap Programs once without a slide or second attempt, and copy
 immediately (return to Chat only if needed). A separate fresh reload and capture immediately after hiding,
