@@ -78,6 +78,7 @@ STALE_AFTER = 300.0          # the keeper's heartbeat older than this: every ans
 FRESH_PER_PASS = 1           # programs first seen, read from their records, per pass at most (live: ~1-3 s each)
 FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
+LINK_DEPTH = 8               # parent links the ladder's builder follows (_owners); real chains are one to three deep
 OPEN_LEGS = ("dispatched", "running")
 # a turn end's phase: done · attention · failed (it ended on an error its backend recorded: [ap:Q6S2S2]) · waiting · gone
 ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "waiting": "waiting", "gone": "gone"}
@@ -142,7 +143,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -206,6 +207,7 @@ class Meta:
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report))
+        self._rebind(plan, now)
         plan.merge(self._conductor_ended(plan, now))
 
         self._pending, self._silent_now = {}, None
@@ -396,15 +398,7 @@ class Meta:
         input_reads = 0
         for sid, row in changed.items():
             old = before.get(sid)
-            facts = row.get("facts") or {}
-            owner = owners.owner(sid)
-            row["program"] = owner.identity if owner.kind == "program" else None
-            row["problems"] = [owner.problem] if owner.problem else []
-            row["place"] = rules.place(facts, owner, holds.get(sid))
-            md = rules.metadata(facts)
-            row["conductor"] = md.get("conductor_sid") or md.get("conductor") or (
-                sid if row["program"] and rules.CONDUCTOR_RE.match(str(facts.get("title") or "")) else None)
-            row["tracked"] = 1 if (row["program"] or row["place"] != "UNPLACED" or sid in watched) else 0
+            _own(row, owners.owner(sid), holds.get(sid), watched)
             row["updated_at"] = now
             for keep in ("phase", "phase_at", "line", "leg"):
                 row.setdefault(keep, (old or {}).get(keep))
@@ -481,24 +475,60 @@ class Meta:
                     row["phase"], row["phase_at"] = UNREAD, now
         return plan
 
-    def _owners(self, changed: dict[str, dict]) -> rules.RunningOwners:
-        """The ownership ladder over the changed sessions, their linked ancestors from the index, and every known
-        program's registry bindings."""
-        sessions = {sid: row.get("facts") or {} for sid, row in changed.items()}
+    # @beacon[
+    #   id=engine-meta@_owners,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The one place Meta builds the ownership ladder (spec VXED27 §4 a session's program: registry binding, launch stamp, parent link, title flagged; point 2 of XIQ2GU), for the step and every cold read alike: over these sessions, their linked ancestors (the index's; with fetch, a cold read's, each read from its backend when the index lacks it) and every program's registry bindings (the index's, overlaid by the registries read now). → rules.RunningOwners; _own turns its Owner into a session's answers.,
+    # ]
+    def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
+                fetch: bool = False) -> rules.RunningOwners:
+        """The ownership ladder over ``rows`` (``{id: row}``), their linked ancestors (the index's; with ``fetch``, read
+        from their backend when the index lacks them) and every program's registry bindings: the index's, overlaid by
+        ``roots`` (``{handle: registry rows}`` read now). The step and the cold reads judge a session by it alike."""
+        sessions = {sid: row.get("facts") or {} for sid, row in rows.items()}
         pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
-        for _ in range(8):
+        for _ in range(LINK_DEPTH):
             if not pending:
                 break
-            found = index.sessions(self.store, ids=pending)
-            for r in found:
-                sessions[r["id"]] = r.get("facts") or {}
-            pending = {p for r in found for p in rules.links(r.get("facts") or {})} - set(sessions)
-        roots = {}
-        for p in index.programs(self.store):
-            rows = p.get("registry") or []
-            roots[p["handle"]] = {"validated": True, "name": p.get("name"), "registry_rows": rows,
-                                  "registry": [s for s in (rules.row_session_id(r) for r in rows) if s]}
-        return rules.RunningOwners([{**f, "id": sid} for sid, f in sessions.items()], roots)
+            found = {r["id"]: r.get("facts") or {} for r in index.sessions(self.store, ids=pending)}
+            for parent in sorted(pending - set(found)) if fetch else ():
+                got = _quiet(self.feeds[rules.backend_of(parent)].session, parent)
+                if got:      # an unread parent: the ladder says so (session/parent absent)
+                    found[parent] = (_claude_row(got) if rules.backend_of(parent) == "claude"
+                                     else _opencode_row(got, set())).get("facts") or {}
+            sessions.update(found)
+            pending = {p for f in found.values() for p in rules.links(f)} - set(sessions)
+        registries = {p["handle"]: (p.get("name"), p.get("registry") or []) for p in index.programs(self.store)}
+        for handle, registry in (roots or {}).items():
+            registries[handle] = ((registries.get(handle) or (None,))[0], registry or [])
+        return rules.RunningOwners([{**f, "id": sid} for sid, f in sessions.items()], {
+            handle: {"validated": True, "name": name, "registry_rows": registry,
+                     "registry": [s for s in (rules.row_session_id(r) for r in registry) if s]}
+            for handle, (name, registry) in registries.items()})
+
+    def _rebind(self, plan: "_Plan", now: float) -> None:
+        """A registry read this pass binds its sessions now, not only when they next change (§4: the registry binding
+        is the ladder's first rung): each indexed session a newly read registry binds is judged again by the one
+        ladder with this pass's registries, and moves when its answer did. No event: a binding learned is not a
+        session started; the programs it leaves or joins are touched."""
+        roots = {h: row.get("registry") or [] for h, row in plan.programs.items() if h in plan.tenures}
+        bound = {s for registry in roots.values() for s in (rules.row_session_id(r) for r in registry) if s}
+        if not bound:
+            return
+        rows = {r["id"]: r for r in index.sessions(self.store, ids=bound - set(plan.sessions))}
+        rows.update({sid: dict(plan.sessions[sid]) for sid in bound & set(plan.sessions)})
+        if not rows:
+            return
+        owners, holds, watched = self._owners(rows, roots=roots), self._holds(), set(_quiet(self.watched) or ())
+        for sid, row in rows.items():
+            was = (row.get("program"), row.get("place"), tuple(row.get("problems") or ()))
+            _own(row, owners.owner(sid), holds.get(sid), watched)
+            if (row["program"], row["place"], tuple(row["problems"])) == was:
+                continue
+            row["updated_at"] = now
+            plan.sessions[sid] = row
+            plan.touched |= {p for p in (row["program"], was[0]) if p}
 
     def _holds(self) -> dict[str, str]:
         """Which session holds which standing role now (Seats' ``holder()``; never Meta's own rule)."""
@@ -928,36 +958,7 @@ class Meta:
         if not found:
             raise NoSuchSession(f"no source has the session {sid}")
         row = _claude_row(found) if backend == "claude" else _opencode_row(found, set())
-        owner = self._fresh_owners({sid: row}).owner(sid)
-        row["program"] = owner.identity if owner.kind == "program" else None
-        row["problems"] = [owner.problem] if owner.problem else []
-        row["place"] = rules.place(row.get("facts") or {}, owner, self._holds().get(sid))
-        md = rules.metadata(row.get("facts") or {})
-        row["conductor"] = md.get("conductor_sid") or md.get("conductor")
-        return row
-
-    def _fresh_owners(self, rows: dict[str, dict]) -> rules.RunningOwners:
-        """The ladder over sessions read now, their parents read one by one (indexed first), a few levels deep."""
-        sessions = {sid: r.get("facts") or {} for sid, r in rows.items()}
-        pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
-        for _ in range(4):
-            if not pending:
-                break
-            nxt = set()
-            for parent in pending:
-                known = index.session(self.store, parent)
-                if known is None:
-                    try:
-                        got = self.feeds["claude" if parent.startswith("cc-") else "opencode"].session(parent)
-                    except Exception:  # noqa: BLE001 — an unread parent: the ladder says so (session/parent absent)
-                        got = None
-                    known = (_claude_row(got) if parent.startswith("cc-") else _opencode_row(got, set())) if got \
-                        else None
-                if known:
-                    sessions[parent] = known.get("facts") or {}
-                    nxt |= set(rules.links(sessions[parent]))
-            pending = nxt - set(sessions)
-        return rules.RunningOwners([{**f, "id": sid} for sid, f in sessions.items()])
+        return _own(row, self._owners({sid: row}, fetch=True).owner(sid), self._holds().get(sid))
 
     def _fresh_on_socket(self, socket: str) -> list[dict]:
         out = []
@@ -967,38 +968,59 @@ class Meta:
             except Exception:  # noqa: BLE001 — that backend reads silent for this answer
                 continue
             out.extend(_claude_row(s) if backend == "claude" else _opencode_row(s, set()) for s in found)
-        owners = self._fresh_owners({r["id"]: r for r in out}) if out else None
+        owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
-            owner = owners.owner(r["id"])
-            r["program"] = owner.identity if owner.kind == "program" else None
+            _own(r, owners.owner(r["id"]))
         return out
 
+    # @beacon[
+    #   id=engine-meta@_fresh_program,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its children's titles (the legs), and its members judged by the same ladder as the index (point 2 of XIQ2GU): the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first) and the index's own members, through _owners with this registry read now; only a session the ladder gives this program is a member. Nothing is written.,
+    # ]
     def _fresh_program(self, handle: str) -> dict:
-        """One program from its sources now: its root and registry, its sessions by program key from both backends,
-        its children's titles (the legs). Nothing is written."""
+        """One program from its sources now: its root and registry, its children's titles (the legs), and its members:
+        the sessions its launch stamps name on both backends, the sessions its registry binds (read by id) and the
+        index's members, each judged by the one ladder (``_owners``, with this registry) as the step judges it. Nothing
+        is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)
             read["workflowy"] = "ok: read now"
         except Exception as error:  # noqa: BLE001 — the records unread: the backends may still know it
             root, read["workflowy"] = None, f"silent: {type(error).__name__}"
-        members: dict[str, dict] = {}
+        rows: dict[str, dict] = {}
         for backend in ("claude", "opencode"):
             try:
                 for s in self.feeds[backend].select("program", handle):
                     row = _claude_row(s) if backend == "claude" else _opencode_row(s, set())
-                    members[row["id"]] = row
+                    rows[row["id"]] = row
                 read[backend] = "ok: read now"
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
-        if root is None and not members:
+        if root is None and not rows:
             raise NoSuchProgram(f"no source has the program {handle}")
         plan, now = _Plan(), self.clock()
         row = {"handle": handle, "name": None, "kind": UNKNOWN, "registry": [], "version": 0}
         if root is not None:
             row = self._program_row(handle, root, plan, now, first=True)
             self._read_children(handle, plan, now)
-        members = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **members}
+        rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
+        for sid in (rules.row_session_id(r) for r in row.get("registry") or []):
+            backend = rules.backend_of(sid)
+            if not sid or sid in rows or str(read.get(backend, "")).startswith("silent"):
+                continue
+            known = index.session(self.store, sid)
+            if known is None:
+                got = _quiet(self.feeds[backend].session, sid)
+                known = (_claude_row(got) if backend == "claude" else _opencode_row(got, set())) if got else None
+            if known:     # an unstamped Conductor is a member by its binding, as on the index
+                rows[sid] = known
+        owners = self._owners(rows, roots={handle: row.get("registry") or []} if root is not None else None,
+                              fetch=True)
+        members = {sid: _own(r, owners.owner(sid)) for sid, r in rows.items()}
+        members = {sid: r for sid, r in members.items() if r["program"] == handle}
         notes = 0
         for leg in sorted(plan.legs.values(), key=lambda leg: -(leg.get("dispatched_at") or 0)):
             on = [m for m in members.values() if m.get("socket") == _core(leg["socket"])]
@@ -1010,8 +1032,6 @@ class Meta:
                 if found is not None:
                     leg["status"], leg["heading"] = rules.leg_status(found.get("note"), found.get("name"),
                                                                      started=bool(on))
-        for m in members.values():
-            m["program"] = handle
         # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
         legs = sorted(plan.legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
         return {"row": row, "legs": legs or index.legs(self.store, handle),
@@ -1106,6 +1126,21 @@ def _opencode_row(s: dict, active) -> dict:
 
 
 # ---------------------------------------------------------------------- small helpers
+
+def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=()) -> dict:
+    """One session's answers from the ladder's Owner, on every path one way (``Meta._owners``): its program (a program
+    owner's identity), its problems, its place, the Conductor it names (its stamp's; itself when it is a program's
+    Conductor by its title) and whether the step tracks it. → the row, filled in place."""
+    facts = row.get("facts") or {}
+    md = rules.metadata(facts)
+    row["program"] = owner.identity if owner.kind == "program" else None
+    row["problems"] = [owner.problem] if owner.problem else []
+    row["place"] = rules.place(facts, owner, holds)
+    row["conductor"] = md.get("conductor_sid") or md.get("conductor") or (
+        row.get("id") if row["program"] and rules.CONDUCTOR_RE.match(str(facts.get("title") or "")) else None)
+    row["tracked"] = 1 if (row["program"] or row["place"] != "UNPLACED" or row.get("id") in watched) else 0
+    return row
+
 
 def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     if not row:

@@ -168,6 +168,29 @@ def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
     assert sock.program is None and "name different programs" in sock.problems[0]
 
 
+def test_one_ladder_on_both_paths_an_unstamped_registry_bound_session_is_a_member():
+    """Point 2 of [ap:XIQ2GU] (§4 a session's program: the registry binding is the ladder's first rung; Meta._owners,
+    the one place it is built): an unstamped Conductor its program's registry binds is a member on the fresh read (read
+    by id, judged by the ladder with the registry read now) and on the index, even when it changed in the very pass that
+    first saw the program (the registry read binds it at once: no event, a binding learned); the two paths agree."""
+    registry = _claude_rows((1, C1, "running"))
+    unstamped = card(C1, program=None, title="a Conductor with no stamp", busy=True)
+    worker = card(W1, socket="[ap:SOCK01]", parent=C1, busy=True)
+    roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": registry}}
+    fresh = meta_over(roots=roots, claude=[unstamped, worker]).program(P, fresh=True)
+    assert set(fresh.members) == {C1, W1} and fresh.conductor["session"] == C1
+    meta, f, _ = build(registry=registry)
+    meta.step(T0 - 5)                                 # the first look: the baseline
+    f["claude"].put(unstamped)
+    f["claude"].put(worker)
+    meta.step(T0)                                     # W1's stamp names P: P first seen, its registry read this pass
+    indexed = meta.program(P)
+    assert set(indexed.members) == {C1, W1} and meta.session(C1).program == P and indexed.conductor["session"] == C1
+    started = [(e.session, e.program) for e in meta.changes().events if e.kind == "seat.started"]
+    assert started == [(W1, P)]                       # C1's binding was learned, not a seat started
+    assert set(meta.program(P, fresh=True).members) == set(indexed.members)   # the same ladder: the same members
+
+
 def test_the_authority_rows():
     note_full = "```yaml\npolicy:\n  profile: full\n```\n"
     meta, f, _ = build(note=note_full, registry=[{"number": 1, "execution": {"backend": "claude", "id": C1}},
