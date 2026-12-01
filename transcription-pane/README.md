@@ -666,12 +666,17 @@ the `session-notes` kind (`saveSessionNote`, an empty note clears it), shown on 
 way cannot bring the old note back.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
-with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Progress · Result · Owed**
+with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Progress · Result · Reports · Owed**
 without switching the conversation or opening View or its history. Desktop uses a pop-over (Esc or
 click outside to close); phone Programs uses a full-screen sheet, restoring the normal layout on
 close only if the sheet maximized it. **📇 Cards** in the global **⋯** opens every favorite, tucked
 away ones included: Needs you as whole cards, Running with purpose and progress, the other two groups as
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
+**📑 HTML reports**, beside the program title's bookmark, opens the card's complete report list on desktop and
+phone, live and History, including unstarred programs. Hover for about 120 ms or tap the icon: a report's name
+opens its Anchor Point in View through the existing handle bridge; its visible identifier copies on tap. A report
+still being written is gray with its start time; `+N earlier` and hand-edited lines stay text. The card's Reports
+section uses the same list. For now View shows the report's record and address, not an embedded HTML page.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
 The same **✓ Keep / ↩ Remove Keep** is in a starred program's **⋯** menu in Programs and Running,
 desktop and phone, and in the selection bar's **Actions ▾** with eligible counts. This is the card's existing
@@ -1512,14 +1517,17 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   Distinct current/submitted/displaced/base strings count once each. The note line and Edit Note window show a quiet actual count after that on-demand read, with Use this version and Keep both joined as ordinary saves that omit base, so the prior current stays as displaced evidence, and a distinct unsent buffer stays for the next Save. Desktop Recent-root notes and a View page with no shared editor expose that same list in the inline note box. A failed versions read says so and does not block Save. Reopening an uncertain edit keeps its operation id and actual base; a View save whose reply never arrived is not a decided failure. A join over 16,000 characters stays whole on screen and is not stored as the current note.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
-  Progress, Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
+  Progress, Result, Reports, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
   `card_cores` names every available local card (starred or not), so only those headings show 📇.
+  The same snapshot carries `reports:{CORE:[items]}` for all loaded local cards, including unstarred and History
+  programs; this reuses `cards.all()` rather than fetching their cards separately. Each program's `reports`
+  part retains `{items,at,by}` from the shared card projection; the App never parses the note.
   `GET /api/program-cards?core=CORE` returns one `program`, including `starred`, even when not a
   favorite. `&fresh=1` requests the bounded single-card heal and adds `fresh_status` (`checked`
   or `unavailable`); failure keeps the last local card. Same `/m` origin policy, including
   loopback callers without Origin; no CORS preflight.
-- `GET /api/program-cards/progress?cores=A,B,…` — the Running strip's progress lines, from local cards
-  only: `{schemaVersion:1, as_of, progress:{CORE:{text,at,by}}}`; a core with no card or no progress is
+- `GET /api/program-cards/progress?cores=A,B,…` — the Running strip's progress lines and report items, from local cards
+  only: `{schemaVersion:1, as_of, progress:{CORE:{text,at,by}}, reports:{CORE:[items]}}`; each map omits a missing part. A core with no card or no progress is
   absent, an empty `cores` is an empty map. At most 64 cores, an optional `[ap:]` prefix; a bad core or any
   other query key is 400, a non-GET 405, under the same `/m` policy.
 - `POST /api/program-cards/clear` — `{schemaVersion:1,group:"forgettable"}` or
@@ -2364,7 +2372,7 @@ Code: `static/older-manager.js` (the decisions and the paint), `older-manager.cs
 (`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a page reload.
 Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manager` suites.
 
-### ▾ Running: what is running, at the top of the dictation pane (desktop)
+### ▾ Running: what is running, at the top of the dictation pane (desktop and `/m`)
 
 What is running, without opening Programs (Dan, Manager-Session-305): a small section of its own at the very top of the
 dictation column, under its title, apart from the box. Its header, **▾ Running · N**, folds it to that one line (▸, with
@@ -2385,6 +2393,10 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
 - **★ / 📌**, beside an entry's activity status, show its current program or freestanding-session star and pin, in both
   lists. An existing session note has one yellow, ellipsized preview line below progress; no note means no extra line.
+- **📑 HTML reports**, beside those marks, appears only when the program's card has report items. Hover on desktop
+  or tap on touch for the same report list as Programs and the card's Reports section (above). Its pop-up is separate
+  from the row's Details card, in the visible document even when its inventory frame is hidden. Opening it never
+  opens the row's conversation. Reports ride the existing card snapshot and progress requests, with no new poll or store.
 - **⋯**, always visible on every Running and Recently finished entry, opens the same menu on the desktop and phone:
   **Details**, **View session**, **Star / Unstar**, **Pin / Unpin**, **Show in Programs**, and **View note** for an existing
   session note. Programs also offer their Programs pane's own **Seal**, **Seal and accept** where its record says finished,

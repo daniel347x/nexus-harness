@@ -90,7 +90,7 @@ const SNAP = live([program('p:FULL01', 'full', 'Full one'), program('p:QUIK01', 
   {key: 's:cc-9', kind: 'quick-worker', name: 'Strip job', handle: '[ap:SOCKST]', busy: 0, waiting: 1, title: 'Strip job', lines: ['Quick worker · Claude Code · [ap:SOCKST]'], sessions: [], opens: 'it'}]);
 // An rs-line is now a group: its content cells live inside the one entry button (the select box, ⋯ menu and seal are its siblings).
 const entry = row => row.children.find(c => c.className === 'rs-entry');
-const names = f => f.list.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
+const names = f => f.list.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, r.querySelector('.rs-state').textContent]);
 const cell = row => entry(row).children.find(c => c.className === 'rs-progress');
 
 test('index.html carries the strip at the top of the dictation pane, right under its title, with its stylesheet and script', () => {
@@ -140,7 +140,8 @@ for (const withGauges of [false, true]) test('activity spans are appended last, 
   assert.equal(span, entry(row).lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
   assert.equal(span.title, '7h 30m from first to latest activity');
   assert.match(row.getAttribute('aria-label'), /, 7h 30m from first to latest activity\. Opens/);
-  assert.deepEqual(entry(row).children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span']);
+  assert.deepEqual(entry(row).children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-progress', 'rs-note', 'rs-span']);
+  assert.ok(row.querySelector('.rs-row-marks').contains(row.querySelector('.rs-state')), 'marks sit beside the Reports button, outside the entry button');
   assert.equal(entry(row).firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
   assert.equal(f.list.children[1].querySelector('.rs-span').hidden, true, 'an unknown running span is hidden');
   assert.equal(entry(ended).lastChild.className, 'rs-span'); assert.equal(entry(ended).lastChild.textContent, '1d 0h'); assert.equal(entry(ended).lastChild.hidden, false);
@@ -543,7 +544,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   assert.equal(box.className, 'rs-recent'); assert.equal(f.list.children.length, 4, 'the three running entries, then the section');
   assert.equal(f.summary.textContent, '· 3', 'the header still counts what is running');
   assert.equal(toggleR.textContent, '▾ Recently finished'); assert.equal(summaryR.textContent, '· 1 in 1d'); assert.equal(select.value, '1d');
-  const rowsR = () => listR.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
+  const rowsR = () => listR.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, r.querySelector('.rs-state').textContent]);
   assert.deepEqual(rowsR(), [['quick', 'Done one', '10m ago']], 'Quick one is still running, so it is not repeated here');
   assert.equal(listR.children[0].className, 'rs-line rs-ended');
   assert.equal(cell(listR.children[0]).textContent, '100%waiting on Dan· 10m');

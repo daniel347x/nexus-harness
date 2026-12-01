@@ -26,7 +26,7 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
    progress, when its card has one, fills a second line under the name, so the name and the progress each get the whole
    width. An entry without progress stays one line. The shared gauge track and fixed span box align names across both lists,
    including unknown spans and entries without a gauge. The grid leaves the DOM order unchanged. */
-.rs-line { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 0; align-items: baseline;
+.rs-line { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; column-gap: 0; align-items: baseline;
   box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 1px 4px 1px 2px; border: 1px solid var(--line); border-radius: 4px;
   background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .rs-line:hover, .rs-line:focus-visible { background: var(--panel); outline: none; }
@@ -34,14 +34,14 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-entry { grid-column: 2; display: grid; grid-template-columns: var(--rs-gauge-track, 0px) auto minmax(0, 1fr) auto; align-items: baseline;
   width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .rs-entry:focus-visible, .rs-menu:focus-visible { outline: 1px solid var(--focus, #73a9ff); border-radius: 3px; }
-.rs-menu { grid-column: 3; align-self: start; min-width: 24px; min-height: 18px; margin: -1px -3px -1px 3px; padding: 0 3px; border: 0;
+.rs-menu { grid-column: 4; align-self: start; min-width: 24px; min-height: 18px; margin: -1px -3px -1px 3px; padding: 0 3px; border: 0;
   background: transparent; color: var(--text); font: inherit; font-size: 17px; line-height: 1; cursor: pointer; }
 .rs-select { grid-column: 1; align-self: center; }
 .rs-select[hidden], .rs-seal[hidden] { display: none; }
 .rs-select .program-select { display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 22px; height: 22px;
   margin-right: 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--yellow, #ffd84d); cursor: pointer; }
 .rs-select .program-select[aria-checked="true"] { border-color: var(--focus, #73a9ff); }
-.rs-seal { grid-column: 2 / 4; min-width: 0; color: var(--dim); }
+.rs-seal { grid-column: 2 / 5; min-width: 0; color: var(--dim); }
 .rs-seal .program-seal-line { display: flex; flex-wrap: wrap; gap: 2px 8px; }
 .rs-seal :is(.program-seal-progress, .program-seal-refusal) { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .rs-seal .program-seal-refusal { color: var(--red, #ff8080); }
@@ -78,6 +78,10 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-name { grid-column: 3; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-state { grid-column: 4; grid-row: 1; margin-left: 6px; color: var(--dim); white-space: nowrap; }
 .rs-marks { margin-right: 4px; color: var(--yellow, #ffd84d); }
+.rs-row-marks { grid-column: 3; grid-row: 1; display: inline-flex; align-items: baseline; gap: 3px; }
+.rs-reports { padding: 0 2px; min-width: 22px; min-height: 18px; border: 0; border-radius: 3px; background: transparent; color: var(--text); font: inherit; cursor: pointer; }
+.rs-reports[hidden] { display: none; }
+.rs-reports:focus-visible { outline: 1px solid var(--focus, #73a9ff); }
 /* A program's progress line (its 📇 Card, written by its Conductor) on the entry's second line, starting under the name:
    a small bar and the number when the line starts with a percentage, then any words, ellipsized, then how old it is; the
    hover has it whole. */

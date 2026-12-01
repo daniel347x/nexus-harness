@@ -1147,10 +1147,16 @@
         if(revision!==state.starRevision || state.starWrites)return;
         cards.data=data;cards.cores=new Set(data.card_cores || []);
         for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
+        // This index rides the already loaded snapshot, including unstarred and History programs.
+        if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))cards.reports=new Map(Object.entries(data.reports));
+        else {
+          cards.reports ??=new Map();
+          for(const group of data.groups)for(const program of group.programs)cards.reports.set(program.core,program.reports?.items || null);
+        }
         // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
         if(cards.popup?.core) {
           const core=cards.popup.core,one=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
-          if(revision===state.starRevision && one.program?.core===core)cards.byCore.set(core,one.program);
+            if(revision===state.starRevision && one.program?.core===core){cards.byCore.set(core,one.program);cards.reports.set(core,one.program.reports?.items || null);}
         }
         paintProgramCards();inventory();
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
@@ -1160,7 +1166,7 @@
     //   id=opc-pane@loadProgramProgress,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The Running strip's progress lines: on the poll clock every ten seconds, only while the strip has read this list within fifteen seconds, it asks GET /api/program-cards/progress for the active programs' cores and the recently finished ones' (recentPrograms, for the strip's Recently finished section) (local card files, never Workflowy) and keeps the answer for runningItems; a pane server without the route (404) is asked again in five minutes; any other failure keeps the last lines.,
+    //   comment=The Running strip's progress and Reports items travel together on its existing ten-second local-card request for active and recently finished programs. No Workflowy read or new poll; a 404 waits five minutes and other failures keep the last good lines and reports.,
     // ]
     async function loadProgramProgress() {
       const cards=state.cards,tree=state.tree;
@@ -1172,11 +1178,72 @@
         const data=await json('/api/program-cards/progress?cores='+cores.join(','),{},Infinity);
         if(data?.schemaVersion!==1 || !data.progress || typeof data.progress!=='object' || Array.isArray(data.progress))throw Error('invalid progress schema');
         cards.progress=new Map(Object.entries(data.progress));
+        cards.reports ??=new Map();
+        if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))
+          for(const core of cores)cards.reports.set(core,data.reports[core] || null);
       } catch(e) {if(e.code===404)cards.progressNextPoll=Date.now()+300000;/* a pane server without the route is asked again in five minutes; any other failure keeps the last lines */}
       finally {cards.progressBusy=false;}
     }
     function cardButton(label,cls,action) {
       const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
+    }
+    // @beacon[
+    //   id=opc-pane@programReports,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The one Reports list for program cards and both program-row icons. Structured card items only: names open their Anchor Points through the host's existing View opener, IDs copy, unfinished reports stay gray with their start time, and earlier or hand-edited lines stay text. An anchor opens a native popover in its visible document, never the hidden inventory frame or the Running details card; no read or store.,
+    // ]
+    function programReports(reports,anchor=null) {
+      const host=anchor?.ownerDocument || doc,win=host.defaultView || view;
+      const list=host.createElement('ul');list.className='program-reports-list';
+      for(const item of reports || []) {
+        const row=host.createElement('li');
+        if(item.id) {
+          const name=host.createElement(item.address?'button':'span');name.className='program-report-name';name.textContent=item.name;
+          if(item.address) {
+            name.type='button';name.onclick=event=>{
+              event.stopPropagation();
+              const popup=list.closest('.program-reports-popup');popup?.hidePopover();
+              if(list.closest('.program-cards-overlay'))closeProgramCards();
+              const handle='[ap:'+item.id+']';
+              if(typeof win?.opcOpenInView==='function')win.opcOpenInView(handle);
+              else openInView(handle);
+            };
+          } else {
+            row.className='program-report-writing';
+            name.append(host.createTextNode(' · being written since '+item.since));
+          }
+          const id=host.createElement('button');id.type='button';id.className='program-report-id';
+          id.textContent='[ap:'+item.id+']';id.title='Copy '+id.textContent;id.setAttribute('aria-label',id.title);
+          id.onclick=async event=>{
+            event.stopPropagation();
+            const value='[ap:'+item.id+']';
+            try {await win.navigator.clipboard.writeText(value);}
+            catch(_) {
+              const area=host.createElement('textarea');area.value=value;host.body.append(area);area.select();
+              try {if(!host.execCommand('copy'))id.title='Could not copy '+value;}catch(_){id.title='Could not copy '+value;}
+              area.remove();
+            }
+          };
+          row.append(name,id);
+        } else row.textContent=Object.hasOwn(item,'earlier')?'+'+item.earlier+' earlier, tagged #prog-html under this program':item.text;
+        list.append(row);
+      }
+      if(!anchor)return list;
+      const old=host.getElementById('program-reports-popup'),same=old?.reportAnchor===anchor;
+      old?.hidePopover();old?.remove();if(same || !reports?.length)return null;
+      const popup=host.createElement('section');popup.id='program-reports-popup';popup.className='program-reports-popup';
+      popup.popover='auto';popup.reportAnchor=anchor;popup.setAttribute('aria-label','HTML reports');
+      const head=host.createElement('header'),title=host.createElement('strong'),close=host.createElement('button');
+      title.textContent='HTML reports';close.type='button';close.textContent='✕';close.setAttribute('aria-label','Close HTML reports');
+      close.onclick=()=>popup.hidePopover();head.append(title,close);popup.append(head,list);host.body.append(popup);
+      anchor.setAttribute('aria-expanded','true');
+      popup.addEventListener('toggle',event=>{if(event.newState==='closed'){anchor.setAttribute('aria-expanded','false');popup.remove();}});
+      popup.showPopover();
+      const at=anchor.getBoundingClientRect(),width=popup.offsetWidth,height=popup.offsetHeight;
+      popup.style.left=Math.max(4,Math.min(at.left,win.innerWidth-width-4))+'px';
+      popup.style.top=(at.bottom+2+height>win.innerHeight?Math.max(4,at.top-height-2):at.bottom+2)+'px';
+      return popup;
     }
     function closeProgramCards() {
       const popup=state.cards.popup;if(!popup)return;
@@ -1283,14 +1350,15 @@
           const sealLine=sealControl(program.core,'line',program);if(sealLine)card.append(sealLine);
           const content=element('div',undefined,'program-card-content');
           const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
-            if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
+            if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(typeof value==='string'?element('div',value,'program-card-text'):value);content.append(block);};
           const stamp=p=>p?[clock(p.at),p.by,p.rev?'rev '+p.rev:null].filter(Boolean).join(' · '):'';
           part('Purpose',program.purpose?.text || 'No card yet',stamp(program.purpose));
           if(program.progress)part('Progress',program.progress.text,stamp(program.progress));
           if(popup.core || group.key!=='running') {
             part('Result',program.result?.text || 'No result yet',stamp(program.result));
-            part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
           } else content.append(element('div','No current result yet','program-card-stamp'));
+          if(program.reports?.items?.length)part('Reports',programReports(program.reports.items),stamp(program.reports));
+          if(popup.core || group.key!=='running')part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
           content.append(element('div','from Workflowy, '+(clock(program.from_workflowy_at) || 'time not recorded'),'program-card-source'));card.append(content);
           const actions=element('div',undefined,'program-card-actions');
           for(const [action,label] of readOnly?[]:[['keep',program.mark==='keep'?'Kept ✓':'Keep'],['clear','Clear']]) {
@@ -2074,7 +2142,7 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.running: what Running now holds minus Managers and other rows, as plain data. Full then quick programs, then freestanding quick workers, fork workers and forklifts (a fork that launched a program: forestSection's rule, never its title; 🍴 a fork that did not; a quick worker with no lineage too), each busy or waiting in this render's activity map (sidebarActivity), its name, counts and hover lines from the facts its Programs row shows. Each carries firstAt and lastAt in seconds for the span before its name: programFacts.firstAt (else its existing start) to programFacts.activityAt, across the program, freestanding subtree or flat row. Each also carries what the usage ledger files it under, for the strip's token gauges (running-gauges.js matchEntry): ledger {program: its handle} for a program, {sessions: the ids of its whole tree, the lead first} for a freestanding one (a Claude execution id or an OpenCode session id, the ledger's own session ids), and started, its earliest creation time. A program also carries progress: its card's Conductor-written line ({text, at, by}, or null), from loadProgramProgress. A read keeps OpenCode's activity lane polling while Programs is hidden (stripReadAt); no read, store or timer of its own.,
+    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
@@ -2086,7 +2154,7 @@
       const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
         const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created),starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
-          progress:state.cards.progress.get(p.core) || null,
+          progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,
           ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
           title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
@@ -2194,7 +2262,7 @@
     //   id=opc-pane@recentItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The editor's Running strip reads this through opcSidebar.recent for its Recently finished section: programs (recentPrograms: at most 40) and freestanding quick workers, forks and forklifts with nothing busy or waiting now, merged newest programFacts.activityAt first in seconds. Freestanding trees and flat quick rows mirror runningItems with the same kind, name, handle, hover lines, ledger session ids and creation fallback; the whole subtree supplies firstAt and lastAt, with endedAt equal to lastAt and an unknown end omitted. Programs keep their handle, endedAt, firstAt, lastAt, ledger.program, start and card progress. The strip picks the window and show count without a preference by kind, leaving out anything it still holds as running; finished gauges already match programs or session trees over the range ending at endedAt. History pauses it as it pauses runningItems; no new read, store, poll or server source.,
+    //   comment=Recently finished programs and freestanding workers forks and forklifts from the loaded tree, merged newest known activity first. Whole-tree spans ledger identities hover lines and card progress remain; programs also carry structured Reports items from the same card requests. The strip owns its window and count; History pauses it. No new read store poll or server source.,
     // ]
     function recentItems() {
       const tree=state.tree;
@@ -2205,7 +2273,7 @@
         const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
         return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
           ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
-          progress:state.cards.progress.get(p.core) || null,title:p.title,
+          progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,title:p.title,
           lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
             ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
           opens:'its Conductor'};
@@ -4618,7 +4686,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title (its brightness by days since the last activity, programFacts; a program busy or waiting now is active today), Last from that same activity evidence rather than only a complete turn ledger, meters, shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter) and ⋯ → ☑ Select; while selecting (selectMode) a tick box leads the title and its section's Select all N shown counts it. History retains read-only cards and the 🔒 marker and hides program stars/showcase, seal presses and selection; live placement is unchanged.,
+    //   comment=One desktop and phone program row with its stored age-toned title activity facts meters shared folds bookmark and a Reports icon when its local card has report items. The icon opens the one report list and never folds the row. Existing seal selection and menu owners remain; History keeps read-only cards and reports with its seal marker while hiding live-only writes.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -4634,6 +4702,14 @@
           box.classList.toggle('program-selected',state.select.cores.has(p.core));sectionCores.get(groupKey)?.push(p.core);}
         if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
           mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
+        const reports=state.cards.reports?.get(p.core) ?? state.cards.byCore.get(p.core)?.reports?.items;
+        if(reports?.length) {
+          const button=cardButton('📑','program-reports-open',()=>programReports(reports,button));let timer;
+          button.title='HTML reports';button.setAttribute('aria-label','HTML reports for '+p.title);
+          button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-expanded','false');
+          button.onpointerenter=event=>{if(event.pointerType==='mouse')timer=setTimeout(()=>programReports(reports,button),120);};
+          button.onpointerleave=()=>clearTimeout(timer);button.onpointerdown=()=>clearTimeout(timer);title.append(button);
+        }
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         // The same scoped owner as the session controls: ◉ is always minimal, ⊟ closes everything,
         // and ⊞ explicitly opens every descendant and quiet bar. Auto remains program-only.
@@ -7434,6 +7510,7 @@
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
+      openReports:(core,anchor)=>programReports(state.cards.reports?.get(core) ?? state.cards.byCore.get(core)?.reports?.items,anchor),
       selectMode,bulkPlan,bulkRun};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
@@ -7448,7 +7525,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection,openReports:history.openReports});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the
