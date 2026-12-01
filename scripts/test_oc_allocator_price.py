@@ -1012,3 +1012,19 @@ def test_import_paths():
     for module in (oc_allocator_compile, oc_allocator_statements, price):
         print(module.__file__)
         assert Path(module.__file__).resolve().parent == root
+
+
+def test_a_missing_cell_borrows_its_ladder_roles_block_by_metas_one_reading():
+    """A ladder role with no token profile of its own is priced from its block's (oc_allocator_price._list_rate): the
+    block is Meta's one table over the role's derived row (rules.role_block over rules.role_reading, ruling
+    [ap:72T3YU] item 3). A whole-unit auditor (AUDIT_IMPL.single) reads the findings block, where the allocator's own
+    word table had no entry and left the cell unpriced; a spike still reads the implementers block."""
+    window = {"unit": "usd", "account": "a", "pool": "p", "id": "w"}
+    listing = {"m@high": {"usd": {"input_uncached": 0.001, "output": 0.01}}}
+    profiles = {"block:findings": {"input_uncached": 1000.0, "output": 100.0},
+                "block:implementers": {"input_uncached": 2000.0, "output": 50.0}}
+    context = {"list_prices": listing, "rates": {"bootstrap": {"tokens_per_hour": profiles, "providers": {},
+                                                               "list_prices": {}}}}
+    assert price._list_rate("m@high", "whole unit auditor", "deciding", window, context)[0] == pytest.approx(2.0)
+    assert price._list_rate("m@high", "spike", "implementers", window, context)[0] == pytest.approx(2.5)
+    assert price._list_rate("m@high", "audit challenge reviewer", "deciding", window, context) == (None, [])

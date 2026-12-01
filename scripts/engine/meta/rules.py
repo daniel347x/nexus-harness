@@ -14,7 +14,7 @@ The authority table (§4), and the function that decides each row:
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to display groups; unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line from the socket's title through one parser | ``session_socket``, ``parse_title`` |
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
@@ -660,7 +660,7 @@ def stamp_who(stamp) -> dict:
 # ------------------------------------------------------------------------------ the other duplicated questions (§5)
 
 # A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group: posture's five groups
-# (oc_posture.role_group reads it over role_reading's row).
+# (oc_posture.role_group reads it over role_reading's row); the allocator's blocks are ROLE_BLOCKS, below.
 ROLE_GROUPS: dict[str, str] = {
     "CONDUCTOR": "conductor", "MANAGER": "manager",
     "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
@@ -680,6 +680,36 @@ def role_group(row) -> str:
     if family in ROLE_GROUPS:
         return ROLE_GROUPS[family]
     return "auditors" if family.startswith("AUDIT") else "other"
+
+
+# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), keyed by row beside ROLE_GROUPS: a full
+# code first, then its family; an audit row by its position (an adjudicator or a verdict writer decides, every other
+# audit finds). A row no key names has no block (``unknown``): Managers, the Manager's tools, forklifts, experiment
+# subjects, housekeeping and parked bases.
+BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
+ROLE_BLOCKS: dict[str, str] = {
+    "IMPL": "implementers", "PROSE": "implementers", "RESEARCH": "implementers",
+    "SPEC_AUTHOR": "authors", "PROMPT_AUTHOR": "authors", "READER.planner": "authors",
+    "CONDUCTOR": "conductor",
+    "CONSOLIDATOR": "support", "READER.navigator": "support", "RECON_FALLBACK": "support", "SURVEY": "support",
+    "ANALYST": "support", "PREPASS": "support",
+    "HELPER": "helpers", "MEASURE_HELPER": "helpers",
+}
+DECIDING_POSITIONS = ("adjudicator", "verdict_writer")
+
+
+def role_block(row) -> str:
+    """The allocator's block of one codebook row (``ROLE_BLOCKS``): ``IMPL.repair`` → ``implementers``,
+    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no key names → ``unknown``."""
+    code = str(row or "").strip()
+    if not code or code == "unknown":
+        return "unknown"
+    if code in ROLE_BLOCKS:
+        return ROLE_BLOCKS[code]
+    family, _, position = code.partition(".")
+    if family.upper().startswith("AUDIT"):
+        return "deciding" if position.lower() in DECIDING_POSITIONS else "findings"
+    return ROLE_BLOCKS.get(family.upper(), "unknown")
 
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
@@ -799,7 +829,7 @@ def word_row(word) -> str | None:
 #   id=engine-meta@role_reading,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the one derived reading every role reader's no-row path takes: the ledger's seat_role through word_row (LEDGER_ROWS, then oc_stamp.ROLE_ROWS / AUDIT_ROLES), title or agent words only where the ledger holds neither, else unknown. → (row, derived); the display tables (ROLE_GROUPS) read the row.,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the one derived reading every role reader's no-row path takes: the ledger's seat_role through word_row (LEDGER_ROWS, then oc_stamp.ROLE_ROWS / AUDIT_ROLES), title or agent words only where the ledger holds neither, else unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
 # ]
 def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
     """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read

@@ -221,6 +221,32 @@ def test_role_registry_uses_design_blocks_and_reports_unknowns(db):
     assert set(t.BLOCKS) == set(fixtures.values()) - {"unknown"}
 
 
+def test_a_calls_block_is_its_sessions_row_through_metas_one_table(db):
+    """The seven blocks keyed by row (ruling [ap:72T3YU] item 3, rules.ROLE_BLOCKS): a stamped row decides over the
+    ledger's word ("quick worker" hid an audit and a boom summary; "helper" an experiment trial; "Conductor fork" had no
+    block); a session with no row takes Meta's derived reading of its word ("step down implementer"). The blocks report,
+    the rate rows, the bootstrap's block profiles and the Conductor's share of a program's day all read it."""
+    t = telemetry()
+    cases = {"audit": ("quick worker", "AUDIT_IMPL.findings", "findings"),
+             "boom": ("quick worker", "MGR_TOOL.boom", "unknown"),
+             "trial": ("helper", "EXPERIMENT_SUBJECT.trial", "unknown"),
+             "fork": ("Conductor fork", "CONDUCTOR.fork", "conductor"),
+             "step": ("step down implementer", None, "implementers")}
+    for sid, (role, row, _) in cases.items():
+        session(db, sid, role=role, **({"stamp_row": row} if row else {}))
+        call(db, sid, NOW - 7200, api=2)
+    report = t.role_blocks(db, NOW - DAY, NOW)["rows"]
+    assert {(r["role"], r["row"], r["derived"]): r["block"] for r in report} == {
+        (role, row or "IMPL.primary", row is None): block for role, row, block in cases.values()}
+    rates = t.seat_rates(db, NOW - DAY, NOW)
+    blocks = {r["role"]: r["block"] for r in rates["rows"]}
+    assert blocks["Conductor fork"] == "conductor" and blocks["step down implementer"] == "implementers"
+    assert {"block:findings", "block:conductor", "block:implementers"} <= set(rates["bootstrap"]["tokens_per_hour"])
+    assert "block:helpers" not in rates["bootstrap"]["tokens_per_hour"]
+    day = t.program_daily_costs(db, NOW - DAY, NOW)["rows"][0]
+    assert day["conductor_api_usd"]["value"] == 2 and day["api_usd"]["value"] == 10
+
+
 def timed_hour(db, sid, model, at, *, duration, count=10, role="implementer", source="opencode"):
     session(db, sid, role=role, model=model)
     for i in range(count):

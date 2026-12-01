@@ -268,9 +268,10 @@ def _list_rate(seat, role, ladder, window, context):
             substitutions.append("profile borrowed from the prose worker block "
                                  "(documentation maintainer has no profile of its own)")
     if not tokens and bootstrap:
-        from allocator_telemetry import _block
-        tokens = profiles.get("block:" + _block(_role(role)))
-        profile_key = "block:" + _block(_role(role))
+        # the ladder role's block: Meta's one table keyed by row, over Meta's one derived reading of the role word
+        from engine.meta.rules import role_block, role_reading
+        profile_key = "block:" + role_block(role_reading(None, _role(role))[0])
+        tokens = profiles.get(profile_key)
     if not listing:
         providers = bootstrap.get("providers", {})
         candidates = providers.get(window["account"], providers.get(window["pool"], []))

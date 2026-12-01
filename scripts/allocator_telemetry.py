@@ -32,31 +32,15 @@ from usage_db_report import (
 )
 from usage_db_store import DEFAULT_DB
 from engine.meta.rules import program_of_row   # one rule for a ledger row's program (spec VXED27 §5 M11)
+# The seven blocks are Meta's one table keyed by codebook row (rules.ROLE_BLOCKS, ruling [ap:72T3YU] item 3): a call's
+# block is its session's row (session_rows: the launch stamp's, else the taxonomy's read row), else Meta's one derived
+# reading of its ledger role (rules.role_reading); a ladder role word reads through the same reading.
+from engine.meta.rules import BLOCKS, role_block, role_reading  # noqa: F401  (BLOCKS: the seven, for the blocks report)
 
 DAY = 86400
 HALF_LIFE = 7 * DAY
 DECAY = math.log(2) / HALF_LIFE
 TOKEN_CLASSES = ("input_uncached", "cache_read", "cache_write", "output", "reasoning")
-BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
-# Explicit vocabulary, not keyword or title inference. Deliberately differs from
-# SEAT_KINDS and rev 1 of the later contract: Stage 1 follows its piece plan.
-ROLE_BLOCKS = {
-    "implementer": "implementers", "prose worker": "implementers", "quick worker": "implementers",
-    "repair": "implementers", "repair leg": "implementers", "spike": "implementers",
-    "spec author": "authors", "prompt author": "authors", "planner": "authors",
-    "spine planner": "authors", "support planner": "authors",
-    "findings auditor": "findings", "finder": "findings", "reviewer": "findings",
-    "audit shard": "findings", "whole-wave finder": "findings",
-    "focused auditor": "findings", "consolidation auditor": "findings",
-    "strictness pass": "findings",
-    "adjudicator": "deciding", "adjudicator / verdict": "deciding",
-    "verdict": "deciding", "verdict author": "deciding",
-    "conductor": "conductor",
-    "consolidator": "support", "navigator": "support", "recon": "support",
-    "test analyst": "support", "sidecar": "support", "parallelization sidecar": "support",
-    "pre-pass / base": "support", "pre-pass fork": "support",
-    "helper": "helpers", "quick helper": "helpers", "subagent": "helpers",
-}
 
 
 # @beacon[
@@ -79,10 +63,6 @@ def seat_key(model, level=None):
     if not model or not level or any(c.isspace() or c == "@" for c in model + level):
         raise ValueError("A seat needs a model id and a thinking level, without spaces or @")
     return f"{model}@{level}"
-
-
-def _block(role):
-    return ROLE_BLOCKS.get((role or "").casefold(), "unknown")
 
 
 def _weight(stamp, until):
@@ -112,13 +92,19 @@ def _report(kind, since, until, **contents):
 def _rows(db, since, until):
     if since >= until:
         raise ValueError("The start of the window must precede its end")
-    rows = [dict(r) for r in db.execute("""
+    query = """
         SELECT c.*, s.seat_role, s.program_root, s.stamp_program, s.attribution, p.kind AS program_kind,
-               s.thinking_level AS session_level, s.model AS session_model
+               s.thinking_level AS session_level, s.model AS session_model, s.agent AS session_agent,
+               s.title AS session_title, {code} AS row_code
         FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-        LEFT JOIN programs p ON p.id=s.program_root
+        LEFT JOIN programs p ON p.id=s.program_root {join}
         WHERE c.timestamp>=? AND c.timestamp<? ORDER BY c.session_id,c.timestamp,c.id
-    """, (since, until))]
+    """
+    try:
+        rows = [dict(r) for r in db.execute(query.format(
+            code="sr.row_code", join="LEFT JOIN session_rows sr ON sr.session_id=c.session_id"), (since, until))]
+    except sqlite3.OperationalError:  # an older ledger without the session_rows view: the launch stamp's row alone
+        rows = [dict(r) for r in db.execute(query.format(code="s.stamp_row", join=""), (since, until))]
     defaults = [r["id"] for r in rows if r["thinking_level"] in (None, "", "default")]
     exact = {}
     if defaults:
@@ -151,6 +137,11 @@ def _rows(db, since, until):
                 level, evidence = level or "unknown", "unresolved"
         r["level"], r["level_basis"] = level, evidence
         r["role"] = r["seat_role"] or "unknown"
+        # The block is the session's row's (Meta's one table), else Meta's one derived reading of it; the rates stay
+        # keyed by the ledger's role word, which the ladders name.
+        r["row"], r["derived"] = role_reading(r["row_code"], r["seat_role"], title=r["session_title"],
+                                              agent=r["session_agent"])
+        r["block"] = role_block(r["row"])
         r["seat"] = seat_key(r["model"] or "unknown", level)
         # program_root is an ownership-group key, NOT necessarily a program.
         # The ledger also puts Manager conversations and direct jobs under
@@ -232,7 +223,7 @@ def _runs(rows, since, until, *, conductor_cut=True):
     """
     sessions = defaultdict(list)
     for r in rows:
-        if conductor_cut and _block(r["role"]) == "conductor" and r["timestamp"] < PRELOAD_REWRITE_AT:
+        if conductor_cut and r["block"] == "conductor" and r["timestamp"] < PRELOAD_REWRITE_AT:
             continue
         sessions[r["session_id"]].append(r)
     result = []
@@ -250,7 +241,7 @@ def _runs(rows, since, until, *, conductor_cut=True):
             start, end = max(since, start), min(until, end)
             contexts = [r["context_tokens"] for r in members if r["context_tokens"] is not None]
             role, seat, pool, provider = identity
-            result.append({"session_id": sid, "role": role, "block": _block(role),
+            result.append({"session_id": sid, "role": role, "block": members[0]["block"],
                            "seat": seat, "model": members[0]["model"], "level": members[0]["level"],
                            "provider": provider or "unknown", "pool": pool, "unit": members[0]["unit"],
                            "band": rate_band(statistics.median(contexts)) if contexts else "unknown",
@@ -331,7 +322,7 @@ def _key(row):
 def _fallback(db, cell, rate_rows, runs, fits, until):
     role = cell["role"]
     pool, unit = _pool(cell["provider"], cell.get("account"))
-    row = {**cell, "block": _block(role), "seat": seat_key(cell["model"], cell["level"]),
+    row = {**cell, "block": role_block(role_reading(None, role)[0]), "seat": seat_key(cell["model"], cell["level"]),
            "pool": pool, "unit": unit, "band": cell.get("band", "unknown"),
            "calls": 0, "sessions": 0, "seat_hours": 0, "weighted_seat_hours": 0, "label": "unmeasured"}
     role_runs = [r for r in runs if r["role"] == role and r["seat_hours"] > 0]
@@ -481,9 +472,8 @@ def pricing_bootstrap(db, runs, fits, until, *, catalog=None):
         if run["seat_hours"] > 0 and all(c["usage_known"] for c in run["members"]):
             role = " ".join(run["role"].replace("_", " ").casefold().split())
             groups[role].append(run)
-            block = _block(role)
-            if block != "unknown":
-                groups["block:" + block].append(run)
+            if run["block"] != "unknown":
+                groups["block:" + run["block"]].append(run)
     profiles, context_profiles = {}, {}
     for role, members in groups.items():
         hours = sum(r["weighted_seat_hours"] for r in members)
@@ -601,19 +591,27 @@ def _fit_evidence(fits):
 #   id=allocator-telemetry@role_blocks,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Lists every ledger role against the seven design blocks with window counts; roles outside the explicit registry remain unknown.,
+#   comment=Lists every ledger role and codebook row against the seven design blocks with window counts, by Meta's one table keyed by row (rules.ROLE_BLOCKS; a session with no row through Meta's one derived reading of its role, marked derived); a row the table does not name stays unknown.,
 # ]
 def role_blocks(db, since, until):
-    """Inventory every ledger role, including roles with no calls in the window."""
-    roles = {r[0] or "unknown" for r in db.execute("SELECT DISTINCT seat_role FROM sessions")}
+    """Inventory every ledger role with its sessions' rows, including pairs with no calls in the window: each row's
+    block by Meta's one table (``rules.ROLE_BLOCKS``), a session with none by Meta's derived reading of its role."""
+    try:
+        known = db.execute("SELECT DISTINCT s.seat_role, sr.row_code, s.agent, s.title FROM sessions s "
+                           "LEFT JOIN session_rows sr ON sr.session_id=s.id").fetchall()
+    except sqlite3.OperationalError:  # an older ledger without the session_rows view: the launch stamp's row alone
+        known = db.execute("SELECT DISTINCT seat_role, stamp_row, agent, title FROM sessions").fetchall()
     calls = _rows(db, since, until)
-    roles.update(r["role"] for r in calls)
+    grouped = defaultdict(list)
+    for r in calls:
+        grouped[(r["role"], r["row"], r["derived"])].append(r)
+    keys = set(grouped) | {(r[0] or "unknown", *role_reading(r[1], r[0], agent=r[2], title=r[3])) for r in known}
     rows = []
-    for role in sorted(roles):
-        members = [r for r in calls if r["role"] == role]
-        rows.append({"role": role, "block": _block(role), "calls": len(members),
+    for role, row, derived in sorted(keys):
+        members, block = grouped.get((role, row, derived), []), role_block(row)
+        rows.append({"role": role, "row": row, "derived": derived, "block": block, "calls": len(members),
                      "sessions": len({r["session_id"] for r in members}), "label": "measured",
-                     "mapping": "unknown" if _block(role) == "unknown" else "explicit registry"})
+                     "mapping": "unknown" if block == "unknown" else ("derived" if derived else "row")})
     return _report("blocks", since, until, rows=rows, blocks=list(BLOCKS))
 
 
@@ -1158,7 +1156,7 @@ def _daily(db, since, until, *, outside=False, prepared=None):
         grouped[(int(r["timestamp"] // DAY) * DAY, r["program"], r["pool"], r["unit"])].append(r)
     result = []
     for (day, program, pool, unit), members in sorted(grouped.items()):
-        conductor = [r for r in members if _block(r["role"]) == "conductor"]
+        conductor = [r for r in members if r["block"] == "conductor"]
         row = {"day": iso(day)[:10], "program": program, "pool": pool, "unit": unit, "calls": len(members),
                "sessions": len({r["session_id"] for r in members})}
         for field, name in (("api", "api_usd"), ("cost", "pool_units")):
@@ -1289,7 +1287,8 @@ def _render(report, kind):
             lines.append(f"{c['source']} · {c['role']} · {c['seat']} · "
                          f"{c['timed_calls']} timed / {c['calls']} calls · {c['untimed_calls']} untimed")
     elif kind == "blocks":
-        lines.extend(f"{r['role']} → {r['block']} · {r['calls']} calls · {r['sessions']} sessions" for r in report["rows"])
+        lines.extend(f"{r['role']} · {r['row']}{' (derived)' if r['derived'] else ''} → {r['block']} · "
+                     f"{r['calls']} calls · {r['sessions']} sessions" for r in report["rows"])
     elif kind == "multipliers":
         lines.extend(f"{r['program']} · {r['pool']} · {r['label']} · {r['calls']} calls · "
                      f"A {r['actual']} · F {r['forecast']} · k {r['k']:.4g} · m {r['m']:.4g}"

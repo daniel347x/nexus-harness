@@ -490,8 +490,12 @@ def test_existing_reports_keep_base_bytes(db, monkeypatch, tmp_path):
         session(db, sid, role=role)
         call(db, sid, NOW - 7200, api=api)
     for name in ("seat_rates", "seat_speed", "program_multipliers", "program_daily_costs",
-                 "daily_reserve", "role_blocks"):
+                 "daily_reserve"):
         current = getattr(t, name)(db, NOW - 14 * DAY, NOW)
         baseline = getattr(priced if name == "seat_rates" else old, name)(db, NOW - 14 * DAY, NOW)
         assert json.dumps(current, sort_keys=True) == json.dumps(baseline, sort_keys=True), name
+    # The blocks report names each role's row since M1a Leg 7 (Meta's one table keyed by row, ruling [ap:72T3YU]
+    # item 3): its roles, blocks and counts are the base's; the row and how it was read are new columns.
+    keep = lambda rows: {r["role"]: (r["block"], r["calls"], r["sessions"]) for r in rows}  # noqa: E731
+    assert keep(t.role_blocks(db, NOW - 14 * DAY, NOW)["rows"]) == keep(old.role_blocks(db, NOW - 14 * DAY, NOW)["rows"])
     assert old._weighted_median.__code__.co_code == t._weighted_median.__code__.co_code

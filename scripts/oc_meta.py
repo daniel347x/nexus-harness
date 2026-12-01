@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search", "role", "bysocket", "nowkind", "findkind", "workersocket")
+           "search", "role", "blocks", "bysocket", "nowkind", "findkind", "workersocket")
 
 
 def _at(ts) -> str:
@@ -373,6 +373,101 @@ def _ledger_sessions(handle) -> list[tuple]:
     return [(r[0], *r[4:]) for r in rows if program_of_row(r[2], r[1], r[3]) == p]
 
 
+# allocator_telemetry's own word table before M1a Leg 7 (ROLE_BLOCKS: the ledger's seat_role alone → a block), kept
+# here only as the blocks compare's old side.
+_OLD_BLOCKS = {
+    "implementer": "implementers", "prose worker": "implementers", "quick worker": "implementers",
+    "repair": "implementers", "repair leg": "implementers", "spike": "implementers",
+    "spec author": "authors", "prompt author": "authors", "planner": "authors",
+    "spine planner": "authors", "support planner": "authors",
+    "findings auditor": "findings", "finder": "findings", "reviewer": "findings",
+    "audit shard": "findings", "whole-wave finder": "findings",
+    "focused auditor": "findings", "consolidation auditor": "findings",
+    "strictness pass": "findings",
+    "adjudicator": "deciding", "adjudicator / verdict": "deciding",
+    "verdict": "deciding", "verdict author": "deciding",
+    "conductor": "conductor",
+    "consolidator": "support", "navigator": "support", "recon": "support",
+    "test analyst": "support", "sidecar": "support", "parallelization sidecar": "support",
+    "pre-pass / base": "support", "pre-pass fork": "support",
+    "helper": "helpers", "quick helper": "helpers", "subagent": "helpers",
+}
+
+
+# @beacon[
+#   id=oc-meta@_blocks_compare,
+#   slice_labels=opc-engine,opc-allocator,
+#   kind=ast,
+#   comment=oc.sh meta compare blocks ‹window›: the allocator's seven blocks before M1a Leg 7 (_OLD_BLOCKS over the ledger's seat_role alone) beside what allocator_telemetry reads now (the session's row through rules.ROLE_BLOCKS, else Meta's derived reading), read-only over a ledger window (14d: the allocator's own): calls and sessions moved by old → new block with the rows behind them, the bootstrap's block token profiles old and new, and every SEAT LADDERS role's priced profile (what _list_rate prices a missing cell with), old and new.,
+# ]
+def _blocks_compare(handle) -> dict:
+    """The allocator's blocks, old and new, over one ledger window (``handle``: "14d", the allocator's long window)."""
+    import collections
+    import time
+    from contextlib import closing
+    import allocator_telemetry as t
+    from engine.meta.rules import role_block, role_reading
+    from oc_allocator_price import _role
+    from usage_db_quota import default_db
+    from usage_db_sources import open_source
+    until = time.time()
+    since = until - (_window(handle) or 14 * 86400)
+
+    def old_block(word):
+        return _OLD_BLOCKS.get(str(word or "").casefold(), "unknown")
+
+    def new_block(word):
+        return role_block(role_reading(None, word)[0])
+    with closing(open_source(default_db())) as db:
+        calls = t._rows(db, since, until)
+        moves, examples = collections.Counter(), collections.defaultdict(collections.Counter)
+        sessions = collections.defaultdict(set)
+        for r in calls:
+            key = (old_block(r["role"]), r["block"])
+            moves[key] += 1
+            sessions[key].add(r["session_id"])
+            examples[key][f"{r['role']} · {r['row']}{' (derived)' if r['derived'] else ''}"] += 1
+        runs = t._runs(calls, since, until)
+        new = t.pricing_bootstrap(db, runs, {}, until)["tokens_per_hour"]
+        old = t.pricing_bootstrap(db, [{**run, "block": old_block(run["role"])} for run in runs], {}, until)[
+            "tokens_per_hour"]
+    try:
+        from engine.meta.feeds import WorkflowyRecords
+        from oc_common import extract_yaml_block
+        note = (WorkflowyRecords().root("[ap:UM3CSW]") or {}).get("note") or ""
+        ladder_roles = sorted((extract_yaml_block(note, "seat_ladders") or {}).get("roles") or {})
+    except Exception as error:  # noqa: BLE001 — the ladders unread: said, and the rest still compared
+        ladder_roles, unread = [], f"{type(error).__name__}: {error}"
+    else:
+        unread = None if ladder_roles else "no roles read from SEAT LADDERS [ap:UM3CSW]"
+
+    def priced(role, profiles, block_of):   # oc_allocator_price._list_rate's profile for a missing cell
+        key = role if profiles.get(role) else _role(role)
+        tokens = profiles.get(role) or profiles.get(_role(role))
+        if not tokens and _role(role) == "documentation maintainer":
+            tokens = profiles.get("prose worker") or profiles.get("block:implementers")
+            key = "prose worker" if profiles.get("prose worker") else "block:implementers"
+        if not tokens:
+            key = "block:" + block_of(_role(role))
+            tokens = profiles.get(key)
+        return key, ({k: round(v, 6) for k, v in tokens.items()} if tokens else None)
+    ladders = {role: (priced(role, old, old_block), priced(role, new, new_block)) for role in ladder_roles}
+    blocks = sorted(k for k in set(old) | set(new) if k.startswith("block:"))
+    moved = sorted((k for k in moves if k[0] != k[1]), key=lambda k: -moves[k])
+    differ_ladders = sorted(role for role, (o, n) in ladders.items() if o != n)
+    return {"reader": "blocks", "handle": handle, "equal": not moved and not differ_ladders, "calls": len(calls),
+            "old": {b: sum(n for (o, _), n in moves.items() if o == b) for b in sorted({o for o, _ in moves})},
+            "meta": {b: sum(n for (_, c), n in moves.items() if c == b) for b in sorted({c for _, c in moves})},
+            "only_old": [f"{o} → {n}: {moves[(o, n)]} calls, {len(sessions[(o, n)])} sessions" for o, n in moved],
+            "only_meta": [f"{o} → {n}: " + "; ".join(f"{w} ×{c}" for w, c in examples[(o, n)].most_common(8))
+                          for o, n in moved],
+            "profiles_changed": [k for k in blocks if old.get(k) != new.get(k)],
+            "profiles": {k: {"old": old.get(k), "new": new.get(k)} for k in blocks},
+            "ladders": {role: {"old": o[0], "new": n[0], "same_profile": o[1] == n[1], "priced_old": o[1] is not None,
+                               "priced_new": n[1] is not None} for role, (o, n) in ladders.items()},
+            "ladders_differ": differ_ladders, "ladders_unread": unread}
+
+
 def _light_workflowy():
     """The old readers' Workflowy reads through the lightweight client (the same reads; the full client's connect
     costs about a minute per handle, the lightweight one a second)."""
@@ -550,6 +645,8 @@ def compare(meta, reader: str, handle: str) -> dict:
                 "only_meta": [f"{sid} {new[sid]} (" + (f"derived {read[sid][0][0]} from {read[sid][1]!r}"
                                                          if read[sid][0][1] else f"row {read[sid][0][0]}") + ")"
                               for sid in differ]}
+    elif reader == "blocks":
+        return _blocks_compare(handle)
     elif reader == "bysocket":
         # telemetry's sessions on a socket (§5 "sessions on a socket"): Inventory.by_socket's own rule before M1a (a
         # session whose stamped socket, or whose host record's socket, is the handle's exact text) beside what it reads
