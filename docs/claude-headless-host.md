@@ -1806,11 +1806,11 @@ Resumed forks retain their own route under the same rule, not a later generation
 Commission with `oc.sh base_warm install` from the primary checkout. Its user timer checks once a
 minute. Only subsequent pre-pass starts and sources actually forked by seats or Conductors enroll;
 installation scans/migrates no old sessions. Each has an owner, program and an **eight-hour horizon
-renewed by real fork use, never by maintenance**. Real base calls and matching fork cache reads defer
-the next ping. After **50 quiet minutes**, the existing live owner receives one fixed, tiny idle-only
+renewed by real fork use, never by maintenance**. The base's own calls defer its next ping; sibling
+cache reads do not prove that its entry was refreshed. After **50 quiet minutes**, the live owner receives one tiny idle-only
 Send: reply `OK`, do no work and use no tools. Background waits are not changed. No process is
 started/resumed and no Workflowy record is written. Unknown delivery retains its exact UUID for
-receipt-only reconciliation, never another Send; a cold maintenance rewrite stops further pings.
+receipt-only reconciliation, never another Send. Actual ping reads and writes remain in its local receipt and the usage ledger.
 
 `oc.sh base_warm release cc-UUID` is the owner's durable off (automatic enrollment cannot undo it);
 `arm cc-UUID [--program '[ap:PROG]'] [--owner ID] [--max-age SECONDS]` explicitly re-arms it.

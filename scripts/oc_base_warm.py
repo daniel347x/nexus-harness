@@ -87,11 +87,6 @@ def _call_time(record):
     return float(value) if type(value) in (int, float) and math.isfinite(value) else 0.0
 
 
-def _input(record):
-    from claude_headless.context import input_tokens
-    return input_tokens((record.get("last_completed_model_call") or {}).get("usage")) or 0
-
-
 # @beacon[
 #   id=oc-base-warm@arm,
 #   slice_labels=opc-claude-seats,
@@ -113,13 +108,12 @@ def arm(eid, *, host, program=None, owner=None, fork=None, root=None, now=None,
             return old
         if automatic and old.get("max_age"):
             max_age = old["max_age"]
-        forks = list(old.get("forks") or [])
-        if fork and fork not in forks:
-            forks.append(fork)
         row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
                "program": program or old.get("program"), "owner": owner or old.get("owner"),
                "active": True, "reason": "retained for future forks", "used_at": now,
-               "expires_at": now + max_age, "max_age": max_age, "interval": INTERVAL, "forks": forks}
+               "expires_at": now + max_age, "max_age": max_age, "interval": INTERVAL}
+        if fork:
+            row["last_fork"] = fork
         # Registration is not proof of a cache hit. First actual call evidence replaces this initial clock.
         row.setdefault("registered_at", now)
         _write(path, row)
@@ -187,41 +181,11 @@ def program_stop(program):
     return None
 
 
-def _same_prefix_route(base, fork):
-    from claude_headless.controls import compare_model
-    a, b = base.get("account") or {}, fork.get("account") or {}
-    route_a, route_b = base.get("credential_binding") or {}, fork.get("credential_binding") or {}
-    return (a.get("identity") and a.get("identity") == b.get("identity")
-            and route_a.get("mode") in ("stored_oauth", "annual_oauth")
-            and route_a.get("mode") == route_b.get("mode")
-            and compare_model(base.get("actual_model") or base.get("requested_model"),
-                              fork.get("actual_model") or fork.get("requested_model")) == "match")
-
-
-def _recent_read(row, record, host, now):
-    """A real base call or a same-route fork covering its prefix makes another ping unnecessary."""
-    latest = max(_call_time(record), row.get("cache_at") or 0)
-    keep = []
-    for eid in row.get("forks") or []:
-        child = host.call("state", execution_id=eid, wait=False)
-        at = _call_time(child)
-        if _same_prefix_route(record, child) and _input(record) > 0:
-            read = ((child.get("last_completed_model_call") or {}).get("usage") or {}).get("cache_read_input_tokens")
-            if type(read) in (int, float) and read >= .95 * _input(record) and at <= now:
-                latest = max(latest, at)
-        if at >= now - 3600 or child.get("primary_turn_open") or child.get("pending_message_uuids"):
-            keep.append(eid)
-    row["forks"] = keep
-    if latest:
-        row["cache_at"] = latest
-    return latest or row["registered_at"]
-
-
 # @beacon[
 #   id=oc-base-warm@tick_one,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One deterministic due check under the base lock: stop on release, program stop or age; reuse actual cache reads and the shared capture_fork_account decision, including relabels and routes; send the tiny prompt only on the same live idle owner through existing quota and idle-only Send. Persisted UUIDs are query-only after uncertainty; a cold maintenance write stops pings.,
+#   comment=One deterministic due check under the base lock: stop on release, program stop or age; use the base's own call clock, never infer renewal from sibling reads; reuse capture_fork_account for login and route eligibility and the existing live idle-only Send for one tiny input. Persisted UUIDs are query-only after uncertainty and actual ping usage remains visible.,
 # ]
 def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=print):
     """At most one tiny input. Never resume a process or turn an observation gap into a replay."""
@@ -270,10 +234,11 @@ def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=p
                 if _call_time(record) >= pending["at"]:
                     usage = call.get("usage") or {}
                     row["last_ping"] = {**pending, "completed_at": _call_time(record), "usage": usage}
-                    if (usage.get("cache_creation_input_tokens") or 0) > (usage.get("cache_read_input_tokens") or 0):
-                        return save("maintenance call started cold; further pings stopped", stop=True)
                 row.pop("pending")
-            last_read = _recent_read(row, record, host, now)
+            # Recent sibling reads did not reliably prevent cold starts in the measured fleet.
+            # Refresh this exact base on its own clock instead of guessing at compatible cache entries.
+            last_read = _call_time(record) or row["registered_at"]
+            row["cache_at"] = last_read
             if now - last_read < row["interval"]:
                 return save("cache read is recent")
             if (record.get("owner") != "host" or record.get("state") != "ready"

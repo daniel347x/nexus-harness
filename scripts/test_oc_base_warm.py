@@ -180,7 +180,7 @@ def test_ping_reuses_the_parent_affinity_owner_instead_of_a_second_room_rule(tmp
 
 
 @pytest.mark.parametrize("same_route", [True, False])
-def test_real_fork_reads_refresh_only_the_matching_login_model_and_route(tmp_path, sender, same_route):
+def test_sibling_reads_never_postpone_the_bases_own_fifty_minute_call(tmp_path, sender, same_route):
     child = record()
     child["last_completed_model_call"]["measured_at"] = 3000
     child["last_completed_model_call"]["usage"]["cache_read_input_tokens"] = 310_000
@@ -189,12 +189,11 @@ def test_real_fork_reads_refresh_only_the_matching_login_model_and_route(tmp_pat
     host = Host(child=child)
     retained(tmp_path, host, fork=FORK)
     row = check(tmp_path, host, 3100)
-    assert len(sender[0]) == (0 if same_route else 1)
-    if same_route:
-        assert row["cache_at"] == 3000
+    assert len(sender[0]) == 1 and row["cache_at"] == 100
+    assert not any(kwargs.get("execution_id") == FORK for _, kwargs in host.calls)
 
 
-def test_cold_ping_stops_instead_of_repeatedly_rebuilding_an_unused_cache(tmp_path, sender):
+def test_cold_ping_cost_is_visible_without_an_unrequested_automatic_off_rule(tmp_path, sender):
     host = Host()
     retained(tmp_path, host)
     check(tmp_path, host, 3100)
@@ -202,9 +201,9 @@ def test_cold_ping_stops_instead_of_repeatedly_rebuilding_an_unused_cache(tmp_pa
     host.base["last_completed_model_call"] = {
         "measured_at": 3101, "usage": {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 300_020}}
     row = check(tmp_path, host, 3200)
-    assert not row["active"] and "started cold" in row["reason"]
+    assert row["active"] and row["last_ping"]["usage"]["cache_creation_input_tokens"] == 300_020
     check(tmp_path, host, 6200)
-    assert len(sender[0]) == 1
+    assert len(sender[0]) == 2
 
 
 def test_install_is_explicit_enrolls_nothing_and_off_keeps_receipts(tmp_path):
@@ -234,7 +233,7 @@ def test_automatic_enrollment_is_only_for_intended_bases_on_the_commissioned_hos
     warm.register_start(host, BASE, labels={"pre_pass": True}, program="[ap:ABC123]", owner="fixture owner")
     warm.register_start(host, FORK, fork_from=BASE, labels={"fork_source": "conductor"})
     row = warm._read(tmp_path / (warm._key(BASE) + ".json"))
-    assert row["forks"] == [FORK] and row["owner"] == "fixture owner"
+    assert row["last_fork"] == FORK and row["owner"] == "fixture owner"
     second = "cc-" + str(uuid.uuid4())
     warm.register_start(host, second, fork_from=FORK, labels={"fork_source": "manager"})
     assert not (tmp_path / (warm._key(FORK) + ".json")).exists()
