@@ -13,8 +13,9 @@ of hundreds of API reads: *was `webfetch` ever called? which seats ran `ssh-gpu1
     oc.sh search --tool NAME [--grep TEXT]        the calls of one tool (its input), optionally
                                                                          only those whose input or output matches
 
-  Filters (combine freely):  --program "[ap:X]" (every session whose title carries the handle: conductors, seats,
-  helpers) · --title SUBSTR · --agent NAME · --since 7d (s/m/h/d) · --sid SID (one session, or a unique prefix)
+  Filters (combine freely):  --program "[ap:X]" (the program's sessions, as Meta answers it: conductors, seats,
+  workers, helpers and their children; a conversation no longer live by the program History archived it under) ·
+  --title SUBSTR · --agent NAME · --since 7d (s/m/h/d) · --sid SID (one session, or a unique prefix)
   Output:  --max-hits 60 (total, default) · --per-session 5 · --crop 220 (characters of context per hit)
 
 Each hit prints `#N` = the message's position in the session (oldest first), the same index `oc_peek --at` takes, and
@@ -86,10 +87,42 @@ def admits(session, args, since=None):
     title, agent = session.get('title') or '', session.get('agent') or ''
     sid = (args.sid or '').split(':', 1)[-1]
     return not (sid and not session['id'].startswith(sid)
-                or args.program and args.program.strip() not in title
+                or args.program and not of_program(session, args)
                 or args.title and args.title.lower() not in title.lower()
                 or args.agent and agent != args.agent
                 or since is not None and ((session.get('time') or {}).get('updated') or 0) < since)
+
+
+# @beacon[
+#   id=oc-search@of_program,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=--program's one answer (spec VXED27 §5 M5): a live session is the program's when Meta names it a member (oc_meta.members: the index, else its fresh read; asked once per run, a program Meta could not read whole said as a lower bound); a History-only conversation when History archived it under the program (its program_core: Meta's History adapter, M8). No title-substring rule.,
+# ]
+def of_program(session, args, *, meta=None) -> bool:
+    """Whether ``session`` is ``--program``'s: a History-only conversation (``session['history']``) by the program
+    History archived it under, every live one by Meta's members of the program (``program_filter``)."""
+    members, core = program_filter(args, meta=meta)
+    history = session.get('history')
+    if isinstance(history, dict):
+        return bool(core) and history.get('program_core') == core
+    return session['id'] in members
+
+
+def program_filter(args, *, meta=None) -> tuple[set, str | None]:
+    """(Meta's member ids of ``args.program``, its six-character core), asked once per ``args``: ``oc_meta.members``
+    (on a worker thread); a program Meta could not answer whole is said in one note (its live sessions a lower bound)."""
+    found = getattr(args, '_program', None)
+    if found is None:
+        import oc_meta
+        from engine.meta.rules import program_handle
+        handle = program_handle(args.program) or args.program.strip()
+        members, unread = oc_meta.members([handle], meta=meta)
+        if unread:
+            print(f"(note: Meta could not read {handle} whole: its live sessions found are a lower bound.)")
+        core = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', handle)
+        found = args._program = (members, core.group(1) if core else None)
+    return found
 
 
 def session_info(session):
@@ -492,7 +525,8 @@ def main() -> int:
     ap.add_argument("--tools", action="store_true", help="tool-call counts across the admitted sessions")
     ap.add_argument("--by-agent", action="store_true", help="with --tools: which agents made the calls")
     ap.add_argument("--tool", help="only this tool's calls (its input; with --grep, input or output must match)")
-    ap.add_argument("--program", help="sessions whose title carries this handle, e.g. \"[ap:9ONSIN]\"")
+    ap.add_argument("--program", help="the program's sessions (Meta's members; a conversation no longer live by the "
+                                      "program History archived it under), e.g. \"[ap:9ONSIN]\"")
     ap.add_argument("--title", help="sessions whose title contains this text")
     ap.add_argument("--agent", help="sessions run as this agent (conductor = a conductor since Manager-Session-149, build before it; manager = a Manager Session)")
     ap.add_argument("--since", help="sessions active in the last 30m / 6h / 7d")

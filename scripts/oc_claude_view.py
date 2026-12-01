@@ -781,7 +781,9 @@ def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _
             session['id'] = row['id']
             session.setdefault('title', row['title'])
             session.setdefault('time', {'created': row['created_at'], 'updated': row['last_at']})
-            session['history'] = {k: row[k] for k in ('key', 'pruned_at', 'archived_at', 'archive_version')}
+            # program_core: the program History archived it under (Meta's History adapter, spec VXED27 §5 M8)
+            session['history'] = {k: row[k] for k in ('key', 'pruned_at', 'archived_at', 'archive_version',
+                                                      'program_core')}
             out.append(session)
         return out
     finally:

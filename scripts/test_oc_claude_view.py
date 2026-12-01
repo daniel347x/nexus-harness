@@ -327,9 +327,15 @@ class PeekAndSearch(unittest.TestCase):
         self.assertIn("Resumed as -002; waiting.", out)
 
     def test_search_admits_claude_sessions_by_the_same_filters_and_indexes_like_peek(self):
+        import oc_meta
+        from test_engine_meta import card, meta_over
         inv = claude_inventory()
+        meta = meta_over(claude=[card(CONDUCTOR, title="[ap:PROG01]-001 · Real name", role="conductor"),
+                                 card(SUCCESSOR, title="[ap:PROG01]-002 · Real name", role="conductor"),
+                                 card(WORKER, socket="[ap:SOCK01]", parent=SUCCESSOR)])
         args = argparse.Namespace(sid=None, program="[ap:PROG01]", title=None, agent="quick-opus55-xhigh", since=None)
-        with patch("oc_claude_view.inventory", return_value=inv), contextlib.redirect_stdout(io.StringIO()):
+        with patch("oc_claude_view.inventory", return_value=inv), patch.object(oc_meta, "open_meta", lambda **_: meta), \
+                contextlib.redirect_stdout(io.StringIO()):
             admitted = oc_search.claude_sessions(args)
         self.assertEqual(list(admitted), [WORKER])
         self.assertTrue(admitted[WORKER]["claude"])
@@ -337,6 +343,35 @@ class PeekAndSearch(unittest.TestCase):
             rows = list(oc_search.messages(None, [CONDUCTOR], "handed off"))
         self.assertEqual([(pos, kind) for _, pos, kind, _, _ in rows], [(3, "assistant")])
         self.assertIn(("text", "Handed off to -002.\nState saved."), list(oc_search.fields("assistant", json.loads(rows[0][4]))))
+
+    def test_search_program_admits_metas_members_and_historys_own_program_never_a_title(self):
+        """M5 (spec [ap:VXED27] §5): --program admits a live session when Meta names it the program's member (the real
+        Meta on in-memory adapters), never by the handle in its title, and a History-only conversation by the program
+        History archived it under (M8's adapter, its program_core)."""
+        import oc_meta
+        from test_engine_meta import card, meta_over
+        helper, stranger = "cc-55555555-5555-4555-8555-555555555555", "cc-66666666-6666-4666-8666-666666666666"
+        rows = [record(CONDUCTOR, labels={"title": "[ap:PROG01]-001 · Real name"}),
+                record(helper, role="helper", agent="quick-ds41ollama-flash", labels={"title": "helper · reads logs"}),
+                record(stranger, role="worker", agent="quick-opus55-max", program=None,
+                       labels={"title": "notes on [ap:PROG01] for the Manager"})]
+
+        class Host:
+            def call(self, method, **params):
+                return rows
+        meta = meta_over(claude=[card(CONDUCTOR, title="[ap:PROG01]-001 · Real name", role="conductor"),
+                                 card(helper, title="helper · reads logs", parent=CONDUCTOR, role="helper"),
+                                 card(stranger, program=None, title="notes on [ap:PROG01] for the Manager")])
+        args = argparse.Namespace(sid=None, program="[ap:PROG01]", title=None, agent=None, since=None)
+        with patch("oc_claude_view.inventory", return_value=C.inventory(Host())), \
+                patch.object(oc_meta, "open_meta", lambda **_: meta), contextlib.redirect_stdout(io.StringIO()):
+            admitted = oc_search.claude_sessions(args)
+        self.assertEqual(sorted(admitted), sorted([CONDUCTOR, helper]))
+        archived = {"id": "ses_gone0000000001", "title": "a pruned worker", "history": {"program_core": "PROG01"}}
+        elsewhere = {"id": "ses_gone0000000002", "title": "[ap:PROG01] named, archived under another",
+                     "history": {"program_core": "OTHER1"}}
+        self.assertTrue(oc_search.admits(archived, args))
+        self.assertFalse(oc_search.admits(elsewhere, args))
 
 
 QUEUED_TEXT = "Dan's queued words, uniquely findable.\nRead the second line too."

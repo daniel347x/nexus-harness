@@ -2145,7 +2145,7 @@ def conversation_rows(con, *, sid=None, prefix=False):
     rule without SQL wildcard interpretation. No body is read; Claude subagents remain outside the reader.
     """
     sql = '''SELECT key,backend,id,kind,parent_key,title,created_at,last_at,archived_at,pruned_at,
-        archive_version,notes_json,source_json FROM sessions
+        archive_version,program_core,notes_json,source_json FROM sessions
         WHERE NOT (backend='claude' AND instr(key,'/agent-') > 0)'''
     params = ()
     if sid is not None:

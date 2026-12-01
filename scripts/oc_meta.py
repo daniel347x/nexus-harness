@@ -31,7 +31,8 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history")
+COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
+           "search")
 
 
 def _at(ts) -> str:
@@ -204,6 +205,23 @@ def _history_read() -> tuple[dict, dict]:
     return _HISTORY[0], _HISTORY[1]
 
 
+_SEARCH: list = []
+
+
+def _search_read(archived_sessions, inventory, oc_search, closing) -> list[dict]:
+    """The ``search`` compare's sessions (once per process): every live OpenCode session in its database, every Claude
+    session the host lists, and every History-only conversation (with the program History archived it under)."""
+    if not _SEARCH:
+        with closing(oc_search.connect()) as con:
+            live = [{"id": sid, "title": title} for sid, title in con.execute("SELECT id, title FROM session_v2")]
+        claude = inventory()
+        if not claude.get("ok"):
+            raise RuntimeError(claude.get("note") or "the Claude host did not answer")
+        live += [{"id": s["id"], "title": s.get("title")} for s in claude.get("sessions") or []]
+        _SEARCH.extend(live + archived_sessions({s["id"] for s in live}))
+    return _SEARCH
+
+
 def _light_workflowy():
     """The old readers' Workflowy reads through the lightweight client (the same reads; the full client's connect
     costs about a minute per handle, the lightweight one a second)."""
@@ -322,6 +340,23 @@ def compare(meta, reader: str, handle: str) -> dict:
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
                 "index_equal": new == index, "only_index": sorted(set(index) - set(new)),
                 "not_in_index": sorted(set(new) - set(index))}
+    elif reader == "search":
+        # oc.sh search --program (M5): its own rule before M1a (the handle in the session's title) beside what it admits
+        # now (oc_search.of_program: Meta's members for a live session, History's archived program for a History-only
+        # one), over every session search reads: OpenCode's database, the Claude host's list and History's own rows
+        import argparse
+        from contextlib import closing
+        import oc_search
+        from engine.meta.rules import program_handle
+        from oc_claude_view import archived_sessions, inventory
+        p = program_handle(handle) or handle
+        args = argparse.Namespace(sid=None, program=p, title=None, agent=None, since=None)
+        oc_search.program_filter(args, meta=meta)
+        every = _search_read(archived_sessions, inventory, oc_search, closing)
+        old = sorted(s["id"] for s in every if p in (s.get("title") or ""))
+        new = sorted(s["id"] for s in every if oc_search.admits(s, args))
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
