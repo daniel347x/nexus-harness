@@ -1,5 +1,5 @@
 {
-  "about": "oc.sh backup (scripts/oc_backup.py): the WSL backup. Plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home, or to the group's root.",
+  "about": "oc.sh backup (scripts/oc_backup.py): the WSL backup. Plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home, to the group's root, or to the Library folder its root_key names (a setting of config/session-history.json).",
   "user": "daniel347x",
   "home": "/home/daniel347x",
   "local_root": "/mnt/e/WSL-Backup",
@@ -446,6 +446,18 @@
       ],
       "allow_ignored": {},
       "second_root": null
+    },
+    "L": {
+      "title": "the engine's Library folder: each program's diary and shape (exports of the engine's journal)",
+      "kind": "tree",
+      "root_key": "library_dir",
+      "sources": [
+        "engine"
+      ],
+      "level": 6,
+      "tiers": [
+        "daily"
+      ]
     }
   },
   "gzip_workers": 8,

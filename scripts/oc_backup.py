@@ -18,7 +18,8 @@ transcripts and the host's run folders, whole in the daily base and only the fil
 database; hourly G the Workflowy nodes cache; daily H the daemon's settings and pre-delete exports and I the
 rebuild facts (manifests, /etc pieces, repo-local files, uncommitted worktree patches); J the Claude Code binaries
 when their version changes; K daily Git stores and working changes, with an optional second disk, never in the
-Library. A group with a "folder" gets its own folder and retention. A SQLite database is copied
+Library; L daily the engine's own Library folder (its root the Library's one setting, through root_key). A group with
+a "folder" gets its own folder and retention. A SQLite database is copied
 only by a one-step online backup into the staging folder on the Linux disk, checked with quick_check, then
 compressed into the snapshot.
 
@@ -89,9 +90,10 @@ TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|expor
 GIT_PACK_RE = re.compile(r"K-\d+\.tar\.gz")
 GIT_STAGE_RE = re.compile(r"K-\d+-[0-9a-f]{8}\.git-check")
 GIT_RETRY_DELAYS = (0, 2, 5)  # retry missed repositories in later passes, not back to back
-SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-J](-\d{1,2})?\.tar\.gz|[A-J]\.sqlite3\.gz|[A-J]-manifest\.json\.gz"
-                              rf"|[A-J]\.json\.gz|{GIT_PACK_RE.pattern}")
-STAGE_FILE_RE = re.compile(r"[A-J]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
+# The groups' own file names: A-J and L as below, K only as its numbered Git packs.
+SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-JL](-\d{1,2})?\.tar\.gz|[A-JL]\.sqlite3\.gz|[A-JL]-manifest\.json\.gz"
+                              rf"|[A-JL]\.json\.gz|{GIT_PACK_RE.pattern}")
+STAGE_FILE_RE = re.compile(r"[A-JL]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
 EXPORT_FILE_RE = re.compile(r"\d{8}-\d{6}-[^/\x00]*\.json\.gz")  # a pre-delete export keeps the daemon's own name
@@ -134,6 +136,10 @@ def load_config(path=None):
         raise GuardError(f"{path}: library_credentials must be none or clear")
     if os.path.realpath(cfg["home"]) in ("/", "/home"):
         raise GuardError(f"{path}: home cannot be {cfg['home']}")
+    for name, gcfg in (cfg.get("groups") or {}).items():
+        key = gcfg.get("root_key")
+        if key is not None and (not isinstance(key, str) or not key.strip() or "root" in gcfg):
+            raise GuardError(f"{path}: group {name}: root_key names one Library setting, and never beside a root")
     cfg["_path"] = str(path)
     return cfg
 
@@ -145,6 +151,25 @@ def stage_dir(cfg):
 def group_tiers(gcfg):
     """Read the group's cadence; the original default is every 15 minutes and in the daily base."""
     return gcfg.get("tiers") or ["15m", "daily"]
+
+
+# @beacon[
+#   id=backup@group_root,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Where a group's relative paths start, for every reader of a group's files (the pack, the unchanged-copy witness, verify's look at the live file): its own absolute root (G, H: the daemon's Windows folder), or the folder its root_key names in the Manager Library's one settings file (oc_history_settings.load(); L's library_dir, so the engine's Library folder is copied wherever that setting puts the Library and no path is written here), else the home. A key that names no absolute folder fails that group alone, loudly.,
+# ]
+def group_root(cfg, gcfg):
+    """The folder a group's sources are relative to → Path; GuardError when its root_key names no absolute folder."""
+    key = gcfg.get("root_key")
+    if key is None:
+        return Path(gcfg.get("root") or cfg["home"])
+    import oc_history_settings
+    value = getattr(oc_history_settings.load(), key, None)
+    if not isinstance(value, str) or not os.path.isabs(value):
+        raise GuardError(f"root_key {key!r}: the Manager Library's settings (config/session-history.json, "
+                         f"oc_history_settings) name no absolute folder {key}")
+    return Path(value)
 
 
 def _busy_limit(cfg, holder_tier):
@@ -592,7 +617,7 @@ def _hardlinks(members):
 
 def tree_witness(cfg, gcfg):
     """Every file's name, size and mtime under a tree group's sources: unchanged means nothing to copy (J)."""
-    listing = walk_tree(Path(gcfg.get("root") or cfg["home"]), gcfg["sources"], gcfg.get("exclude", []))
+    listing = walk_tree(group_root(cfg, gcfg), gcfg["sources"], gcfg.get("exclude", []))
     return sorted([rel, m["size"], m["mtime_ns"]] for rel, m in listing["files"].items())
 
 
@@ -730,12 +755,12 @@ def _run_pack_jobs(jobs):
 #   id=backup@pack_tree_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one file-tree group (A and H whole; J whole when its version changed; C whole in a base, else only files changed since its base, with a manifest saying where each file lives); sources are relative to the home or to the group's own root (H: the daemon's Windows folder). Never follows a symlink; a file linked under two names is stored once; copies SQLite files found in the tree by online backup and skips their -wal/-shm; JSON rewritten whole (~/.claude.json) must parse, else one retry, else the last good copy.,
+#   comment=Packs one file-tree group (A, H and L whole; J whole when its version changed; C whole in a base, else only files changed since its base, with a manifest saying where each file lives); sources are relative to group_root: the home, the group's own root (H: the daemon's Windows folder) or the Library folder its root_key names (L). Never follows a symlink; a file linked under two names is stored once; copies SQLite files found in the tree by online backup and skips their -wal/-shm; JSON rewritten whole (~/.claude.json) must parse, else one retry, else the last good copy.,
 # ]
 def pack_tree_group(cfg, name, gcfg, tmpdir, zones_, prev, base, snapshot):
     """Pack one tree group into tmpdir; return its receipt entry."""
     started = time.monotonic()
-    home = Path(gcfg.get("root") or cfg["home"])
+    home = group_root(cfg, gcfg)
     listing = walk_tree(home, gcfg["sources"], gcfg.get("exclude", []))
     result = {"status": "ok", "title": gcfg.get("title", ""), "sources": gcfg["sources"], "warnings": [],
               "items": {}}
@@ -3850,8 +3875,8 @@ def _same_in_source(cfg, group, rel, bad_lines=None):
     faithful, not corrupt (a warning, never a failure)."""
     gcfg = cfg["groups"].get(group) or {}
     try:
-        data = (Path(gcfg.get("root") or cfg["home"]) / rel).read_bytes()
-    except OSError:
+        data = (group_root(cfg, gcfg) / rel).read_bytes()
+    except (OSError, GuardError):
         return False
     if bad_lines is None:
         try:

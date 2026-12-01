@@ -456,7 +456,9 @@ def test_the_real_config_loads_and_names_both_roots():
     cfg = ob.load_config()
     assert cfg["local_root"] == "/mnt/e/WSL-Backup" and cfg["library_credentials"] == "none"
     assert cfg["library_root"].endswith("ManagerLibrary/system-backup")
-    assert list(cfg["groups"]) == list("ABCDEFGHIJK")
+    assert list(cfg["groups"]) == list("ABCDEFGHIJKL")
+    assert cfg["groups"]["L"] == {"title": cfg["groups"]["L"]["title"], "kind": "tree", "root_key": "library_dir",
+                                  "sources": ["engine"], "level": 6, "tiers": ["daily"]}   # no path written for it
     assert [ob.group_tiers(cfg["groups"][g]) for g in "AEF"] == [["15m", "daily"], ["6h"], ["6h"]]
     assert cfg["groups"]["E"]["retention"] == {"6h": 4, "daily": 7}
     assert cfg["groups"]["F"]["retention"] == {"6h": 4, "daily": 7, "weekly": 4}
@@ -471,6 +473,77 @@ def test_the_real_config_loads_and_names_both_roots():
         "AHK - WindowSwitcherChrome.lnk",
         "CopyQGuard (Ctrl+Alt+Shift+D clipboard sentinel).lnk",
     }
+
+
+# ---------------------------------------------------------------- L: the engine's Library folder (spec [ap:VXED27] §21)
+
+@pytest.fixture
+def l_env(env, tmp_path, monkeypatch):
+    """env plus group L exactly as config/backup.json has it, over a temporary Manager Library that a temporary copy
+    of the Library's one settings file names (OC_SESSION_HISTORY_CONFIG): the engine's diary and shape for one program,
+    and a decoy `engine` under the backup's own Library destination (system-backup, library_root), which L never reads."""
+    library = tmp_path / "ManagerLibrary"
+    write(library / "engine/programs/DEMO01/events.jsonl", '{"t":1.0,"k":"seat.started","id":1}\n'
+                                                           '{"t":2.0,"k":"seat.ended","id":2}\n')
+    write(library / "engine/programs/DEMO01/shape.json", '{"program": "[ap:DEMO01]", "legs": []}')
+    write(library / "system-backup/engine/decoy.json", '{"decoy": true}')
+    settings = write(tmp_path / "session-history.json", json.dumps({"library_dir": str(library)}))
+    monkeypatch.setenv("OC_SESSION_HISTORY_CONFIG", str(settings))
+    cfg = {k: v for k, v in env.cfg.items() if k != "_path"}
+    cfg["groups"] = dict(cfg["groups"], L=json.loads(json.dumps(REAL_CONFIG["groups"]["L"])))
+    path = tmp_path / "backup-l.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    env.cfg, env.library, env.settings = ob.load_config(path), library, settings
+    return env
+
+
+def test_l_copies_the_engines_library_folder_daily_from_the_library_its_one_setting_names(l_env, tmp_path):
+    """Group L reads its root from the Library's one setting (library_dir, through root_key; the engine's writer reads
+    the same one), never from the backup's own library_root: the daily base packs the engine's diary and shape as
+    L.tar.gz, a 15-minute run leaves it out, verify reads it back, restore brings it back, and the one delete takes a
+    daily folder that holds it (L.tar.gz is one of the tool's own names)."""
+    gcfg = l_env.cfg["groups"]["L"]
+    assert ob.group_root(l_env.cfg, gcfg) == l_env.library
+    daily = run(l_env, "daily", 0)["snapshot"]
+    got = receipt(l_env, daily)["groups"]["L"]
+    assert got["status"] == "ok" and got["files"] == 2
+    names = tar_names(l_env.root / "snapshots" / daily / "L.tar.gz")
+    assert {"engine/programs/DEMO01/events.jsonl", "engine/programs/DEMO01/shape.json"} <= set(names)
+    assert not any("decoy" in n for n in names)                          # the backup's own destination, never L's
+    assert "L" not in receipt(l_env, run(l_env, "15m", 15)["snapshot"])["groups"]   # daily only
+    checked = verify(l_env, minutes=20, snapshot=daily)
+    assert checked["outcome"] == "ok", checked
+    restored = tmp_path / "restore-l"
+    assert ob.restore_group(l_env.cfg, "L", daily, str(restored))["files"] == 2
+    assert (restored / "engine/programs/DEMO01/events.jsonl").read_text(encoding="utf-8") == \
+        (l_env.library / "engine/programs/DEMO01/events.jsonl").read_text(encoding="utf-8")
+    assert ob.guarded_delete(l_env.root / "snapshots" / daily, ob.zones(l_env.cfg)["snapshots"], l_env.cfg)
+    assert ob.SNAPSHOT_FILE_RE.fullmatch("L.tar.gz") and ob.STAGE_FILE_RE.fullmatch("L-12-0123abcd.sqlite3")
+    assert not ob.SNAPSHOT_FILE_RE.fullmatch("M.tar.gz") and not ob.SNAPSHOT_FILE_RE.fullmatch("K.tar.gz")
+
+
+def test_a_root_key_the_library_settings_cannot_resolve_fails_group_l_alone_loudly(l_env, tmp_path):
+    """A root_key that names no absolute folder of the Library's settings fails L alone, with the key named, in the
+    run's receipt, its line and status; every other group is still copied. A root_key beside a root, or not a name,
+    is refused when the config loads."""
+    for key in ("no_such_setting", "view_window_days"):                  # missing; a setting that is no folder
+        with pytest.raises(ob.GuardError, match=f"root_key '{key}'"):
+            ob.group_root(l_env.cfg, {"root_key": key})
+    l_env.cfg["groups"]["L"]["root_key"] = "no_such_setting"
+    entry = run(l_env, "daily", 0)
+    got = receipt(l_env, entry["snapshot"])["groups"]
+    assert got["L"]["status"] == "failed" and "root_key 'no_such_setting'" in got["L"]["error"]
+    assert all(got[g]["status"] == "ok" for g in got if g != "L")
+    assert any(w.startswith("L: GuardError: root_key 'no_such_setting'") for w in entry["warnings"])
+    report = ob.status_report(l_env.cfg, now=T0 + timedelta(minutes=5))
+    assert "group L has no good copy" in report["problems"] and report["state"] == "red"
+    for bad in ({"root_key": "library_dir", "root": "/mnt/e/x"}, {"root_key": ""}, {"root_key": 7}):
+        cfg = {k: v for k, v in l_env.cfg.items() if k != "_path"}
+        cfg["groups"] = dict(cfg["groups"], L=dict(REAL_CONFIG["groups"]["L"], **bad))
+        path = tmp_path / "backup-bad.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        with pytest.raises(ob.GuardError, match="group L: root_key"):
+            ob.load_config(path)
 
 
 # ---------------------------------------------------------------- leg 3: E and F every 6 hours

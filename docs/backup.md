@@ -22,7 +22,12 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh bac
 
 The engine's store (`~/.local/state/opencode-companion/engine/engine.sqlite3`: the standing roles' tenures, queue, duties
 and the keeper's heartbeat, spec [ap:D0GOY0] §3, §22.4) is small state in **A**: copied every 15 minutes and in the
-daily base by SQLite's online backup, like every database here, with nothing added to the scripts.
+daily base by SQLite's online backup, like every database here, with nothing added to the scripts. The engine's index
+lives inside that store, so A carries it too. The engine's Library folder (`‹library_dir›/engine/programs/‹program›/`:
+each program's diary of the engine's journal and its shape, written by the engine's keeper) is group **L**, a tree
+copied in the daily base. Its root is the Library's one setting, `library_dir` in `config/session-history.json`,
+named by the group's `root_key`, so no path is written for it. L never enters the Library's own daily set: it comes
+from the Library.
 
 Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
 daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
@@ -66,7 +71,7 @@ heal missing objects from a remote. A clone that disappears still trips the miss
 and `receipt.json` (bytes, files, seconds and the checksum of every file, anything skipped and why). A 6-hour run
 writes `YYYYMMDDTHHMMZ-6h-usage\E.sqlite3.gz` and `…-6h-host\F.sqlite3.gz`, each with its receipt.
 G writes `…-1h-nodes\G.json.gz`, J `…-daily-claude\J.tar.gz` (a daily base whose J is unchanged names that folder),
-and K `…-daily-git\K-‹number›.tar.gz` (the receipt lists each original repo and its archive). H and I sit in the
+and K `…-daily-git\K-‹number›.tar.gz` (the receipt lists each original repo and its archive). H, I and L sit in the
 daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`,
 `runs.jsonl` (rotated at 512 KB), the Library's `library-last-run.json` (and `-success`, `-failure`), the verify's
 `verify-last-run.json` (and `-success`, `-failure`; `verify-one-…` for one snapshot) and, while an alarm is latched,
@@ -153,7 +158,7 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 
 ## Restore
 
-Into a new side folder (every group, A–K):
+Into a new side folder (every group, A–L):
 
 ```bash
 bash …/oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b   # unpacks and quick_checks
