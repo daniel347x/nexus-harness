@@ -598,6 +598,9 @@ TURN_ENDS = [
     pytest.param(COND, [[("gone",)]], ("seat.gone", "resume"), "batch", "is gone", id="gone"),
     pytest.param(COND, [[("done", None, None, FINISH)], [("gone",)]], ("seat.rested", "resume"), "log only", None,
                  id="gone after its Result: a rest"),
+    pytest.param(COND, [[("done", None, None, FINISH), ("gone",)]], ("socket.landed", "resume"), "batch",
+                 "finished, Result ready: [ap:RES001]", id="its Result, then gone before its turn end was decided: "
+                                                          "the finish"),
     pytest.param(COND, [[("done", None, None, FINISH)]], ("socket.landed", "resume"), "batch",
                  "finished, Result ready: [ap:RES001]", id="its records changed: finished"),
     pytest.param(COND, [[("done", None, None, {"state": "halted", "question": "May I deploy?"})]],

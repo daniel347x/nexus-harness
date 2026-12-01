@@ -348,6 +348,88 @@ def test_a_conductor_waiting_on_a_background_task_is_logged_by_a_real_keeper_and
     assert "unknown 'Engine check, the next one'" in verdict["reason"]
 
 
+# ---------------------------------------------------------------------------------------------- RB: a finish never lost
+
+RESULT = "[ap:RES0RB]"
+ENDED_DONE = {"owner": "host", "state": "ready", "generation": 3, "last_input_uuid": "u1",
+              "native_session_state": "idle", "native_state_required": True}   # a turn ended: nothing in the background
+
+
+def a_conductor_whose_session_goes(monkeypatch, start: float, *, record: dict, lands: bool, archived_after):
+    """A keeper process on a memory store with a real Switchboard, passing every five seconds as the service does: one
+    watched Conductor of a quick program, started on its launch, whose turn ends as the host's ``record`` says (and,
+    when it ``lands``, after it wrote its Result: quick_state done naming its Result socket, the socket's heading);
+    ``archived_after`` seconds later the host archives its session (None: never). Every ring through the inbox's real
+    ring, with the shipped table. → (seats, rings)."""
+    import oc_inbox_agent as ia
+    from engine.switchboard import watches as W
+    from test_engine_watches import CLAUDE, QUICK, card, row
+    s, _ = wired()
+    monkeypatch.setattr(ia, "seats", lambda: s)
+    s.hand_over("inbox", to=A, now=start - 3600)
+    s.hand_over("primary", to=P, title="Manager-Session-346", ending="adopted", tell=False, now=start - 3600)
+    feeds = {**memory_feeds(), "claude": scripted_host(record)}
+    root = {"name": f"{PROG} ⚡ QUICK · Demo #prog", "note": QUICK.format(state="working", more=""), "id": "root-demo",
+            "registry": [row(1, COND)], "children": []}
+    feeds["records"].roots[PROG] = root
+    rings: list = []
+    k = keeper(s, meta={"feeds": feeds},
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+                            "settle": lambda now: {}, "restarts": lambda: [],
+                            "stall": lambda target, now: {"stalled": False, "why": "active"}})
+    k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
+    W.register(s.store, key="DEMO01", target=COND, program=PROG, conductor=True, by="oc.sh quick", now=start - 15)
+    host = feeds["claude"]
+    host.receipts[(COND, "u1")] = {"stamp": CLAUDE["launch"]}
+    host.put(card(COND, PROG, start - 10, busy=True, last_input_uuid="u1"))
+    feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-demo", "parent": None})
+    k.run_pass(start)                                         # it started on its launch
+    if lands:                                                 # its Result: the socket's heading, then quick_state done
+        feeds["records"].sockets[RESULT] = {"name": f"{RESULT} Result #prog-result", "note": "\n" * 9 + "## Result\n"}
+        root["note"] = QUICK.format(state="done", more=f"  result: '{RESULT}'\n")
+        feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-demo", "parent": None})
+    ended = start + 60
+    host.put({**host.session(COND), "busy": False})           # its turn ends
+    k.run_pass(ended)
+    for t in range(5, int(4 * W.HANDOVER_GRACE) + 1, 5):     # a pass every five seconds, through the grace and past it
+        if archived_after is not None and t == archived_after:
+            record["archived"] = True                         # the host archives the session: Meta reads it gone
+            host.put({**host.session(COND), "archived": True})
+        k.run_pass(ended + t)
+    return s, rings
+
+
+@pytest.mark.parametrize("record, lands, archived_after, rung, logged", [
+    pytest.param(ENDED_DONE, True, 10, ["socket.landed"], [],
+                 id="its Result, then its session archived inside the handover grace: the finish rings once"),
+    pytest.param(ENDED_DONE, True, 60, ["socket.landed"], ["seat.rested"],
+                 id="its Result rang, then its session archived: a rest"),
+    pytest.param(IDLE_ON_A_BACKGROUND_TASK, False, None, [], ["seat.waiting"],
+                 id="waiting on its background task: logged"),
+])
+def test_a_finish_rings_once_however_soon_its_session_goes_through_a_real_keeper(monkeypatch, record, lands,
+                                                                                archived_after, rung, logged):
+    """RB ([ap:AFTRME]; RT's finding 1, [ap:5IBD5M]) through the real path ([ap:RVDI86]): a real keeper pass every five
+    seconds, a real Switchboard, the shipped table and a scripted host record. A Conductor that lands its Result and
+    whose session the host archives inside the 30 s handover grace has its finish rung, once, as the finish it is
+    (socket.landed, batch: nobody waits on it), never journalled as a rest; a finish that already rang leaves the later
+    end of its session a rest; a Conductor waiting on its background work stays logged."""
+    import oc_inbox_agent as ia
+    s, rings = a_conductor_whose_session_goes(monkeypatch, T0, record=dict(record), lands=lands,
+                                              archived_after=archived_after)
+    verdicts = [e for e in s.store.events() if e["module"] == "sb" and e["kind"].startswith(("seat.", "socket."))]
+    assert [r["event"] for r in rings] == rung and [e["kind"] for e in verdicts] == rung + logged
+    assert all(e["delivery"] == "log only" for e in verdicts if e["kind"] in logged)
+    items = ia.load()["items"]
+    assert len(items) == len(rung)                            # one item per ring: the finish never twice, a rest never
+    if rung:
+        (ring,) = rings
+        assert (ring["kind"], ring["class"]) == ("result", "batch")
+        assert items["1"]["summary"].startswith(f"{PROG} finished, Result ready: {RESULT}")
+    if "seat.rested" in logged:
+        assert verdicts[-1]["said"] == "its session is gone after its Result"
+
+
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
     store = Store.open(tmp_path / FILE_NAME)
     backend = FakeBackend()

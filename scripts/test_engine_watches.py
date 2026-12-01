@@ -347,6 +347,44 @@ def test_a_changed_owed_rings_once():
     assert kinds(store)[-1] == ("socket.landed", "manager")
 
 
+def test_a_finish_first_seen_at_a_gone_turn_end_rings_as_the_finish_once_even_after_the_pending_one_was_replaced():
+    """RT's finding 1 ([ap:5IBD5M]): the Conductor lands its Result and ends its turn (pending, inside the handover
+    grace); its session goes before that turn end is decided, so the gone turn end replaces it. The decision reads the
+    facts as they are then, so the finish not yet rung rings as the finish (socket.landed), once; never a rest."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    world.step(sb, T0)
+    world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result")
+    world.step(sb, T0 + 5)                                       # its turn end: pending, waiting out the grace
+    world.turn("gone")
+    world.step(sb, T0 + 15)                                      # its session archived: the gone turn end replaces it
+    world.step(sb, T0 + 15 + W.HANDOVER_GRACE + 1)
+    world.step(sb, T0 + 600)
+    assert [r["kind"] for r in world.rings] == ["result"] and world.rings[0]["event"] == "socket.landed"
+    assert kinds(store)[-1] == ("socket.landed", "resume") and ("seat.rested", "resume") not in kinds(store)
+    assert W.find(store, PROG, live_only=False)["state"] == "closed"   # its session is gone: nothing more to watch
+
+
+def test_a_new_owed_first_seen_at_a_gone_turn_end_of_a_finished_program_rings_and_nothing_new_rests():
+    """After the finish rang, a turn that adds an Owed entry and whose session goes before it is decided rings the
+    Owed (what this watch has not said yet); the same facts at a later gone turn end are a rest."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result", owed=["a"]),
+        T0)
+    run(sb, world.turn("running", "2:steer", CLAUDE["fork's steer"]).turn("done", owed=["a", "the seal"]).turn("gone"),
+        T0 + 600)
+    assert [r["kind"] for r in world.rings] == ["result", "owed"] and kinds(store)[-1] == ("socket.landed", "manager")
+    store2, again = Store.memory(), World()
+    sb2 = W.Watches(store2)
+    watched(store2)
+    run(sb2, again.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result"), T0)
+    run(sb2, again.turn("running", "2:steer", CLAUDE["fork's steer"]).turn("gone"), T0 + 600)
+    assert [r["kind"] for r in again.rings] == ["result"] and kinds(store2)[-1] == ("seat.rested", "manager")
+
+
 @pytest.mark.parametrize("phase, changed, rings", [
     ("done", {"result": "[ap:RESLT2]"}, "result"),
     ("done", {"heading": "12:## Result"}, "result"),

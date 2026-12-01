@@ -48,10 +48,22 @@ def test_signals_1_and_2_a_proved_loss_or_a_vanished_session_rings_gone_once_and
     assert len(world.rings) == 1                                         # told once
 
 
-def test_a_session_gone_after_its_result_rests():
+@pytest.mark.parametrize("rang_first", [True, False], ids=["its finish rang first: a rest",
+                                                            "its finish first seen at its end: the finish"])
+def test_a_session_gone_after_its_result_rests_once_its_finish_has_rung(rang_first):
+    """Signal 2 after a finish: a session that goes once its finish rang is a rest, never a death; a finish first seen
+    at the gone turn end rings as that finish (RT's finding 1, [ap:5IBD5M]; RB [ap:AFTRME]), never a rest or a death."""
     store, world, sb = board()
-    run(sb, world.turn("gone", state="done", result="[ap:RESLT1]", landed="Result", heading="4:## Result"), T0)
-    assert world.rings == [] and kinds(store)[-1] == ("seat.rested", "resume")
+    finish = {"state": "done", "result": "[ap:RESLT1]", "landed": "Result", "heading": "4:## Result"}
+    if rang_first:
+        run(sb, world.turn("done", **finish), T0)
+        run(sb, world.turn("gone"), T0 + 600)
+        assert [r["kind"] for r in world.rings] == ["result"] and kinds(store)[-1] == ("seat.rested", "resume")
+    else:
+        run(sb, world.turn("gone", **finish), T0)
+        assert [(r["kind"], r["event"]) for r in world.rings] == [("result", "socket.landed")]
+        assert kinds(store)[-1] == ("socket.landed", "resume")
+    assert W.find(store, PROG) is None                                   # its session is gone: the watch closes
 
 
 # ------------------------------------------------------------------ signal 3: signs of life rule death out

@@ -310,7 +310,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer; a session gone after its program finished rings what this watch has not said yet (a finish first seen at its end, even after a newer turn end replaced the pending one, is socket.landed) and rests once its finish has rung. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -393,7 +393,9 @@ class Watches:
 
     def _take(self, w: dict, e: dict, now: float) -> tuple[dict, str | None]:
         """One journal event, if it concerns this watch: an input (its cause kept since the last turn end; a rang watch
-        opens again), a turn end (pending until decided), a Conductor seated (followed, never rung)."""
+        opens again), a turn end (pending until decided; a newer one replaces it, and loses nothing, because the
+        decision reads the facts as they are then against those this watch last decided on), a Conductor seated
+        (followed, never rung)."""
         kind, mark = e["kind"], dict(w.get("mark") or {})
         if kind == "conductor.seated":
             if not (w.get("conductor") and w.get("program") and _core(e.get("program")) == _core(w["program"])):
@@ -528,7 +530,8 @@ class Watches:
 
     def _classify(self, w: dict, mark: dict, turn: str, now: float, world: dict) -> str:
         """One turn end, decided once (§15.3), as one kind and its event (``EVENT_OF``); the delivery table (§17)
-        decides only whether it is logged or rung, never what it is called."""
+        decides only whether it is logged or rung, never what it is called. A session gone after its program finished
+        says what changed since this watch last decided (a finish not yet rung rings as that finish), else it rests."""
         pending = mark.pop("pending")
         facts = self._facts(w)
         snap = snapshot(facts)
@@ -540,7 +543,10 @@ class Watches:
         mark["causes"] = []   # the next turn's inputs start afresh (with none, its cause is the newest input's)
         said = None
         if turn == "gone" and _finished(snap) and "unreadable" not in found:
-            kind, said = "rested", "its session is gone after its Result"
+            # its session ended after its program finished: what this watch has not said yet rings as itself (a finish
+            # first seen at the session's end is that finish), and the end of one whose finish already rang is a rest
+            kind = found[0] if found else "rested"
+            said = None if found else "its session is gone after its Result"
         elif turn == "gone":
             kind = "gone"
         elif found:
