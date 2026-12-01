@@ -143,6 +143,73 @@ def test_dry_run_prints_full_plan_without_effects(tmp_path, quick):
 
 
 @pytest.mark.parametrize("quick", [False, True])
+def test_long_next_step_survives_dry_run_and_execution(tmp_path, quick):
+    import oc_handoff
+    long_step = (
+        "Read [ap:SPEC] and collect the existing worker without shortening the next assignment. " * 5
+        + 'Then preserve café, 漢字 and the original "quoted" words.'
+    )
+    for index, next_step in enumerate((
+        long_step, long_step + " Then report: keep every word.",
+        long_step + "\nKeep this separate line and its full instruction.",
+    )):
+        runtime = HandoffRuntime(tmp_path / str(index) / "journal", quick=quick)
+        if quick:
+            name, note = runtime.notes["[ap:PROG]"]
+            runtime.notes["[ap:PROG]"] = name, note.replace(
+                "quick_state:\n", "quick_state:\n  next_step: Collect the worker.\n")
+        request = request_for(runtime, next_step=next_step)
+        path = tmp_path / f"request-{index}.yaml"
+        path.write_text(yaml.safe_dump({"handoff_request": request}, sort_keys=False), encoding="utf-8")
+        args = oc_handoff.parser().parse_args(["[ap:PROG]", "--file", str(path), "--dry-run"])
+        before = copy.deepcopy(runtime.notes)
+        plan = asyncio.run(oc_handoff.run(args, runtime=runtime))
+        candidate = B._record(plan["candidate"]["note"], plan["state"]["key"])
+        assert candidate["next_step"] == candidate["handoff"]["next_step"] == next_step
+        assert plan["startup_facts"]["next_step"] == next_step
+        assert "Dry run: no effects." in oc_handoff.render(plan)
+        assert runtime.notes == before and not runtime.calls and not runtime.launched
+        assert not runtime.journal_directory.exists()
+        args.dry_run = False
+        result = asyncio.run(oc_handoff.run(args, runtime=runtime))
+        assert result["outcome"] == "completed" and len(runtime.launched) == 1
+        assert state(runtime)["next_step"] == state(runtime)["handoff"]["next_step"] == next_step
+        assert runtime.launched[0]["next_step"] == next_step
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_handoff_with_empty_assignment_rows(tmp_path, quick):
+    for empty in ("null", "list", "absent"):
+        runtime = HandoffRuntime(tmp_path / empty, quick=quick)
+        target, key = ("[ap:PROG]", "quick_state") if quick else ("[ap:STATE]", "conductor_state")
+        name, note = runtime.notes[target]
+        live = B._record(note, key)
+        field = "support" if quick else "in_flight"
+        if empty == "absent":
+            live.pop(field, None)
+        else:
+            live[field] = None if empty == "null" else []
+        if quick:
+            live["active_socket"] = None
+        note = name_and_quick(runtime, live) if quick else fenced({key: live})
+        if empty == "null":
+            note = note.replace(f"{field}: null", f"{field}:")
+        runtime.notes[target] = name, note
+        request = request_for(runtime)
+        plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=runtime))
+        assert plan["startup_facts"]["unresolved"] == []
+        result = execute(runtime, request)
+        assert result["outcome"] == "completed", result.get("pending")
+        assert len(runtime.launched) == 1
+        assert result["startup_facts"]["unresolved"] == runtime.launched[0]["unresolved"] == []
+        final = state(runtime)
+        assert (field in final) == (field in live)
+        if field in live:
+            assert final[field] == live[field]
+        assert final["handoff"]["successor"]["session_id"] == "cc-successor"
+
+
+@pytest.mark.parametrize("quick", [False, True])
 def test_handoff_preserves_rules_owed_and_unresolved_work(tmp_path, quick):
     runtime = HandoffRuntime(tmp_path, quick=quick)
     target, key = ("[ap:PROG]", "quick_state") if quick else ("[ap:STATE]", "conductor_state")

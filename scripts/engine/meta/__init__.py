@@ -49,7 +49,8 @@ FRESH_PER_PASS = 1           # programs first seen, read from their records, per
 FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
 OPEN_LEGS = ("dispatched", "running")
-ENDED_PHASES = {"done": "done", "attention": "attention", "waiting": "waiting", "gone": "gone"}
+# a turn end's phase: done · attention · failed (it ended on an error its backend recorded: [ap:Q6S2S2]) · waiting · gone
+ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "waiting": "waiting", "gone": "gone"}
 UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
 ROLES = ("inbox", "allocator", "primary", "watch")
 _AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)

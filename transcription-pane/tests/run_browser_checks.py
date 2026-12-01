@@ -70,6 +70,7 @@ SUITES += ('running-menu',)
 SUITES += ('phone-first-dictated-send',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
+SUITES += ('program-reports',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
@@ -93,6 +94,7 @@ CDP_SUITES += ('phone-glare',)
 CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
 CDP_SUITES += ('phone-warning-stack',)
+CDP_SUITES += ('program-reports',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
@@ -141,6 +143,7 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # mouse drags: a scripted event never moves Chrome's resizer).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
+CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real

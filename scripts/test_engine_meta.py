@@ -384,8 +384,8 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
         ("timer.fired", {"rule": "context_watchdog"}), ("commitment.changed", {"key": "C-0041", "state": "armed"}),
         ("action.done", {"action": "start_seat", "outcome": "done", "to": "[ap:SOCK02]"}))}
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
-                                                                       "seat.gone", "seat.rested", "seat.stalled",
-                                                                       "seat.waiting"}
+                                                                       "seat.gone", "seat.failed", "seat.rested",
+                                                                       "seat.stalled", "seat.waiting"}
     assert "running → done" in lines["leg.changed"] and "seated Conductor -002" in lines["conductor.seated"]
 
 

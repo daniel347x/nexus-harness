@@ -609,7 +609,7 @@ body[data-view="running"] :is(#m-composer, #m-extras) { display: none; }
 #m-running:has(#m-running-strip:not([hidden])) .m-running-loading { display: none; }
 #m-running-strip .rs-list { gap: 4px; }
 #m-running-strip .rs-line { min-height: 44px; }
-#m-running-strip :is(.rs-menu, .program-select, .rs-selection button, .rs-selection .sidebar-menu-toggle, .rs-seal button) { min-width: 44px; min-height: 44px; }
+#m-running-strip :is(.rs-menu, .rs-reports, .program-select, .rs-selection button, .rs-selection .sidebar-menu-toggle, .rs-seal button) { min-width: 44px; min-height: 44px; }
 body[data-view="running"] .rs-bulk-menu > [role="menuitem"] { min-height: 44px; }
 #m-running-strip .rs-line { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: pan-y pinch-zoom; }
 #m-running-strip .rs-name { white-space: normal; overflow-wrap: anywhere; }

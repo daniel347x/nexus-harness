@@ -229,9 +229,12 @@
     const keptStar=fx.pins['program:CARD05'];delete fx.pins['program:CARD05'];await api.loadStars();api.inventory(true);
     check('an unstarred program has no ineffective Keep item',!menuItem('CARD05','program-keep'));
     fx.pins['program:CARD05']=keptStar;await api.loadStars();await refresh();
-    check('Release joins Seal in the same menu, says its words once and explains what stays and the grace',
+    check('quick-program Release stays beside Seal and explains the full-program grace, daily quick-program limit, Keep and manual cut',
       seen(menuItem('CARD02','program-release'))==='📤 Release'&&!!menuItem('CARD02','program-seal')&&
-      /already-frozen.*two-day grace.*Unfinished and pinned.*work write cancels/.test(menuItem('CARD02','program-release').title)&&
+      fx.programs.find(p=>p.core==='CARD02').kind==='quick'&&
+      ['For full programs','already-frozen','two-day grace','unfinished and pinned pages stay','later work cancels the release',
+        'For quick programs, Release moves no pages at the daily archive','Keep, not Release, prevents automatic sealing of a done quick program',
+        "manual archive cut can still use a quick program's release"].every(text=>menuItem('CARD02','program-release').title.includes(text))&&
       !menuItem('CARD02','program-release-revoke'));
     press(menuItem('CARD02','program-release'));await settled('Release');api.inventory(true);
     check('Release posts one core and the actual device through the seal route, with no seal outcome or star write',

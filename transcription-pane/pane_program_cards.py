@@ -9,7 +9,7 @@ from program_cards import GROUPS, core_of, group
 
 def snapshot(cards, pins, evidence, core=None):
     """Join active stars in timestamp/key order with local cards/evidence, never Workflowy; each program carries
-    its seal facts (sealed, seal_outcome, sealed_at) and groups by the seal's outcome."""
+    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by the seal's outcome."""
     stored = cards.all()
     stars = pins.all()
     rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
@@ -31,7 +31,7 @@ def snapshot(cards, pins, evidence, core=None):
                 'sealed': outcome is not None, 'seal_outcome': outcome,
                 'sealed_at': (seal or {}).get('sealed_at') if outcome else None,
                 'mark': mark, 'starred': entry is not None,
-                **{part: card.get(part) for part in ('purpose', 'progress', 'result', 'owed', 'card')},
+                **{part: card.get(part) for part in ('purpose', 'progress', 'result', 'reports', 'owed', 'card')},
                 'root': card.get('root') or f'[ap:{identity}]',
                 'from_workflowy_at': card.get('workflowy_modified')}
 
@@ -44,17 +44,21 @@ def snapshot(cards, pins, evidence, core=None):
         if key.startswith('program:'):
             program = project(key[len('program:'):])
             grouped[program['group']].append(program)
-    return {**answer, 'groups': [{'key': key, 'programs': grouped[key]} for key in GROUPS]}
+    # Already loaded above: unstarred and History rows need the same report icons, without a second read.
+    return {**answer, 'groups': [{'key': key, 'programs': grouped[key]} for key in GROUPS],
+            'reports': {identity: card['reports']['items'] for identity, card in stored.items() if card.get('reports')}}
 
 
 def progress(cards, cores):
-    """Read only the listed programs' progress from the stat-keyed local store."""
-    lines = {}
+    """Read the listed programs' progress and report items together from the stat-keyed local store."""
+    lines, reports = {}, {}
     for core in cores:
         card = cards.load(core)
         if card and card.get('progress'):
             lines[core] = card['progress']
-    return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines}
+        if card and card.get('reports'):
+            reports[core] = card['reports']['items']
+    return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines, 'reports': reports}
 
 
 class FreshWorkflowy:

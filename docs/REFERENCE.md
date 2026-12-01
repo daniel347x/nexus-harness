@@ -1243,14 +1243,17 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
   after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
-  (logged). In doubt (an unknown cause, unreadable facts, a session needing attention) it rings. A relay, an `oc.sh
-  ask`, a resume or a notice that changed nothing is logged, never rung; a repeat never rings. Each turn end is one
-  journal event (`socket.landed`, `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.stalled`,
-  `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question or
-  death of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at once (an urgent
-  item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's wait on it; any
-  other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells the inbox to
-  apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is logged only (one
+  (logged). In doubt (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
+  cause; a turn that ended on an error its backend recorded (a provider's refusal, a context overflow; a deliberate
+  interrupt is only attention) is an error stop, its error named. A relay, an `oc.sh ask`, a resume or a notice that
+  changed nothing is logged, never rung; a repeat never rings. Each turn end is one journal event (`socket.landed`,
+  `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.failed` for an error stop, `seat.stalled`,
+  `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question,
+  death or error stop of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at
+  once (an urgent item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's
+  wait on it; any other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells
+  the inbox to apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is
+  logged only (one
   the table sends anyway, as a table that does not load does, reads as resting or waiting, never as a stop, and
   supersedes nothing). A stop the check-in already holds is one item, and a newer ring supersedes the watch's earlier
   stop still only held. A
@@ -1304,9 +1307,9 @@ engine check.
 - `oc.sh standing delivery [--json]`: the delivery table in words, class by class, as the inbox's job page carries it;
   a table that does not load says why.
 - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: the Manager's mark that Dan is waiting on a program
-  (`seats_waits`): while it stands, the program's finish, HALT, question or death reaches the primary at once. The
-  delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a HALT leaves
-  it standing; `--clear` clears it now. With no program it lists the marks in one line, as `oc.sh managers` shows them
+  (`seats_waits`): while it stands, the program's finish, HALT, question, death or error stop reaches the primary at
+  once. The delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a
+  HALT or an error stop leaves it standing; `--clear` clears it now. With no program it lists the marks in one line, as `oc.sh managers` shows them
   (`Dan waits on:`, only while one stands). A program whose status-page entry [ap:153CP4] says `class: critical` is
   sent at once the same way, unmarked.
 - `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as

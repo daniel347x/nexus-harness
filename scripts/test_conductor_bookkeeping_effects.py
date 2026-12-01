@@ -3,6 +3,7 @@ import asyncio
 import copy
 import importlib
 import json
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -139,6 +140,75 @@ def test_keyed_effect_recovery_and_single_edit_ack(tmp_path):
             asyncio.run(B.exact_edit(bad_journal, "bad edit", runtime=other, target="[ap:STATE]",
                                     search="Collect the worker.", replacement="Do not call this acknowledged."))
         assert bad_journal.data["effects"]["bad edit"]["status"] != "completed"
+
+
+def test_keyed_effect_persists_uuid4_before_send_and_reuses_it_after_reply_loss(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    original_call = runtime.call
+    sent = []
+
+    async def daemon_boundary(family, verb, params, *, invocation_id=None):
+        identifier = uuid.UUID(invocation_id.removeprefix("nxi1-"))
+        assert invocation_id == "nxi1-" + str(identifier)
+        assert identifier.version == 4 and identifier.variant == uuid.RFC_4122
+        stored = json.loads(journal.journal_path.read_text())["effects"]["uuid fixture"]
+        assert stored["invocation_id"] == invocation_id
+        sent.append(invocation_id)
+        return await original_call(family, verb, params, invocation_id=invocation_id)
+
+    runtime.call = daemon_boundary
+    runtime.lost.add("point.capture")
+    params = {"parent_handle": "[ap:PROG]", "name": "One keyed artifact",
+              "content": "The authored artifact is applied once.", "ap_id": "auto"}
+    with pytest.raises(B.BookkeepingError) as error:
+        asyncio.run(B.keyed_effect(journal, "uuid fixture", runtime=runtime,
+                                  family="anchor", verb="point.capture", params=params))
+    assert error.value.outcome == "unknown"
+    resumed = journal_for(plan, tmp_path)
+    result = asyncio.run(B.keyed_effect(resumed, "uuid fixture", runtime=runtime,
+                                       family="anchor", verb="point.capture", params=params))
+    assert result["status"] == "completed"
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert runtime.applied[("anchor", "point.capture")] == 1
+    asyncio.run(B.keyed_effect(journal_for(plan, tmp_path), "uuid fixture", runtime=runtime,
+                              family="anchor", verb="point.capture", params=params))
+    assert len(sent) == 2
+
+
+@pytest.mark.parametrize("command", ["step", "handoff"])
+def test_both_commands_emit_uuid4_effect_ids(tmp_path, command):
+    from test_oc_handoff import HandoffRuntime, request_for
+    from test_oc_step import StepRuntime
+    B = engine()
+    runtime = HandoffRuntime(tmp_path) if command == "handoff" else StepRuntime(tmp_path)
+    original_call = runtime.call
+
+    async def daemon_boundary(family, verb, params, *, invocation_id=None):
+        if invocation_id is not None:
+            assert invocation_id.startswith("nxi1-")
+            identifier = uuid.UUID(invocation_id[5:])
+            assert identifier.version == 4 and identifier.variant == uuid.RFC_4122
+        return await original_call(family, verb, params, invocation_id=invocation_id)
+
+    runtime.call = daemon_boundary
+    if command == "handoff":
+        result = asyncio.run(B.execute_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
+    else:
+        result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert result["outcome"] == "completed" and runtime.calls
+    keys = [key for _, _, _, key in runtime.calls]
+    assert all(uuid.UUID(key[5:]).version == 4 for key in keys)
+    captures = runtime.applied[("anchor", "point.capture")]
+    if command == "handoff":
+        repeated = asyncio.run(B.execute_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
+        assert len(runtime.launched) == 1
+    else:
+        repeated = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert repeated["produce"] == result["produce"]
+    assert runtime.applied[("anchor", "point.capture")] == captures
+    assert all(uuid.UUID(key[5:]).version == 4 for _, _, _, key in runtime.calls)
 
 
 @pytest.mark.parametrize("boundary", ["before intent", "after intent", "before call", "after call",

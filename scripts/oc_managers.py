@@ -33,7 +33,7 @@ The watch (current_watch): the most recent open sub-session whose page carries #
 (the others stand down); a page carrying both tags is both, with a note. With no such page open, the inbox agent runs it
 (its hourly check-in, which the engine's keeper wakes as the watch role's duty); a page always wins. Election is never
 coverage (`Coverage:`). `Dan waits on:` lists the programs the Manager marked waited on (oc.sh standing wait-on): the
-delivery table sends their finish, HALT, question or death to the primary at once.
+delivery table sends their finish, HALT, question, death or error stop to the primary at once.
 """
 from __future__ import annotations
 

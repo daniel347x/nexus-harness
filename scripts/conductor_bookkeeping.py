@@ -938,7 +938,7 @@ def _exact_edit(note, start, end, replacement):
 
 
 def _field_edit(note, key, field, value, *, remove=False, row_socket=None):
-    """Edit one owned mapping field, optionally inside one exact assignment row."""
+    """Edit one owned field or row, indenting wrapped scalar text within its mapping."""
     body, offset, root_key, mapping = _document(note, key)
     if row_socket is not None:
         sequence = next((v for k, v in mapping.value if k.value == "in_flight"), None)
@@ -968,6 +968,9 @@ def _field_edit(note, key, field, value, *, remove=False, row_socket=None):
             start, end = v.start_mark.index, v.end_mark.index
             dumped = yaml.safe_dump(value, allow_unicode=True, sort_keys=False,
                                     default_flow_style=bool(mapping.flow_style)).removesuffix("...\n").rstrip("\n")
+            if isinstance(value, str):
+                # A standalone scalar's continuation indent is relative to this owned key.
+                dumped = dumped.replace("\n", "\n" + " " * (k.start_mark.column + 2))
             old_block = isinstance(v, (yaml.MappingNode, yaml.SequenceNode)) and not v.flow_style
             if old_block and v.end_mark.column <= k.start_mark.column:
                 end -= v.end_mark.column  # The next key's indentation is not part of the old value.
@@ -1607,11 +1610,12 @@ def _open_prefix_sizes(context):
 
 
 def _handoff_rows(state):
+    """Copy unresolved full or quick rows; absent and null lists both mean no rows."""
     value = state["value"]
     if state["kind"] == "full":
-        rows = copy.deepcopy(value.get("in_flight", []))
+        rows = copy.deepcopy(value.get("in_flight") or [])
     else:
-        rows = copy.deepcopy(value.get("support", []))
+        rows = copy.deepcopy(value.get("support") or [])
         if value.get("active_socket"):
             sessions = value.get("worker_sessions") or []
             rows.insert(0, {"socket": value["active_socket"], "session_id": sessions[-1] if sessions else None,
@@ -2032,10 +2036,10 @@ async def _checkpoint(runtime, boundary, name, journal):
 #   id=conductor-bookkeeping@keyed_effect,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Persist each Workflowy effect intent key acknowledgement and readback; resume applied effects without resending and reconcile unknown writes without a replacement capture or blind legacy replay.,
+#   comment=Persist each Workflowy effect UUIDv4 intent key before sending and retain it through acknowledgement readback and recovery; resume applied effects without resending and reconcile unknown writes without a replacement capture or blind legacy replay.,
 # ]
 async def keyed_effect(journal, name, *, runtime, family, verb, params, witness=None, reconcile=None, verify=None):
-    """One resumable Workflowy effect; a receipt never turns uncertainty into success."""
+    """Persist one UUIDv4 per effect and reuse its stored key without masking uncertainty."""
     async with journal.executing():
         journal.initialize()
         effects = journal.data["effects"]
@@ -2044,7 +2048,7 @@ async def keyed_effect(journal, name, *, runtime, family, verb, params, witness=
             return copy.deepcopy(effect)
         if effect is None:
             await _checkpoint(runtime, "before intent", name, journal)
-            key = "nxi1-" + str(uuid.uuid5(uuid.NAMESPACE_URL, _digest(journal.identity) + "/" + name))
+            key = "nxi1-" + str(uuid.uuid4())
             effect = effects[name] = {
                 "family": family, "verb": verb, "params": copy.deepcopy(params),
                 "witness": copy.deepcopy(witness), "invocation_id": key, "status": "in progress",
@@ -2371,6 +2375,7 @@ def _projection_changes(state, planned):
 
 
 def _state_title(name, value):
+    """Project the acknowledged full state title, counting null assignment lists as empty."""
     title = _ordinary(name)
     if re.search(r"\bv\d+\b", title):
         title = re.sub(r"\bv\d+\b", f"v{value['version']}", title, count=1)
@@ -2378,7 +2383,7 @@ def _state_title(name, value):
         title = title.replace("ConductorState", f"ConductorState · v{value['version']}", 1)
     if value.get("stage"):
         title = re.sub(r"(\bv\d+\s*·\s*)[^·]+(?=·)", lambda m: m[1] + value["stage"] + " ", title, count=1)
-    title = re.sub(r"in flight:\s*\d+", f"in flight: {len(value.get('in_flight', []))}", title)
+    title = re.sub(r"in flight:\s*\d+", f"in flight: {len(value.get('in_flight') or [])}", title)
     halt = value.get("pending_halt")
     halt = halt.get("flag", "—") if isinstance(halt, dict) else halt or "—"
     title = re.sub(r"halt:\s*[^·]+", f"halt: {halt}", title)

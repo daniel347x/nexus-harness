@@ -52,7 +52,7 @@ test('Running program controls come from the existing seal and selection owners,
   const f = await fixture(), entry = f.api.runningEntry('p:FULLAA');
   assert.equal(entry.core, 'FULLAA'); assert.equal(entry.canSelect, true);
   const controls = f.api.runningControls('p:FULLAA', 'menu', f.host);
-  assert.deepEqual(Array.from(controls, node => node.dataset.sealAction || node.className), ['program-seal', 'program-seal-accept', 'program-select-item']);
+  assert.deepEqual(Array.from(controls, node => node.dataset.sealAction || node.className), ['program-seal', 'program-release', 'program-seal-accept', 'program-select-item']);
   assert.equal(f.api.runningControls('p:missing', 'line', f.host), null);
   await assert.rejects(() => f.api.runningAction('p:missing', 'star'), {message: 'That entry is not listed any more'});
 });

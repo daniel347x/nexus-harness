@@ -12,21 +12,21 @@
     const fx=window.bulkFixture={calls:[],outer:[],errors:[],confirms:0,pins:{},showcase:{},programs:[],rows:[],store:new Map(),
       seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0,scan:null};
     fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:fx.scan?.as_of ?? null});
-    // Twelve quick programs. ★ on 1-10; 📌 on 2 and 3; 5 is running; 9 owes Dan something; 10 has no card but the status scan
+    // Twelve programs (8 is full, the others quick). ★ on 1-10; 📌 on 2 and 3; 5 is running; 9 owes Dan something; 10 has no card but the status scan
     // says it finished; 11 is neither starred nor pinned; 12 is sealed already.
     const C=i=>'BULK'+String(i).padStart(2,'0');
     for(let i=1;i<=12;i++) {
       const core=C(i);
       if(i<=10)fx.pins['program:'+core]={pinned_at:now-1000+i};
       if(i===2 || i===3)fx.showcase['program:'+core]={pinned_at:now-500+i};
-      fx.programs.push({core,title:'Bulk program '+i,kind:'quick',group:i===9?'needs_you':i===5?'running':i===10?'unjudged':'forgettable',reason:'fixture',live:i===5,sealed:i===12,mark:null,
+      fx.programs.push({core,title:'Bulk program '+i,kind:i===8?'full':'quick',group:i===9?'needs_you':i===5?'running':i===10?'unjudged':'forgettable',reason:'fixture',live:i===5,sealed:i===12,mark:null,
         starred:i<=10,root:'[ap:'+core+']',card:i===10?null:U(i),from_workflowy_at:now-400,purpose:i===10?null:{text:'Purpose '+i,at:now-900,by:'Manager',rev:1},
         result:i===10 || i===5?null:{text:'Done '+i,at:now-400,by:'Conductor -001',state:'done'},
         owed:i===10?null:{items:i===9?['Dan: choose the next step.']:[],at:now-400,by:'Conductor -001'}});
       fx.rows.push({uuid:U(i),executionId:'cc-'+U(i),sessionRef:'ref'+i,generation:1,source:'host',role:'conductor',displayRole:'conductor',roleSource:'host',
         title:'[ap:'+core+']-001 · ⚡ Bulk program '+i,cwd:'/fixture',createdAt:now-2000+i,lifecycle:i===5?'live':'ended',state:i===5?'ready':'exited',
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:i===5,background_tasks:{}},
-        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'326',title:'[ap:'+core+']-001 · ⚡ Bulk program '+i}});
+        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:i!==8,managerSession:'326',title:'[ap:'+core+']-001 · ⚡ Bulk program '+i}});
     }
     fx.pins['program:'+C(3)].mark='keep'; // a mixed Keep selection, independent of whether a local card exists
     fx.seals.sealed[C(12)]={sealed_at:Date.UTC(2026,10,20,12),seal:'[ap:SEAL12]',via:'app:desktop',outcome:'completed'};
@@ -142,6 +142,20 @@
     check('Actions ▾ offers each action with its count; a mixed pin selection offers Pin 6 of 8 and Unpin 2 of 8; Seal and accept only where ⋯ would ['+offered().join(' | ')+']',
       JSON.stringify(offered())===JSON.stringify(['☆ Unstar 8','✓ Keep 7 of 8','↩ Remove Keep 1 of 8','📌 Pin 6 of 8','📌 Unpin 2 of 8','🔒 Seal 8','📤 Release 8','✓ Seal and accept 7 of 8'])&&
       bar().querySelector('.sidebar-menu-toggle').textContent==='Actions ▾');
+    const releaseHelp=bulk('release').title,selectedKinds=()=>new Set([...api.state.select.cores].map(core=>fx.programs.find(p=>p.core===core).kind));
+    check('mixed full and quick selections get the shared Release explanation, not a false promise that quick pages leave daily',
+      selectedKinds().has('full')&&selectedKinds().has('quick')&&
+      ['For full programs','two-day grace','For quick programs, Release moves no pages at the daily archive',
+        'Keep, not Release, prevents automatic sealing', 'manual archive cut'].every(text=>releaseHelp.includes(text)));
+    press(bar().querySelector('.select-bar-none'));press(box(C(8)));
+    check('a full-only selection retains Release and the same accurate explanation',
+      selectedKinds().size===1&&selectedKinds().has('full')&&bulk('release').title===releaseHelp&&offered().includes('📤 Release 1'));
+    press(bar().querySelector('.select-bar-none'));press(box(C(2)));
+    check('a quick-only selection retains Release without changing eligibility, with the daily limit and Keep explained',
+      selectedKinds().size===1&&selectedKinds().has('quick')&&bulk('release').title===releaseHelp&&offered().includes('📤 Release 1'));
+    press(bar().querySelector('.select-bar-none'));for(const i of [2,3,4,6,7,8,9,10])press(box(C(i)));
+    check('reading the explanations writes no action and restores the mixed selection',
+      api.state.select.cores.size===8&&!fx.calls.some(([,method])=>method==='POST'));
     const keepStars=JSON.parse(JSON.stringify(fx.pins)),markWrites=marksPosts('stars').length,
       queueWrites=fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length;
     press(bulk('keep'));await settled('bulk Keep');api.inventory(true);

@@ -62,12 +62,13 @@ class CardsRoutes(unittest.TestCase):
         connection.close()
         return reply
 
-    def seed(self, core, result='done', owed=(), starred=True, progress=None):
+    def seed(self, core, result='done', owed=(), starred=True, progress=None, reports=None):
         at = time.time() - 1200
         value = {'schemaVersion': 1, 'core': core, 'root': f'[ap:{core}]', 'card': '11111111-2222-4333-8444-555555555555',
                  'title': 'Program ' + core, 'kind': 'quick',
                   'purpose': {'text': 'A useful purpose 雪', 'at': at, 'by': 'fixture', 'rev': 1},
                   'progress': {'text': progress, 'at': at, 'by': 'Conductor -001'} if progress is not None else None,
+                  'reports': {'items': reports, 'at': at, 'by': 'oc.sh html'} if reports is not None else None,
                  'result': {'text': 'A useful result', 'at': at, 'by': 'fixture', 'state': result} if result else None,
                  'owed': {'items': list(owed), 'at': at, 'by': 'fixture'} if owed is not None else None,
                  'state_seen': None, 'resumed_at': None, 'workflowy_modified': at,
@@ -150,6 +151,34 @@ class CardsRoutes(unittest.TestCase):
             code, answer = self.request('/api/program-cards/progress?' + query)
             self.assertEqual((code, answer['status']), (400, 'schema'), query)
         self.assertEqual(self.request('/api/program-cards/progress?cores=CARD01', 'POST')[0], 405)
+
+    def test_reports_use_both_existing_answers_without_more_reads_or_writes(self):
+        items = [{'id': 'RPT001', 'name': 'The landed report 雪', 'address': 'https://example.invalid/r/RPT001/'},
+                 {'id': 'RPT002', 'name': 'The next report', 'since': '05:45'},
+                 {'earlier': 3}, {'text': 'A hand-edited report line stays whole.'}]
+        first = self.seed('CARD01', result=None, progress='~40% · the App', reports=items)
+        old = self.seed('CARD02', result=None, starred=False, reports=items[:1])
+        self.seed('CARD03', result=None)
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}
+        with patch.object(self.cards, 'all', wraps=self.cards.all) as scan:
+            code, answer = self.request()
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(scan.call_count, 1, 'the report index reuses the already loaded snapshot')
+        entry = next(p for g in answer['groups'] for p in g['programs'] if p['core'] == 'CARD01')
+        self.assertEqual(entry['reports'], first['reports'])
+        self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
+        self.assertEqual(self.single('CARD02')['program']['reports'], old['reports'])
+        self.assertIsNone(self.single('CARD03')['program']['reports'])
+        with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
+             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
+            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD02,CARD03,GONE01')
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
+        self.assertEqual(answer['progress'], {'CARD01': first['progress']})
+        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD02', 'CARD03', 'GONE01'])
+        self.assertEqual(self.request('/api/program-cards/progress?cores=')[1]['reports'], {})
+        self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}, before)
+        self.assertEqual(self.calls, [])
 
     def test_favorites_and_single_entries_carry_progress(self):
         card = self.seed('CARD01', progress='~40%')

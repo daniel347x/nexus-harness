@@ -79,10 +79,11 @@ ENGINE_SCHEMA: tuple = (
 # An unknown kind is refused, and so is a kind recorded by a module that is not its writer (the guard §9).
 # Meta's observations: what a feed showed it.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone")
-# The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged), a rule's timer,
-# a commitment's change and an action's outcome.
-SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.rested", "seat.stalled", "seat.waiting",
-                   "timer.fired", "commitment.changed", "action.done")
+# The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
+# turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
+# an action's outcome.
+SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.rested", "seat.stalled",
+                   "seat.waiting", "timer.fired", "commitment.changed", "action.done")
 EVENT_KINDS: tuple = META_KINDS + SB_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.

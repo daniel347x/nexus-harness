@@ -6,8 +6,10 @@
 # A message to the Manager on duty takes the class of the FIRST row that matches it; of several kinds, the most urgent.
 #   kinds     what the message is, from where it is already structured (the closed list in policy.py):
 #             a watch's event      socket.landed (a finish) · seat.halted (a HALT, a PARTIAL, a question) ·
-#                                  seat.gone (a death) · seat.stalled (a stall, a stop that needs attention,
-#                                  unreadable facts) · seat.rested · seat.waiting
+#                                  seat.gone (a death) · seat.failed (a turn that ended on an error its backend
+#                                  recorded: a provider's refusal, a context overflow; never a deliberate interrupt) ·
+#                                  seat.stalled (a stall, a stop that needs attention, unreadable facts) ·
+#                                  seat.rested · seat.waiting
 #             a script's notice    notice (its sender's fixed label, below); the allocator's own headline kinds
 #                                  (🎛️ Allocator-NNN → Manager · ‹kind› · …): money · runaway · spike · wall · login ·
 #                                  drift · stuck · start?
@@ -26,8 +28,8 @@ window = "15m"   # the batch window, always: Dan's ruling; the hourly window whi
 # ------------------------------------------------------------------------------------------------------ at once
 
 [[row]]
-why = "a finish, HALT, question or death of a program Dan is waiting on (`oc.sh standing wait-on`), or of a critical one"
-kinds = ["socket.landed", "seat.halted", "seat.gone"]
+why = "a finish, HALT, question, death or turn that ended on an error of a program Dan is waiting on (`oc.sh standing wait-on`), or of a critical one"
+kinds = ["socket.landed", "seat.halted", "seat.gone", "seat.failed"]
 programs = ["waited on", "critical"]
 class = "at once"
 
@@ -75,8 +77,8 @@ class = "log only"
 # -------------------------------------------------------------------------------------------------------- batch
 
 [[row]]
-why = "every other finish, HALT, question, death or stall"
-kinds = ["socket.landed", "seat.halted", "seat.gone", "seat.stalled", "hold"]
+why = "every other finish, HALT, question, death, turn that ended on an error, or stall"
+kinds = ["socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.stalled", "hold"]
 class = "batch"
 
 [[row]]

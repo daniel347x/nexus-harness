@@ -50,7 +50,8 @@ WAITED_ON, CRITICAL = "waited on", "critical"
 PROGRAM_CLASSES = (WAITED_ON, CRITICAL)
 
 # The closed list of message kinds (P7): where each is already structured.
-EVENTS = ("socket.landed", "seat.halted", "seat.gone", "seat.stalled", "seat.rested", "seat.waiting")  # §15.3
+EVENTS = ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.stalled", "seat.rested",
+          "seat.waiting")  # a watch's verdicts (§15.3; seat.failed: a turn that ended on an error, [ap:Q6S2S2])
 ALLOCATOR_KINDS = ("money", "runaway", "spike", "wall", "login", "drift", "stuck", "start?")   # its headline kinds
 MARKERS = ("for-dan", "rtm-halt")                    # a message opening addressed to Dan, or an RTM question · halt
 DISPOSITIONS = ("hold", "urgent", "done")            # the inbox's: hold, hold --urgent, done
@@ -318,7 +319,7 @@ def program_key(program) -> str:
 #   id=engine-seats@wait_on,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Dan is waiting on a program: the Manager's mark (oc.sh standing wait-on "[ap:PROG]"; --clear clears it), one row per program in seats_waits; while it stands the program's class is "waited on", so its finish, HALT, question or death reaches the primary at once. The ring that sends its finish at once clears it (oc_inbox_agent.ring), by itself.,
+#   comment=Dan is waiting on a program: the Manager's mark (oc.sh standing wait-on "[ap:PROG]"; --clear clears it), one row per program in seats_waits; while it stands the program's class is "waited on", so its finish, HALT, question, death or error stop (seat.failed) reaches the primary at once. The ring that sends its finish at once clears it (oc_inbox_agent.ring), by itself.,
 # ]
 def wait_on(store, program, *, by: str | None = None, now: float | None = None) -> dict:
     """Set the mark (again: a new since) → the mark."""

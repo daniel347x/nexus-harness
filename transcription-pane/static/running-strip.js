@@ -98,7 +98,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=One Running / Recently finished component on desktop and phone. Recently finished cycles Programs → Pinned → Favorites → All in its existing device preference (legacy true / false retained), enriching every candidate with runningEntry before filtering and window / cap selection. Empty filters keep their button; marks arriving or changing repaint on the existing tick; Running and hidden bulk selections stay unchanged. Every entry's existing ⋯ menu sits below its own button within the pane and viewport, with bounded titles and hover / keyboard highlights; the phone hold opens that same menu. Star, pin and notes use runningAction; program seals, status lines and selection use Programs' existing controls and hosted bar, including Undo, queue progress and Cancel. Native row and menu buttons are siblings; keyed menus survive repaints. No new route, store, action path or poll.,
+    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. A program's Reports icon sits with its marks as a sibling button, opens through opcSidebar and never starts a row click or hold. Its hover cancels the separate details card. Recently finished retains its Programs Pinned Favorites All choice and window and count. No report painter server read store or poll here.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -166,6 +166,7 @@
       const name = item.name || item.handle || '(no name recorded)', state = stateText(item);
       row.dataset.kind = item.kind;
       const own = parts.get(row); own.name.textContent = name; stateCell(own.state, item, state);
+      own.reports.hidden = !item.reports?.length;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       noteCell(own.note, item);
       paintSpan(doc, own.span, span);
@@ -211,6 +212,7 @@
     function fillRecent(row, item) {
       const name = item.name || item.handle || '(no name recorded)', ago = agoText(item.endedAt), own = parts.get(row);
       row.dataset.kind = item.kind; own.name.textContent = name; stateCell(own.state, item, ago);
+      own.reports.hidden = !item.reports?.length;
       const cell = progressCell(own.progress, item), span = spanText(item.firstAt, item.lastAt);
       noteCell(own.note, item);
       paintSpan(doc, own.span, span);
@@ -222,15 +224,27 @@
       const row = element(doc, 'div', undefined, 'rs-line'); row.dataset.key = item.key; row.setAttribute('role', 'group');
       const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span'),
         main: element(doc, 'button', undefined, 'rs-entry'), menu: element(doc, 'button', '⋯', 'rs-menu'),
+        marks: element(doc, 'span', undefined, 'rs-row-marks'), reports: element(doc, 'button', '📑', 'rs-reports'),
         select: element(doc, 'span', undefined, 'rs-select'), seal: element(doc, 'div', undefined, 'rs-seal')}; parts.set(row, own);
       own.main.type = own.menu.type = 'button'; own.select.hidden = own.seal.hidden = true;
       own.menu.setAttribute('aria-haspopup', 'menu'); own.menu.setAttribute('aria-expanded', 'false');
       own.menu.onclick = event => { event.stopPropagation(); showMenu(row); };
       own.menu.onkeydown = event => { if (event.key === 'ArrowDown') { event.preventDefault(); event.stopPropagation(); showMenu(row); card.querySelector('[role="menuitem"]')?.focus(); } };
+      own.reports.type = 'button'; own.reports.hidden = !item.reports?.length; own.reports.title = 'HTML reports';
+      own.reports.setAttribute('aria-label', 'HTML reports for ' + (item.name || item.handle));
+      own.reports.setAttribute('aria-haspopup', 'dialog'); own.reports.setAttribute('aria-expanded', 'false');
+      own.reports.onclick = event => { event.stopPropagation(); hideCard(); sidebar()?.openReports?.(item.key.slice(2), own.reports); };
+      own.reports.onpointerdown = event => { event.stopPropagation(); timers.clearTimeout(hoverTimer); };
+      own.reports.onpointerenter = event => {
+        if (touch || event.pointerType !== 'mouse') return;
+        hideCard(); hoverTimer = timers.setTimeout(() => sidebar()?.openReports?.(item.key.slice(2), own.reports), HOVER_MS);
+      };
+      own.reports.onpointerleave = () => timers.clearTimeout(hoverTimer);
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
       appendGauge(row, item);
-      own.main.append(own.name, own.state, own.progress, own.note, own.span);
-      row.append(own.select, own.main, own.menu, own.seal);
+      own.main.append(own.name, own.progress, own.note, own.span);
+      own.marks.append(own.state, own.reports);
+      row.append(own.select, own.main, own.marks, own.menu, own.seal);
       return wire(row);
     }
     function appendGauge(row, item) {

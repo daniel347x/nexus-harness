@@ -43,9 +43,10 @@ function fixture({snapshot = null, recent = null, entries = {}, mode = true, ope
   const card = new Node('div', doc); card.className = 'rs-card'; card.hidden = true;
   box.append(head, list, card);
   doc.getElementById = id => (id === 'running-strip' ? box : null);
-  const state = {snapshot, recent, entries, actions: [], programs: [], reveals: [], opens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
+  const state = {snapshot, recent, entries, actions: [], programs: [], reveals: [], opens: [], reportOpens: [], mobileOpens: [], reads: 0, shown: true, timers: new Map(), id: 0, now};
   const sidebar = {running: () => { state.reads++; if (state.snapshot === 'throws') throw new Error('frame is changing'); return state.snapshot; },
     openRunning: key => { state.opens.push(key); return opened(key); }, recent: () => state.recent,
+    openReports: (core, anchor) => state.reportOpens.push([core, anchor]),
     runningEntry: key => state.entries[key] || null,
     runningAction: async (key, action) => { state.actions.push([key, action]); if (action === 'star') state.entries[key].starred = !state.entries[key].starred; if (action === 'pin') state.entries[key].pinned = !state.entries[key].pinned; }};
   const schedule = (f, ms, every = 0) => { state.timers.set(++state.id, {f, at: state.now + ms, every}); return state.id; };
@@ -90,7 +91,7 @@ const SNAP = live([program('p:FULL01', 'full', 'Full one'), program('p:QUIK01', 
   {key: 's:cc-9', kind: 'quick-worker', name: 'Strip job', handle: '[ap:SOCKST]', busy: 0, waiting: 1, title: 'Strip job', lines: ['Quick worker · Claude Code · [ap:SOCKST]'], sessions: [], opens: 'it'}]);
 // An rs-line is now a group: its content cells live inside the one entry button (the select box, ⋯ menu and seal are its siblings).
 const entry = row => row.children.find(c => c.className === 'rs-entry');
-const names = f => f.list.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
+const names = f => f.list.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, r.querySelector('.rs-state').textContent]);
 const cell = row => entry(row).children.find(c => c.className === 'rs-progress');
 
 test('index.html carries the strip at the top of the dictation pane, right under its title, with its stylesheet and script', () => {
@@ -140,7 +141,8 @@ for (const withGauges of [false, true]) test('activity spans are appended last, 
   assert.equal(span, entry(row).lastChild); assert.equal(span.textContent, '7h 30m'); assert.equal(span.hidden, false);
   assert.equal(span.title, '7h 30m from first to latest activity');
   assert.match(row.getAttribute('aria-label'), /, 7h 30m from first to latest activity\. Opens/);
-  assert.deepEqual(entry(row).children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span']);
+  assert.deepEqual(entry(row).children.map(c => c.className), [...(withGauges ? [''] : []), 'rs-name', 'rs-progress', 'rs-note', 'rs-span']);
+  assert.ok(row.querySelector('.rs-row-marks').contains(row.querySelector('.rs-state')), 'marks sit beside the Reports button, outside the entry button');
   assert.equal(entry(row).firstChild.tag, withGauges ? 'canvas' : 'span', 'the gauge stays first; without it, the name stays first');
   assert.equal(f.list.children[1].querySelector('.rs-span').hidden, true, 'an unknown running span is hidden');
   assert.equal(entry(ended).lastChild.className, 'rs-span'); assert.equal(entry(ended).lastChild.textContent, '1d 0h'); assert.equal(entry(ended).lastChild.hidden, false);
@@ -543,7 +545,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   assert.equal(box.className, 'rs-recent'); assert.equal(f.list.children.length, 4, 'the three running entries, then the section');
   assert.equal(f.summary.textContent, '· 3', 'the header still counts what is running');
   assert.equal(toggleR.textContent, '▾ Recently finished'); assert.equal(summaryR.textContent, '· 1 in 1d'); assert.equal(select.value, '1d');
-  const rowsR = () => listR.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, entry(r).children.find(c => c.className === 'rs-state').textContent]);
+  const rowsR = () => listR.children.map(r => [r.dataset.kind, entry(r).children.find(c => c.className === 'rs-name').textContent, r.querySelector('.rs-state').textContent]);
   assert.deepEqual(rowsR(), [['quick', 'Done one', '10m ago']], 'Quick one is still running, so it is not repeated here');
   assert.equal(listR.children[0].className, 'rs-line rs-ended');
   assert.equal(cell(listR.children[0]).textContent, '100%waiting on Dan· 10m');
@@ -686,4 +688,25 @@ test('Recently finished gauges sync only the shown rows, keep their slots throug
   assert.equal(f.gauges.slots.get(one.key), slot, 'returning to running transfers its slot without dropping it');
   assert.equal(entry(f.list.children[0]).firstChild, slot);
   assert.ok(!f.gauges.drops.includes(one.key));
+});
+
+for (const phone of [false, true]) test('Reports delegate for ' + (phone ? 'phone' : 'desktop') + ' uses the same icons in both lists without a row open or detail card', () => {
+  const reports = [{id: 'RPT001', name: 'A report', address: 'https://example.invalid/r/RPT001/'}], now = 100_000_000;
+  const f = fixture({phone, now, snapshot: live([program('p:FULL01', 'full', 'Running', {reports})]),
+    recent: live([{...finished('p:DONE01', 'quick', 'Finished', now / 1000 - 60), reports}])});
+  const rows = [f.list.children[0], f.list.querySelector('.rs-recent-list').firstChild];
+  for (const [index, row] of rows.entries()) {
+    const icon = row.querySelector('.rs-reports'); assert.equal(icon.hidden, false);
+    assert.equal(entry(row).contains(icon), false, 'native buttons never nest');
+    let stopped = false; icon.onclick({stopPropagation() { stopped = true; }});
+    assert.equal(stopped, true); assert.deepEqual(f.state.reportOpens.at(-1), [index ? 'DONE01' : 'FULL01', icon]);
+    assert.equal(f.card.hidden, true); assert.equal(f.state.opens.length + f.state.mobileOpens.length, 0);
+  }
+  const icon = rows[0].querySelector('.rs-reports'), before = f.state.reportOpens.length;
+  rows[0].onpointerenter(); icon.onpointerenter({pointerType: 'mouse'});
+  f.advance(119); assert.equal(f.state.reportOpens.length, before);
+  f.advance(1); assert.equal(f.state.reportOpens.length, before + (phone ? 0 : 1));
+  assert.equal(f.card.hidden, true, 'Reports hover does not reveal the separate Details card');
+  f.state.snapshot = live([program('p:FULL01', 'full', 'Running', {reports: []})]); f.strip.tick(true);
+  assert.equal(rows[0].querySelector('.rs-reports').hidden, true, 'a removed Reports part hides the same kept button');
 });

@@ -1016,7 +1016,7 @@ def last_words(target: str) -> tuple[int, str]:
 #   id=oc-inbox-agent@ring_facts,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention, unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
+#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention and an error stop (failed, its error first), unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
 # ]
 def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_reader=None, cause: str | None = None,
                reasons_: list | None = None, said: str | None = None) -> dict:
@@ -1067,7 +1067,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_re
                    f"{who} finished, Result ready" + (f" (card: {clip(card_text, 140)})" if card_text else "")
                    if (quick and state == "done") or card.get("state") == "done" else
                    f"{who}: its Owed changed" + (f" (card: {clip(card_text, 140)})" if card_text else ""))
-    elif kind == "attention":
+    elif kind in ("attention", "failed"):   # failed: its turn ended on an error, the error its first reason
         summary = f"{seat if not conductor else who + chr(39) + 's Conductor ' + short} needs attention" + (
             f": {clip(reasons[0], 160)}" if reasons else "")
         show_last = True
@@ -1421,8 +1421,8 @@ def render_event(e: dict) -> str:
     if ev == "unwaited":
         return f"{t} ⏳ {e.get('program')}: Dan's wait on it ends: its finish went at once ({TOKEN}{e.get('n')})"
     if ev in ("wait-on", "wait-off"):
-        return (f"{t} ⏳ {e.get('program')}: " + ("Dan is waiting on it: its finish, HALT, question or death goes at "
-                                                 "once" if ev == "wait-on" else "no longer waited on")
+        return (f"{t} ⏳ {e.get('program')}: " + ("Dan is waiting on it: its finish, HALT, question, death or error "
+                                                 "stop goes at once" if ev == "wait-on" else "no longer waited on")
                 + (f" · by {e['by']}" if e.get("by") else ""))
     if ev == "done":
         return f"{t} ✓ {e.get('n')} settled, no reply · {clip(e.get('note'))}"
@@ -1501,11 +1501,13 @@ def render_journal(e: dict) -> str | None:
     if ev == "steer.arrived":
         sender = " ".join(str(x) for x in (e.get("stamp_kind"), e.get("sender_kind")) if x)
         return f"{t} ↘ {who} took new input · {cause}" + (f" ({sender})" if sender else "")
-    if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.stalled") and e.get("delivery") != "log only":
+    if (ev in ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.stalled")
+            and e.get("delivery") != "log only"):
         return (f"{t} 🔔 {who} rang · {ev} · {' '.join(str(e.get('summary') or '').split())[:140]}"
                 + (f" → {e['to']}" if e.get("to") else "") + (f" · {TOKEN}{e['item']}" if e.get("item") else "")
                 + (f" · {e['delivery']}" if e.get("delivery") else "") + f" · after {cause}")
-    if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.stalled", "seat.rested", "seat.waiting"):
+    if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.stalled", "seat.rested",
+              "seat.waiting"):
         return f"{t} · {who} {ev}: logged, not rung · {' '.join(str(e.get('said') or '').split())[:140]}"
     session = e.get("target") or "?"
     if ev == "seat.started":   # Meta's observations (unit 2's spec [ap:VXED27] §7): one line per kind
