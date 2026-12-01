@@ -45,7 +45,7 @@ import oc_backend
 import oc_claude
 import oc_doorbell
 import oc_running
-from oc_claude_view import session_of
+from engine.meta.rules import session_of
 from oc_client import oc_get, oc_list, oc_recent_messages
 from oc_unbog import session_name
 

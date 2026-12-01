@@ -16,7 +16,6 @@ import pytest
 import oc_backend
 import oc_claude
 import oc_claude_usage
-import oc_claude_view
 import oc_common
 import oc_doorbell
 import oc_fork_packet
@@ -1374,7 +1373,8 @@ def test_the_boom_groups_a_manager_fork_under_its_manager():
     fork = {"execution_id": NEW, "role": "worker", "forked_from": MGR, "socket": None,
             "labels": {"title": "Manager-Session-219 ▸ ⚡ quick fork worker · x", "kind": "fork",
                        "quick": True, "manager_session": "219", "forked_from": MGR}}
-    sessions = [oc_claude_view.session_of(manager), oc_claude_view.session_of(fork)]
+    from engine.meta.rules import session_of  # Meta's Claude adapter (spec VXED27 §5 M1)
+    sessions = [session_of(manager), session_of(fork)]
     assert sessions[1]["metadata"]["forked_from"] == MGR
     from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)
     owner = RunningOwners(sessions).owner(NEW)

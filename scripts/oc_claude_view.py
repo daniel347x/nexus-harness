@@ -57,8 +57,8 @@ def _ms(epoch) -> int:
 
 # ------------------------------------------------------------------------------------ sessions and status
 
-# The Claude adapter lives in Meta's rules (spec [ap:VXED27] §5 M1): re-exported here until its callers move (M1a).
-from engine.meta.rules import session_of  # noqa: E402,F401
+# The Claude adapter is Meta's (spec [ap:VXED27] §5 M1): meta_rules.session_of shapes one host record as a session.
+from engine.meta import rules as meta_rules  # noqa: E402
 
 
 def phase_of(record: dict) -> tuple[str, list[str]]:
@@ -286,7 +286,7 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
         if not isinstance(record, dict) or not is_claude_id(record.get("execution_id")):
             continue
         _records[record["execution_id"]] = record
-        s = session_of(record)
+        s = meta_rules.session_of(record)
         phase, reasons = phase_of(record)
         s["claude"] = {"phase": phase, "reasons": list(reasons)}
         token = status_token(phase, reasons)
@@ -775,7 +775,7 @@ def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _
                 if row['parent_key']:
                     session['parentID'] = row['parent_key'].split(':', 1)[-1]
             elif source.get('execution_id'):
-                session = session_of(source)
+                session = meta_rules.session_of(source)
             else:
                 session = {}
             session['id'] = row['id']

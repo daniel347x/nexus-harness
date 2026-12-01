@@ -22,11 +22,13 @@ The authority table (§4), and the function that decides each row:
 | a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
 | a usage-ledger row's program | the stamp first, then a real root | ``program_of_row`` |
 
-Moved in (M0, the deletion test's first half; each old name stays a one-line re-export until its callers move, M1):
-the ownership ladder (``oc_running.RunningOwners`` with its helpers, ``oc_view_entries.ViewEntries``), the Claude
-adapter (``oc_claude_view.session_of``) and the current-Conductor rule (``oc_common.current_conductor``, re-exported for
-the Claude host, which imports the name). M1a Leg 2 replaced the moved ``newest_live_row`` by ``conductor_now`` (R9):
-Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
+Moved in (M0, the deletion test's first half): the ownership ladder (``RunningOwners`` with its helpers, from
+``oc_running``; its grouping ``ViewEntries``, from ``oc_view_entries``), the Claude adapter (``session_of``, from
+``oc_claude_view``) and the current-Conductor rule (``oc_common.current_conductor``). The first three's old names are
+gone (M1a, group 4): their callers import them from here, and ``oc_view_entries`` is deleted. ``current_conductor``
+stays re-exported for the Claude host, which imports the name, and ``oc_running`` still re-exports the ladder's helpers
+(``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
+``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
 Imports: the standard library and ``oc_binding`` (stdlib only, import-free) at the top; ``oc_common`` and
 ``oc_running`` only inside the two functions that read through them, so the old modules can re-export from here
@@ -457,7 +459,7 @@ def _ms(epoch) -> int:
 #   id=engine-meta@session_of,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The Claude adapter (moved in from oc_claude_view, which re-exports it): one host record as an OpenCode-shaped session (program from the record or its program_core label, socket, kind, quick, parent seat, conductor id and number, manager_session, seat role, fork source, model and effort, created and updated in ms), so the ownership ladder reads both backends one way; card_session maps a Catalog card onto it.,
+#   comment=The Claude adapter (moved in from oc_claude_view; its callers import it here, the old name gone): one host record as an OpenCode-shaped session (program from the record or its program_core label, socket, kind, quick, parent seat, conductor id and number, manager_session, seat role, fork source, model and effort, created and updated in ms), so the ownership ladder reads both backends one way; card_session maps a Catalog card onto it.,
 # ]
 def session_of(record: dict) -> dict:
     """One host record → an OpenCode-shaped session dict, including the Conductor's program kind stamp."""

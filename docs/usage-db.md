@@ -385,8 +385,9 @@ Synthetic `login_evidence` example (only the added field's value):
   OpenAI tap supplements usage-bearing direct responses absent from native
   sessions; unavailable program ownership stays in a separate unattributed
   group. These responses can have unknown tool names or thinking level.
-- Session ownership reuses `ViewEntries` / `RunningOwners`, the shared native
-  host projection, and telemetry's role parsers. Metadata and title evidence,
+- Session ownership reuses Meta's ownership ladder (`engine/meta/rules.py`:
+  `ViewEntries` / `RunningOwners`, and `session_of`, the shared native host
+  projection) and its title role parsers. Metadata and title evidence,
   conflicts and unknown roles remain visible. Manager conversations, native
   children, Manager-direct jobs and helpers are included. A seat labelled
   `pre_pass`, or forked by other (non-quick) seats with no role of its own, is

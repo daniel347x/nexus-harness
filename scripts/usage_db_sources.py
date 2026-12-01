@@ -12,7 +12,7 @@ import sqlite3
 import time
 
 from oc_claude_usage import read_host
-from oc_claude_view import session_of
+from engine.meta.rules import session_of
 from oc_running import program_handle
 # The title's role words are Meta's one parser (rules.title_role / label_role); the ledger's reading this file writes
 # (role) is the word Meta's derived role reading starts from (rules.role_reading, ruling [ap:72T3YU] item 3).
@@ -157,7 +157,7 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses ViewEntries and native host projections for program and Manager-job ownership and telemetry role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass, seat_base and fork_source labels (fork_source conductor: the Conductor fork role), counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
+#   comment=Reuses Meta's ownership grouping (rules.ViewEntries) and its Claude adapter (rules.session_of) for program and Manager-job ownership and Meta's title role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass, seat_base and fork_source labels (fork_source conductor: the Conductor fork role), counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
 # ]
 def classify_sessions(db, source, records):
     from usage_db_turns import launch_stamp

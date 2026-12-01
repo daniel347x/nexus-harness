@@ -55,7 +55,8 @@ def copies(archive_env, monkeypatch):
     e.con.execute('UPDATE sessions SET pruned_at=?', (MS,))
     e.path.unlink()
     e.record = {**e.sources.records[0], 'archived': {'at': MS}}
-    e.inventory = lambda *a, **k: {'ok': True, 'note': '', 'sessions': [C.session_of(e.record)], 'status': {}}
+    from engine.meta.rules import session_of  # Meta's Claude adapter (spec VXED27 §5 M1)
+    e.inventory = lambda *a, **k: {'ok': True, 'note': '', 'sessions': [session_of(e.record)], 'status': {}}
     monkeypatch.setattr(C, '_record', lambda sid: e.record)
     monkeypatch.setattr(C, 'PROJECTS', e.tmp / 'absent-projects')
     monkeypatch.setattr(C, 'inventory', e.inventory)
