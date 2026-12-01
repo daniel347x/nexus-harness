@@ -1016,7 +1016,7 @@ def last_words(target: str) -> tuple[int, str]:
 #   id=oc-inbox-agent@ring_facts,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention, unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
+#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention and an error stop (failed, its error first), unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
 # ]
 def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_reader=None, cause: str | None = None,
                reasons_: list | None = None, said: str | None = None) -> dict:
