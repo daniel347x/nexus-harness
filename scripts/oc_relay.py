@@ -2137,6 +2137,7 @@ def validate_start(args, runtime: Runtime) -> dict:
     return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
+            "record_format": 2 if getattr(args, "records", None) == "compact" else 1,
             "cast": cast, "audit_sockets": audit_sockets,
             "base": head, "head": head, "credited_head": head,
             "initial_git": {"status": base.status, "detail": base.detail},
@@ -2590,6 +2591,25 @@ def report_records(state: dict) -> list[dict]:
     return [*state.get("lumped_records", []), state]
 
 
+def lumped_projection(state: dict) -> dict:
+    """Project both records through the one report writer, not a second report schema.
+
+    The source series is kept on every combined row.
+    """
+    if not state.get("lumped_records"):
+        return state
+    state = copy.deepcopy(state)
+    records = report_records(state)
+    state["legs"] = [{**leg, "source_series": record["series"]} for record in records for leg in record["legs"]]
+    state["plan"]["pieces"] = [{**piece, "source_series": record["series"]} for record in records
+                               for piece in record["plan"]["pieces"]]
+    state["spills"] = {pid: sum(record["spills"].get(pid, 0) for record in records)
+                       for record in records for pid in record["spills"]}
+    state["flags"] = [{**flag, "series": record["series"]} for record in records for flag in record["flags"]]
+    state["base"] = (state.get("prescreen_run") or {}).get("base") or records[0]["base"]
+    return state
+
+
 def report_payload(state: dict, outcome: dict) -> dict:
     source_records = report_records(state)
     done_sets = {record["series"]: set(record["done"]) for record in source_records}
@@ -2609,18 +2629,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
     def evidence_rows(field):
         return [{"series": record["series"], **entry} for record in source_records for entry in record.get(field, [])]
 
-    if state.get("lumped_records"):
-        # Project both records through the existing report writer, not a second
-        # report schema. The source series is kept on every combined row.
-        state = copy.deepcopy(state)
-        records = report_records(state)
-        state["legs"] = [{**leg, "source_series": record["series"]} for record in records for leg in record["legs"]]
-        state["plan"]["pieces"] = [{**piece, "source_series": record["series"]} for record in records
-                                   for piece in record["plan"]["pieces"]]
-        state["spills"] = {pid: sum(record["spills"].get(pid, 0) for record in records)
-                           for record in records for pid in record["spills"]}
-        state["flags"] = [{**flag, "series": record["series"]} for record in records for flag in record["flags"]]
-        state["base"] = (state.get("prescreen_run") or {}).get("base") or records[0]["base"]
+    state = lumped_projection(state)
     legs = []
     for leg in state["legs"]:
         value = leg.get("addendum") or {}
@@ -2690,13 +2699,15 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes measured legs, landing holds, orders and acceptance recordings with the pre-screen and audit verdict.,
+#   comment=Publishes measured legs, landing holds, orders and acceptance recordings with the pre-screen and audit verdict; format 2 adopts the complete backing detail by payload digest before the decision-first summary.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
     state = store.read()
     payload = report_payload(state, outcome)
     title = f"📊 Series report · S{state['n']} · {outcome['reason']}"
+    if record_format_of(state) == 2:
+        return publish_compact_report(store, runtime, state, outcome, payload, title)
     note = "```yaml\n" + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True) + "```\n"
     # Recover a capture acknowledged just before an owner died, without editing any node.
     for child in runtime.children(state["series"]):
@@ -2705,6 +2716,148 @@ def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
             if existing.strip() == note.strip():
                 return child["uuid"]
     return runtime.capture(state["series"], title, note)
+
+
+def evaluation_pointers(leg: dict) -> list:
+    """Every evaluation of one leg as a pointer to its canonical body.
+
+    A compact evaluation points at its evidence item with its written,
+    abandoned and credited disposition; a legacy evaluation stays at its
+    original leg handle plus evaluation number.
+    """
+    rows = []
+    for evaluation in leg.get("evaluations", []):
+        receipt = evaluation.get("evidence") or {}
+        row = {"evaluation": evaluation.get("number"),
+               "written": bool(evaluation.get("written")),
+               "abandoned": bool(evaluation.get("abandoned")),
+               "credited": bool(evaluation.get("credited"))}
+        if receipt.get("handle"):
+            row["evidence"] = {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")}
+        else:
+            row.update(socket=leg["socket"],
+                       note="Legacy evaluation: read the leg's own facts fence by evaluation number")
+        rows.append(row)
+    return rows
+
+
+def report_check_refs(detail: dict) -> dict:
+    """Point the detail's big check bodies at the canonical evaluations, never repeat them."""
+    for row in detail["series_report"]["legs"]:
+        for check in row.get("checks") or []:
+            if check.get("id") == "C8" and check.get("data") is not None:
+                check["data"] = {"ref": "facts.claims"}
+            elif check.get("id") == "C10" and check.get("data") is not None:
+                check["data"] = {"ref": "facts.git.value.integrity"}
+    return detail
+
+
+def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_handle: str, detail_key: str) -> dict:
+    """The decision-first compact series report, in the contract's fixed order.
+
+    exit, audit, clean, then, series_result; held checks and causes with the
+    reopen, hand-up and acceptance rows, the pieces table, judgment lines and
+    totals; series/cast metadata and the pre-screen blind/open pointers; then
+    one logical leg row per source-series leg, with socket, seat/session,
+    landing/credit, head, confidence/flag, measured token/test totals,
+    reached-check statuses and evaluation locators — every evaluation of the
+    leg, not only the latest. A leg row never carries full check data,
+    command output, refresh bodies or complete test inventories: those stay
+    in the backing detail and the canonical evidence.
+    """
+    report = detail["series_report"]
+    legs = []
+    for leg, row in zip(state["legs"], report["legs"]):
+        compact = {"leg": row["leg"], "socket": row["socket"], "session": row["session"],
+                   "agent": row["agent"], "role": row["role"], "landing": row["landing"],
+                   "pieces_done": row["pieces_done"], "credited": row["credited"],
+                   "confidence": row["confidence"], "flag": row["flag"], "head": row["head"],
+                   "calls": row["calls"], "tokens": row["tokens"], "tests": row["tests"],
+                   "checks": [{"id": check.get("id"), "status": check.get("status"),
+                               "reason": check.get("reason", "")} for check in row.get("checks") or []],
+                   "evaluations": evaluation_pointers(leg)}
+        if row.get("series"):
+            compact["series"] = row["series"]
+        legs.append(compact)
+    prescreen = {"blind": report["prescreen"]}
+    if (state.get("prescreen_run") or {}).get("open_handle"):
+        prescreen["open"] = state["prescreen_run"]["open_handle"]
+    audit = dict(report["audit"])
+    if state["audit"].get("covered_by"):
+        audit["covered_by"] = state["audit"]["covered_by"]
+    return {"series_report": {
+        "exit": report["exit"], "audit": audit, "clean": report["clean"],
+        "then": report["then"], "series_result": report["series_result"],
+        "check_due": report["check_due"], "reopen_orders": report["reopen_orders"],
+        "ordered_hand_ups": report["ordered_hand_ups"],
+        "acceptance_recordings": report["acceptance_recordings"],
+        "pending_hand_up": report["pending_hand_up"], "unstarted_step_ups": report["unstarted_step_ups"],
+        "pieces": report["pieces"],
+        "judgment": report["judgment"], "totals": report["totals"],
+        "series": report["series"], "cast": report["cast"], "prescreen": prescreen,
+        "report": {"handle": detail_handle, "key": detail_key},
+        "legs": legs}}
+
+
+def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, outcome: dict,
+                           payload: dict, title: str) -> str:
+    """Publish the complete backing detail first, then the decision-first summary (format 2).
+
+    The detail's identity key is the SHA-256 of the retained semantic payload
+    as canonical JSON, before any publication handle, so an identical report —
+    interim, deferred or final — is adopted by key and exact staged body after
+    a lost acknowledgement, and genuinely different payloads are distinct
+    immutable publications. No test or command is re-run to construct a
+    report; the detail's big check bodies refer to the canonical evaluations.
+    """
+    detail = report_check_refs(copy.deepcopy(payload))
+    digest = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":"))
+                            .encode("utf-8")).hexdigest()
+    key = f"report/{series_core(state['series'])}/{digest}"
+    home = ensure_evidence_home(store, runtime)
+    record = {"record_format": 2, "kind": "report", "series": state["series"], "key": key}
+    body = (fenced_note({"relay_record": record})
+            + "```yaml\n" + yaml.safe_dump(detail, sort_keys=False, allow_unicode=True) + "```\n")
+    detail_handle = publish_evidence_item(runtime, home, f"🧾 Report evidence · S{state['n']}",
+                                          record, body)
+    projected = lumped_projection(state)
+    summary = compact_report_summary(projected, outcome, detail, detail_handle, key)
+    note = "```yaml\n" + yaml.safe_dump(summary, sort_keys=False, allow_unicode=True) + "```\n"
+    # Recover a capture acknowledged just before an owner died, without editing any node.
+    for child in runtime.children(state["series"]):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            if existing.strip() == note.strip():
+                return child["uuid"]
+    return runtime.capture(state["series"], title, note)
+
+
+def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number: int) -> dict:
+    """The checker-facing selection of one evaluation (U2's packet input, format 2).
+
+    Carries that evaluation's exact summary check rows and red or unknown issue
+    rows, with base, head and their evidence locators — never the raw claims
+    body, inventories or full facts payload. U2's packet builder owns the
+    selection; this is the projection it consumes, not a second selector. A
+    legacy evaluation without an evidence receipt answers with its leg handle
+    and evaluation number for U2's old-page window procedure.
+    """
+    evaluation = next((item for item in leg.get("evaluations", []) if item.get("number") == number), None)
+    if evaluation is None:
+        raise FormError(f"Leg {leg['leg']} has no evaluation {number}")
+    receipt = (evaluation.get("evidence") or {}).get("handle")
+    if not receipt:
+        return {"evaluation": number, "leg": leg["leg"], "socket": leg["socket"], "status": "legacy"}
+    _, note = runtime.read(receipt)
+    facts = yaml_form(note, "facts")[0]["facts"]
+    checks = [{"id": check.get("id"), "status": check.get("status"), "reason": check.get("reason", ""),
+               "evidence": {"handle": receipt, "section": "facts.checks", "key": check.get("id")}}
+              for check in facts.get("checks") or []]
+    counts, issues = done_when_summary(facts, evaluation.get("result") or {}, receipt)
+    git = (facts.get("git") or {}).get("value") or {}
+    return {"evaluation": number, "leg": leg["leg"], "socket": leg["socket"],
+            "base": git.get("base"), "head": git.get("head"),
+            "checks": checks, "issues": issues, "done_when": counts}
 
 
 def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3,
@@ -4490,6 +4643,8 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
     arm.add_argument("--implementer-agent")
     arm.add_argument("--legs", type=int, default=16)
+    arm.add_argument("--records", choices=["legacy", "compact"], default="legacy",
+                     help="The record format this series is pinned to; omitted means legacy, and resume never changes it")
     route = arm.add_mutually_exclusive_group(required=True)
     route.add_argument("--audit")
     route.add_argument("--round", action="store_true")

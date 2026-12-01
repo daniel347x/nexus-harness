@@ -374,9 +374,11 @@ def test_full_evaluation_once_and_compact_leg_summary(tmp_path, monkeypatch, bul
     home = candidates[0]["uuid"]
     assert state["records"]["evidence_home"] == home
     assert dock_identity(runtime, home) == {"record_format": 2, "series": "[ap:SERIES]"}
-    # Two legs, one evaluation each: two canonical evidence items, never more.
+    # Two legs, one evaluation each: two canonical evidence items, plus the report's
+    # backing detail; never more.
     rows = evidence_children(runtime, home)
-    assert [identity["key"] for _, identity in rows] == ["evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
+    assert [identity["key"] for _, identity in rows[:2]] == ["evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
+    assert len(rows) == 3 and rows[2][1]["key"].startswith("report/SERIES/")
 
     facts = R.yaml_form(runtime.notes[rows[0][0]], "facts")[0]["facts"]
     claim = next(run for run in facts["claims"] if run["id"] == "P1.1")
@@ -581,8 +583,9 @@ def test_back_keeps_result_receipts_and_evaluation_history(tmp_path, monkeypatch
     state = store.read()
     home = state["records"]["evidence_home"]
     rows = evidence_children(runtime, home)
-    assert [identity["key"] for _, identity in rows] == [
-        "evaluation/SERIES/1/1", "evaluation/SERIES/1/2", "evaluation/SERIES/2/1"]
+    evaluation_keys = [identity["key"] for _, identity in rows if identity["key"].startswith("evaluation/")]
+    assert evaluation_keys == ["evaluation/SERIES/1/1", "evaluation/SERIES/1/2", "evaluation/SERIES/2/1"]
+    assert all(identity["key"].startswith("report/SERIES/") for _, identity in rows[3:])
 
     note = runtime.notes["[ap:FIRSTL]"]
     # Authored bytes are unchanged by publication: header, both Results, the

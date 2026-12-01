@@ -516,8 +516,9 @@ def test_close_publication_recovers_staged_run_without_reexecution(tmp_path, mon
             for child in runtime2.child_rows[home]]
     blind_key = state["prescreen_run"]["blind_evidence"]["key"]
     open_key = state["prescreen_run"]["open_evidence"]["key"]
-    assert keys[:2] == ["evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
-    assert keys[2:] == [blind_key, open_key]
+    assert [key for key in keys if key.startswith("evaluation/")] == [
+        "evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
+    assert [key for key in keys if key.startswith("prescreen/")] == [blind_key, open_key]
     # A fresh standalone invocation remains a distinct run: a new run id, a new
     # directory, a real re-execution, and the close record stays untouched.
     args = R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]"])
@@ -525,5 +526,8 @@ def test_close_publication_recovers_staged_run_without_reexecution(tmp_path, mon
     assert counter2.read_text() == "xxxx"
     keys = [R.relay_identity(runtime2.notes[child["uuid"]], "relay_record")["key"]
             for child in runtime2.child_rows[home]]
-    assert len(keys) == 6 and len(set(keys)) == 6
+    prescreen_keys = [key for key in keys if key.startswith("prescreen/")]
+    assert len(prescreen_keys) == 4 and len(set(prescreen_keys)) == 4
+    assert [key for key in keys if key.startswith("evaluation/")] == [
+        "evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
     assert store2.read()["prescreen_run"]["blind_evidence"]["key"] == blind_key
