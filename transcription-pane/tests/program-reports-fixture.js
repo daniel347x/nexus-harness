@@ -95,7 +95,8 @@
         window.mouseRequest={action,x:outer.left+at.left+at.width/2,y:outer.top+at.top+at.height/2,token};
         await until(()=>window.mouseApplied===token,'trusted mouse input');
       };
-      const external=(list,where)=>{
+      const external=(surface,where)=>{
+        const list=surface.querySelector('.program-reports-list') || surface;
         const link=list.querySelector('a.program-report-name');
         check(label+' '+where+' links to the exact card address in a new external tab',
           link?.getAttribute('href')===items[0].address&&link.target==='_blank'&&link.getAttribute('rel')==='noopener');
