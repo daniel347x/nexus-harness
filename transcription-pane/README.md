@@ -183,11 +183,12 @@ native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
 Send reconnects a collected/ended registered Manager conversation.
 The desktop ribbon names the **conversation being viewed** immediately after its context pie,
-in blue, with a maximum width, ellipsis and the whole name on hover. A Manager's name is a drop-down
-of that conversation's family (primary and sub-sessions, both backends, older families too), in Programs'
-order. Choosing the checked entry just closes the menu, keeping the reading place and Send/Refine target.
+in blue, with a maximum width, ellipsis and the whole name on hover. From any live conversation, the name's
+drop-down offers the current Manager's family (the newest primary and its sub-sessions, both backends), in Programs'
+order. An older Manager's own family follows below a divider; the current family's view is unchanged.
+Choosing the checked entry just closes the menu, keeping the reading place and Send/Refine target.
 Choosing another uses the same conversation / validated Send and Refine selection as its Programs row,
-without opening Programs or changing pane sizes. Non-Manager and archived names stay plain; the open menu
+without opening Programs or changing pane sizes. Archived names stay plain; the phone is unchanged. The open menu
 stays mounted through clock and list repaints and uses the summaries already loaded. It keeps the ticking
 last-event age (OpenCode: read age), context and as-of time, without activity words or
 background counts. Offline/observation failures, sleeping/ended states and settings-unverified
