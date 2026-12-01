@@ -521,7 +521,7 @@
       has(cdSec('cd-continue').lead.join(' '),/both are built in/,/What differs is what the new Conductor has to pick up/)&&
       (()=>{const t=cdTables('cd-continue')[0];return !!t&&t.columns.join('|')==='|The Conductor seats its successor|The Manager starts a successor'&&t.rows.length===7&&
         /^`oc_self_resume\.sh "\[ap:ROOT\]"`$/.test(t.rows[1][1])&&/--resume --authority/.test(t.rows[1][2])&&t.rows[2][2]==='The same.';})()&&
-      entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick'&&
+      entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick cd-c-fork'&&
       has(cdEnt('cd-c-self'),/oc_self_resume\.sh/,/authority and Briefs, and nothing more/,/lifts no halt/,/does not prove that nothing was launched/)&&
       has(cdEnt('cd-c-baton'),/handoff:/,/chat_only_notes/,/resume_sentence/,/reads this block first/)&&
       has(cdEnt('cd-c-manager'),/A built-in path, not a workaround/,/oc\.sh launch \\"\[ap:ROOT\]\\" --resume/,/copies nothing/,/has no default model/)&&
@@ -529,6 +529,12 @@
       (()=>{const marks=cdTab.sections.flatMap(s=>s.items.filter(i=>i.mark)),mine=cdSec('cd-continue').items.filter(i=>i.mark);
         return marks.length===1&&mine.length===1&&mine[0].mark==='Not settled'&&has(mine[0].note,/Who starts a quick Conductor's successor/,/It does not say by whom/,/yours to rule/,/does not choose/);})()&&
       /Who launches the successor is not settled/.test(cdEnt('cd-x-quick'))&&/A Conductor that died wrote no baton/.test(JSON.stringify(cdSec('cd-continue'))));
+    check('conductors: a Conductor that works with forks handles each return in a fork of itself, the Conductor at work and not a second Conductor: beneath its Conductor with its own badge and title, steered through the program as before, its tokens the Conductor fork slice beside Conductor; not the Manager\'s fork, and no promise of where forks run',
+      has(cdEnt('cd-c-fork'),/A Conductor that works with forks handles each return in a \[\[Conductor fork\|fork of itself\]\]/,/not a second Conductor/,
+        /`\[ap:PROG\]-NNN ▸ 🍴 Conductor fork · ‹what returned›`/,/oc\.sh steer \\"\[ap:ROOT\]\\"` reaches the Conductor itself/,/Do not steer a fork yourself/,
+        /one account per return/,/\*Conductor fork\* slice, right beside \*Conductor\*/,/Add the two together/,/\[\[fork\]\] or a \[\[forklift\]\]/,/\[ap:KBE3LV\]/)&&
+      !/turned (them|forks) on|for now|only on Claude|default in full/.test(cdEnt('cd-c-fork'))&&
+      !!gloss.glossary.flatMap(g=>g.terms).find(t=>t.term==='Conductor fork'&&/not a second Conductor, and not the Manager's \[\[fork\]\]/.test(t.text)));
     check('conductors: reaching it: a Brief (full programs; named per session, never inherited), a steer and what each opening label means, a follow-up (written under the job, taken once, a new leg even on a done program), and how it asks back (a message with its recommendation, 1,500 characters by the side channel\'s rule, a halt as the last resort); a worker\'s question; the Jobs and inbox entries linked',
       has(cdSec('cd-reach').lead.join(' '),/three ways to tell a Conductor something, and one way it asks back/,/never a new ruling/)&&(cdSec('cd-reach').cards||[]).length===3&&
       entriesOf(cdSec('cd-reach')).map(e=>e.id).join(' ')==='cd-r-brief cd-r-steer cd-r-followup cd-r-asks cd-r-worker'&&
@@ -620,7 +626,7 @@
       has(abCode('ab-how')[0].join('\n'),/^:10 :25 :40 :55 +History copies/m,/^:00 :15 :30 :45 +the backup takes a snapshot/m,/^05:15 /m,/^09:00 +not ours/m,/19:00 UTC all year/,/^Sunday 05:45 /m,/28 sentinel files/)&&
       abCode('ab-how')[1].length===14&&abCode('ab-how')[1].every(l=>[...l].length<=40&&!/`|\*\*|\[\[|\]\]/.test(l))&&abCode('ab-how')[1].some(l=>/our system ends here/.test(l))&&
       abCode('ab-how')[1].join('\n').indexOf('our system ends here')<abCode('ab-how')[1].join('\n').indexOf('your own backup tool')&&
-      abTables('ab-how')[0].rows.length===12&&/Turning the daily archive back on, and each release/.test(JSON.stringify(abTables('ab-how')[0].rows))&&abTables('ab-how')[0].rows.every(r=>/^\*\*(A timer|The delete guard|The tripwire|The Manager App|The Manager|You)\*\*/.test(r[1]))&&
+      abTables('ab-how')[0].rows.length===12&&/Switching the daily archive on, and each release/.test(JSON.stringify(abTables('ab-how')[0].rows))&&abTables('ab-how')[0].rows.every(r=>/^\*\*(A timer|The delete guard|The tripwire|The Manager App|The Manager|You)\*\*/.test(r[1]))&&
       /Orange is yours/.test(JSON.stringify(abSec('ab-how').items.filter(i=>i.note))));
     check('archiving: where our system ends: at our own scripts and the copies they write, every one on this machine; what it makes, place by place; built aside then moved in by one rename under a new name, never an overwrite, never between 08:45 and 09:15; a copy off this machine is yours; SyncBack Pro and Backblaze only as the developer\'s own example, dated, never run, configured or checked by this system',
       has(abSec('ab-edge').lead.join(' '),/ends at our own scripts and the copies they write/,/on this machine, on its E: drive/,/Nothing in this system runs, configures or checks such a tool/)&&
@@ -646,7 +652,7 @@
       has(abRow('wsl-backup-15m.timer'),/at :00 :15 :30 :45/,/`oc\.sh backup run --tier 15m`/)&&has(abRow('oc-history-capture.timer'),/at :10 :25 :40 :55/,/`oc\.sh history capture`/)&&
       has(abRow('wsl-backup-1h.timer'),/at :05/,/--library-catch-up/)&&has(abRow('wsl-backup-6h.timer'),/00:20, 06:20, 12:20, 18:20/)&&
       has(abRow('wsl-backup-daily.timer'),/05:15/,/--tier daily --library/)&&has(abRow('wsl-backup-weekly.timer'),/Sunday 05:45/,/`oc\.sh backup verify`/)&&
-      has(abRow('oc-archive-daily.timer'),/19:00 UTC/,/`oc\.sh archive_schedule --apply`/,/`oc\.sh archive_daily --apply`/)&&
+      has(abRow('oc-archive-daily.timer'),/19:00 UTC/,/`oc\.sh archive_schedule --apply`/,/`oc\.sh archive_daily --apply --sweep-apply`/,/It fires only while this timer is enabled/)&&
       ['usage-db-sample.timer','usage-db-build.timer','usage-db-backup.timer','wsl-backup-watchdog','oc-tripwire.service','oc-tripwire-e'].every(u=>abRow(u))&&
       has(abRow('usage-db-build.timer'),/Accounting, not conversations/)&&/None: the Manager App starts it/.test(JSON.stringify(abTimetable.rows))&&
       (()=>{const t=abTables('ab-timers')[1],row=n=>(t&&t.rows.find(r=>r[0].includes(n))||[]);return !!t&&t.columns.join('|')==='Layer|Install it|Check it|Healthy looks like'&&t.rows.length===7&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
@@ -723,8 +729,8 @@
       has(abEnt('ab-s-trim'),/sealed for 7 days/,/reads it back, and only then deletes the live copy/,/A Manager's own conversations/,/Only a ★ on the program does/,/means a skip, never a delete/,/`trim_sealed_days`/,/R1 to R7/)&&
       (abAll.find(e=>e.id==='ab-s-restore')||{}).cmd==='oc.sh history restore KEY'&&/compared, never overwritten/.test(abEnt('ab-s-restore'))&&
       abMarks('Today','ab-sessions').length===1&&/proven in tests only/.test(abMarks('Today','ab-sessions')[0].note)&&/\{\{ab-workflowy\/ab-y-survive\|/.test(JSON.stringify(abSec('ab-sessions').items.filter(i=>i.text))));
-    check('archiving: Workflowy: the frozen state first (the two marks and what each refuses and allows, who freezes and when, what a refused write means, the commands and the daemon\'s verbs), then the wait (work days, and a release against a seal or waiting); three stages, each a card, a heading and an entry of its own (the cut moves the frozen pages aside and the live program stays in place, its preview not write-free; the export; the delete only after a verified export with the expected count), then all three in one daily run, halted on purpose, and what must be true before it comes back; finished told from live by a freeze, never by the cut, held whole when the freeze facts cannot be read; a sealed program archived whole, a done quick program sealing itself after the code\'s two quiet days; old Manager Sessions by carry_forward, the one that carries forward; how many files; monthly merging planned, not built',
-      has(abSec('ab-workflowy').lead.join(' '),/three stages, and they are three different things/,/one daily run does all three/,/halted today, on purpose/)&&
+    check('archiving: Workflowy: the frozen state first (the two marks and what each refuses and allows, who freezes and when, what a refused write means, the commands and the daemon\'s verbs), then the wait (work days, and a release against a seal or waiting); three stages, each a card, a heading and an entry of its own (the cut moves the frozen pages aside and the live program stays in place, its preview not write-free; the export; the delete only after a verified export with the expected count), then all three in one daily run, which runs only while its timer is on (the status command says whether it is, and what each of its readings means, and nothing in the tab says it is halted today), and what is checked before it is switched on; finished told from live by a freeze, never by the cut, held whole when the freeze facts cannot be read; a sealed program archived whole, a done quick program sealing itself after the code\'s two quiet days; old Manager Sessions by carry_forward, the one that carries forward; how many files; monthly merging planned, not built',
+      has(abSec('ab-workflowy').lead.join(' '),/three stages, and they are three different things/,/one daily run does all three/,/It runs only while its timer is on, and `oc\.sh archive_schedule --status` says whether it is/)&&
       abSec('ab-workflowy').cards.map(c=>c.title).join('|')==='1 · The cut|2 · The export|3 · The delete'&&/Nothing has left Workflowy yet/.test(abSec('ab-workflowy').cards[0].lines.join(' '))&&
       abGroups('ab-workflowy').join('|')==='Why archive Workflowy|The frozen state|The wait|Stage 1 · The cut|Stage 2 · The export|Stage 3 · The delete|All three, once a day|Old Manager Sessions|How many files'&&
       abIds('ab-workflowy')==='ab-y-survive ab-y-frozen ab-y-who ab-y-refused ab-y-window ab-y-release ab-y-cut ab-y-finished ab-y-export ab-y-delete ab-y-daily ab-y-on ab-y-sealed ab-y-carry'&&
@@ -732,7 +738,7 @@
       has(abEnt('ab-y-who'),/The act that finishes a piece of work freezes it/,/the cut never freezes anything/,/`oc\.sh ask` and `oc\.sh steer` freeze their own record/,/Your own hand/,/A Conductor is asked first|Conductor is asked first/)&&
       has(abEnt('ab-y-refused'),/`frozen_target`/,/Nothing was written/,/it unfreezes the page with a reason, then writes/,/a correction goes in a new page beside it/,/\[\[contested\]\]/)&&
       has(abEnt('ab-y-window'),/Idle time does not count/,/New York time/,/Today never counts as complete/,/`window_work_days` and `day_zone` in `config\/session-history\.json`/)&&abHist.window_work_days===2&&abHist.day_zone==='America/New_York'&&
-      (abAll.find(e=>e.id==='ab-y-release')||{}).cat==='ab-yours'&&has(abEnt('ab-y-release'),/A release moves nothing by itself/,/Work ends it/,/the halt does not make a seal harmless/,/a seal is not a to-do list/,/this build does not apply it/,/`release_grace_days`/)&&abHist.release_grace_days===2&&abHist.idle_release_after_days===0&&
+      (abAll.find(e=>e.id==='ab-y-release')||{}).cat==='ab-yours'&&has(abEnt('ab-y-release'),/A release moves nothing by itself/,/Work ends it/,/a timer that is off does not make a seal harmless/,/a seal is not a to-do list/,/this build does not apply it/,/`release_grace_days`/)&&abHist.release_grace_days===2&&abHist.idle_release_after_days===0&&
       (abAll.find(e=>e.id==='ab-y-on')||{}).cmd==='oc.sh archive_schedule --install'&&(abAll.find(e=>e.id==='ab-y-on')||{}).cat==='ab-yours'&&
       has(abEnt('ab-y-on'),/\*\*is\*\* the switch/,/No form of it only installs/,/One attended run/,/`--sweep-apply`/,/is not a repair/,/do not repair them/)&&
       (()=>{const l=(abSec('ab-workflowy').items.find(i=>i.list)||{list:[]}).list,all=JSON.stringify(l);return l.length===8&&has(all,/`oc\.sh freeze /,/`oc\.sh unfreeze /,/`oc\.sh pin /,/--halted --pin/,/`oc\.sh frozen /,/`oc\.sh freeze_sweep /,/`oc\.sh release /,
@@ -743,14 +749,21 @@
       has(abEnt('ab-y-export'),/A file is never overwritten/,/Nothing is deleted/)&&has(abEnt('ab-y-delete'),/exactly the number of nodes that the cut recorded/,/⚠️ ARCHIVED/,/nothing that cites those pages goes dead/)&&
       (()=>{const c=abCode('ab-workflowy')[0]||[];return /19:00 UTC/.test(c[0]||'')&&c.filter(l=>/^\d · /.test(l)).map(l=>l.split(/\s+/)[2]).join()==='sweep,plan,cut,seal,export,delete,report';})()&&
       has(abEnt('ab-y-daily'),/at least 1 MiB has ripened/,/It never freezes anything unless `--sweep-apply` is given/,/It never moves a program's root/,/archive_daily --export-only --apply/,/It is not write-free/,/`oc\.sh archive_schedule` with no flag runs this same preview/)&&
-      has(abEnt('ab-y-sealed'),/seals itself once it has been quiet for two days/,/waits for your seal/,/its `QUIET_SECONDS` owns the two days/,/not while it is halted/,/A seal is not a to-do list/)&&
+      has(abEnt('ab-y-sealed'),/seals itself once it has been quiet for two days/,/waits for your seal/,/its `QUIET_SECONDS` owns the two days/,/not while its timer is off/,/A seal is not a to-do list/)&&
       has(abEnt('ab-y-carry'),/This is the one that carries forward/,/It is on no timer/,/manager-sessions-NNN-MMM\.json/,/The check: can this block go\?/,/It is \*\*not\*\* the frozen state's proof/,/`keep_writable`/,/Why there is no range form/,/contests nothing/,/from 18:00 UTC to midnight UTC/)&&
       /^# oc\.sh archive_schedule --status/.test((abCode('ab-workflowy')[1]||[''])[0])&&has((abCode('ab-workflowy')[1]||[]).join('\n'),/the archive timer is disabled: oc\.sh archive_schedule --install/,/the switch, not a repair/)&&
       abMarks('Not yet','ab-workflowy').length===2&&has(abMarks('Not yet','ab-workflowy').map(i=>i.note).join(' '),/An archived program cannot be resumed/,/Monthly merging is planned, not built/,/\[ap:ZN65YR\]/,/\[ap:BBUMVS\]/)&&
-      abMarks('Today','ab-workflowy').length===2&&has(abMarks('Today','ab-workflowy').map(i=>i.note).join(' '),/The daily archive is halted, on purpose/,/That warning is expected/,/The daily run is interim/)&&/\[ap:X6ZCP8\]/.test(JSON.stringify(abSec('ab-workflowy').items.filter(i=>i.text))));
+      abMarks('Today','ab-workflowy').length===1&&has(abMarks('Today','ab-workflowy').map(i=>i.note).join(' '),/The daily run is interim/)&&
+      (()=>{const n=abSec('ab-workflowy').items.filter(i=>i.note&&!i.mark).map(i=>i.note).find(t=>/^\*\*Is it on\?\*\*/.test(t))||'';
+        return has(n,/`oc\.sh archive_schedule --status` says, and it changes nothing/,/daily timer on, the newest due slot ran` means the run below happens every day/,
+          /the archive timer is disabled: oc\.sh archive_schedule --install` means the timer is off/,/nothing is frozen by the sweep, cut, exported or deleted by itself/,
+          /is expected for as long as the timer is off on purpose/,/A warning while the timer is on \([^)]*\) is a real fault/,/yours to authorize, and its checks come first/,/\{\{ab-workflowy\/ab-y-on\|/);})()&&
+      has(abEnt('ab-y-on'),/The daily archive runs only while its timer is on/,/While it is off/,/While it is on/,/daily timer on, the newest due slot ran`, then the next run and what is held/)&&
+      /It runs only while its timer is on: `oc\.sh archive_schedule --status` says whether it is/.test(terms.get('daily archive').text)&&
+      !/halted today|daily archive (is|stays) halted|Halted, as today|until it is commissioned|Dan turns it back on/i.test(abText)&&/\[ap:X6ZCP8\]/.test(JSON.stringify(abSec('ab-workflowy').items.filter(i=>i.text))));
     check('archiving: its marks say what each note is (Yours: three, one in each place where the system stops; Today, each with what ends it; Not yet); then the aside: pages, commands (each saying whether it changes anything), where each number lives (each with its owner), code; it links into the Conductors and inbox tabs; its Glossary terms; never a receipt; checked names the tab and its commit',
       (()=>{const marks=abTab.sections.flatMap(s=>s.items.filter(i=>i.mark));return marks.every(i=>['Today','Not yet','Yours'].includes(i.mark)&&i.note)&&abMarks('Yours').length===3&&
-        abMarks('Today').length===4&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&
+        abMarks('Today').length===3&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&
       !entriesOf(abSec('ab-pages')).length&&abTables('ab-pages').length===2&&abSec('ab-pages').items.filter(i=>i.list).length===2&&
       (()=>{const [cmds,nums]=abTables('ab-pages');return cmds.columns.join('|')==='Command|What it does|Does it change anything?'&&cmds.rows.length>=16&&cmds.rows.every(r=>r.length===3&&/^`oc\.sh /.test(r[0])&&/^(No|Yes|It writes)/.test(r[2]))&&
         /^Yes: it switches the daily archive on/.test((cmds.rows.find(r=>r[0].includes('archive_schedule --install'))||[])[2]||'')&&/^It writes no page, but it is not write-free/.test((cmds.rows.find(r=>r[0].includes('archive_cut'))||[])[2]||'')&&
@@ -1103,7 +1116,8 @@
       qa('.opc-help-cols span',pageOf('ab-workflowy')).slice(1).map(c=>c.textContent).join('|')===abTab.columns.join('|')&&abmain().scrollTop===0&&
       ['Stage 1 · The cut','Stage 2 · The export','Stage 3 · The delete'].every(n=>qa('.opc-help-jump button',pageOf('ab-workflowy')).some(b=>b.textContent===n))&&
       qa('.opc-help-note[data-mark="not-yet"]',pageOf('ab-workflowy')).length===2&&q('.opc-help-note[data-mark="not-yet"] .opc-help-mark',pageOf('ab-workflowy')).textContent==='Not yet'&&
-      qa('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).length===2);
+      qa('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).length===1&&/The daily run is interim/.test(q('.opc-help-note[data-mark="today"]',pageOf('ab-workflowy')).textContent)&&
+      qa('.opc-help-note',pageOf('ab-workflowy')).some(n=>!n.dataset.mark&&/^Is it on\?/.test(n.textContent)));
     const abcut=entry('ab-y-cut');q('summary',abcut).click();await sleep(10);
     check('desktop: an Archiving entry opens to its reasons, then the labelled details ending on Where it is written; a colour to each kind of thing (a copy, a guard, old material, a timer, a message, a check) and orange for what is yours; a note marked Yours carries that orange on its edge and its badge',
       abcut.open&&qa('.opc-help-brief .opc-help-block h4',abcut).map(h=>h.textContent).join('|')==='What may move|What it never reads|Which way it goes|Checked again at the last moment|Only a running full program'&&

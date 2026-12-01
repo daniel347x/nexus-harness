@@ -33,10 +33,11 @@ const plain = value => {
 // without seam and membership, by a second tracker in a context of its own (the engine's ledgers are per module).
 async function p454Fixture(text) {
   const context = vm.createContext({TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout});
-  for (const name of ['conversation-reader.js', 'conversation.js', 'conversation-row.js',
+  for (const name of ['conversation-selection.js', 'conversation-reader.js', 'conversation.js', 'conversation-row.js',
     'seen-latest.js', 'conversation-rounds.js']) {
     vm.runInContext(staticSource(name), context, {filename: name});
   }
+  vm.runInContext('const {describe}=globalThis.opcConversationSelection;', context);
   const data = makeScaleFixture({source: 'host-stored', rows: 51, seed: 'P4.54-unchanged-page'});
   const binding = {backend: data.descriptor.backend, source: data.descriptor.source,
     sessionRef: data.descriptor.sessionRef, scopeRef: data.descriptor.scopeRef, fileEpoch: data.epoch};
@@ -108,7 +109,7 @@ async function p454Fixture(text) {
   const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
   assert.ok(settled, 'The shipped outline gate is present.');
   vm.runInContext([
-    ...['archived', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
+    ...['archived', 'bindingIdentity', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
       'roundReads', 'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
     settled, text.slice(setupStart, setupEnd),
     'globalThis.p453 = {owner: roundsOwner, pass: historyRounds};',

@@ -1100,13 +1100,13 @@ def test_the_hour_appendix_shows_a_round_that_began_before_the_hour_whole():
 
 def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_hour(monkeypatch):
     database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer)")
+    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
     history = [native("older", NOW - 20000, "An earlier round's reply."), native("ask", NOW - 9000, "Assess U57.", "user"),
                step("substance", NOW - 5000, "THE SUBSTANCE, written beside a tool call."),
                native("shell", NOW - 4000, "<shell state=completed>", "synthetic"), native("final", NOW - 100, "Done; see above.")]
     for seq, message in enumerate(history):
-        database.execute("insert into session_message values (?, ?, ?, ?, ?)",
-                         ("ses_one", message["type"], message["time"]["created"], json.dumps(message), seq))
+        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
+                         ("ses_one", message["type"], message["time"]["created"], json.dumps(message), seq, message["id"]))
     import oc_view_now
     monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
     result = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
@@ -1121,14 +1121,14 @@ def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_
 
 def test_native_hour_reader_uses_database_time_filter_without_a_limit(monkeypatch):
     database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer)")
+    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
     for number in range(550):
         message = native(f"m_{number}", NOW - 2000 + number, str(number))
-        database.execute("insert into session_message values (?, ?, ?, ?, ?)",
-                         ("ses_one", "assistant", message["time"]["created"], json.dumps(message), number))
+        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
+                         ("ses_one", "assistant", message["time"]["created"], json.dumps(message), number, message["id"]))
     old = native("old", NOW - 7200, "not recent")
-    database.execute("insert into session_message values (?, ?, ?, ?, ?)",
-                     ("ses_one", "assistant", old["time"]["created"], json.dumps(old), -1))
+    database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
+                     ("ses_one", "assistant", old["time"]["created"], json.dumps(old), -1, old["id"]))
     statements = []
     database.set_trace_callback(statements.append)
     import oc_view_now

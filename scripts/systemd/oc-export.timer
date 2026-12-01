@@ -1,0 +1,11 @@
+[Unit]
+Description=nexus-data export tick every minute (oc.sh export run); installed OFF, turned on only by Dan's word
+
+[Timer]
+# Turned on with `oc.sh export timer --on`, off with `--off`; `--install` writes these units and leaves them off.
+OnCalendar=*-*-* *:*:00
+Persistent=false
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

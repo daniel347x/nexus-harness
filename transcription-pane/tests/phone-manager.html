@@ -13,7 +13,7 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationSelection, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation-selection.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
@@ -309,7 +309,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+runningCSS+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,conversationSelection,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -1078,7 +1078,7 @@
       box.value===rsDraft&&phoneFixture.runningLoads.join()==='/sessions?embedded=1'&&phoneFixture.programLoads.length===1&&
       el('running').getBoundingClientRect().height>w.innerHeight-el('top').getBoundingClientRect().bottom-40);
      check('the phone renders the same source keys, finished program and worker, progress and tinted spans with charts',
-      rsRows().every(r=>r.querySelector('.rs-gauge')&&r.lastElementChild.className==='rs-span')&&
+      rsRows().every(r=>r.querySelector('.rs-gauge')&&r.querySelector('.rs-entry').lastElementChild.className==='rs-span')&&
       rsRows().filter(r=>!r.classList.contains('rs-ended')).map(r=>r.dataset.key).join()===phoneFixture.runningHistory.runningItems().items.map(i=>i.key).join()&&
       rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished worker')&&rsBox.querySelector('.rs-recent-list').textContent.includes('Phone finished program')&&
        rsBox.querySelector('.rs-u-w')&&rsBox.querySelector('.rs-progress-fill').style.width==='40%');
@@ -1092,10 +1092,17 @@
      rsKinds.click();
      check('Recently finished Programs excludes sessions before counting, remembers the choice and leaves Running untouched',
        rsKinds.textContent==='Programs'&&rsBox.querySelectorAll('.rs-ended').length===1&&rsBox.querySelector('.rs-ended').dataset.key==='p:QUICKA'&&
-       rsRows().filter(r=>!r.classList.contains('rs-ended')).length===2&&w.localStorage.getItem('pane_running_recent_programs_only')==='true');
-     rsKinds.click();
-     check('Recently finished All restores workers and persists the opposite choice',rsKinds.textContent==='All'&&rsBox.querySelectorAll('.rs-ended').length===2&&
-       w.localStorage.getItem('pane_running_recent_programs_only')==='false');
+        rsRows().filter(r=>!r.classList.contains('rs-ended')).length===2&&w.localStorage.getItem('pane_running_recent_programs_only')==='programs');
+      rsKinds.click();
+      check('Recently finished Pinned reads the same pin as Programs',rsKinds.textContent==='Pinned'&&rsBox.querySelectorAll('.rs-ended').length===1&&
+        rsBox.querySelector('.rs-ended').dataset.key==='p:QUICKA'&&w.localStorage.getItem('pane_running_recent_programs_only')==='pinned');
+      rsKinds.click();
+      check('Recently finished Favorites keeps an empty filter reachable and never repeats a running favorite',
+        rsKinds.textContent==='Favorites'&&rsBox.querySelectorAll('.rs-ended').length===0&&
+        rsBox.querySelector('.rs-recent-summary').textContent==='· no favorites in 1d'&&rsKinds.checkVisibility());
+      rsKinds.click();
+      check('Recently finished All restores workers and persists the choice',rsKinds.textContent==='All'&&rsBox.querySelectorAll('.rs-ended').length===2&&
+        w.localStorage.getItem('pane_running_recent_programs_only')==='all');
     const rsScrollbar=w.innerWidth-d.documentElement.clientWidth;
     for(const width of [375,390,430]){
       frame.style.width=(width+rsScrollbar)+'px';await sleep(40);

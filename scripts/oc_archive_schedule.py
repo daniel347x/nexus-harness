@@ -107,10 +107,14 @@ def install(folder, unit_dir, now, *, user=None, home=None):
 
 
 def run_archive(apply):
-    """Invoke the unmodified archive CLI and take the receipt pointer from this child, not the newest file."""
+    """Invoke the unmodified archive CLI and take the receipt pointer from this child, not the newest file.
+
+    The scheduled apply (the timer's slot) also applies each program's freeze sweep, explicitly: `archive_daily
+    --apply --sweep-apply` (MasterSpec §11.6, the daily installed with the sweep applying). A preview stays a plain
+    `archive_daily` dry run, and archive_daily's own --apply still never implies the sweep."""
     command = ["/bin/bash", str(LAUNCHER), "archive_daily"]
     if apply:
-        command.append("--apply")
+        command += ["--apply", "--sweep-apply"]
     receipt, last = None, ""
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as child:
@@ -295,7 +299,7 @@ async def deliver_notice(path):
 #   id=oc-archive-schedule@scheduled_run,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command. Records missed slots, actionable batch issues (error-class holds with size and reason) and standing pile-ups (a large program held about a day), and attempts one Manager notice headed by the held total; no archive retries or notice on an ordinary clean run.,
+#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command with its sweep applying (run_archive: archive_daily --apply --sweep-apply). Records missed slots, actionable batch issues (error-class holds with size and reason) and standing pile-ups (a large program held about a day), and attempts one Manager notice headed by the held total; no archive retries or notice on an ordinary clean run.,
 # ]
 def scheduled_run(folder, now):
     """Run the current slot only; a killed process leaves its attempted date for the next slot to report."""

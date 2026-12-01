@@ -288,6 +288,32 @@ class PossibleSend(GapCase):
         self.assertEqual(self.send()['status'], 'accepted')  # the browser's same UUID finds its receipt
         self.assertEqual(successor.count('send'), 0)
 
+    def test_a_receipt_the_successor_withheld_is_not_accepted_and_one_it_cannot_vouch_for_stays_uncertain(self):
+        """Item 108: the restarted host marks a never-written Send ``withheld`` (nothing reached the agent) and the one it
+        may have been writing ``uncertain``. The facade says so plainly: withheld is neither accepted nor uncertain, also
+        while the session still carries the storage failure that withheld it; uncertain stays accepted and uncertain; an
+        ordinary receipt reads as before. The browser's same UUID finds that receipt; nothing is sent."""
+        failed = {'execution_id': EX, 'native_uuid': NATIVE, 'role': 'Manager', 'generation': 1, 'initialized': True,
+                  'owner': 'host', 'state': 'ready', 'infrastructure_error': 'stdin journal write failed'}
+        for status, record, flags in (('withheld', None, (False, True, False)), ('withheld', failed, (False, True, False)),
+                                      ('uncertain', None, (True, False, True)), ('accepted', None, (True, False, False))):
+            with self.subTest(status=status, infrastructure_error=record is not None):
+                receipt = {'execution_id': EX, 'generation': 1, 'message_uuid': MID, 'durable': True, 'original': 'hello',
+                           'submitted': 'hello', 'written': False, 'status': status,
+                           **({'withheld': True} if status == 'withheld' else {})}
+                host = self.host(receipts={MID: receipt}, **({'record': record} if record else {}))
+                try:
+                    answers = [self.reader.manager_operation('receipt', self.target, EX, 1, messageUuid=MID)]
+                    if record is None:
+                        answers.append(self.send())
+                    for answer in answers:
+                        got = answer['receipt']
+                        self.assertEqual((got['accepted'], got.get('withheld', False), got['uncertain']), flags)
+                        self.assertEqual(got['status'], status)
+                    self.assertEqual(host.count('send', 'steer'), 0)
+                finally:
+                    host.stop()
+
     def test_control_reply_lost_is_uncertain_and_never_reissued(self):
         host = self.host(lose=['begin_control'])
         with self.assertRaises(ReaderError) as caught:

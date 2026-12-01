@@ -388,9 +388,12 @@
     g('menu-open').click();const writerBox=g('menu-writer').getBoundingClientRect();
     check('writer at 390 px: same single-node visibility as Where it lives, a thumb-sized item contained in the menu',
       !g('menu-writer').hidden&&g('menu-writer').hidden===g('menu-where').hidden&&writerBox.height>=44&&writerBox.right<=w.innerWidth+1);
+    const writerPressedAt=w.Date.now();
     g('menu-writer').click();await until(()=>fx.turns.length===turnsBefore+1,'writer bridge');
+    const {pressedAt,...bridgedWriterTurn}=fx.turns.at(-1);
     check('writer: exact resolver turn handed to existing bridge, no history or saved-view write, ambiguity on the quiet line even in Maximized',
-      g('menu').hidden&&JSON.stringify(fx.turns.at(-1))===JSON.stringify(writerTurn)&&JSON.stringify(hist.state)===writerHistory&&fx.sets.length===writerSets&&
+      g('menu').hidden&&JSON.stringify(bridgedWriterTurn)===JSON.stringify({...writerTurn,readOnly:true})&&
+      Number.isFinite(pressedAt)&&pressedAt>=writerPressedAt&&pressedAt<=w.Date.now()&&JSON.stringify(hist.state)===writerHistory&&fx.sets.length===writerSets&&
       g('note').dataset.error==='false'&&g('note').getClientRects().length>0&&/Several candidate/.test(g('note').textContent)&&g('error').hidden);
     fx.writer=null;g('menu-open').click();g('menu-writer').click();await until(()=>/No writing conversation/.test(g('note').textContent),'not found');
     check('writer not found: one quiet line naming the handle, no dialog or error panel',g('note').textContent.includes(api.nodeHandle())&&

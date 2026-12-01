@@ -92,7 +92,7 @@ DEFAULT_SERVICE_WORK = [
 # Timers that could rotate a good copy out, delete further, or start new agent work while the halt stands.
 DEFAULT_TIMERS = {
     'system': ['wsl-backup-15m', 'wsl-backup-1h', 'wsl-backup-6h', 'wsl-backup-daily', 'wsl-backup-weekly',
-               'oc-history-capture', 'oc-archive-daily'],
+               'oc-history-capture', 'oc-archive-daily', 'oc-export'],
     'user': ['usage-db-backup', 'oc-strands'],
 }
 SYSTEM_PROCS = ('init', 'systemd', 'sd-pam', 'dbus-daemon', 'dbus-broker', 'agetty', 'login', 'cron', 'rsyslogd',
@@ -823,7 +823,7 @@ def unit_states(cfg: Config, scope: str, units: list[str]) -> dict[str, str]:
 #   id=oc-tripwire@pause_timers,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Stops each configured timer that is active (backups, History capture, archive, usage-db backup rotation, the strands waker) and freezes its service if a run is under way (systemctl freeze, cgroup v2); records exactly what it changed so resume undoes only that. dry_run (the drill) reads states and prints the commands, changing nothing.,
+#   comment=Stops each configured timer that is active (backups, History capture, archive, the nexus-data export, usage-db backup rotation, the strands waker) and freezes its service if a run is under way (systemctl freeze, cgroup v2); records exactly what it changed so resume undoes only that. dry_run (the drill) reads states and prints the commands, changing nothing.,
 # ]
 def pause_timers(cfg: Config, *, dry_run: bool) -> dict:
     out = {'stopped': [], 'frozen': [], 'commands': [], 'errors': []}

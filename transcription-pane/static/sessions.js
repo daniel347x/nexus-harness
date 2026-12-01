@@ -77,12 +77,14 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Viewer and Programs adapter: injects desktop transport, exact identity resolution and geometry into the shared model and paints its patches. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
+  //   comment=Viewer and Programs adapter: injects desktop transport, selection-owned exact binding renewal and geometry into the shared model and paints its patches. One conversation-selection owner routes opens, starred Shows, reconnects and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
     // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
     const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+    // The one selection owner's pure half (conversation-selection.js): every page and sandbox loads it before this shell.
+    const {roleFactsOf,describe}=globalThis.opcConversationSelection;
     const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
     const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
       clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
@@ -112,7 +114,7 @@
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
-      select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null},
+      select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null,host:null,bar:null,hostDrawn:new Set()},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -133,12 +135,17 @@
     let pendingReadingWrite=null;
     let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
     const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
-    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),resolveBinding:(...a)=>renewIdentity(...a)},limits,clock:{now:()=>Date.now()},
+    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),
+      resolveBinding:(identity,scope)=>selection.renewCurrentBinding(identity,scope,{intent:selection.snapshot().intent})},limits,clock:{now:()=>Date.now()},
       schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
         selected:key=>views.has(key) && selected(views.get(key).node),
         protected:key=>views.has(key) && protectedRow(views.get(key)),
         defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
         warn,callStatus}});
+    const selection=globalThis.opcConversationSelection.createConversationSelection({
+      resolveBinding:(identity,scope)=>pageReader.resolveBinding(identity,scope),
+      present:presentSelection,targetOwner:{choose:chooseTarget,settle:settleTarget},
+      itemReader:globalThis.opcItemStars || null});
     // The one Rounds owner of this viewer (conversation-rounds.js, C6): membership from the model's rows, the outline,
     // read state and totals; this shell supplies only its transport, geometry and repaint.
     const roundsOwner=globalThis.opcConversationRounds?.createConversationRounds({model,descriptor:roundsDescriptor,
@@ -269,7 +276,7 @@
     function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
-    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
+    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','conductor-fork':'🍴 Conductor fork','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
     // The real role for the sidebar badge, filter and the Manager group (display only): the
     // server's displayRole (host registry role refined by seat labels; a host twin's role for its
     // native transcript; else the working folder), never a name. Older rows fall back to role().
@@ -489,11 +496,12 @@
     // nothing else on its row says. The mark is what it did, never its title: 🚜 once it launched a program
     // (`launched`: a listed Conductor names it launched_by), else 🍴, the hint's `▸ 🚜 forklift ·` title included.
     // A sub-session's prefix (Manager-Session-084-b) goes too.
+    // A Conductor's fork of itself ("[ap:CORE]-NNN ▸ 🍴 Conductor fork · ‹returns›") keeps only what returned: its badge says the rest.
     function shortTitle(text,launched=false) {
       const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
       const fork=/^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$/i.exec(tail);
       if(fork)return fork[1].trim()?(launched?'🚜 ':'🍴 ')+fork[1].trim():'';
-      return tail.replace(/^(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat)\s*·\s*/i,'').trim();
+      return tail.replace(/^(?:🍴\s*Conductor fork|(?:⚡\s*)?(?:quick\s+)?(?:worker|helper|seat))\s*·\s*/i,'').trim();
     }
     // Whether the sidebar tree marks this session as one that launched a program (lineageTree).
     function launchedSession(row) { return state.tree?.byId.get(row?.executionId || row?.id)?.launched===true; }
@@ -1351,9 +1359,9 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived, and the seal's only Undo: "Unseal and restore ★" when that seal cleared a ★ the program still lacks (sealUnseal); each button holds only its glyph and data-menu-label its words, which the menu prints once), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
+    //   comment=The one seal control for Programs and the shared Running strip: its ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld for a missing or archived seal note), card buttons and status line with Queued / Cancel, Sealing and refusals. Unseal and restore ★ is the seal's Undo when it cleared that star. The optional via records the strip's actual device, including the phone's desktop-inventory frame. Presses stay live-only and use the existing server queue.,
     // ]
-    function sealControl(core,place,program=state.cards.byCore.get(core),inList=false) {
+    function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Presses need the live list and a running server queue; the marker shows either way.
       const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;
       const archivedAt=state.archive?.units.find(u=>u.program===core)?.sealedAt; // 📦 History's own record of the seal (seconds)
@@ -1366,14 +1374,14 @@
         const button=cardButton(glyph,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
         if(place==='menu')button.dataset.menuLabel=words;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
       };
-      const seal=(outcome,clear=false)=>()=>void sealPost({action:'seal',via:SEAL_VIA,items:[{core,outcome,clear_star:clear}]},[core]);
+      const seal=(outcome,clear=false)=>()=>sealPost({action:'seal',via,items:[{core,outcome,clear_star:clear}]},[core]);
       if(place==='menu') {
         if(!live || facts.active)return [];
         if(facts.sealed) {
           if(note?.state==='lost')return [press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
           if(note?.state==='missing' || note?.note_archived)return []; // Ask a Manager, or it can't be unsealed: its line says which
           const star=sealClearedStar(core);
-          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>void sealUnseal(core,star),
+          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>sealUnseal(core,star,via),
             'Reopen this program: it can be resumed again, and its conversations no longer trim'+(star?'. The ★ its seal cleared comes back.':''))];
         }
         if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
@@ -1407,13 +1415,13 @@
         const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen';
         row.append(element('span',active.state==='running'?(reopen?'Unsealing…':'Sealing…'):(reopen?'Unseal queued':'Queued'),'program-seal-state'));
         if(active.message)row.append(element('span',active.message,'program-seal-message'));
-        if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>void sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
+        if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
         line.append(row);
       }
       for(const e of live?facts.problems:[]) {
         const row=element('span',undefined,'program-seal-refusal');
         row.append(element('span',e.message || (e.state==='uncertain'?'Couldn’t confirm the seal.':'The seal was refused.'),'program-seal-message'),
-          press('✕','program-seal-dismiss',()=>void sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
+          press('✕','program-seal-dismiss',()=>sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
         line.append(row);
       }
       return line.children.length?line:null;
@@ -1568,9 +1576,10 @@
     }
     // ⋯ Unseal, the seal's only Undo now that no seal toasts: the unseal through the queue, then, once it is saved, the ★
     // the seal cleared (sealClearedStar, read when the menu was built) restored through the card route.
-    async function sealUnseal(core,star) {
-      const answer=await sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
+    async function sealUnseal(core,star,via=SEAL_VIA) {
+      const answer=await sealPost({action:'unseal',via,cores:[core]},[core]);
       if(answer && star && !Object.hasOwn(state.stars,'program:'+core))await changeProgramCards('restore',[core],[star]);
+      return answer;
     }
     // The queue's pause (an account refusal, two deadlines, the seals Dock unwritable): its own words and Resume.
     function sealPausedBar() {
@@ -1591,11 +1600,13 @@
     //   id=opc-pane@selectMode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selection mode in Programs, desktop and phone, live list only: global ⋯ → ☑ Select programs, or a program's ⋯ → ☑ Select (it starts ticked). Ticks are program cores in state.select.cores, never DOM nodes, so the tree's repaints, a program leaving Favorite programs after Unstar, or a folded section keep them. Each program head draws a tick box (selectBox), each program section's heading Select all N shown (sectionSelect: the rows it draws, not stubs), and paintSelectBar one bar above the list: N selected, how many are not shown here, Actions ▾ (bulkPlan's counted items, bulkRun), Select none, Done (leaves and clears), a bulk seal's Queued / Sealing X of N with Cancel, and a bulk Unstar's Undo. Done or ⋯ → Stop selecting clears the ticks.,
+    //   comment=One program selection for Programs and the shared desktop/phone Running strip, live-only. Ticks stay in state.select.cores across repaints, folds and section moves. An optional host re-homes the same paintSelectBar with counted Actions, Select none, Done, queued seal progress / Cancel and Unstar / Undo; it never copies the selection or the action paths. Programs' own controls return the bar to Programs. Done clears the ticks.,
     // ]
-    function selectMode(on,core=null) {
+    function selectMode(on,core=null,host=null) {
       const select=state.select;
       if(on && (state.archive || !marks))return;
+      if(select.host!==host){closeActionMenu();select.bar?.remove();select.bar=null;}
+      select.host=on?host:null;
       select.on=!!on;
       if(on && core)select.cores.add(core);
       if(!on){select.cores.clear();select.batch=null;select.undo=null;}
@@ -1614,10 +1625,10 @@
       state.select.drawn.add(core);return box;
     }
     // ⋯ → ☑ Select on a program row: selection mode with this program ticked; while selecting, its tick toggles.
-    function selectItem(core) {
+    function selectItem(core,host=null) {
       if(state.archive || !marks)return null;
-      const on=state.select.on && state.select.cores.has(core);
-      const item=cardButton('☑','program-select-item',()=>state.select.on?selectTick([core],!on):selectMode(true,core));
+      const on=state.select.on && state.select.host===host && state.select.cores.has(core);
+      const item=cardButton('☑','program-select-item',()=>state.select.on && state.select.host===host?selectTick([core],!on):selectMode(true,core,host));
       item.dataset.menuLabel=on?'Unselect':'Select';
       item.title=on?'Unselect this program':'Select several programs, starting with this one, then apply one action to all of them';
       return item;
@@ -1658,7 +1669,7 @@
     //   id=opc-pane@bulkRun,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Actions ▾ item for every ticked program it applies to (bulkPlan), through the paths the single ⋯ items use: Unstar through the cards' Clear (changeProgramCards: one POST of exactly the starred cores, its exact Undo kept for the bar), Star as one stars write (marks setMany, in starWrite's order), Pin and Unpin as one showcase write, Seal (stopped) and Seal and accept (completed) as one batch POST /api/program-seal that the server's SealQueue runs one at a time (Queued, Sealing…, refusals on their own rows, Cancel). No confirmation; the ticks stay for the next action. The seal's Undo is each row's ⋯ → 🔓 Unseal.,
+    //   comment=One bulk action owner for Programs and the shared Running strip. Unstar uses the cards' exact Clear / Undo; Star and Pin / Unpin use one existing marks batch each. Seal and Seal and accept use one existing SealQueue batch, with progress and Cancel in the same selection bar and the originating host's device label. No confirmation or second action path; ticks stay for another action and each row's Unseal is the seal's Undo.,
     // ]
     async function bulkRun(what) {
       const select=state.select,targets=bulkPlan()[what];
@@ -1675,7 +1686,7 @@
         } else if(what==='pin' || what==='unpin') {
           await marks.showcase.setMany(Object.fromEntries(targets.map(core=>['program:'+core,what==='pin'?{}:null])));inventory(true);
         } else {
-          const data=await sealPost({action:'seal',via:SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
+          const data=await sealPost({action:'seal',via:select.host?.dataset.sealVia || SEAL_VIA,batch:true,items:targets.map(({core,outcome})=>({core,outcome,clear_star:false}))},targets.map(item=>item.core));
           const batch=data?.queued?.find(e=>e.batch)?.batch;if(batch)select.batch=batch;
         }
       } finally {select.busy='';paintSelectBar();}
@@ -1683,13 +1694,15 @@
     // The selection bar above the list (beside the seal queue's paused bar), rebuilt only when what it says changes and
     // never under its own open Actions menu, so a tap is never rebuilt away. Also keeps global ⋯'s ☑ item current.
     function paintSelectBar() {
-      const select=state.select,old=$('sessions-select-bar'),anchor=$('sessions-notice'),toggle=$('sessions-select-mode');
+      const select=state.select,old=select.bar || $('sessions-select-bar'),anchor=select.host || $('sessions-notice'),toggle=$('sessions-select-mode');
       if(toggle){toggle.hidden=!!state.archive || !marks;toggle.dataset.menuLabel=select.on?'Stop selecting programs':'Select programs';toggle.setAttribute('aria-pressed',String(select.on));}
-      if(!select.on || state.archive || !anchor){old?.remove();return;}
+      if(!select.on || state.archive || !anchor){old?.remove();select.bar=null;return;}
       const plan=bulkPlan(),entries=(state.seals.data?.queue?.entries || []).filter(e=>!!select.batch && e.batch===select.batch && e.state!=='cancelled');
-      const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,hidden=[...select.cores].filter(core=>!select.drawn.has(core)).length;
+      const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,drawn=select.host?select.hostDrawn:select.drawn;
+      const hidden=[...select.cores].filter(core=>!drawn.has(core)).length;
+      const sourceNotice=$('sessions-notice'),problem=select.host && sourceNotice && !sourceNotice.hidden && sourceNotice.dataset.error==='true'?sourceNotice.textContent:'';
       const kinds=['unstar','star','pin','unpin','seal','accept'];
-      const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy]);
+      const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy,state.seals.data?.queue?.paused,problem]);
       if(old && (old.dataset.signature===signature || state.actionMenu && old.contains(state.actionMenu.home)))return;
       const bar=element('div',undefined,'program-select-bar');bar.id='sessions-select-bar';bar.dataset.signature=signature;
       bar.setAttribute('role','region');bar.setAttribute('aria-label','Selected programs');
@@ -1735,13 +1748,15 @@
         });
         button.disabled=state.cards.undoBusy;row.append(element('span','Unstarred '+undo.length),button);bar.append(row);
       }
-      old?.remove();anchor.after(bar);
+      if(select.host){const paused=sealPausedBar();if(paused)bar.append(paused);}
+      if(problem){const row=element('div',problem,'select-bar-problem');row.setAttribute('role','status');bar.append(row);}
+      old?.remove();if(select.host)anchor.append(bar);else anchor.after(bar);select.bar=bar;
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
     function managerNames(row) { return isOpenCode(row)?[row.title]:[row?.sessionLabel,row?.title]; }
     function isManagerRow(row) {
-      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
+      return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):roleFactsOf(row).isManager && role(row)!=='subagent');
     }
     function managerRows() {
       return [...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])];
@@ -2091,26 +2106,47 @@
     //   id=opc-pane@runningEntry,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Additive Running-entry actions adapter over the already loaded Programs tree and marks. Returns the program or freestanding lead's canonical star/pin key and current marks; session notes belong to that exact lead, never an active child or a program's Conductor. Programs currently have no separate note store. runningAction delegates to toggleStar toggleShowcase or openSessionNote with the phone's editor, leaving runningItems recentItems and the Programs menus unchanged. No server reads poll or store.,
+    //   comment=Running-entry adapter over the loaded Programs tree and marks: canonical star/pin keys, program selection and exact lead notes (programs have no separate note store). runningAction delegates to toggleStar, toggleShowcase, openSessionNote and the existing sealControl / selectItem callbacks. runningControls lends those same seal controls, status lines and selectBox; runningSelection hosts the one paintSelectBar. No server read, poll, store or second action path.,
     // ]
     function runningEntry(key) {
       const tree=state.tree;if(state.archive || !tree || typeof key!=='string')return null;
       const p=tree.programs.find(p=>p.key===key),it=!p && key.startsWith('s:')?tree.byId.get(key.slice(2)):null;
       const row=it?.row || (!p && (state.sidebarRoots || []).find(row=>'r:'+identityOf(row)===key));
       const markKey=p?'program:'+p.core:row && showcaseKey({key,node:it,row});if(!markKey)return null;
-      return {markKey,starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
+      return {markKey,core:p?.core || null,canSelect:!!p && !!marks,selected:!!p && state.select.cores.has(p.core),
+        starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
         canStar:state.starsAvailable===true,canPin:!!marks && !marks.showcase.gone(),
         noteKey:row && state.sessionNotesAvailable===true?markKey:null,note:row?sessionNote(markKey):'',
         title:p?.title || (it?nodeName(it):displayName(row)),revealKey:key.startsWith('r:')?null:key};
     }
-    async function runningAction(key,action,editor=null) {
+    async function runningAction(key,action,editor=null,host=null) {
       const entry=runningEntry(key);if(!entry)throw Error('That entry is not listed any more');
       if(action==='note')return entry.noteKey?openSessionNote(entry.noteKey,entry.title,editor || noteEditor()):false;
+      if(entry.core && (action==='select' || action.startsWith('program-'))) {
+        const controls=runningControls(key,'menu',host),control=controls.find(node=>action==='select'?node.classList.contains('program-select-item'):node.dataset.sealAction===action);
+        if(!control || control.disabled)return false;
+        const answer=await control.onclick();
+        if(action!=='select' && !answer)throw Error('Seal request was not saved');
+        return true;
+      }
       const star=action==='star',before=star?entry.starred:entry.pinned;
       if(star)await toggleStar(entry.markKey);else if(action==='pin')await toggleShowcase(entry.markKey);else return false;
       const after=runningEntry(key);
       if(after && (star?after.starred:after.pinned)===before)throw Error((star?marks?.stars:marks?.showcase)?.error() || 'The change was not saved');
       return true;
+    }
+    // DOM controls are lent, not reimplemented: their original callbacks still belong to Programs.
+    function runningControls(key,place='menu',host=null) {
+      const entry=runningEntry(key);if(!entry?.core)return place==='menu'?[]:null;
+      if(place==='box')return selectBox(entry.core);
+      const controls=sealControl(entry.core,place==='line'?'line':'menu',undefined,false,host?.dataset.sealVia || SEAL_VIA);
+      return place==='line'?controls:[...controls,selectItem(entry.core,host)].filter(Boolean);
+    }
+    function runningSelection(host,keys=[],shown=true) {
+      const select=state.select,on=select.on && select.host===host && !state.archive;
+      if(on && !shown){if(state.actionMenu && select.bar?.contains(state.actionMenu.home))closeActionMenu();return {on};}
+      if(on){select.hostDrawn=new Set(keys.map(key=>runningEntry(key)?.core).filter(Boolean));paintSelectBar();}
+      return {on};
     }
     // @beacon[
     //   id=opc-pane@recentItems,
@@ -2223,14 +2259,14 @@
     function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
     function pressable(node,action) {
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
-      node.onclick=event=>{event?.stopPropagation?.();action();};
+      node.onclick=event=>{event?.stopPropagation?.();return action();};
       node.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault?.();event.stopPropagation?.();action();}};
     }
     // @beacon[
     //   id=opc-pane@overflowMenu,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One shared global/program/session actions menu: moves the original controls into a viewport-fitted body portal while open, preserving their callbacks and identities. Escape/outside/choice closes; arrow keys navigate, touch scrolling stays native and background list replacements wait until it closes.,
+    //   comment=One shared Programs actions menu, including its selection bar hosted in the Running strip. Moves original controls into their owning document's fitted body portal, preserving callbacks and identities. A cross-document host uses that document's outside / Escape / Tab / resize listeners and active element; closing removes those temporary listeners. Touch scrolling and the held-list rule stay unchanged.,
     // ]
     function overflowMenu(controls,label,cls='') {
       const home=element('span',undefined,'sidebar-overflow'+(cls?' '+cls:'')),button=element('span','⋯','sidebar-menu-toggle'),panel=element('div',undefined,'sidebar-menu-panel');
@@ -2244,8 +2280,17 @@
         control.setAttribute('role','menuitem');panel.append(control);
       }
       const show=()=>{if(state.actionMenu?.button===button){closeActionMenu();return;}closeActionMenu();
-        state.actionMenu={home,button,panel};button.setAttribute('aria-expanded','true');panel.hidden=false;doc.body.append(panel);
-        const r=button.getBoundingClientRect(),width=view?.innerWidth || 400,height=view?.innerHeight || 600,p=panel.getBoundingClientRect();
+        const owner=home.ownerDocument || doc,win=owner.defaultView || view;
+        state.actionMenu={home,button,panel};button.setAttribute('aria-expanded','true');panel.hidden=false;owner.body.append(panel);
+        if(owner!==doc) {
+          panel.classList.add('rs-bulk-menu');
+          const outside=event=>{if(!panel.contains(event.target) && !home.contains(event.target))closeActionMenu();};
+          const key=event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeActionMenu(true);}else if(event.key==='Tab')closeActionMenu();};
+          const resize=()=>closeActionMenu();
+          owner.addEventListener('pointerdown',outside,true);owner.addEventListener('keydown',key,true);win?.addEventListener('resize',resize);
+          state.actionMenu.release=()=>{owner.removeEventListener('pointerdown',outside,true);owner.removeEventListener('keydown',key,true);win?.removeEventListener('resize',resize);};
+        }
+        const r=button.getBoundingClientRect(),width=win?.innerWidth || 400,height=win?.innerHeight || 600,p=panel.getBoundingClientRect();
         panel.style.setProperty('left',Math.max(6,Math.min(r.right-p.width,width-p.width-6))+'px');
         panel.style.setProperty('top',Math.max(6,Math.min(r.bottom+4,height-p.height-6))+'px');
       };
@@ -2253,7 +2298,7 @@
       button.addEventListener?.('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();show();panel.children[0]?.focus?.();}});
       panel.addEventListener?.('click',()=>closeActionMenu(true),true);
       panel.addEventListener?.('keydown',event=>{if(event.key==='Enter' || event.key===' ')closeActionMenu(true);},true);
-      panel.addEventListener?.('keydown',event=>{const items=[...panel.children].filter(n=>!n.disabled && !n.hidden),at=items.indexOf(doc.activeElement);
+      panel.addEventListener?.('keydown',event=>{const items=[...panel.children].filter(n=>!n.disabled && !n.hidden),at=items.indexOf((panel.ownerDocument || doc).activeElement);
         if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();event.stopPropagation();
           items[event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus?.();}
       });
@@ -2261,6 +2306,7 @@
     }
     function closeActionMenu(focus=false) {
       const menu=state.actionMenu;if(!menu)return;state.actionMenu=null;
+      menu.release?.();
       menu.panel.hidden=true;menu.home.append(menu.panel);menu.button.setAttribute('aria-expanded','false');if(focus)menu.button.focus?.();
       if(state.inventoryDirty)settleList();
     }
@@ -2398,7 +2444,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots; a Conductor fork (lin.conductorFork) sits beneath its base by conductorN/conductorId, never in a slot and never naming the program. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -2447,7 +2493,7 @@
       for(const p of programs.values()) {
         p.top.sort((a,b)=>(a.slot?0:1)-(b.slot?0:1) || (a.slot||0)-(b.slot||0) || byCreated(a,b));
         const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
-        const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor');
+        const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor' && m.lin.conductorFork!==true);
         p.conductorListed=!!newest;
         p.title=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,'') || '[ap:'+p.core+']';
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
@@ -2467,6 +2513,7 @@
     // Program liveness stays distinct from activity: Claude not ended, OpenCode busy in this render's map.
     function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row) && !hostActivityFailure(it.row); }
     function nodeRole(it) {
+      if((it.lin || it.row)?.conductorFork===true)return 'conductor-fork'; // a Conductor's fork of itself: never a Manager, a Conductor or a worker
       if(it.backend==='claude')return realRole(it.row);
       const r=it.row;
       return r.kind==='manager'?'manager':r.kind==='conductor'?'conductor':r.kind==='helper'?'helper':r.kind==='subagent'?(it.parent?.lin.kind==='conductor'?'worker':'subagent'):
@@ -2614,7 +2661,20 @@
         time:Number.isFinite(row.time)?row.time:null};
     }
     function rowUuid(row) { const uuid=model.lookupRow(row?.key)?.event.uuid;return typeof uuid==='string' && uuid?uuid:null; }
-    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude', history:archived(s)}; }
+    // The one binding identity a conversation on screen declares: its viewer projection, C1 session key and scope label,
+    // for the owner's viewId and the server's binding grammar (P4/P6/P8 build their targets from it).
+    // @beacon[
+    //   id=opc-pane@bindingIdentity,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=One binding identity for a conversation (viewBinding, descriptorOf, browse): the projection by archived, OpenCode, host or native; the C1 conversationKey; and the scope label of the given scope, else the session's main scope, else its first, else main. Never an adapter identity, a title or a label.,
+    // ]
+    function bindingIdentity(session, scope = null, leaf = null) {
+      const scopes=session?.scopes, chosen=scope || scopes?.find(s=>s.label==='main') || scopes?.[0];
+      return {projection:archived(session)?'history':isOpenCode(session)?'opencode':session?.source==='host'?'host':'native',
+        sessionKey:conversationKey(session),scope:chosen?.label || 'main',leaf};
+    }
+    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude',history:archived(s),...(s?(s.descriptor || describe(s,bindingIdentity(s))):{})}; }
     // @beacon[
     //   id=opc-pane@callTurn,
     //   slice_labels=opc-pane,
@@ -2644,16 +2704,10 @@
     //   id=opc-pane@managerConversation,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=D1's one condition on the desktop: is this conversation a Manager's? A live OpenCode conversation by its server-validated Manager facts; a 📦 History OpenCode copy by the archived row's recorded kind/role/ocRole (never the cleared Send manager claim, a title or a label); a Claude one by its registry role (realRole manager, a History copy's archived host role included) and never a subagent. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
+    //   comment=D1's one condition on the desktop: is this conversation a Manager's? roleFactsOf's single recorded-role rule decides, on a delivered descriptor's roleFacts or on the session's own recorded role, so a live OpenCode conversation, a 📦 History copy and a Claude row all answer from recorded facts, never a title, label, claim, display hint, Send capability or CSS class, and a recorded child is never the main Manager. The ★ list's role hint and the rounds' read/unread (roundReads) both ask it; a conversation whose kind cannot be told is not a Manager (no dots, nothing unread).,
     // ]
-    function recordedOpenCodeManager(s) {
-      return !!s && (s.kind==='manager' || s.role==='Manager' || s.ocRole==='manager' || s.displayRole==='manager');
-    }
-    function managerConversation(s) {
-      if(!s)return false;
-      if(archived(s) && (s.archivedBackend==='opencode' || String(s.key || '').startsWith('opencode:')))return recordedOpenCodeManager(s);
-      return isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
-    }
+    function recordedOpenCodeManager(s) { return managerConversation(s); }
+    function managerConversation(s) { return !!s && roleFactsOf(s.descriptor ? {roleFacts:s.descriptor.roleFacts} : s).isManager; }
     function starContext() {
       const s=state.session;if(!s)return null;
       const manager=managerConversation(s);
@@ -2727,12 +2781,16 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bridge adapter for View, Find the writer, Rounds and stars. Resident Show needs no history; a cold exact target can ask for earlier room under the same intent. Only a current landing scrolls and flashes. A keyed miss reports under the Starred list and a keyed landing clears that line; read-only opens keep Send and drafts untouched.,
+    //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps before beginning either intent, leaving a newer pending jump current, and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
     // ]
-    async function showTurn(turn, intent=beginReadingNavigation()) {
+    async function showTurn(turn, intent=null, viewIntent=null) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
-      const key=typeof turn.key==='string'?turn.key:null,readOnly=!!turn.readOnly;
-      const current=()=>model.isCurrentNavigation(intent);
+      if(Number.isFinite(turn.pressedAt) && turn.pressedAt<selection.snapshot().lastPressAt)return false;
+      intent ??= beginReadingNavigation();
+      viewIntent ||= selection.begin('show');
+      if(!selection.current(viewIntent))return false;
+      const key=typeof turn.key==='string'?turn.key:null,readOnly=true;
+      const current=()=>selection.current(viewIntent) && model.isCurrentNavigation(intent);
       const sameView=()=>identityOf(state.session)===d.identity && (!d.scopeLabel || state.scope?.label===d.scopeLabel);
       if(!current())return false;
       const positional=!key && !turn.uuid, wantedEpoch=turn.epoch ?? (positional?d.fileEpoch:null);
@@ -2751,23 +2809,35 @@
       const resident=sameView() && !!exactRow(snapshot());
       if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
       if(!sameView()) {
-        let opening;
-        if(d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}opening=openOpenCode(d.id,{readOnly});}
+        let opening,exact=false;
+        const history=d.identity.startsWith('history:') || d.backend==='history';
+        if(!history && d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}opening=openOpenCode(d.id,{readOnly,intent:viewIntent});}
         else {
-          const listed=()=>state.inventory.find(r=>identityOf(r)===d.identity && Array.isArray(r.scopes));
-          let row=identityOf(state.session)===d.identity ? state.session : listed();
-          if(!row){await list();if(!current())return false;row=listed();}
-          if(!row && d.parentUuid && d.agentId)row=await sameSession({parentUuid:d.parentUuid,agentId:d.agentId,role:'subagent',source:d.source}).catch(()=>null);
-          if(!current())return false;
-          if(!row){notice((turn.session.title || 'That conversation')+' is not listed any more.',true);return false;}
-          const scope=d.scopeLabel?row.scopes?.find(s=>s.label===d.scopeLabel):null;
-          if(d.scopeLabel && !scope){notice('That conversation scope is not listed any more.',true);return false;}
-          opening=browse(row,scope,null,{readOnly});
+          const supports=r=>identityOf(r)===d.identity && Array.isArray(r?.scopes) && (!d.scopeLabel || r.scopes.some(s=>s.label===d.scopeLabel));
+          const row=supports(state.session)?state.session:state.inventory.find(supports);
+          if(row) {
+            const scope=d.scopeLabel?row.scopes.find(s=>s.label===d.scopeLabel):null;
+            opening=browse(row,scope,null,{readOnly,intent:viewIntent});
+          } else {
+            const projection=history?'history':d.source==='host'?'host':'native';
+            const sessionKey=history?(typeof d.key==='string'?d.key:d.identity.slice(8)):
+              'claude:cc-'+(d.agentId?d.parentUuid:d.uuid)+(d.agentId?'/agent-'+d.agentId:'');
+            const identity={projection,sessionKey,scope:d.scopeLabel || 'main',leaf:null};
+            exact=true;
+            opening=selection.chooseView({...identity,viewId:globalThis.opcConversationSelection.viewIdOf(identity),facts:d},{readOnly,intent:viewIntent});
+          }
         }
-        // browse installs the binding synchronously. Its close invalidates the old
-        // binding's intent; continue on the one we just opened, not a later choice.
-        intent=beginReadingNavigation();
-        await opening;
+        // Resident opens install synchronously; an exact open acquires its binding
+        // first, so its navigation intent must follow the completed open.
+        if(!exact)intent=beginReadingNavigation();
+        const out=await opening;
+        if(!selection.current(viewIntent))return false;
+        if(exact) {
+          if(out.outcome==='missing'){notice('That conversation is not available any more.',true);return false;}
+          if(out.outcome==='unavailable'){notice('That conversation could not be opened: '+out.error,true);return false;}
+          if(out.outcome==='superseded')return false;
+          intent=beginReadingNavigation();
+        }
         if(!current() || !sameView())return false;
       }
       const {epoch,bindingRevision}=snapshot(), viewport=$('history-viewport');
@@ -2868,73 +2938,78 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show a resident starred item without a history read. Retire the prior scroll witness at a new intent, resolve the exact position if needed and delegate to showTurn. Failure reports under the Starred list; a forget tombstone never opens live and Send and drafts stay untouched.,
+    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
-      let intent=beginReadingNavigation();
-      const current=()=>model.isCurrentNavigation(intent),resident=model.lookupItem(key);
-      if(resident && state.session) {
-        showPane('conversation');
-        return showTurn({session:{descriptor:{identity:identityOf(state.session)}},seq:resident.seq,key,readOnly:true},intent);
-      }
-      let where;
-      try{where=await opcItemStars.resolve(key);}catch(e){if(current())starNotice('Cannot find that starred item: '+e.message);return false;}
-      if(!current())return false;
-      showPane('conversation');
-      const live=where.live,title=entry?.label?.title || null,attempted=new Set();let missing=false,failure=null;
+      let where,missing=false,failure=null;
+      const title=entry?.label?.title || null;
+      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
       const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
         isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:'claude',address:[session.sessionRef,scope?.scopeRef]};
-      const turn=async(session,scope=null)=>{
-        if(!current())return false;
-        scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
-        const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
-        let found;
-        try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return false;}
-        if(!current())return false;
-        if(!Number.isSafeInteger(found.seq)){
-          if(found.available && found.complete)missing=true;
-          else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
-          return false;
-        }
-        // A host and its native transcript have the same conversation key but different addresses and row numbers.
-        if(JSON.stringify(readerOf(state.session || {},state.scope))!==address){
-          const opening=browse(session,scope,null,{readOnly:true});
-          intent=beginReadingNavigation();
-          await opening;
-        }
-        if(!current())return false;
-        return showTurn({session:{title,descriptor:{identity:identityOf(session),scopeLabel:scope?.label}},seq:found.seq,key,readOnly:true},intent);
-      };
-      if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
-        if(await turn(state.session,state.scope))return true;
-      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
-      // A copy. The recorded program wins; the star's saved core is only the fallback. The inventory and History rows stay as they were.
-      const withProgram=row=>({...row,program:sessionProgram(row) || savedProgram});
-      if(current() && !state.archive && live?.backend==='opencode')if(await turn({...openCodeSession(live.id),program:savedProgram}))return true;
-      if(current() && !state.archive && live?.backend==='claude') {
-        for(let pass=0;pass<3 && current();pass++) {
-          if(pass)await list(pass===2);
-          if(!current())return false;
-          if(live.agentId) {
-            const row=await sameSession({parentUuid:live.uuid,agentId:live.agentId,role:'subagent',source:'native'}).catch(()=>null);
-            if(row && await turn(withProgram(row)))return true;
-          } else {
-            const rows=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
-              .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0));
-            for(const row of rows)if(await turn(withProgram(row)))return true;
+      const out=await selection.showItem({
+        resident:()=>state.session && model.lookupItem(key)?{session:state.session,scope:state.scope,seq:model.lookupItem(key).seq}:null,
+        locate:async intent=>{
+          const current=()=>selection.current(intent),attempted=new Set();
+          try{where=await opcItemStars.resolve(key);}catch(e){failure=e.message;return null;}
+          if(!current())return null;
+          const turn=async(session,scope=null)=>{
+            if(!current())return null;
+            scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
+            const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return null;attempted.add(address);
+            let found;
+            try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return null;}
+            if(!current())return null;
+            if(!Number.isSafeInteger(found.seq)){
+              if(found.available && found.complete)missing=true;
+              else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
+              return null;
+            }
+            return {session,scope,seq:found.seq};
+          };
+          let found;
+          if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
+            if(found=await turn(state.session,state.scope))return found;
+          const live=where.live;
+          if(current() && !state.archive && live?.backend==='opencode')
+            if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
+          if(current() && !state.archive && live?.backend==='claude') {
+            const target={projection:live.executionId?'host':'native',
+              sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
+            try {
+              const r=await selection.resolveExact(target,{intent});
+              if(!current())return null;
+              if(r.outcome==='ok') {
+                if(found=await turn(sessionFromBinding(target,r.binding,r.descriptor)))return found;
+              } else if(r.outcome!=='missing' && r.error)failure=r.error;
+            } catch(e){failure=e.message;}
           }
+          if(current() && where.history) {
+            try {
+              const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
+              if(!current())return null;
+              const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
+              if(row && (found=await turn({...historySession(row),program:sessionProgram(row) || savedProgram})))return found;
+            } catch(e){if(e.code!==404)failure=e.message;}
+          }
+          return null;
+        },
+        open:(found,intent)=>{
+          showPane('conversation');
+          // A host and its native transcript share a key but not addresses or row numbers.
+          if(JSON.stringify(readerOf(state.session || {},state.scope))!==JSON.stringify(readerOf(found.session,found.scope)))
+            return browse(found.session,found.scope,null,{readOnly:true,intent});
+        },
+        land:(found,intent)=>{
+          showPane('conversation');
+          return showTurn({session:{title,descriptor:{identity:identityOf(found.session),scopeLabel:found.scope?.label}},
+            seq:found.seq,key,readOnly:true},beginReadingNavigation(),intent);
         }
-      }
-      if(current() && where.history) {
-        try {
-          const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
-          const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-          if(row && await turn({...historySession(row),program:sessionProgram(row) || savedProgram}))return true;
-        } catch(e){if(e.code!==404)failure=e.message;}
-      }
-      if(current())starNotice(failure?'Cannot find that starred item: '+failure:missing?
+      });
+      if(out.outcome==='attached')return true;
+      if(out.outcome==='superseded')return false;
+      if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
+        state.archive && where?.live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
@@ -4482,7 +4557,7 @@
       }
       // One level of a tree (a program's first level, or the sessions one session started): each quiet run (quietRuns) is one
       // bar, ▸ Conductors -001 – -025 for numbered Conductors, else ▸ 6 inactive quick workers; a click shows or folds its members.
-      const RUN_WORDS={conductor:'Conductors','lead-seat':'lead seats','quick-worker':'quick workers',helper:'helpers',worker:'workers',manager:'Managers',subagent:'subagents'};
+      const RUN_WORDS={conductor:'Conductors','conductor-fork':'Conductor forks','lead-seat':'lead seats','quick-worker':'quick workers',helper:'helpers',worker:'workers',manager:'Managers',subagent:'subagents'};
       function drawLevel(container,list,entry,runs=quietRuns(list,entry)) {
         const byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
         for(let i=0;i<list.length;i++){
@@ -5097,20 +5172,96 @@
       state.scrollIntent=0;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
+    function viewIdOfSession(session,scope,leaf) {
+      return globalThis.opcConversationSelection.viewIdOf(bindingIdentity(session,scope,leaf));
+    }
+    function autoTargets(session,scope) {
+      scope=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      return (!isOpenCode(session) && !archived(session) && parentEditor && !!scope && scope.label==='main' &&
+        session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
+        (isOpenCode(session) && !!session.managerClaim);
+    }
+    function chooseTarget({target,intent}) {
+      if(isOpenCode(target.session)) {
+        // Attachment idles the presenter, not a deliberate Manager choice's existing validation.
+        // Validate the mounted session, which need not be the fresh object made by openOpenCode.
+        if(selection.attached(target.viewId) && viewIdOfSession(state.session,state.scope,state.leaf)===target.viewId)
+          void validateOpenCodeManager(state.session,state.generation,{autoTarget:true,intent});
+      } else if(ref(target.session.targetRef))useTarget(target.session.targetRef,true);
+    }
+    function settleTarget({target}) {
+      if(!isOpenCode(target.session) && state.session===target.session && !target.session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+    }
     // @beacon[
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top, beneath the newest Manager's family on desktop (inTopSection); browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target, except view-only (readOnly, the ★ list's Show in conversation: state.viewOnly holds that identity through its own reloads, scopes and reconnects until a deliberate ▤ or Manager row click, another conversation or Use as Send / Refine target); History stays read-only and no browsing wakes a process.,
+    //   comment=The desktop open adapter: reject a superseded supplied intent before any shell change, preserve History conversion and the view-only mark, and give cached recorded facts the target's current canonical view identity. Auto-targeting Managers use the owner's target handoff; read-only opens never do. Same-view reselect keeps the loaded model and a deliberate OpenCode Manager choice still validates its Send handoff without presenting again; explicit Reload opens anew. No browsing wakes a process.,
     // ]
-    async function browse(session, scope=null, leaf=null, {readOnly=false}={}) {
-      const childGeneration=state.childGeneration;
-      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
-      if(!state.topManager)state.topManager=selectedManager();
+    function browse(session, scope=null, leaf=null, {readOnly=false,intent=null,reload=false}={}) {
+      if(intent && !selection.current(intent))return Promise.resolve({outcome:'superseded',intent});
       if(archived(session) && session.backend!=='history')session=historySession(session);
       const identity=identityOf(session);
       if(readOnly)state.viewOnly=identity;else if(state.viewOnly && state.viewOnly!==identity)state.viewOnly=null;
       const viewOnly=state.viewOnly===identity;
+      const s=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
+      const target={...bindingIdentity(session,s,leaf),viewId:viewIdOfSession(session,s,leaf),session,shellScope:s,facts:session};
+      // Cached descriptors retain recorded facts across scope changes, not the old scope's view identity.
+      target.facts={...session,descriptor:{...describe(session,target),viewId:target.viewId,sessionKey:target.sessionKey}};
+      return !viewOnly && autoTargets(session,s) ? selection.chooseManager(target,{intent,reload}) :
+        selection.chooseView(target,{readOnly:viewOnly,intent,reload});
+    }
+    // @beacon[
+    //   id=opc-pane@presentSelection,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=The selection owner's presentation adapter: resident opens enter the viewer synchronously; successful exact bindings build the addressed session and mark read-only views before presentation. Refreshed descriptor facts repaint the ribbon only for the same canonical view.,
+    // ]
+    function presentSelection(p) {
+      if(p.phase==='descriptor') {
+        if(state.session && viewIdOfSession(state.session,state.scope,state.leaf)===p.target.viewId) {
+          state.session.descriptor=p.descriptor;ribbon();
+        }
+      } else if(p.phase==='open') {
+        const session=p.target.session || sessionFromBinding(p.target,p.binding,p.descriptor);
+        if(!p.target.session && p.readOnly)state.viewOnly=identityOf(session);
+        return presentView(session,p.target.shellScope || session.scopes[0],p.target.leaf,{readOnly:p.readOnly,intent:p.intent});
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@sessionFromBinding,
+    //   slice_labels=opc-pane,opc-conversation,
+    //   kind=ast,
+    //   comment=Builds the exact read-only viewer session from binding handles and recorded descriptor facts. Claude children retain their own structural identity; History goes through historySession, OpenCode keeps its recorded row facts, and a known saved program survives an uninformative binding.,
+    // ]
+    function sessionFromBinding(target,binding,descriptor) {
+      const title=descriptor.title || target.facts?.title || null;
+      const program=descriptor.program ?? target.facts?.program ?? null;
+      const role=descriptor.roleFacts.role==='unknown'?null:descriptor.roleFacts.role;
+      if(target.projection==='opencode')return {...openCodeSession(target.sessionKey.slice(9)),program};
+      const scopes=[{label:target.scope || 'main',scopeRef:binding.scopeRef}];
+      if(target.projection==='history')return historySession({archived:{key:target.sessionKey},key:target.sessionKey,
+        id:target.sessionKey.startsWith('opencode:')?target.sessionKey.slice(9):null,
+        sessionRef:binding.sessionRef,scopes,title,role,program,descriptor});
+      const key=target.sessionKey.slice('claude:cc-'.length),at=key.indexOf('/agent-');
+      const parentUuid=at<0?null:key.slice(0,at),agentId=at<0?null:key.slice(at+7),uuid=at<0?key:null;
+      return {...(target.facts || {}),sessionRef:binding.sessionRef,scopes,
+        source:target.projection==='host'?'host':target.facts?.source || 'native',
+        executionId:binding.executionId ?? target.facts?.executionId ?? null,generation:binding.generation ?? null,
+        uuid,parentUuid,agentId,role:agentId?'subagent':role,roleSource:descriptor.roleFacts.provenance,
+        title,program,descriptor,targetRef:null};
+    }
+    // @beacon[
+    //   id=opc-pane@presentView,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path under this open's intent. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
+    // ]
+    async function presentView(session,scope,leaf,{readOnly,intent}) {
+      const childGeneration=state.childGeneration;
+      // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
+      if(!state.topManager)state.topManager=selectedManager();
+      const viewOnly=state.viewOnly===identityOf(session);
       if(isOpenCode(session) || archived(session)) {
         // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
         if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
@@ -5127,6 +5278,7 @@
       // Opening a different conversation lands on its newest turn, following, whatever the
       // last one was doing; a reload of the same conversation keeps Dan's choice.
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
+      for(const id of selection.snapshot().attached)selection.detach(id);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
@@ -5137,18 +5289,16 @@
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
-      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=!viewOnly && !isOpenCode(session) && !archived(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session));
-      // Inventory carries session-only authority, so validation starts alongside
-      // the history read, never after a cold replay drain. No text is sent.
-      if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
+      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
       state.leaf=leaf;
       // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
       // an empty or still-loading conversation is still usable as a target.
-      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly}) : null;
+      const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
       await model.open({binding:viewBinding(),viewId:identityOf(session)});
+      if(!selection.current(intent))return {outcome:'superseded'};
+      selection.attach(viewIdOfSession(session,scope,leaf),model);
       if(managerCheck)await managerCheck;
-      if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
+      if(!selection.current(intent))return {outcome:'superseded'};
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
@@ -5156,7 +5306,7 @@
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; until it answers, every capability stays false.,
+    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every Claude capability and identity absent (no targetRef, execution, generation, uuid, parent uuid or agent id), recorded display and role facts only (title else the id; agent/model/folder/parent else null; the listed row's or the given row's role word and kind, and a known program). A row that claims a genuine root Manager (manager:true/kind manager) or a bare sid is marked for the server's full-id validation; the claim never becomes an ocRole or a role fact, manager stays null and every capability stays false until that validation answers.,
     // ]
     function openCodeSession(rowOrId) {
       const given=rowOrId && typeof rowOrId==='object'?rowOrId:null,id=given?given.id:rowOrId;
@@ -5165,10 +5315,13 @@
       const fact=key=>[listed?.[key],given?.[key]].find(v=>typeof v==='string' && v) || null;
       const busy=[listed?.busy,given?.busy].find(v=>typeof v==='boolean');
       const claimed=openCodeManagerClaim(given || listed),claim=claimed?'row':typeof rowOrId==='string'?'id':given?.managerClaim || null;
-      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:claimed?'manager':null;
+      const ocRole=node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:null;
       return {backend:'opencode',source:'opencode',id,sessionRef:id,scopes:[{label:'main',scopeRef:'main'}],
         capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
         title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
+        program:[listed && sessionProgram(listed),given && sessionProgram(given),given?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || '')) || null,
+        role:[listed?.role,given?.role].find(v=>typeof v==='string' && v) || null,
+        kind:[listed?.kind,given?.kind].find(v=>typeof v==='string' && v) || null,
         manager:null,target:null,managerClaim:claim,managerError:null,managerIdentityChanged:false,ocRole};
     }
     // @beacon[
@@ -5236,16 +5389,16 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of a selected OpenCode Manager by its full sid, beside the history read: a genuine root Manager gets its witness, model and per-Manager context, then the parent editor is auto-targeted (not when browse opened it view-only: autoTarget false); any other answer or a failure leaves the conversation exactly view-only and the editor's target untouched. Never launches, resumes, sends or controls anything.,
+    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. Other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
     // ]
-    async function validateOpenCodeManager(session,generation,{autoTarget=true}={}) {
+    async function validateOpenCodeManager(session,generation,{autoTarget=true,intent=null}={}) {
       try {
         const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
-        if(generation!==state.generation || state.session!==session)return false;
+        if(generation!==state.generation || state.session!==session || (intent && !selection.current(intent)))return false;
         if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
         return applyOpenCodeManager(session,data,{autoTarget});
       } catch(e) {
-        if(generation===state.generation && state.session===session) {
+        if(generation===state.generation && state.session===session && (!intent || selection.current(intent))) {
           session.managerError=String(e.message || e).slice(0,200);
           const authority=e.code===409 && (e.status==='not-manager' || e.status==='identity');
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
@@ -5282,14 +5435,14 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar conversation icon, a Manager row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
+    //   comment=The desktop OpenCode entry point: pass the caller's selection intent and read-only policy through both live and History browse paths. A genuine root Manager is GET-validated alongside history; read-only Shows never auto-target. History uses its archived reader, never validation. The phone's sidebar-only page never opens one here.,
     // ]
-    async function openOpenCode(rowOrId,{readOnly=false}={}) {
+    async function openOpenCode(rowOrId,{readOnly=false,intent=null}={}) {
       if(sidebarOnly)return;
-      if(archived(rowOrId))return browse(historySession(rowOrId),null,null,{readOnly}); // a 📦 History row: read-only, never /api/opencode/manager
+      if(archived(rowOrId))return browse(historySession(rowOrId),null,null,{readOnly,intent}); // a 📦 History row: read-only, never /api/opencode/manager
       let session;
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
-      await browse(session,null,null,{readOnly});
+      return browse(session,null,null,{readOnly,intent});
     }
     // How much longer catching up stays silent (≤ 0: its line shows); since is when the first slow read began.
     function catchingUpWait() {
@@ -5366,86 +5519,60 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect reads fresh host handles, adding native history only for the stored conversation actually selected (a child through its parent), then finds that same stable identity and reloads newest Following; automatic renewal never calls it. No selection opens the newest Manager; OpenCode reopens the same ses_ and a 📦 History conversation its same key directly, without any Claude list or fallback. After each await it stops silently if another conversation was opened meanwhile (CV-215): a departed Reconnect never reopens, rebinds or retargets.,
+    //   comment=Deliberate Reconnect allocates its selection intent before acquisition, renews the selected Claude conversation's exact binding and named scope, then reloads newest Following with fresh handles and same-key recorded facts. Only an auto-targeting Manager reads inventory once for its targetRef; neither renewal nor reconnect walks lists for identity. No selection opens the newest Manager; OpenCode and History reopen their same identity directly. Every continuation stops under a newer press; binding failures keep the current view and say why.,
     // ]
     async function reconnect() {
-      if(state.reconnecting)return;state.reconnecting=true;ribbon();
+      if(state.reconnecting)return;
+      const intent=selection.begin('reconnect');
+      state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
-      // CV-215: the conversation this Reconnect stands for. If Dan opens another one while it awaits, it stops.
-      let shown=identityOf(was);
-      const departed=()=>identityOf(state.session)!==shown;
       try {
         if(isOpenCode(was) || archived(was)) {
           const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row);
-          if(departed())return;
+          await browse(row,null,null,{intent,reload:true});
+          if(!selection.current(intent))return;
           notice('Reconnected: '+sessionName(row)+' · its newest turn');
           return;
         }
-        const withHistory=!!was && (role(was)==='subagent'?state.childParent?.source:was.source)!=='host';
-        const before=state.inventoryAt;await list(withHistory);
-        if(departed())return;
-        if(state.inventoryAt===before){await list(withHistory);if(departed())return;} // one retry: another tab may hold the scan
-        const row=was?await sameSession(was):newestManager();
-        if(departed())return;
-        if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
+        let row;
+        if(was) {
+          const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
+            {scope:scopeLabel || 'main'},{intent});
+          if(r.superseded)return;
+          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
+          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
+          // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
+          if(autoTargets(was,was.scopes?.find(s=>s.label===scopeLabel) || null)) {
+            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            if(!selection.current(intent))return;
+          }
+          const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+          const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
+          row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+            generation:r.binding.generation ?? was.generation,
+            scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
+            targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
+        } else {
+          const before=state.inventoryAt;await list();
+          if(!selection.current(intent))return;
+          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
+          row=newestManager();
+          if(!selection.current(intent))return;
+          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
+        }
         // The fold's lines from the old handles start again from neutral; the orange subagent line
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
         message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
         model.setFollow(true);state.newCount=0;
-        shown=identityOf(row);
-        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
-        if(departed())return;
+        await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
+        if(!selection.current(intent))return;
         notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
-      } catch(e) {if(!departed())notice('Reconnect failed: '+e.message,true);}
+      } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
-    }
-    // The same conversation in the freshly read list: its host execution (a newer generation is the
-    // same conversation), its transcript, or a subagent found again under its parent. An OpenCode
-    // conversation is the same ses_, rebuilt without any inventory or subagent read.
-    async function sameSession(was) {
-      if(isOpenCode(was))return openCodeSession(was);
-      if(role(was)!=='subagent')
-        return state.inventory.filter(r=>role(r)!=='subagent' && identityOf(r)===identityOf(was)).sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
-      const parent=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===was.parentUuid).sort((a,b)=>Number(b.source==='host')-Number(a.source==='host'))[0];
-      if(!parent)return null;
-      let cursor=null;
-      for(let i=0;i<64;i++) {
-        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));envelope(data);
-        const hit=listField(data.sessions,'subagents').find(r=>r && identityOf(r)===identityOf(was) && ref(r.sessionRef) && Array.isArray(r.scopes));
-        if(hit)return hit;
-        if(!data.hasMore || !ref(data.nextCursor))break;cursor=data.nextCursor;
-      }
-      return null;
-    }
-    // Exact binding first. For a Claude host/native view, a non-ok answer other than missing keeps the
-    // legacy list re-acquisition reachable (ruling [ap:TQF0XO]; R2 [ap:R9EB5M]); U23/U28 own its removal.
-    // @beacon[
-    //   id=opc-pane@renewIdentity,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Exact binding first; a Claude non-ok answer other than missing keeps the ruled legacy list re-acquisition; never browses, resets, targets or throws.,
-    // ]
-    async function renewIdentity(identity, scope) {
-      const answer = await pageReader.resolveBinding(identity, scope);
-      const was = state.session;
-      if (answer.outcome === 'ok' || answer.outcome === 'missing' || !was || isOpenCode(was) || archived(was) ||
-        conversationKey(was) !== identity.sessionKey) return answer;
-      try {
-        const withHistory = (role(was)==='subagent' ? state.childParent?.source : was.source) !== 'host';
-        const before = state.inventoryAt; await list(withHistory);
-        if (state.inventoryAt === before) return answer;
-        const row = await sameSession(was).catch(() => null);
-        const s = row?.scopes?.find(x => x.label === scope?.scope) || row?.scopes?.find(x => x.label === 'main') || row?.scopes?.[0];
-        if (!row || !s) return answer;
-        return {outcome:'ok', descriptor:null, error:null, binding:{projection:identity.projection, sessionKey:identity.sessionKey,
-          sessionRef:row.sessionRef, scopeRef:s.scopeRef, fileEpoch:null, leaf:null,
-          executionId:row.executionId ?? null, generation:Number.isSafeInteger(row.generation) ? row.generation : null}};
-      } catch { return answer; }
     }
     // With nothing selected: the newest Manager (a live one first).
     function newestManager() {
@@ -5463,26 +5590,33 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Thin delegate: a pending model renewal retries at the existing poll; the model owns the exact identity read, repair, whole-source proof and single commit.,
+    //   comment=Thin delegate: a pending model renewal retries at the existing poll through the selection owner's exact binding read and captured press intent, with no list fallback. The model keeps ownership of repair, whole-source proof and the single commit.,
     // ]
     async function resync() {
       if(!snapshot().renewal || state.reconnecting)return;
       return model.resync('poll');
     }
+    // @beacon[
+    //   id=opc-pane@browseUuid,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Launch-open adapter: allocate the view intent before one inventory read on a miss, then open only if that press is still current and the host row is not already shown. No late launch reply can override a newer choice.,
+    // ]
     async function browseUuid(uuid) {
+      const intent=selection.begin('view');
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
-      if(!row){await list();row=find();}
-      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
+      if(!row){await list();if(!selection.current(intent))return;row=find();}
+      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row,null,null,{intent});
     }
     // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
     // cursor or a position (never scope/leaf/target).
     function viewBinding() {
-      const hist=archived(state.session),oc=isOpenCode(state.session);
+      const hist=archived(state.session),oc=isOpenCode(state.session),identity=bindingIdentity(state.session,state.scope,state.leaf);
       return {backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,
-        projection:hist?'history':oc?'opencode':state.session.source==='host'?'host':'native',
-        sessionKey:conversationKey(state.session),scope:state.scope?.label || 'main',
+        projection:identity.projection,
+        sessionKey:identity.sessionKey,scope:identity.scope,
         key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
     }
     function address(cursor) {
@@ -7031,7 +7165,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Reload explicitly reopens through the selection owner rather than attaching the shown view. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7136,7 +7270,7 @@
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
-      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope);};
+      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
       $('history-target').onclick=()=>useTarget();
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
@@ -7256,7 +7390,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
       selectMode,bulkPlan,bulkRun};
   }
@@ -7272,7 +7406,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

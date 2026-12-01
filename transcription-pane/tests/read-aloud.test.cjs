@@ -213,7 +213,7 @@ test('an item key carries the backend, conversation, message and part, defaultin
 
 // The pop-over's speed control over a minimal fake page: just enough DOM for open(), an Audio stub that records its
 // rates, and a fetch that answers a saved reading, so the select is exercised as the user's tap reaches it.
-function fakePage({ duration = 3 } = {}) {
+function fakePage({ duration = 3, phone = false, sourceDuration = null } = {}) {
   class Node {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.parent = null; this.attrs = {}; this.dataset = {};
@@ -228,6 +228,8 @@ function fakePage({ duration = 3 } = {}) {
     setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v); }
     getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
     append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
+    prepend(...nodes) { for (const n of nodes) n.parent = this; this.children.unshift(...nodes); }
+    after(node) { node.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, node); }
     replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); this.parent = null; }
     addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
@@ -245,18 +247,31 @@ function fakePage({ duration = 3 } = {}) {
   }
   const audios = [];
   class Audio {
+    get src() { return this._src || ''; }
+    set src(value) { this._src = value; const seconds = sourceDuration?.(value); if (seconds > 0) this.duration = seconds; }
     constructor() { this.src = ''; this.readyState = 1; this.duration = duration; this.currentTime = 0; this.paused = true; this.ended = false;
       this.playbackRate = 1; this.defaultPlaybackRate = 1; audios.push(this); }
-    play() { this.paused = false; this.ended = false; this.onplay?.(); return Promise.resolve(); }
+    play() { (this.plays ||= []).push({ src: this.src, at: this.currentTime });
+      if (this.playError) { const error = this.playError; this.playError = null; return Promise.reject(error); }
+      this.paused = false; this.ended = false; this.onplay?.(); return Promise.resolve(); }
     pause() { this.paused = true; this.onpause?.(); }
     removeAttribute() { this.src = ''; }
     load() {}
     addEventListener() {}
     removeEventListener() {}
   }
-  const win = { Audio, getSelection: () => '', prompt: () => null };
+  const winListeners = {};
+  const win = { Audio, getSelection: () => '', prompt: () => null,
+    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter(f => f !== fn); },
+    fire(type) { for (const fn of winListeners[type] || []) fn(); } };
   const body = new Node('body');
-  const doc = { defaultView: win, body, createElement: tag => new Node(tag), addEventListener() {}, removeEventListener() {} };
+  const listeners = {};
+  const doc = { defaultView: win, body, hidden: false, createElement: tag => new Node(tag),
+    getElementById: id => phone && id === 'm-mic' ? {} : null,
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(f => f !== fn); },
+    fire(type) { for (const fn of listeners[type] || []) fn(); } };
   const item = { id: 'item-1', text: 'Hello there.', sourceHash: 'x', chunks: [{ text: 'Hello there.', chars: 12, seconds: 3, cached: true }] };
   const fetch = async (url) => {
     if (String(url).startsWith('/api/read-aloud/item')) return { ok: true, json: async () => ({ found: true, item, config: { configured: true, playbackRate: 1.35 } }) };
@@ -265,16 +280,214 @@ function fakePage({ duration = 3 } = {}) {
   return { doc, body, audios, fetch, win, Node };
 }
 
-function bootPage(saved = {}) {
-  const page = fakePage(), store = storage(saved);
+function bootPage(saved = {}, options = {}) {
+  const page = fakePage(options), store = storage(saved);
   const context = { btoa, localStorage: store, fetch: page.fetch, Blob, URL, crypto: globalThis.crypto, TextEncoder,
-    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout };
+    AbortController, URLSearchParams, setInterval, clearInterval, setTimeout, clearTimeout, navigator: options.navigator,
+    opcDictation: options.dictation };
+  if (options.document) {
+    context.document = page.doc;
+    // Startup only looks for marked settings hosts; the minimal selector stub handles classes, not attributes.
+    page.doc.querySelectorAll = () => [];
+  }
   vm.createContext(context);
   vm.runInContext(defaults + '\n' + core + '\n' + settings + '\n' + contextService + '\n' + readAloud, context, { filename: 'read-aloud.vm.js' });
-  return { api: context.opcReadAloud, store, page };
+  return { api: context.opcReadAloud, store, page, context };
 }
 
 async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+test('continuity: the actual sheet recovers on foreground and pageshow without overriding native Pause or Stop', async () => {
+  const actions = {};
+  const f = bootPage({}, { navigator: { audioSession: { type: 'auto' }, mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } });
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c', message: 'foreground', text: 'Exact words.' });
+    await settle();
+    const audio = view.audio, source = audio.src;
+    audio.currentTime = 1.25; f.page.doc.hidden = true; f.page.doc.fire('visibilitychange'); audio.pause();
+    const plays = audio.plays.length;
+    f.page.doc.hidden = false; f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.src, source); assert.equal(audio.currentTime, 1.25);
+    assert.equal(audio.plays.length, plays + 1); assert.equal(audio.paused, false);
+    actions.pause();
+    f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.paused, true); assert.equal(audio.plays.length, plays + 1);
+    actions.play(); await settle(); assert.equal(audio.paused, false);
+    actions.stop(); await settle();
+    assert.equal(f.api.current, null);
+    assert.ok(Object.values(actions).every(value => value === null), 'closing releases only this sheet’s registered actions');
+    const stopped = audio.plays.length;
+    f.page.doc.fire('visibilitychange'); f.page.win.fire('pageshow'); await settle();
+    assert.equal(audio.plays.length, stopped);
+  } finally { f.api.close(); }
+});
+
+test('continuity: native Pause while a saved reading is loading prevents its first automatic play', async () => {
+  const actions = {}, f = bootPage({}, { navigator: { mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } });
+  let release;
+  const fetch = f.context.fetch;
+  f.context.fetch = (url, init) => String(url).startsWith('/api/read-aloud/item?')
+    ? new Promise(resolve => { release = () => resolve(fetch(url, init)); }) : fetch(url, init);
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c', message: 'held', text: 'Exact words.' });
+    actions.pause(); release(); await settle();
+    assert.ok(view.player); assert.equal(view.audio.paused, true); assert.equal(view.player.playing, false);
+    actions.play(); await settle(); assert.equal(view.audio.paused, false);
+  } finally { f.api.close(); }
+});
+
+for (const heldCue of [false, true]) test('continuity: foreground return releases an interrupted optional lead-in' + (heldCue ? ' whose fetch is still pending' : ' that already started'), async () => {
+  const rig = documentRig({ holdCue: heldCue, saved: { pane_read_aloud_lead_ins_v1: 'on' }, seconds: 30 });
+  const spec = { ...NATIVE, text: 'Exact body words.', part: 'text' };
+  rig.save(spec);
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => heldCue ? rig.cueWaits.length === 1 && view.player : rig.urls.get(view.audio.src)?.role === 'cue');
+    rig.page.doc.hidden = true; rig.page.doc.fire('visibilitychange'); view.audio.pause();
+    rig.page.doc.hidden = false; rig.page.doc.fire('visibilitychange'); await settle();
+    await until(() => rig.urls.get(view.audio.src)?.role === 'reading' && view.player.playing);
+    const source = view.audio.src;
+    if (heldCue) { rig.cueWaits[0].release(); await settle(); }
+    assert.equal(view.audio.src, source); assert.equal(rig.page.audios.length, 1);
+    assert.equal(view.item.text, '## Saved topic\n\nExact saved words.');
+    assert.equal(rig.posts.length, 0);
+  } finally { rig.close(); await settle(); }
+});
+
+test('speaker route defaults before unlock and every body play, with one live choice in player and phone settings', async () => {
+  const calls = [], session = { get type() { return this.value; }, set type(v) { this.value = v; calls.push(v); } };
+  const f = bootPage({}, { phone: true, navigator: { audioSession: session }, document: true });
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'route', text: 'Hello.' });
+    assert.equal(session.type, 'playback', 'policy is requested synchronously before the unlock');
+    const first = f.page.body.querySelector('.ra-route-toggle');
+    assert.equal(first.textContent, 'Loud speaker');
+    assert.equal(first.attrs['aria-pressed'], 'false');
+    await settle();
+    assert.ok(view.player.playing);
+    const host = new f.page.Node('div'); f.page.body.append(host);
+    f.api.settingsPanel(host, { doc: f.page.doc });
+    assert.equal(f.page.body.querySelectorAll('.ra-route-toggle').length, 2);
+    first.onclick();
+    assert.equal(session.type, 'play-and-record');
+    assert.equal(f.store.getItem('pane_read_aloud_route_v1'), 'earpiece');
+    assert.ok(f.page.body.querySelectorAll('.ra-route-toggle').every(n => n.textContent === 'Earpiece requested'));
+    assert.match(f.page.body.querySelector('.ra-route-note').textContent, /cannot force or verify the earpiece/);
+    const audio = f.page.audios[0];
+    assert.equal(audio.paused, false, 'switching route never restarts or pauses the reading');
+    assert.equal(f.page.audios.length, 1);
+    first.onclick();
+    session.value = 'play-and-record';  // an interruption changed platform state
+    f.page.doc.fire('visibilitychange');
+    assert.equal(session.type, 'playback', 'foreground return restores the chosen policy');
+    f.page.doc.fire('visibilitychange');  // the requested type can stay unchanged while iOS changes the underlying route
+    assert.deepEqual(calls.slice(-2), ['auto', 'playback'], 'recovery forces WebKit to reapply an unchanged override');
+    view.player.toggle(); session.value = 'play-and-record'; view.player.toggle(); await settle();
+    assert.equal(session.type, 'playback', 'resume reapplies it too');
+    session.value = 'play-and-record'; view.player.restart(); await settle();
+    assert.equal(session.type, 'playback', 'restart also uses the same owner');
+    assert.ok(calls.filter(v => v === 'playback').length >= 5);
+  } finally { f.api.close(); }
+});
+
+test('earpiece preference survives reload without acquiring a microphone; unsupported or refused routing remains honest', async () => {
+  for (const navigator of [undefined, { audioSession: { get type() { return 'auto'; }, set type(_) { throw Error('refused'); } } },
+    { audioSession: { get type() { return 'auto'; }, set type(_) {} } }]) {
+    const f = bootPage({ pane_read_aloud_route_v1: 'earpiece' }, { phone: true, navigator });
+    try {
+      f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'route', text: 'Hello.' });
+      await settle();
+      assert.equal(f.api.audioRoute(), 'earpiece');
+      assert.equal(f.page.body.querySelector('.ra-route-toggle').textContent, 'Earpiece requested');
+      assert.match(f.page.body.querySelector('.ra-route-note').textContent, /cannot select|refused|did not accept/);
+      assert.equal(f.page.audios[0].paused, false, 'a routing limitation never refuses otherwise usable speech');
+      assert.equal(f.page.audios.length, 1);
+    } finally { f.api.close(); }
+  }
+  const f = bootPage();
+  f.context.localStorage = { getItem() { throw Error('storage unavailable'); }, setItem() { throw Error('storage unavailable'); } };
+  assert.equal(f.api.audioRoute(), 'speaker');
+  f.api.chooseAudioRoute('earpiece');
+  assert.equal(f.api.audioRoute(), 'earpiece', 'an unavailable store still permits a choice for this page');
+});
+
+test('audible playback waits for the microphone handoff; close during that wait cannot start stale speech', async () => {
+  for (const close of [false, true]) {
+    let release, handoffs = 0;
+    const held = new Promise(resolve => { release = resolve; });
+    const writes = [], session = { value: 'auto', get type() { return this.value; }, set type(value) { this.value = value; writes.push(value); } };
+    const f = bootPage({}, { navigator: { audioSession: session }, dictation: { preparePlayback() { handoffs++; return held; } } });
+    const audioPlays = [];
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'gate', text: 'Hello.' });
+    assert.deepEqual(writes, [], 'do not change session type while the microphone is still flushing');
+    const audio = f.page.audios[0], play = audio.play.bind(audio);
+    audio.play = () => { audioPlays.push({ src: audio.src, type: session.type }); return play(); };
+    await settle();
+    assert.equal(audioPlays.length, 0, 'only the synchronous silent unlock ran before the mic released');
+    assert.ok(handoffs >= 2, 'open and the actual part both consult the recorder');
+    if (close) f.api.close();
+    session.type = 'play-and-record';
+    release(); await settle();
+    assert.equal(audioPlays.length, close ? 0 : 1);
+    if (!close) {
+      assert.equal(audioPlays[0].type, 'playback');
+      assert.ok(view.player.playing);
+      f.api.close();
+    }
+  }
+});
+
+test('a genuine enumerated receiver uses setSinkId on the same element, and Speaker clears that sink', async () => {
+  let enumerations = 0;
+  const f = bootPage({}, { phone: true, navigator: { audioSession: { type: 'auto' }, mediaDevices: {
+    enumerateDevices: async () => { enumerations++; return [{ kind: 'audioinput', label: 'Receiver microphone', deviceId: 'not-an-output' },
+      { kind: 'audiooutput', label: 'Earpiece Speaker', deviceId: 'receiver-output' }]; },
+  } } });
+  const sinks = [];
+  f.page.win.Audio.prototype.setSinkId = async function(id) { sinks.push(id); this.sinkId = id; };
+  try {
+    const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'sinks', text: 'Hello.' });
+    await settle();
+    assert.equal(enumerations, 0, 'the default does not need device permission or enumeration');
+    const audio = view.audio, src = audio.src;
+    f.api.chooseAudioRoute('earpiece'); await settle();
+    assert.deepEqual(sinks, ['receiver-output']);
+    assert.equal(audio.sinkId, 'receiver-output');
+    assert.match(f.page.body.querySelector('.ra-route-note').textContent, /Earpiece output accepted/);
+    assert.equal(f.context.navigator.audioSession.type, 'play-and-record');
+    f.api.chooseAudioRoute('speaker'); await settle();
+    assert.deepEqual(sinks, ['receiver-output', '']);
+    assert.equal(audio.src, src);
+    assert.equal(f.page.audios.length, 1);
+    assert.equal(f.context.navigator.audioSession.type, 'playback');
+  } finally { f.api.close(); }
+});
+
+test('missing and refused receiver outputs are disclosed, and a delayed sink selection cannot beat a later Speaker tap', async () => {
+  for (const mode of ['missing', 'refused', 'delayed']) {
+    let release;
+    const f = bootPage({}, { phone: true, navigator: { audioSession: { type: 'auto' }, mediaDevices: {
+      enumerateDevices: async () => mode === 'missing' ? [] : [{ kind: 'audiooutput', label: 'Receiver', deviceId: 'receiver' }],
+    } } });
+    f.page.win.Audio.prototype.setSinkId = async function(id) {
+      if (mode === 'refused') throw Error('not permitted');
+      if (id && mode === 'delayed') await new Promise(resolve => { release = resolve; });
+      this.sinkId = id;
+    };
+    try {
+      const view = f.api.open({ doc: f.page.doc, backend: 'claude', conversation: 'c1', message: 'sinks', text: 'Hello.' });
+      await settle();
+      f.api.chooseAudioRoute('earpiece'); await settle();
+      if (mode === 'delayed') {
+        f.api.chooseAudioRoute('speaker'); release(); await settle();
+        assert.equal(view.audio.sinkId, '');
+        assert.equal(f.page.body.querySelector('.ra-route-toggle').textContent, 'Loud speaker');
+        assert.doesNotMatch(f.page.body.querySelector('.ra-route-note').textContent, /Earpiece output accepted/);
+      } else assert.match(f.page.body.querySelector('.ra-route-note').textContent, /No earpiece output|could not select/);
+      assert.ok(view.player.playing, 'a limited receiver selector does not stop usable audio');
+    } finally { f.api.close(); }
+  }
+});
 
 test('the speed select is enabled from the moment the pop-over opens, set to 1.35× by default', async () => {
   const f = bootPage();
@@ -467,7 +680,8 @@ test('phone/pop-over prompt reset removes only Read Aloud overrides and never re
 });
 
 const VIEW = { configured: true, key: { set: true, masked: '…WXYZ' }, voiceId: 'v-old', voiceName: 'Rachel', modelId: 'eleven_multilingual_v2',
-  defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: null,
+  configPath: '/private-fixture/elevenlabs.json',
+  defaultModelId: 'eleven_multilingual_v2', rewrite: { provider: null, model: null }, voices: [{ id: 'v-old', name: 'Rachel' }],
   models: [{ id: 'eleven_multilingual_v2', name: 'Eleven Multilingual v2' }, { id: 'eleven_v3', name: 'Eleven v3' }], modelsFromAccount: false };
 
 test('the settings section reads nothing until opened, then shows the masked key and today\'s choices', async () => {
@@ -503,6 +717,73 @@ test('↻ Load voices fills the picker from the account and a pick is saved serv
   await settle();
   assert.deepEqual(plain(f.calls.at(-1)), { url: '/api/read-aloud/settings', method: 'POST', body: { schemaVersion: 1, voiceId: 'v-a', voiceName: 'Adam' } });
   assert.equal(host.querySelector('.ra-set-status').textContent, 'Voice Adam saved');
+});
+
+test('voice settings: an uncached account list loads automatically on opening, with a real saved choice and configuration home', async () => {
+  const loaded = { ...VIEW, voices: [{ id: 'v-old', name: 'Rachel' }, { id: 'v-new', name: 'Narrator' }] };
+  const f = settingsPage({ '/api/read-aloud/settings': { ...VIEW, voices: null },
+    '/api/read-aloud/settings/catalog': loaded });
+  const host = f.page.doc.createElement('div');
+  f.api.settingsPanel(host, { doc: f.page.doc, open: true }); await settle();
+  assert.deepEqual(f.calls.map(call => call.method + ' ' + call.url),
+    ['GET /api/read-aloud/settings', 'POST /api/read-aloud/settings/catalog']);
+  assert.deepEqual(host.querySelector('.ra-set-voice').children.map(option => option.textContent), ['Rachel', 'Narrator']);
+  assert.equal(host.querySelector('.ra-set-voice').value, 'v-old');
+  assert.match(host.querySelector('.ra-set-config-location').textContent, /private-fixture\/elevenlabs\.json/);
+  assert.match(host.querySelector('.ra-set-voice-status').textContent, /2 account voices/);
+});
+
+test('voice settings: unavailable or malformed voice lists keep the saved choice and the last-good account list', async () => {
+  for (const response of [{ status: 'tts-unavailable', error: 'Account offline' }, {}]) {
+    const f = settingsPage({ '/api/read-aloud/settings': VIEW, '/api/read-aloud/settings/catalog': response });
+    const host = f.page.doc.createElement('div');
+    const panel = f.api.settingsPanel(host, { doc: f.page.doc, open: true }); await settle();
+    host.all().find(node => node.textContent === '↻ Load voices').onclick(); await settle();
+    assert.equal(panel.view.voiceId, 'v-old');
+    assert.equal(host.querySelector('.ra-set-voice').value, 'v-old');
+    assert.deepEqual(host.querySelector('.ra-set-voice').children.map(option => option.textContent), ['Rachel']);
+    assert.match(host.querySelector('.ra-set-voice-status').textContent, /unavailable.*saved choice.*kept/i);
+    assert.equal(host.querySelector('.ra-set-voice').disabled, false);
+  }
+});
+
+test('voice settings: a successful voice save changes future cues without replacing current speech or saved readings', async () => {
+  let selected = 'voice-a';
+  const rig = documentRig({ cueVoice: () => selected, seconds: 30,
+    saved: { pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on' } });
+  const first = { ...NATIVE, time: null, message: 'voice-before', text: 'First source.' };
+  const next = { ...NATIVE, time: null, message: 'voice-after', text: 'New source after the voice save.' };
+  rig.save(first);
+  const originalFetch = rig.context.fetch;
+  rig.context.fetch = (url, init = {}) => {
+    if (String(url) !== '/api/read-aloud/settings') return originalFetch(url, init);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (body?.voiceId) selected = body.voiceId;
+    return rig.json({ ...VIEW, voiceId: selected, voiceName: selected === 'voice-a' ? 'Alpha' : 'Beta',
+      voices: [{ id: 'voice-a', name: 'Alpha' }, { id: 'voice-b', name: 'Beta' }] });
+  };
+  const playlist = { kind: 'rounds', state: () => ({ next: true, labels: { next: 'Next', markNext: 'Read & next' } }), go() {} };
+  let view = rig.api.open({ ...first, doc: rig.page.doc, playlist });
+  try {
+    await u60Body(rig, view); endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    const oldCue = view.audio.src, oldWords = view.item.text;
+    assert.equal(rig.urls.get(oldCue).selectedVoice, 'voice-a');
+    const host = rig.page.doc.createElement('div'); rig.page.body.append(host);
+    rig.api.settingsPanel(host, { doc: rig.page.doc, open: true }); await settle();
+    const select = host.querySelector('.ra-set-voice'); select.value = 'voice-b'; select.onchange(); await settle();
+    assert.equal(selected, 'voice-b');
+    assert.match(host.querySelector('.ra-set-status').textContent, /Voice Beta saved/);
+    assert.equal(view.audio.src, oldCue, 'the settings save never interrupts or replaces current speech');
+    assert.equal(view.item.text, oldWords);
+    rig.save(next);
+    view = rig.api.open({ ...next, audio: view.audio, doc: rig.page.doc, playlist });
+    await u60Body(rig, view); endPageAudio(view.audio);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
+    assert.equal(rig.urls.get(view.audio.src).selectedVoice, 'voice-b', 'there is no stale page-global countdown clip');
+    assert.ok(rig.revoked.includes(oldCue), 'the previous cue URL is released by its owner');
+    assert.equal(rig.page.audios.length, 1);
+  } finally { rig.close(); await settle(); }
 });
 
 test('a pasted key is sent once and cleared from the field; the rewrite model saves provider and model', async () => {
@@ -878,6 +1159,55 @@ function bootWith(fetch, page = null, overrides = {}, saved = {}) {
 }
 async function until(cond) { for (let i = 0; i < 400 && !cond(); i++) await settle(); assert.ok(cond(), 'condition never held'); }
 const SPEC = { backend: 'claude', conversation: 'c1', message: 'm1', text: LONG, contextNote: 'none' };
+
+function suspendedProducer() {
+  let clock = 1000, serial = 0;
+  const intervals = new Map(), visibility = new Set(), p = pipeline(), release = p.hold(1);
+  const doc = { hidden: false,
+    addEventListener(type, fn) { if (type === 'visibilitychange') visibility.add(fn); },
+    removeEventListener(type, fn) { if (type === 'visibilitychange') visibility.delete(fn); } };
+  class ClockDate extends Date { static now() { return clock; } }
+  const f = bootWith(p.fetch, null, { Date: ClockDate, DOMException,
+    setInterval(fn, ms) { const id = ++serial; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); } });
+  const job = f.api.rewrite({ ...SPEC, doc });
+  return { p, job, release,
+    visibility(on) { doc.hidden = !on; for (const fn of visibility) fn(); },
+    elapsed(ms) { clock += ms; for (const timer of [...intervals.values()]) if (timer.ms === 500) timer.fn(); },
+    listeners: () => visibility.size };
+}
+
+test('continuity producer: a suspended page does not spend a pass deadline and lose its remaining blocks', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  assert.equal(r.p.posts.length, 1);
+  r.visibility(false); r.elapsed(10 * 60 * 1000); r.visibility(true);
+  r.release();
+  const reply = await r.job.promise;
+  assert.equal(reply.item.complete, true);
+  assert.equal(r.p.posts.length, r.p.calls.length, 'every pass is saved exactly once');
+  assert.equal(r.p.posts[1].segment, 1, 'continuation keeps the same producer rather than restarting segment zero');
+  assert.equal(r.listeners(), 0);
+});
+
+test('continuity producer: the visible-time limit still stops a stuck pass', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  r.elapsed(181000); r.release();
+  await assert.rejects(r.job.promise, /time limit/);
+  assert.equal(r.p.posts.length, 1);
+  assert.equal(r.listeners(), 0);
+});
+
+test('continuity producer: explicit Cancel while hidden still aborts instead of resuming the job', async () => {
+  const r = suspendedProducer();
+  await until(() => r.p.calls.length === 2);
+  r.visibility(false); r.elapsed(600000); r.job.controller.abort(); r.visibility(true); r.release();
+  await assert.rejects(r.job.promise, /Cancelled/);
+  assert.equal(r.job.controller.signal.aborted, true);
+  assert.equal(r.p.posts.length, 1);
+  assert.equal(r.listeners(), 0);
+});
 
 test('pass seams keep one active heading hierarchy without repeating or deleting prose', () => {
   const { api } = boot();
@@ -1362,11 +1692,15 @@ for (const hasNext of [false, true]) test('U58 W2: captured open player rejects 
   } finally { f.api.close(); }
 });
 
-test('U58 W2 compatibility: preparation and the fixed Auto-play cue remain old unpinned audio callers', async () => {
-  const p = pipeline(), requests = [], page = fakePage();
+test('U58 W2 compatibility: preparation remains unpinned and Auto-play cues use the current-voice cache route', async () => {
+  const p = pipeline(), requests = [], cues = [], page = fakePage();
   p.replace({ sourceHash: 'a'.repeat(64) });
   const fetch = (url, init) => {
     if (String(url) === '/api/read-aloud/audio') requests.push(JSON.parse(init.body));
+    if (String(url) === '/api/read-aloud/cue') {
+      cues.push(JSON.parse(init.body));
+      return Promise.resolve({ ok: true, blob: async () => new Blob(['inert cue']) });
+    }
     return p.fetch(url, init);
   };
   const f = autoPolicyRig(fetch, page, true), prepared = f.api.prepare({ ...SPEC, text: 'A saved reply.' });
@@ -1378,7 +1712,7 @@ test('U58 W2 compatibility: preparation and the fixed Auto-play cue remain old u
     assert.deepEqual(requests[1].generation, { createdAt: view.item.createdAt, sourceHash: view.item.sourceHash });
     endPageAudio(view.audio); await settle();
     assert.equal(f.countdown().hidden, false);
-    assert.deepEqual(requests.at(-1), { schemaVersion: 1, id: 'item-1', chunk: 0 }, 'the legacy fixed cue has no captured reading to pin');
+    assert.deepEqual(cues.at(-1), { schemaVersion: 1, text: 'Next unread in five seconds.' }, 'the server chooses the current synthesis voice');
     assert.equal(p.posts.length, 0, 'no save or rewrite was needed');
     assert.deepEqual(f.marks, [], 'warming and the cue do not mark');
   } finally { prepared.cancel(); f.api.close(); }
@@ -1902,7 +2236,10 @@ function documentText(count = 4, chars = 23000) {
   return Array.from({ length: count }, (_, i) => '# Topic ' + (i + 1) + '\n\n' + ('Topic ' + (i + 1) + ' has exact words. ').repeat(Math.ceil(chars / 25)).slice(0, chars) + '\n\n').join('');
 }
 function documentRig(options = {}) {
-  const page = fakePage({ duration: options.seconds || 1800 }), items = options.items || new Map(), urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const urls = new Map(), revoked = [], requests = [], intervals = new Map();
+  const page = fakePage({ duration: options.seconds || 1800, phone: options.phone,
+    sourceDuration: url => options.voiceSeconds?.[urls.get(url)?.request?.voiceId || 'voice-a'] }), items = options.items || new Map();
+  let voiceSettings = options.settingsView;
   const titleWaits = [], cueWaits = [], audioWaits = [], providerWaits = [], posts = [], warms = [];
   let api, context, serial = 0, interval = 0, providers = 0;
   const json = data => ({ ok: true, status: 200, json: async () => plain(data) });
@@ -1930,13 +2267,18 @@ function documentRig(options = {}) {
     if (path === '/api/read-aloud/cue') {
       const make = () => {
         if (options.failCue) return bad('optional cue failed');
-        const blob = new Blob(['inert cue']); blob.role = 'cue';
+        const blob = new Blob(['inert cue']); blob.role = 'cue'; blob.selectedVoice = options.cueVoice?.();
         return { ok: true, blob: async () => blob };
       };
       if (options.holdCue) { const gate = held(); cueWaits.push({ ...gate, release: () => gate.resolve(make()) }); return gate.promise; }
       return make();
     }
-    if (path === '/api/read-aloud/settings') return json({ rewrite: null, configured: true });
+    if (path === '/api/read-aloud/settings') {
+      if (body?.voiceId && options.failSettings) return bad('Preference save failed.');
+      if (body && voiceSettings) voiceSettings = { ...voiceSettings, ...body };
+      return json(voiceSettings || { rewrite: null, configured: true });
+    }
+    if (path === '/api/read-aloud/settings/catalog') return options.failCatalog ? bad('Account list is offline.') : json(voiceSettings);
     if (path.startsWith('/api/read-aloud/context?')) return json({ text: '[USER]\nEarlier native context.', bytes: 29, turns: 1, historyBoundaries: [] });
     if (path.startsWith('https://openrouter.ai/')) {
       const number = providers++, content = '## Spoken topic ' + number + '\n\nExact spoken words ' + number + '.';
@@ -1991,6 +2333,251 @@ function documentRig(options = {}) {
 const NATIVE = { backend: 'claude', conversation: 'native-conversation', message: 'native-message', part: 'thinking:2',
   itemKey: 'item:server-stamped@native', readKey: 'round:server-stamped@native', time: 1794050100,
   contextQuery: { backend: 'claude', targetRef: 'captured-native-target', before: 'native-before-cut' } };
+
+const LIVE_VOICES = { ...VIEW, voiceId: 'voice-b', voiceName: 'Beta',
+  voices: [{ id: 'voice-a', name: 'Alpha' }, { id: 'voice-b', name: 'Beta' }, { id: 'voice-c', name: 'Gamma' }] };
+for (const phone of [false, true]) test('player voice: direct picker shares the preference but identifies a saved reading’s captured voice on ' + (phone ? 'phone' : 'desktop'), async () => {
+  const rig = documentRig({ phone, settingsView: LIVE_VOICES }), spec = { ...NATIVE, text: 'Exact saved source.' };
+  const item = rig.save(spec); item.voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await settle();
+    const select = rig.page.body.querySelector('.ra-voice'), status = rig.page.body.querySelector('.ra-voice-status');
+    assert.equal(select.value, 'voice-a', 'the saved preference does not impersonate the audible voice');
+    assert.match(status.textContent, /Playing: Alpha.*Saved for future readings: Beta/);
+    if (phone) {
+      const row = rig.page.body.querySelector('.ra-route');
+      assert.equal(row.children[1], select.parent);
+      assert.equal(row.children[2].tagName, 'DETAILS');
+      assert.match(row.querySelector('.ra-route-note').textContent, /browser|iOS/);
+    } else assert.equal(rig.page.body.querySelector('.ra-route'), null);
+    const host = new rig.page.Node('div'); rig.page.body.append(host);
+    const panel = rig.api.settingsPanel(host, { doc: rig.page.doc, open: true }); await settle();
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-b');
+    select.value = 'voice-c'; select.onchange(); await settle();
+    assert.equal(panel.view.voiceId, 'voice-c');
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-c');
+    assert.equal(rig.posts.length, 0, 'no rewrite or save of the reading');
+    assert.deepEqual(plain(rig.requests.filter(r => r.path === '/api/read-aloud/settings' && r.body).at(-1).body),
+      { schemaVersion: 1, voiceId: 'voice-c', voiceName: 'Gamma' });
+  } finally { rig.close(); }
+});
+
+test('player voice: account refresh and preference save failures retain named choices and report inline', async () => {
+  const rig = documentRig({ settingsView: LIVE_VOICES, failSettings: true, failCatalog: true });
+  const spec = { ...NATIVE, text: 'Saved source.' }; rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await settle();
+    const select = rig.page.body.querySelector('.ra-voice');
+    rig.page.body.querySelector('.ra-voice-refresh').onclick(); await settle();
+    assert.equal(select.children.length, 3);
+    assert.equal(select.value, 'voice-a');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /list unavailable.*kept/);
+    select.value = 'voice-b'; select.onchange(); await settle();
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Preference was not saved/);
+  } finally { rig.close(); }
+});
+
+function choosePlayerVoice(rig, id) {
+  const select = rig.page.body.querySelector('.ra-voice'); select.value = id; select.onchange();
+}
+test('player voice: an already mounted settings panel in another frame reads the shared saved preference without re-voicing its own reading', async () => {
+  const channels = new Set(), notices = [];
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this); }
+    postMessage(data) { notices.push(data); for (const other of channels) if (other !== this && other.name === this.name) queueMicrotask(() => other.onmessage?.({ data })); }
+  }
+  const globals = { BroadcastChannel: Channel };
+  const first = documentRig({ settingsView: LIVE_VOICES, globals }), second = documentRig({ settingsView: LIVE_VOICES, globals });
+  const server = first.context.fetch, local = second.context.fetch;
+  second.context.fetch = (url, init) => url === '/api/read-aloud/settings' ? server(url, init) : local(url, init);
+  const spec = { ...NATIVE, text: 'Captured voice in two independent frames.' };
+  for (const rig of [first, second]) rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const one = first.api.open({ ...spec, doc: first.page.doc }), two = second.api.open({ ...spec, doc: second.page.doc });
+  const host = new second.page.Node('div'); second.page.body.append(host);
+  second.api.settingsPanel(host, { doc: second.page.doc, open: true });
+  try {
+    await until(() => one.player?.playing && two.player?.playing); await settle();
+    const source = two.audio.src;
+    choosePlayerVoice(first, 'voice-c'); await settle();
+    assert.equal(host.querySelector('.ra-set-voice').value, 'voice-c');
+    assert.equal(two.player.voice.voiceId, 'voice-a'); assert.equal(two.audio.src, source);
+    assert.match(second.page.body.querySelector('.ra-voice-status').textContent, /Saved for future readings: Gamma/);
+    assert.deepEqual(notices, [null], 'only an invalidation notice crosses frames, never private settings');
+  } finally { first.close(); second.close(); }
+});
+
+function voiceFixture(options = {}) {
+  const rig = documentRig({ seconds: 100, voiceSeconds: { 'voice-a': 100, 'voice-b': 200, 'voice-c': 50 },
+    settingsView: LIVE_VOICES, ...options });
+  const spec = { ...NATIVE, text: 'Exact source, unchanged by a voice audition.' };
+  const item = rig.save(spec, 'First saved block.\n\nSecond saved block.', [
+    { index: 0, text: 'First saved block.', chars: 100, seconds: 100, cached: true },
+    { index: 1, text: 'Second saved block.', chars: 100, seconds: 100, cached: true } ]);
+  item.voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const view = rig.api.open({ ...spec, doc: rig.page.doc });
+  return { rig, view, spec, item };
+}
+
+test('live voice: saved speech switches at the same block and fractional position using new durations, without a rewrite', async () => {
+  const { rig, view } = voiceFixture();
+  try {
+    await until(() => view.player?.playing); view.player.jump(1); await settle();
+    view.audio.currentTime = 50;
+    const identity = { createdAt: view.item.createdAt, sourceHash: view.item.sourceHash, text: view.item.text };
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.player.index, 1);
+    assert.equal(view.audio.currentTime, 100, 'half of the new 200 second block, not the old 50 seconds');
+    assert.equal(view.player.voice.voiceId, 'voice-b'); assert.equal(view.audio.paused, false);
+    assert.equal(view.item.chunks[1].seconds, 200); assert.equal(view.item.chunks[1].measured, true);
+    assert.equal(view.item.chunks[0].seconds, undefined, 'old-voice measurements do not drive the new timeline');
+    assert.deepEqual({ createdAt: view.item.createdAt, sourceHash: view.item.sourceHash, text: view.item.text }, identity);
+    assert.equal(view.item.voice.voiceId, 'voice-a', 'the captured voice is not rewritten');
+    assert.equal(rig.posts.length, 0); assert.equal(rig.providers, 0);
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Playing: Beta/);
+    assert.ok(rig.requests.some(r => r.path === '/api/read-aloud/audio' && r.body.voiceId === 'voice-b' && r.body.chunk === 1 && r.body.generation.createdAt === identity.createdAt));
+  } finally { rig.close(); }
+});
+
+test('live voice: newest quick choice wins late synthesis and serialized preference saves', async () => {
+  const { rig, view } = voiceFixture({ holdAudio: body => !!body.voiceId && body.chunk === 0 });
+  const fetch = rig.context.fetch, saves = [];
+  rig.context.fetch = (url, init) => {
+    if (url === '/api/read-aloud/settings' && init?.method === 'POST') {
+      const gate = held(); saves.push({ ...gate, body: JSON.parse(init.body), release: () => gate.resolve(fetch(url, init)) }); return gate.promise;
+    }
+    return fetch(url, init);
+  };
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 40;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    assert.equal(saves.length, 1, 'the second preference write waits for the first, without delaying synthesis');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Switching to Gamma/);
+    const older = rig.audioWaits.find(g => g.body.voiceId === 'voice-b'), newest = rig.audioWaits.find(g => g.body.voiceId === 'voice-c');
+    newest.release(); await settle();
+    const source = view.audio.src, plays = view.audio.plays.length;
+    assert.equal(rig.urls.get(source).request.voiceId, 'voice-c'); assert.equal(view.audio.currentTime, 20);
+    older.release(); saves[0].release(); await settle();
+    assert.equal(saves.length, 2); saves[1].release(); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.audio.plays.length, plays);
+    assert.equal(rig.page.body.querySelector('.ra-voice').value, 'voice-c');
+    assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/settings' && r.body).at(-1).body.voiceId, 'voice-c');
+    assert.ok(![...rig.urls.values()].some(blob => blob.request?.voiceId === 'voice-b'), 'late obsolete bytes never acquire a player URL');
+  } finally { rig.close(); }
+});
+
+test('live voice: a failed synthesis restores the previous voice and place paused, while a failed preference save still permits audition', async () => {
+  const { rig, view } = voiceFixture({ failAudio: body => body.voiceId === 'voice-b', failSettings: true });
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 37;
+    const source = view.audio.src;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.player.voice.voiceId, 'voice-a'); assert.equal(view.audio.src, source);
+    assert.equal(view.audio.currentTime, 37); assert.equal(view.audio.paused, true);
+    assert.equal(rig.page.body.querySelector('.ra-voice').value, 'voice-a');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Could not switch to Beta.*previous voice is paused.*Preference was not saved/);
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    assert.equal(view.player.voice.voiceId, 'voice-c');
+    assert.equal(view.audio.paused, true, 'failure and an explicit paused state do not silently resume');
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Preference was not saved/);
+    view.player.resume(); await settle(); assert.equal(view.audio.paused, false);
+  } finally { rig.close(); }
+});
+
+for (const action of ['pause before', 'pause during', 'stop', 'close']) test('live voice: ' + action + ' wins an in-flight switch', async () => {
+  const actions = {};
+  const { rig, view } = voiceFixture({ holdAudio: body => body.voiceId === 'voice-b' && body.chunk === 0,
+    globals: { navigator: { mediaSession: { setActionHandler(name, fn) { actions[name] = fn; } } } } });
+  try {
+    await until(() => view.player?.playing);
+    if (action === 'pause before') view.player.pause();
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    if (action === 'pause during') actions.pause();
+    if (action === 'stop') actions.stop();
+    if (action === 'close') rig.api.close();
+    const plays = view.audio.plays.length;
+    rig.audioWaits.find(g => g.body.voiceId === 'voice-b').release(); await settle();
+    assert.equal(view.audio.paused, true); assert.equal(view.audio.plays.length, plays);
+    if (action.startsWith('pause')) {
+      assert.equal(view.player.voice.voiceId, 'voice-b'); assert.equal(view.player.playing, false);
+      view.player.resume(); await settle(); assert.equal(view.audio.paused, false);
+    } else assert.equal(rig.api.current, null);
+  } finally { rig.close(); }
+});
+
+for (const kind of ['rounds', 'items']) for (const automatic of [false, true]) test('live voice: explicit audition carries through ' + kind + (automatic ? ' Auto-play' : ' navigation') + ' and warm audio, but not a fresh opening', async () => {
+  const rig = documentRig({ seconds: 100, settingsView: LIVE_VOICES });
+  const first = { ...NATIVE, text: 'First exact source.', message: kind + '-first' };
+  const next = { ...first, text: 'Second exact source.', message: kind + '-second' };
+  for (const spec of [first, next]) rig.save(spec).voice = { voiceId: 'voice-a', voiceName: 'Alpha' };
+  const commands = [], playlist = { kind,
+    state: () => ({ position: 1, count: 2, next: true, more: 1, upcoming: rig.api.itemKey(next), labels: { next: 'Next', markNext: kind === 'rounds' ? 'Read & next' : null } }),
+    prepare: () => next, leadIn: () => null,
+    go: ({ open, mark }) => { commands.push(mark); open(next); } };
+  const view = rig.api.open({ ...first, playlist, doc: rig.page.doc });
+  try {
+    await until(() => view.player?.playing); await rig.tick();
+    choosePlayerVoice(rig, 'voice-b'); await settle(); await rig.tick();
+    assert.ok(rig.warms.some(body => body.voiceId === 'voice-b'), 'one-ahead preparation is voice-pinned after the audition');
+    if (automatic) {
+      press(rig.page.body.querySelector('.ra-auto')); view.audio.paused = true; view.audio.ended = true; view.audio.onended(); await settle();
+      for (let i = 0; i < 5; i++) await rig.countdownTick();
+    } else press(rig.page.body.querySelector(kind === 'rounds' ? '.ra-read-next' : '.ra-next-unread'));
+    await settle();
+    const continued = rig.api.current;
+    assert.notEqual(continued, view); assert.equal(continued.audio, view.audio);
+    assert.equal(continued.player.voice.voiceId, 'voice-b');
+    assert.deepEqual(commands, [kind === 'rounds']);
+    rig.api.close();
+    const fresh = rig.api.open({ ...next, doc: rig.page.doc }); await settle();
+    assert.equal(fresh.player.voice.voiceId, 'voice-a', 'opening a saved reading does not authorize re-voicing');
+    assert.equal(rig.posts.length, 0);
+  } finally { rig.close(); }
+});
+
+test('live voice: network failure is explicit and a late older error cannot replace a newer audition', async () => {
+  const { rig, view } = voiceFixture({ holdAudio: body => body.voiceId === 'voice-b' && body.chunk === 0 });
+  try {
+    await until(() => view.player?.playing); view.audio.currentTime = 30;
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    choosePlayerVoice(rig, 'voice-c'); await settle();
+    const source = view.audio.src;
+    rig.audioWaits[0].resolve({ ok: false, status: 502, json: async () => ({ error: 'Late obsolete synthesis failed.' }) }); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.player.voice.voiceId, 'voice-c');
+    assert.doesNotMatch(rig.page.body.querySelector('.ra-voice-status').textContent, /failed/i);
+    const fetch = rig.context.fetch;
+    rig.context.fetch = (url, init) => url === '/api/read-aloud/audio' && JSON.parse(init.body).voiceId === 'voice-b'
+      ? Promise.reject(new TypeError('Inert network failure.')) : fetch(url, init);
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    assert.equal(view.audio.src, source); assert.equal(view.audio.paused, true);
+    assert.match(rig.page.body.querySelector('.ra-voice-status').textContent, /Could not switch.*network failure/);
+  } finally { rig.close(); }
+});
+
+test('live voice: new rewrite parts and internal document sections use the explicit session voice without old duration estimates', async () => {
+  const { rig, view } = voiceFixture();
+  try {
+    await until(() => view.player?.playing);
+    choosePlayerVoice(rig, 'voice-b'); await settle();
+    const next = { ...view.item, complete: false, chunks: [...view.item.chunks, { index: 2, text: 'New pass.', chars: 100, seconds: 999, measured: true, cached: true }] };
+    view.player.grow(next);
+    assert.equal(view.item.chunks[2].seconds, undefined); assert.equal(view.item.chunks[2].measured, undefined);
+    view.player.jump(2); await settle();
+    assert.equal(rig.urls.get(view.audio.src).request.voiceId, 'voice-b');
+  } finally { rig.close(); }
+  const sections = documentRig({ settingsView: LIVE_VOICES, seconds: 30 });
+  const sectionView = sections.api.open({ ...NATIVE, text: documentText(3), doc: sections.page.doc });
+  try {
+    await until(() => sectionView.player?.playing);
+    choosePlayerVoice(sections, 'voice-c'); await settle();
+    press(sections.page.body.querySelector('.ra-section-next')); await settle();
+    assert.equal(sectionView.section, 1);
+    assert.equal(sectionView.player.voice.voiceId, 'voice-c');
+    assert.equal(sections.urls.get(sectionView.audio.src).request.voiceId, 'voice-c');
+  } finally { sections.close(); }
+});
 
 test('U59 C4/C11: oversized native admission freezes native cut/keys/time and separates internal section movement from outer marks', async () => {
   const rig = documentRig({ savedSections: false }), source = documentText(3), commands = [];
@@ -2436,7 +3023,7 @@ test('U59 C8 legacy mechanism: a body tap during the fixed countdown cue restore
     await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
     rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
     view.player.jump(2); await settle(); endPageAudio(view.audio);
-    await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false);
     view.player.jump(0); await settle();
     endPageAudio(view.audio); await settle();
@@ -2554,7 +3141,7 @@ for (const which of ['first lead-in', 'Auto-play countdown cue']) test('Lead-in:
       endPageAudio(audio); // the opening lead-in ends; the reading plays
       await until(() => rig.urls.get(audio.src)?.role === 'reading' && view.player?.playing);
       audio.defaultPlaybackRate = audio.playbackRate = 1; // whatever the element held before (a new src resets it on Safari)
-      endPageAudio(audio); await until(() => String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'));
+      endPageAudio(audio); await until(() => rig.urls.get(audio.src)?.role === 'cue');
     }
     assert.equal(view.rate, 1.75);
     assert.equal(audio.playbackRate, 1.75); assert.equal(audio.defaultPlaybackRate, 1.75);
@@ -2569,7 +3156,7 @@ test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only sp
   try {
     await until(() => /^Playing part/.test(rig.page.body.querySelector('.ra-state').textContent));
     rig.context.localStorage.setItem('pane_read_aloud_lead_ins_v1', 'on');
-    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.request?.id.includes('read-aloud-cue'));
+    endPageAudio(view.audio); await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
     press(rig.page.body.querySelector('.ra-set-lead-ins'));
     assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false, 'speech off is not countdown Cancel');
@@ -2797,7 +3384,7 @@ async function u60EarnedCountdown({ pending = false } = {}) {
     rig.context.localStorage.setItem(U60_LEAD_KEY, 'on');
     endPageAudio(view.audio);
     await until(() => !rig.page.body.querySelector('.ra-countdown').hidden &&
-      String(rig.urls.get(view.audio.src)?.request?.id || '').includes('read-aloud-cue'));
+      rig.urls.get(view.audio.src)?.role === 'cue');
     return { rig, view, commands, audio: view.audio };
   } catch (error) { await u60Close(rig); throw error; }
 }
@@ -2813,7 +3400,7 @@ test('U60 P3 Regenerate during the countdown with a pending pass advances nothin
     assert.deepEqual(commands, [], 'the earned old countdown neither marks nor advances during the pending pass');
     assert.equal(rig.api.current, view); assert.equal(view.audio, audio);
     assert.equal(rig.page.audios.length, 1);
-    assert.ok(!String(rig.urls.get(audio.src)?.request?.id || '').includes('read-aloud-cue'),
+    assert.ok(rig.urls.get(audio.src)?.role !== 'cue',
       'the old cue no longer owns the element');
   } finally { await u60Close(rig); }
 });
@@ -3084,7 +3671,7 @@ test('U60 P7 the items countdown speaks the starred cue', async () => {
   } finally { await u60Close(rig); }
 });
 
-test('U60 P7 rounds Auto-play, marks and cue are unchanged', async () => {
+test('U60 P7 rounds Auto-play, marks and cue wording are unchanged with voice-aware cue caching', async () => {
   const rig = documentRig({ seconds: 30, saved: {
     pane_read_aloud_autoplay_v1: 'on', pane_read_aloud_lead_ins_v1: 'on',
   } }), commands = [];
@@ -3104,9 +3691,11 @@ test('U60 P7 rounds Auto-play, marks and cue are unchanged', async () => {
     assert.deepEqual(commands.map(command => command.mark), [false, true]);
     commands.length = 0;
     endPageAudio(view.audio);
-    await until(() => rig.urls.get(view.audio.src)?.request?.id === cueItem.id);
+    await until(() => rig.urls.get(view.audio.src)?.role === 'cue');
     assert.equal(rig.page.body.querySelector('.ra-countdown-text').textContent, 'Next unread plays in 5 s');
-    assert.ok(rig.requests.some(request => request.path.startsWith('/api/read-aloud/item?') &&
+    assert.ok(rig.requests.some(request => request.path === '/api/read-aloud/cue' &&
+      request.body?.text === 'Next unread in five seconds.'));
+    assert.ok(!rig.requests.some(request => request.path.startsWith('/api/read-aloud/item?') &&
       new URLSearchParams(request.path.split('?')[1]).get('message') === 'next-unread-v1'));
     assert.equal(cueItem.text, 'Next unread in five seconds.');
     assert.ok(!rig.requests.some(request => request.path === '/api/read-aloud/cue' && request.body?.text === U60_ITEMS_CUE));

@@ -18,7 +18,7 @@
     const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
-    const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','conversation-reader.js','conversation.js','note-editor.css','glare.css',...shared];
+    const names=['m.html','m.css','m.js','sessions.html','sessions.css','sessions.js','conversation-reader.js','conversation-selection.js','conversation.js','note-editor.css','glare.css',...shared];
     const files=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)])));
     const rgb=value=>(value.match(/[\d.]+/g)||[]).map(Number);
     const over=(fg,bg)=>{const a=fg[3]??1;return fg.slice(0,3).map((v,i)=>v*a+bg[i]*(1-a));};
@@ -101,8 +101,8 @@
           addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason?.stack||e.reason)));
           const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),get length(){return store.size;},key:i=>[...store.keys()][i]??null}});
           window.fetch=async(...a)=>new Response(JSON.stringify(await fixture.transport(...a)),{headers:{'Content-Type':'application/json'}});`;
-        const script=phone?files['conversation-reader.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':
-          files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+'document.currentScript.conversationDependencies={observe:api=>fixture.api=api};\n'+files['sessions.js'];
+        const script=phone?files['conversation-reader.js']+'\n'+files['conversation-selection.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':
+          files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+'document.currentScript.conversationDependencies={observe:api=>fixture.api=api};\n'+files['sessions.js'];
         const markup=files[phone?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
           .replace('</head>',()=>'<style>'+files[phone?'m.css':'sessions.css']+files['note-editor.css']+files['glare.css']+'</style></head>')
           .replace('</body>',()=>[mock,...shared.map(n=>files[n]),script].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');

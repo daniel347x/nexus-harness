@@ -1,0 +1,400 @@
+/* The actual strip in each device's markup, against the real sessions and marks owners in a zero-sized inventory frame.
+   Only IO is fake. No pane server, host, saved browser profile, seal script or live mark is used. */
+(async () => {
+  const checks = [], check = (name, ok) => { checks.push({name, passed: !!ok}); if (!ok) throw Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, name) => { for (let i = 0; i < 200; i++) { if (fn()) return; await sleep(10); } throw Error(name + ' did not settle'); };
+  const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
+  const safe = text => text.replace(/<\/script/gi, '<\\/script');
+  const output = () => { document.getElementById('results').textContent = JSON.stringify({
+    passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks
+  }, null, 2); };
+  try {
+    const names = ['sessions.html', 'index.html', 'm.html', 'style.css', 'm.css', 'running-strip.css', 'running-strip.js',
+      'sessions.css', 'conversation-row.js', 'conversation-reader.js', 'conversation.js', 'conversation-selection.js', 'conversation-rounds.js',
+      'conversation-presenter.js', 'conversation-presenter.css', 'sessions.js', 'marks.js', 'manager-order.js', '../tests/marks-legacy-shim.js'];
+    const assets = Object.fromEntries(await Promise.all(names.map(async name => [name, await read(name)])));
+    for (const phone of [false, true]) {
+      const label = phone ? 'Phone' : 'Desktop', now = Date.now() / 1000, uuid = n => String(n).padStart(8, '0') + '-0000-4000-8000-000000000000';
+      const fx = window.runningMenuFixture = {now: now * 1000, calls: [], outer: [], errors: [], opens: [], reveals: [], paneReads: [], confirms: 0,
+        store: new Map(), pins: {'program:FULLAA': {pinned_at: now - 200, mark: 'keep'}, 'program:DONEAA': {pinned_at: now - 100}},
+        showcase: {'program:FULLAA': {pinned_at: now - 300}}, notes: {}, sealSeq: 0,
+        seals: {sealed: {}, reopened: [], queue: {paused: null, entries: []}}};
+      fx.rows = [['FULLAA', false, true], ['QUICKA', true, true], ['DONEAA', true, false]].map(([core, quick, busy], i) => ({
+        uuid: uuid(i + 1), executionId: 'cc-' + uuid(i + 1), sessionRef: 'session-' + i, generation: 1,
+        source: 'host', role: 'conductor', displayRole: 'conductor', roleSource: 'host',
+        title: '[ap:' + core + ']-001 · ' + label + ' program ' + core, cwd: '/fixture', createdAt: now - 3600,
+        lifecycle: busy ? 'live' : 'ended', state: busy ? 'ready' : 'exited', scopes: [{label: 'main', scopeRef: 'main'}],
+        capabilities: {nativeInput: false}, liveState: {primary_turn_open: busy, background_tasks: {}, last_activity_at: busy ? now : now - 60},
+        turnFacts: {status: 'complete', firstAt: now - 3600, lastAt: busy ? now : now - 60},
+        lineage: {program: core, kind: 'conductor', conductorN: 1, quickProgram: quick, title: label + ' program ' + core}
+      }));
+      fx.rows.push({...fx.rows[0], uuid: uuid(4), executionId: 'cc-' + uuid(4), sessionRef: 'worker', role: 'worker', displayRole: 'quick-worker',
+        title: 'Freestanding worker', lineage: {kind: 'seat', quick: true, title: 'Freestanding worker'}});
+      fx.programs = ['FULLAA', 'QUICKA', 'DONEAA'].map(core => ({core, title: label + ' program ' + core, kind: core === 'FULLAA' ? 'full' : 'quick',
+        group: core === 'QUICKA' ? 'running' : 'forgettable', card: uuid(20), root: '[ap:' + core + ']', starred: !!fx.pins['program:' + core],
+        result: core === 'QUICKA' ? null : {state: 'done', text: 'Finished'}, owed: {items: []}, purpose: {text: 'Fixture purpose'}}));
+      fx.sealBlock = () => ({sealed: fx.seals.sealed, reopened: fx.seals.reopened, queue: fx.seals.queue, scan_as_of: null});
+      fx.snapshot = core => ({schemaVersion: 1, as_of: now, card_cores: fx.programs.map(p => p.core), seals: fx.sealBlock(),
+        ...(core ? {program: fx.programs.find(p => p.core === core)} : {groups: ['needs_you', 'running', 'forgettable', 'unjudged'].map(key => ({
+          key, programs: fx.programs.filter(p => p.group === key && fx.pins['program:' + p.core])
+        }))})});
+      const mock = `
+        const fixture=top.runningMenuFixture; Date.now=()=>fixture.now; window.setInterval=()=>0;
+        addEventListener('error',event=>fixture.errors.push(event.message));
+        addEventListener('unhandledrejection',event=>fixture.errors.push(String(event.reason)));
+        window.BroadcastChannel=class{postMessage(){}};window.confirm=()=>{fixture.confirms++;return true;};
+        Object.defineProperty(window,'localStorage',{value:{getItem:key=>fixture.store.get(key)||null,setItem:(key,value)=>fixture.store.set(key,value),removeItem:key=>fixture.store.delete(key)}});
+        window.fetch=async(url,options={})=>{
+          const u=new URL(String(url),'http://fixture'),method=options.method||'GET',args=options.body?JSON.parse(options.body):null;
+          fixture.calls.push([u.pathname,method,args]);let data;
+          if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',status:'complete',hasMore:false,listWindowDays:7,sessions:u.searchParams.get('role')==='Manager'?[]:fixture.rows};
+          else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:fixture.now/1000,sessions:[]};
+          else if(u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',observedAt:fixture.now/1000,active:[],sessions:[]};
+          else if(u.pathname==='/api/claude/turns')data={schemaVersion:1,backend:'claude',turnFacts:fixture.rows.find(row=>row.uuid===u.searchParams.get('uuid'))?.turnFacts||null};
+          else if(u.pathname==='/api/program-cards')data=fixture.snapshot(u.searchParams.get('core'));
+          else if(u.pathname==='/api/program-cards/progress')data={schemaVersion:1,as_of:fixture.now/1000,progress:{}};
+          else if(u.pathname==='/api/program-cards/clear'){
+            const cleared=[];for(const core of args.cores){const key='program:'+core;if(fixture.pins[key]){cleared.push({core,...fixture.pins[key]});delete fixture.pins[key];}}
+            data={schemaVersion:1,cleared,pins:fixture.pins};
+          }else if(u.pathname==='/api/program-cards/restore'){
+            for(const {core,...pin} of args.cleared)fixture.pins['program:'+core]??=pin;
+            data={schemaVersion:1,restored:args.cleared,pins:fixture.pins};
+          }else if(u.pathname==='/api/program-seal'){
+            let result={};const q=fixture.seals.queue;
+            if(method==='POST'){
+              if(args.action==='seal'){
+                const batch=args.batch?'batch'+(++fixture.sealSeq):null;
+                result.queued=args.items.map(item=>({id:'seal'+(++fixture.sealSeq),core:item.core,action:'seal',state:'queued',batch,via:args.via,
+                  outcome:item.outcome,clear_star:item.clear_star,queued_at:fixture.now/1000}));q.entries.push(...result.queued);
+              }else if(args.action==='cancel')for(const entry of q.entries){if(entry.state==='queued'&&((args.ids||[]).includes(entry.id)||args.batch===entry.batch))entry.state='cancelled';}
+              else if(args.action==='unseal')for(const core of args.cores)delete fixture.seals.sealed[core];
+              else if(args.action==='dismiss')q.entries=q.entries.filter(entry=>!args.ids.includes(entry.id));
+              else if(args.action==='resume')q.paused=null;
+            }
+            data={schemaVersion:1,...result,...fixture.sealBlock(),scan:{as_of:null,programs:[],seal_notes:[]}};
+          }else if(['/api/pins','/api/showcase','/api/session-notes'].includes(u.pathname)){
+            if(fixture.failPin && u.pathname==='/api/showcase' && method==='POST')return new Response(JSON.stringify({error:'Fixture pin write failed'}),{status:503});
+            const name=u.pathname==='/api/pins'?'pins':u.pathname==='/api/showcase'?'showcase':'notes',entries=fixture[name];
+            if(args){if(args.pinned)entries[args.key]??={pinned_at:fixture.now/1000};else delete entries[args.key];}
+            data={schemaVersion:1,[name]:entries};
+          }else return new Response('{}',{status:404});
+          return new Response(JSON.stringify(data));
+        };`;
+      const sourcePage = assets['sessions.html'].replace(/<link[^>]+>/g, '').replace(/<script[^>]*src="[^"]+"><\/script>/g, '')
+        .replace('</head>', () => '<style>' + assets['sessions.css'] + assets['conversation-presenter.css'] + '</style></head>')
+        .replace('</body>', () => [mock, assets['../tests/marks-legacy-shim.js'] + '\nwindow.fetch=legacyMarks(window.fetch);\n' +
+          'window.fetch=(inner=>async(url,options={})=>{fixture.outer.push([String(url),options.method||"GET",options.body?JSON.parse(options.body):null]);return inner(url,options);})(window.fetch);',
+          assets['manager-order.js'], assets['marks.js'], assets['conversation-row.js'], assets['conversation-reader.js'], assets['conversation.js'],
+          assets['conversation-selection.js'], assets['conversation-rounds.js'], assets['conversation-presenter.js'],
+          'document.currentScript.conversationDependencies={observe:history=>fixture.history=history};\n' + assets['sessions.js']
+        ].map(source => '<script>' + safe(source) + '</script>').join('') + '</body>');
+      const frame = document.getElementById('running-page'); frame.style.width = phone ? '390px' : '1400px'; frame.style.height = phone ? '844px' : '1000px';
+      const ready = new Promise(resolve => frame.onload = resolve);
+      frame.srcdoc = assets[phone ? 'm.html' : 'index.html'].replace(/<link[^>]+>/g, '').replace(/<script[^>]*src="[^"]+"><\/script>/g, '')
+        .replace('</head>', () => '<style>' + assets[phone ? 'm.css' : 'style.css'] + assets['running-strip.css'] + '</style></head>')
+        .replace('</body>', () => '<script>window.setInterval=()=>0;Date.now=()=>top.runningMenuFixture.now;window.fetch=()=>{top.runningMenuFixture.paneReads.push("unexpected API read");throw Error("The strip must not fetch");};<\/script></body>');
+      await ready;
+      const w = frame.contentWindow, d = frame.contentDocument;
+      d.body.classList.add('claude-mode');
+      if (phone) { d.body.dataset.view = 'running'; d.getElementById('m-running').hidden = false; }
+      const source = d.getElementById(phone ? 'm-running-source' : 'claude-sessions-frame');
+      source.style.cssText = 'position: absolute; width: 0; height: 0; border: 0; visibility: hidden;';
+      const sourceReady = new Promise(resolve => source.onload = resolve); source.srcdoc = sourcePage; await sourceReady;
+      const api = fx.history;
+      if (!api) throw Error(label + ' source failed to load: ' + fx.errors.join(' · '));
+      await api.list(); await api.ocList();
+      await until(() => api.state.inventoryAt && api.state.oc.status === 'complete', label + ' inventory');
+      await api.loadStars(); await api.loadShowcase(); await api.loadProgramCards(); await api.loadSessionNotes(); api.inventory(true);
+      let root = d.getElementById(phone ? 'm-running-strip' : 'running-strip');
+      if (!phone) root.id = 'running-menu-strip';
+      const script = d.createElement('script'); script.textContent = assets['running-strip.js']; d.body.append(script);
+      let shown = true;
+      const stripOptions = {rootId: root.id, frame: () => source, enabled: () => true, visible: () => shown, gauges: null, storage: null, touch: phone,
+        revealPane: pane => fx.reveals.push(pane), openEntry: key => source.contentWindow.opcSidebar.openRunning(key, row => fx.opens.push(row)),
+        ...(phone ? {showEntry: key => fx.reveals.push(key),
+          entryAction: (key, action, host) => source.contentWindow.opcSidebar.runningAction(key, action, null, host)} : {})};
+      let strip = w.opcRunningStrip.mount(d, stripOptions);
+      const row = core => root.querySelector('.rs-line[data-key="p:' + core + '"]'), menu = () => root.querySelector('.rs-card');
+      const action = name => menu().querySelector('[data-action="' + name + '"]');
+      const click = node => { if (!node) throw Error(label + ' missing click target'); node.click(); };
+      const mouse = async (action, node) => {
+        const outer = frame.getBoundingClientRect(), at = node?.getBoundingClientRect();
+        const token = label + '-mouse-' + Math.random();
+        window.mouseRequest = {action, x: at ? outer.left + at.left + at.width / 2 : 5,
+          y: at ? outer.top + at.top + at.height / 2 : 5, token};
+        await until(() => window.mouseApplied === token, label + ' trusted mouse input');
+      };
+      const placement = (core, detail) => {
+        const dot = row(core).querySelector('.rs-menu').getBoundingClientRect(), popup = menu().getBoundingClientRect(), pane = root.getBoundingClientRect();
+        const low = Math.max(4, pane.left + 4), high = Math.min(w.innerWidth - 4, pane.right - 4);
+        const left = Math.max(low, Math.min(dot.right - popup.width, high - popup.width));
+        const top = dot.bottom + 2 + popup.height > w.innerHeight ? Math.max(4, dot.top - popup.height - 2) : dot.bottom + 2;
+        check(label + ' entry menu anchors to the pressed dots ' + detail,
+          Math.abs(popup.left - left) <= 1 && Math.abs(popup.top - top) <= 1 &&
+          popup.left >= low - 1 && popup.right <= high + 1 && popup.top >= 3 && popup.bottom <= w.innerHeight + 1);
+      };
+      const settle = async () => { await until(() => !api.state.seals.pending.size && !api.state.cards.pending.size && !api.state.select.busy, label + ' action'); await sleep(5); strip.tick(true); };
+      const refresh = async () => { await api.loadProgramCards(true); strip.tick(true); };
+      const show = core => { click(row(core).querySelector('.rs-menu')); check(label + ' menu is visible', !menu().hidden && menu().getAttribute('role') === 'menu'); };
+      const post = path => fx.calls.filter(([url, method]) => url === path && method === 'POST');
+      const marks = kind => fx.outer.filter(([url, method]) => url === '/api/marks/' + kind && method === 'POST');
+      const bar = () => root.querySelector('.program-select-bar');
+      const bulk = what => { click(bar().querySelector('.sidebar-menu-toggle')); const panel = d.querySelector('.rs-bulk-menu:not([hidden])');
+        check(label + ' shared bulk menu is in the visible document', !!panel && panel.ownerDocument === d && panel.getBoundingClientRect().width > 0);
+        click(panel.querySelector('[data-bulk="' + what + '"]')); };
+      check(label + ' both lists have visible sibling menu buttons, not nested buttons',
+        root.querySelectorAll('.rs-menu').length === 4 && root.querySelectorAll('.rs-line').length === 4 && !root.querySelector('button button'));
+      const dot = row('FULLAA').querySelector('.rs-menu');
+      await mouse('move', dot); await mouse('press', dot); await mouse('release', dot);
+      placement('FULLAA', 'after a real click');
+      strip.tick(true); placement('FULLAA', 'after the next repaint');
+      await mouse('move', null);
+      const neutral = w.getComputedStyle(action('star')).backgroundColor;
+      await mouse('move', action('star'));
+      const hovered = action('star').matches(':hover'), hoverColor = w.getComputedStyle(action('star')).backgroundColor;
+      check(label + ' entry actions visibly highlight under a real mouse ' + JSON.stringify({hovered, neutral, hoverColor}),
+        hovered && hoverColor !== neutral);
+      await mouse('move', null); action('star').focus();
+      const keyToken = label + '-focus';
+      window.keyRequest = {key: 'Tab', code: 'Tab', token: keyToken};
+      await until(() => window.keyApplied === keyToken, label + ' trusted keyboard input');
+      check(label + ' entry actions visibly highlight at keyboard focus',
+        action('pin').matches(':focus-visible') && w.getComputedStyle(action('pin')).backgroundColor !== neutral);
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      click(row('DONEAA').querySelector('.rs-menu')); placement('DONEAA', 'on Recently finished');
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      const program = api.state.tree.programs.find(program => program.core === 'FULLAA'), originalTitle = program.title;
+      program.title = 'A long program title with readable words and an unbroken tail ' + 'LongTitle'.repeat(35); strip.tick(true);
+      if (!phone) { root.style.maxWidth = '280px'; root.style.marginLeft = '20px'; }
+      click(row('FULLAA').querySelector('.rs-menu')); placement('FULLAA', 'with a long title in a narrow pane');
+      check(label + ' long titles stay inside a bounded readable menu',
+        menu().getBoundingClientRect().width <= 361 && menu().scrollWidth <= menu().clientWidth + 1 &&
+        menu().querySelector('.rs-card-title').textContent === program.title);
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      root.style.maxWidth = root.style.marginLeft = ''; program.title = originalTitle; strip.tick(true);
+      if (phone) {
+        const target = row('FULLAA'), at = target.getBoundingClientRect();
+        const finger = type => target.dispatchEvent(new w.PointerEvent(type, {bubbles: true, isPrimary: true, button: 0,
+          pointerType: 'touch', pointerId: 7, clientX: at.left + 15, clientY: at.top + 15}));
+        finger('pointerdown'); await sleep(470); finger('pointerup'); click(target.querySelector('.rs-entry'));
+        check('Phone press and hold still opens the same entry menu', !menu().hidden && menu().getAttribute('role') === 'menu');
+        placement('FULLAA', 'after a phone hold and its release tap');
+        d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      }
+      show('FULLAA');
+      check(label + ' program menu adds the existing seal and selection actions', !!action('star') && !!action('pin') && !!action('program-seal') &&
+        !!action('program-seal-accept') && !!action('select') && !!action('programs') && !fx.opens.length);
+      const held = action('star'); strip.tick(true);
+      check(label + ' a repaint preserves the focused menu button', action('star') === held);
+      action('star').focus(); d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));
+      check(label + ' arrow keys move through the one menu', d.activeElement === action('pin'));
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      check(label + ' Escape closes only the menu and returns focus', menu().hidden && d.activeElement === row('FULLAA').querySelector('.rs-menu'));
+      show('FULLAA'); click(action('star')); await settle();
+      check(label + ' one Unstar uses the existing marks owner', !fx.pins['program:FULLAA'] && marks('stars').length === 1);
+      show('FULLAA'); click(action('star')); await settle();
+      show('FULLAA'); click(action('pin')); await settle();
+      check(label + ' Pin toggles through the existing showcase owner', !fx.showcase['program:FULLAA'] && marks('showcase').length === 1);
+      const worker = root.querySelector('.rs-line[data-kind="quick-worker"]'); click(worker.querySelector('.rs-menu'));
+      check(label + ' freestanding workers retain Star and Pin but no seal or program selection', !!action('star') && !!action('pin') && !action('program-seal') && !action('select'));
+      click(action('details')); check(label + ' Details uses the existing full card', !menu().hidden && menu().getAttribute('role') === 'dialog');
+      d.dispatchEvent(new w.PointerEvent('pointerdown', {bubbles: true}));
+      show('FULLAA'); click(action('program-seal')); await settle();
+      let request = post('/api/program-seal').at(-1)[2];
+      check(label + ' single Seal uses the same queue and correct device', request.via === (phone ? 'app:phone' : 'app:desktop') &&
+        JSON.stringify(request.items) === JSON.stringify([{core: 'FULLAA', outcome: 'stopped', clear_star: false}]));
+      check(label + ' the original Queued and Cancel line appears in the strip', row('FULLAA').querySelector('.program-seal-state')?.textContent === 'Queued');
+      click(row('FULLAA').querySelector('.program-seal-cancel')); await settle();
+      check(label + ' single Cancel uses the existing seal control', fx.seals.queue.entries[0].state === 'cancelled');
+      show('DONEAA'); click(action('program-seal-accept')); await settle();
+      const accepted = fx.seals.queue.entries.at(-1);
+      check(label + ' Recently finished Seal and accept is completed without clearing its star', accepted.outcome === 'completed' && !accepted.clear_star && !!fx.pins['program:DONEAA']);
+      Object.assign(accepted, {state: 'done', reply: {star: null}}); fx.seals.sealed.DONEAA = {sealed_at: fx.now, outcome: 'completed'}; await refresh();
+      show('DONEAA'); click(action('program-unseal')); await settle();
+      check(label + ' Unseal reuses the program control', !fx.seals.sealed.DONEAA && post('/api/program-seal').at(-1)[2].action === 'unseal');
+      show('FULLAA'); click(action('select')); await settle();
+      click(row('QUICKA').querySelector('.program-select')); strip.tick(true);
+      click(row('DONEAA').querySelector('.program-select')); strip.tick(true);
+      check(label + ' Running and Recently finished share the Programs selection and one hosted bar',
+        [...api.state.select.cores].sort().join() === 'DONEAA,FULLAA,QUICKA' && bar()?.textContent.includes('3 selected') &&
+        api.state.select.bar === bar() && !source.contentDocument.getElementById('sessions-select-bar') && !worker.querySelector('.program-select'));
+      click(bar().querySelector('.sidebar-menu-toggle'));
+      let panel = d.querySelector('.rs-bulk-menu:not([hidden])'), first = panel.firstElementChild;
+      first.focus(); panel.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));
+      check(label + ' the original bulk menu uses its current document for keyboard navigation', d.activeElement === first.nextElementSibling);
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      check(label + ' Escape closes the shared bulk menu in its host document', !d.querySelector('.rs-bulk-menu:not([hidden])'));
+      click(bar().querySelector('.sidebar-menu-toggle')); shown = false; strip.tick();
+      check(label + ' leaving Running closes its portal without clearing selection', !d.querySelector('.rs-bulk-menu:not([hidden])') && api.state.select.cores.size === 3);
+      shown = true; strip.tick(true);
+      let writes = marks('showcase').length; bulk('pin'); await settle();
+      check(label + ' bulk Pin makes one marks batch for all selected programs', marks('showcase').length === writes + 1 && Object.keys(marks('showcase').at(-1)[2].set).length === 3);
+      writes = marks('showcase').length; bulk('unpin'); await settle();
+      check(label + ' bulk Unpin makes one marks batch', marks('showcase').length === writes + 1 && !Object.keys(fx.showcase).length);
+      fx.failPin = true; bulk('pin'); await settle();
+      check(label + ' a failed bulk mark surfaces the original Programs error without inventing a save',
+        !Object.keys(fx.showcase).length && !!bar().querySelector('.select-bar-problem') &&
+        bar().querySelector('.select-bar-problem').textContent === source.contentDocument.getElementById('sessions-notice').textContent);
+      fx.failPin = false;
+      writes = marks('stars').length; bulk('star'); await settle();
+      check(label + ' bulk Star uses the existing one-write batch', marks('stars').length === writes + 1 && !!fx.pins['program:QUICKA']);
+      const original = JSON.parse(JSON.stringify(fx.pins)); bulk('unstar'); await settle();
+      check(label + ' bulk Unstar uses the cards Clear and exposes its exact Undo', post('/api/program-cards/clear').length === 1 &&
+        post('/api/program-cards/clear')[0][2].cores.length === 3 && bar().textContent.includes('Unstarred 3') && api.state.select.cores.size === 3);
+      click(bar().querySelector('.select-bar-undo-button')); await settle();
+      const sortedEntries = entries => JSON.stringify(Object.entries(entries).sort(([a], [b]) => a.localeCompare(b)));
+      check(label + ' Undo restores the original whole star entries', sortedEntries(fx.pins) === sortedEntries(original) && post('/api/program-cards/restore').length === 1);
+      bulk('accept'); await settle(); request = post('/api/program-seal').at(-1)[2];
+      const batch = fx.seals.queue.entries.filter(entry => entry.batch === api.state.select.batch);
+      check(label + ' bulk accept is one eligible batch with shared progress', request.batch === true && request.items.map(item => item.core).sort().join() === 'DONEAA,FULLAA' &&
+        request.items.every(item => item.outcome === 'completed' && !item.clear_star) && bar().textContent.includes('Queued 2'));
+      batch[0].state = 'running'; await refresh();
+      check(label + ' progress follows the existing queue', bar().textContent.includes('Sealing 1 of 2'));
+      click(bar().querySelector('.select-bar-cancel')); await settle();
+      check(label + ' bulk Cancel takes back only the not-started rest', batch[0].state === 'running' && batch[1].state === 'cancelled');
+      Object.assign(batch[0], {state: 'refused', message: 'Running: cannot seal while it runs.'}); await refresh();
+      check(label + ' a seal refusal stays on the original program status line', row(batch[0].core).textContent.includes('cannot seal while it runs.') && bar().textContent.includes('1 not sealed'));
+      bulk('seal'); await settle(); request = post('/api/program-seal').at(-1)[2];
+      check(label + ' bulk Seal uses one stopped batch and keeps stars', request.batch === true && request.items.length === 3 &&
+        request.items.every(item => item.outcome === 'stopped' && item.clear_star === false) && Object.keys(fx.pins).length === 3);
+      if (phone) for (const width of [375, 390, 430]) {
+        frame.style.width = width + 'px'; await sleep(15); strip.tick(true);
+        check('Phone controls remain thumb-sized and contained at ' + width + ' px',
+          [...root.querySelectorAll('.rs-menu, .program-select')].every(node => node.getBoundingClientRect().width >= 44 && node.getBoundingClientRect().height >= 44) &&
+          root.getBoundingClientRect().right <= width + 1);
+      }
+      click(bar().querySelector('.select-bar-none')); strip.tick(true);
+      check(label + ' Select none keeps the same mode', api.state.select.on && !api.state.select.cores.size && bar().textContent.includes('0 selected'));
+      click(bar().querySelector('.select-bar-done')); strip.tick(true);
+      check(label + ' Done clears the original selection and removes its hosted UI', !api.state.select.on && !bar() && !root.querySelector('.program-select'));
+
+      // The four finished filters use actual Programs entries and marks, never a fake runningEntry adapter.
+      const endedRow = (n, name, seconds, lineage) => ({...fx.rows[2], uuid: uuid(n), executionId: 'cc-' + uuid(n), sessionRef: 'finished-' + n,
+        title: name, liveState: {primary_turn_open: false, background_tasks: {}, last_activity_at: now - seconds},
+        turnFacts: {status: 'complete', firstAt: now - 3600, lastAt: now - seconds}, lineage});
+      fx.rows.push(endedRow(30, 'Finished full program', 90, {program: 'DONFUL', kind: 'conductor', conductorN: 1, quickProgram: false, title: 'Finished full program'}),
+        endedRow(31, 'Another finished quick program', 100, {program: 'DONTWO', kind: 'conductor', conductorN: 1, quickProgram: true, title: 'Another finished quick program'}));
+      for (let i = 0; i < 7; i++) fx.rows.push({...endedRow(40 + i, 'Newer unmarked worker ' + i, i + 1,
+        {kind: 'seat', quick: true, title: 'Newer unmarked worker ' + i}), role: 'worker', displayRole: 'quick-worker'});
+      fx.rows.push({...endedRow(50, 'Marked finished worker', 120, {kind: 'seat', quick: true, title: 'Marked finished worker'}),
+        role: 'worker', displayRole: 'quick-worker'});
+      await api.list(); api.inventory(true);
+      const finished = source.contentWindow.opcSidebar.recent().items, markedWorker = finished.find(item => item.name === 'Marked finished worker');
+      if (!markedWorker) throw Error(label + ' finished worker is missing from the actual Programs inventory');
+      const workerMark = api.runningEntry(markedWorker.key).markKey;
+      fx.pins[workerMark] = {pinned_at: now};
+      fx.showcase = {'program:DONFUL': {pinned_at: now}, [workerMark]: {pinned_at: now}};
+      await api.loadStars(); await api.loadShowcase(); strip.tick();
+      const recentKeys = () => [...root.querySelectorAll('.rs-recent-list .rs-line')].map(node => node.dataset.key);
+      const runningKeys = () => [...root.querySelector('.rs-list').children].filter(node => node.matches('.rs-line')).map(node => node.dataset.key);
+      const filterButton = () => root.querySelector('.rs-recent-kinds'), summaryR = () => root.querySelector('.rs-recent-summary');
+      const count = value => { const select = root.querySelector('.rs-recent-count'); select.value = String(value); select.dispatchEvent(new w.Event('change')); };
+      const choose = label => { for (let i = 0; i < 4 && filterButton().textContent !== label; i++) click(filterButton()); };
+      const expectKeys = (name, expected) => check(label + ' ' + name, JSON.stringify(recentKeys()) === JSON.stringify(expected));
+      const allKeys = finished.map(item => item.key), programs = finished.filter(item => ['full', 'quick'].includes(item.kind)).map(item => item.key);
+      const pinned = finished.filter(item => api.runningEntry(item.key)?.pinned).map(item => item.key);
+      const favorites = finished.filter(item => api.runningEntry(item.key)?.starred).map(item => item.key);
+      const liveBefore = runningKeys();
+      count(30);
+      for (const [current, next, expected] of [['All', 'Programs', allKeys], ['Programs', 'Pinned', programs],
+        ['Pinned', 'Favorites', pinned], ['Favorites', 'All', favorites]]) {
+        if (current !== 'All') click(filterButton());
+        check(label + ' one button names ' + current + ' and its next filter ' + next,
+          filterButton().textContent === current && filterButton().title.includes('Recently finished: ' + current) &&
+          filterButton().title.includes('to show ' + next) && filterButton().getAttribute('aria-label') === filterButton().title &&
+          !filterButton().hasAttribute('aria-pressed') && root.querySelectorAll('.rs-recent-kinds').length === 1);
+        expectKeys(current + ' lists exactly its matching rows', expected);
+        check(label + ' ' + current + ' does not filter Running', JSON.stringify(runningKeys()) === JSON.stringify(liveBefore));
+      }
+      check(label + ' mark filters include programs and freestanding workers',
+        pinned.includes('p:DONFUL') && pinned.includes(markedWorker.key) && favorites.includes('p:DONEAA') && favorites.includes(markedWorker.key));
+      count(1); choose('All'); expectKeys('All caps at its newest unmarked worker', [allKeys[0]]);
+      choose('Pinned'); expectKeys('Pinned filters before the cap, reaching an older program', [pinned[0]]);
+      check(label + ' the filtered count is honest before the cap', summaryR().textContent === '· 1 of 2 in 1d');
+      choose('Favorites'); expectKeys('Favorites filters before the cap', [favorites[0]]);
+
+      count(30);
+      show('DONEAA'); click(action('star')); await settle();
+      check(label + ' Unstar in the finished menu drops a favorite on its action repaint', !recentKeys().includes('p:DONEAA') && menu().hidden);
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+      check(label + ' a Programs star adds a hidden candidate on an ordinary repaint', recentKeys().includes('p:DONEAA'));
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+      check(label + ' a Programs unstar drops it on an ordinary repaint', !recentKeys().includes('p:DONEAA'));
+      await api.runningAction('p:DONEAA', 'star'); strip.tick();
+
+      // Selecting through the same hosted bar must keep picks that a filter makes invisible.
+      choose('Programs'); show('DONEAA'); click(action('select')); await settle();
+      click(row('DONTWO').querySelector('.program-select')); strip.tick();
+      choose('Pinned');
+      check(label + ' cycling filters keeps selected programs in the original hidden-selection count',
+        [...api.state.select.cores].sort().join() === 'DONEAA,DONTWO' && bar().querySelector('.select-bar-hidden')?.textContent.includes('2 not shown'));
+      choose('All');
+      check(label + ' returning to All reveals the same selected checkboxes',
+        row('DONEAA').querySelector('.program-select').getAttribute('aria-checked') === 'true' &&
+        row('DONTWO').querySelector('.program-select').getAttribute('aria-checked') === 'true');
+      click(bar().querySelector('.select-bar-done')); strip.tick();
+
+      // A fresh component mount uses the same device preference, including both legacy boolean spellings.
+      const pref = 'pane_running_recent_programs_only';
+      const remount = data => {
+        strip.stop();
+        const replacement = root.cloneNode(true);
+        replacement.querySelector('.rs-selection')?.remove(); replacement.querySelector('.rs-list').replaceChildren();
+        replacement.querySelector('.rs-card').hidden = true; root.replaceWith(replacement); root = replacement;
+        const storage = {getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value)};
+        strip = w.opcRunningStrip.mount(d, {...stripOptions, storage});
+        return data;
+      };
+      for (const [saved, expected] of [['true', 'Programs'], ['false', 'All'], [null, 'All']]) {
+        const data = new Map([['pane_running_recent_count', '30'], ...(saved === null ? [] : [[pref, saved]])]);
+        remount(data);
+        check(label + ' legacy stored ' + (saved ?? 'absent') + ' still means ' + expected,
+          filterButton().textContent === expected && data.get(pref) === (saved ?? undefined));
+        expectKeys('legacy ' + (saved ?? 'absent') + ' keeps the original rows', expected === 'Programs' ? programs : allKeys);
+      }
+      const device = remount(new Map([['pane_running_recent_count', '30']]));
+      for (const [current, next] of [['Programs', 'pinned'], ['Pinned', 'favorites'], ['Favorites', 'all'], ['All', 'programs']]) {
+        click(filterButton());
+        check(label + ' cycling remembers ' + current + ' in the original preference', device.get(pref) === current.toLowerCase());
+        remount(device);
+        check(label + ' a remount restores ' + current, filterButton().textContent === current && filterButton().title.includes('to show ' + next[0].toUpperCase() + next.slice(1)));
+      }
+      check(label + ' filter memory adds no storage table', [...device.keys()].sort().join() === ['pane_running_recent_count', pref].sort().join());
+
+      // Marks can finish arriving after Recently finished is already painted. Only the existing tick runs here.
+      choose('Pinned');
+      const savedShowcase = fx.showcase;
+      fx.showcase = {}; await api.loadShowcase(); strip.tick();
+      check(label + ' an empty Pinned result keeps its reachable filter and honest line',
+        recentKeys().length === 0 && filterButton().checkVisibility() && summaryR().textContent === '· none pinned in 1d');
+      fx.showcase = savedShowcase; await api.loadShowcase(); strip.tick();
+      expectKeys('late pin facts fill an already empty filter without forcing a paint', pinned);
+      choose('Favorites');
+      const savedPins = fx.pins;
+      fx.pins = {}; await api.loadStars(); strip.tick();
+      check(label + ' an empty Favorites result keeps its reachable filter and honest line',
+        recentKeys().length === 0 && filterButton().checkVisibility() && summaryR().textContent === '· no favorites in 1d');
+      fx.pins = savedPins; await api.loadStars(); strip.tick();
+      expectKeys('late star facts fill an already empty filter without forcing a paint', favorites);
+      for (const width of phone ? [375, 390] : [1400]) {
+        frame.style.width = width + 'px'; await sleep(15);
+        for (const state of ['Programs', 'Pinned', 'Favorites', 'All']) {
+          choose(state);
+          filterButton().scrollIntoView({block: 'nearest'}); await sleep(15);
+          const at = filterButton().getBoundingClientRect(), hit = d.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+          check(label + ' ' + state + ' filter is on screen and clickable at ' + width + ' px ' +
+            JSON.stringify({button: at.toJSON(), hit: hit?.className, list: root.querySelector('.rs-list').getBoundingClientRect().toJSON()}),
+            at.left >= 0 && at.right <= w.innerWidth + 1 && at.width > 0 && (!phone || at.height >= 44) && hit === filterButton());
+        }
+      }
+      check(label + ' no new transport, confirmation or page error', !fx.paneReads.length && !fx.confirms && !fx.errors.length);
+      strip.stop();
+    }
+    document.body.dataset.testPassed = 'true';
+  } catch (error) {
+    checks.push({name: 'Exception', passed: false, error: String(error.stack || error), sourceErrors: window.runningMenuFixture?.errors});
+    document.body.dataset.testPassed = 'false';
+  }
+  output();
+})();

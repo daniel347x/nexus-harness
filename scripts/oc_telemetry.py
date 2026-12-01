@@ -85,8 +85,9 @@ from oc_claude_usage import read_host  # noqa: E402  — the host database, read
 from oc_claude_view import transcript_path, queued_message  # noqa: E402 — shared delivery recognition and path
 from oc_search import DB as OC_DB  # noqa: E402  — OpenCode's database
 from oc_search import to_wsl_path  # noqa: E402
+from opencode_parts import has_parts, message_parts, parts_signature, with_parts  # noqa: E402 — 2.4.2's split parts
 
-HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
+HOST_DB =Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
 EXTRACT_VERSION = 19          # file-tool cwd, named worktrees and shell exit status
 CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
@@ -444,36 +445,53 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
             "calls": calls, "clock": clock}
 
 
-def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None):
+def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None,
+            after_part: int | None = None):
     sql = "select seq, id, type, time_created, time_updated, data from session_message where session_id=?"
     args: list = [sid]
     if after_seq is not None:
-        sql += " and (seq > ? or time_updated > ?)"
+        sql += " and (seq > ? or time_updated > ?"
         args += [after_seq, after_updated or 0]
+        if after_part is not None:   # a split part (OpenCode 2.4.2) added or rewritten under an unchanged message row
+            sql += " or id in (select message_id from session_part where session_id=? and time_updated >= ?)"
+            args += [sid, after_part]
+        sql += ")"
     return con.execute(sql + " order by seq, time_created, id", args).fetchall()
+
+
+def oc_data(con: sqlite3.Connection, mid: str, mtype: str, data: str, split: bool) -> dict:
+    """One stored row's data, an assistant row's split parts (OpenCode 2.4.2's session_part) back in its content."""
+    value = json.loads(data)
+    return with_parts(mtype, value, message_parts(con, mid)) if split and mtype == "assistant" else value
 
 
 def load_opencode(con: sqlite3.Connection, sid: str, cached: dict | None) -> tuple[dict, str]:
     """(state, how) for one OpenCode session; state['steps'] in message order (index = oc_peek's #N).
 
-    The cache keeps (row count, last seq, last time_updated). A repeat call reads only rows added (seq above) or rewritten
-    (time_updated above, e.g. a response that was still streaming); a deleted or reordered row rebuilds from scratch."""
+    The cache keeps (row count, last seq, last time_updated), plus (part count, last part update) for a session with
+    OpenCode 2.4.2's split parts, read back into each assistant row's content. A repeat call reads only rows added (seq
+    above) or rewritten (time_updated above, e.g. a response that was still streaming, or a part of it); a deleted or
+    reordered row or part rebuilds from scratch."""
     count, max_seq, max_tu = con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
                                          "from session_message where session_id=?", (sid,)).fetchone()
+    split = has_parts(con)
+    parts = list(parts_signature(con, sid) or ()) or None if split else None
     if cached and cached.get("backend") == "opencode" and cached.get("count") == count \
-            and cached.get("max_seq") == max_seq and cached.get("max_tu") == max_tu:
+            and cached.get("max_seq") == max_seq and cached.get("max_tu") == max_tu and cached.get("parts") == parts:
         return cached, "cached"
     steps, how = [], "read"
-    if cached and cached.get("backend") == "opencode" and cached.get("count", 0) <= count:
+    before = cached.get("parts") or [0, 0] if cached else [0, 0]
+    if cached and cached.get("backend") == "opencode" and cached.get("count", 0) <= count \
+            and before[0] <= (parts or [0])[0]:
         steps = list(cached["steps"])
         where = {s["id"]: n for n, s in enumerate(steps)}
-        rows = oc_rows(con, sid, cached["max_seq"], cached["max_tu"])
+        rows = oc_rows(con, sid, cached["max_seq"], cached["max_tu"], before[1] if parts else None)
         for seq, mid, mtype, created, _tu, data in rows:
             n = where.get(mid)
             if n is None and seq <= cached["max_seq"]:
                 steps = []  # an unknown row inside the cached range: rebuild
                 break
-            st = oc_step(n if n is not None else len(steps), mid, mtype, created, json.loads(data))
+            st = oc_step(n if n is not None else len(steps), mid, mtype, created, oc_data(con, mid, mtype, data, split))
             if n is None:
                 where[mid] = len(steps)
                 steps.append(st)
@@ -483,10 +501,13 @@ def load_opencode(con: sqlite3.Connection, sid: str, cached: dict | None) -> tup
         if len(steps) != count:
             steps = []
     if not steps and count:
-        steps = [oc_step(n, mid, mtype, created, json.loads(data))
+        steps = [oc_step(n, mid, mtype, created, oc_data(con, mid, mtype, data, split))
                  for n, (_seq, mid, mtype, created, _tu, data) in enumerate(oc_rows(con, sid))]
         how = "read"
-    return {"backend": "opencode", "count": count, "max_seq": max_seq, "max_tu": max_tu, "steps": steps}, how
+    state = {"backend": "opencode", "count": count, "max_seq": max_seq, "max_tu": max_tu, "steps": steps}
+    if parts:
+        state["parts"] = parts
+    return state, how
 
 
 # ---------------------------------------------------------------------------------------------- loading: Claude Code
@@ -2378,15 +2399,18 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 
 
 def probe(inv: Inventory, s: dict) -> tuple | None:
-    """A session's change signature without reading a message: OpenCode (rows, last seq, last update), Claude
-    (transcript inode/size AND retained host event head); native partial streams invalidate the pane before a final
-    transcript block is appended. None when both sources are missing."""
+    """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
+    last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size AND retained host event
+    head); native partial streams invalidate the pane before a final transcript block is appended. None when both
+    sources are missing."""
     try:
         if s["backend"] == "opencode":
             if inv.con is None:
                 return None
-            return tuple(inv.con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
+            rows = tuple(inv.con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
                                          "from session_message where session_id=?", (s["sid"],)).fetchone())
+            parts = parts_signature(inv.con, s["sid"]) if has_parts(inv.con) else None
+            return rows + tuple(parts) if parts else rows
         path = transcript_path(s["sid"], s.get("record"))
         st = os.stat(path) if path is not None else None
         host = Path(s["host_db"]) if s.get("host_db") else None

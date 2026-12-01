@@ -6,6 +6,8 @@
   const checks=[],check=(name,ok,fatal=true)=>{checks.push({name,passed:!!ok});if(!ok&&fatal)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<800;i++){try{if(fn())return;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
+  // U23: a query flag runs one piece's checks over this fixture's real frame(s) instead of the whole suite.
+  const piece=new URLSearchParams(location.search).get('u23');
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text()+
@@ -14,15 +16,32 @@
     const contextService = await read('context-service.js');
     const [sessionsHtml, sessionsCss, conversationReader, conversation, viewer, reading, quotaHalt, handleLinks, mHtml, mCss, mJs, progHtml, progCss, marked, purify, markdown, defaults, core, refineSettings, refineView, seenLatest, highlighter, diffView, diffCss, marksJs, shim]=
       await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'tool-reading.js', 'quota-halt.js', 'handle-links.js', 'm.html', 'm.css', 'm.js', 'm-programs.html', 'm-programs.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'marks.js', '../tests/marks-legacy-shim.js'].map(n=>read(n)));
+    // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
+    // the unchanged real base shell loads (no stub, no skip). The literal asset name is what P3.1 checks for.
+    const readIfPresent=async name=>{const r=await fetch(new URL(name,base));if(r.status===404)return '';if(!r.ok)throw Error(name+' loader response: '+r.status);return (await r.text())+'\n';};
+    const selectionJs=await readIfPresent('conversation-selection.js');
     const sessionsJs=conversation+'\n'+viewer;
     const [records,previews]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>read(n,sharedBase)));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     const fx=window.historyFixture={requests:[],programRequests:[],errors:[],posts:[]};
+    // U23's gated fixtures: extra archived turns, the exact binding replies its pieces need, and the live rows P5 reads.
+    // Without a query flag none of this is reached (no base caller reads /api/conversation/binding).
+    const K5W='claude:cc-55555555-5555-4555-8555-555555555555',K5M='claude:cc-66666666-6666-4666-8666-666666666666',
+      K5O='opencode:ses_u23p5opencode01',K6='claude:cc-77777777-7777-4777-8777-777777777777',
+      OLD_UUID='88888888-8888-4888-8888-888888888888',OLD_KEY='claude:cc-'+OLD_UUID;
+    const u23={convs:{[K5W]:[['user','U23_P5_WORKER_PROMPT'],['assistant','U23_P5_WORKER_ANSWER']],
+        [K5M]:[['user','U23_P5_MANAGER_PROMPT'],['assistant','U23_P5_MANAGER_ANSWER']],
+        [K5O]:[['user','U23_P5_OPENCODE_PROMPT'],['assistant','U23_P5_OPENCODE_ANSWER']],
+        [K6]:[['user','LATE_SHOW_PROMPT'],['assistant','LATE_SHOW_ANSWER']]},
+      bind:{[K6]:{role:'Manager',provenance:'archive',program:'U23P06',title:'LATE_SHOW_TITLE'},
+        [OLD_KEY]:{role:'Manager',provenance:'host',program:'OLDP06',title:'Old writer outside the sidebar',
+          sessionRef:'old-writer-session',scopeRef:'old-writer-main',executionId:'cc-'+OLD_UUID,generation:9}}};
     // One inert transport for every frame: the live routes a page reads at start, and a fixture archive behind /api/history/*.
     const transport=`
       const fx=window.top.historyFixture,inPrograms=document.body.classList.contains('phone-programs');
+      const U23=${JSON.stringify(u23)};
       addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       const store=new Map();
       Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
@@ -47,7 +66,7 @@
       const CHILDKEY='opencode:ses_child00000001';
       const CHILD=row(CHILDKEY,{id:'ses_child00000001',busy:false,kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),title:'ARCHIVED_HELPER',createdAt:now-800,updatedAt:now-700,
         turnFacts:{status:'complete',firstAt:now-800,lastAt:now-700}});
-      fx.keys={seat:'claude:cc-'+U(2),child:CHILDKEY,seatRef:SEATROW.sessionRef};
+      fx.keys={seat:'claude:cc-'+U(2),child:CHILDKEY,seatRef:SEATROW.sessionRef,seatScope:SEATROW.scopes[0].scopeRef};
       const PREVIEW={schemaVersion:1,status:'available',value:{kind:'object',entries:[['description',{kind:'string',characters:9,jsonCharacters:11,head:'scan code',tail:'scan code'}]]}};
       const ev=(id,seq,kind,text,calls=[])=>({recordRef:'h_'+id+'_'+seq,uuid:'h_'+id+'_'+seq,seq,kind,scope:'main',status:'stored',text,textBytes:text.length,partial:false,time:now-600+seq,
         thinking:[],calls,orphanResults:[],toolResults:0,isMeta:false,originKind:kind,model:kind==='assistant'?'claude-opus-5-5':null,effort:null,agent:null,receipt:null});
@@ -77,6 +96,9 @@
           return json(hv({status:'complete',claude:hit.filter(r=>!r.id),opencode:hit.filter(r=>r.id),missing:keys.filter(k=>!all[k])}));}
         if(u.pathname==='/api/history/glance')return json(hv({status:'complete',key:q.key,messages:[{role:'assistant',time:now-300,chars:15,text:'ARCHIVED_GLANCE'}],call:null,lastAt:now-300,model:'claude-opus-5-5',partial:false}));
         if(u.pathname==='/api/history/events'){
+          const u23row=U23.convs[q.key];
+          if(u23row)return json(hv({source:'history',...refs(q.key),fileEpoch:'h_e1',events:u23row.map(([kind,text],seq)=>ev('u23row',seq,kind,text)),hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],
+            traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:null}));
           if(q.key===LONG_KEY){
             const total=longTurns.length;let start;
             if(q.cursor!=null){const m=/^pos-(\d+)$/.exec(q.cursor);start=m?+m[1]:-1;}
@@ -91,6 +113,12 @@
           return json(hv({source:'history',...refs(q.key),fileEpoch:'h_e1',events,hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:0,leafRef:null,targetRef:null,indexLimit:null,branches:[],
             traces:[],summaryUpdates:[],subagentActivity:[],diagnostics:[],eventUpdates:[],status:'complete',change:'snapshot',busy:false,runningCalls:[],observedAt:null,sessionInfo:null}));}
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:[live,LIVE_COND,LIVE_FREE],hasMore:false,status:'complete',listWindowDays:7}));
+        if(${JSON.stringify(piece)}==='p6'&&u.pathname==='/api/claude/events'&&q.sessionRef==='old-writer-session')
+          return json(env({sessionRef:q.sessionRef,scopeRef:'old-writer-main',fileEpoch:'old-writer-epoch',
+            events:[ev('oldwriter',0,'user','OLD_WRITER_PROMPT'),ev('oldwriter',1,'assistant','OLD_WRITER_ANSWER')],
+            eventUpdates:[],summaryUpdates:[],branches:[],traces:[],diagnostics:[],deltaCursor:'old-writer-delta',
+            hasMore:false,status:'complete',change:'snapshot',source:'host',role:'Manager',
+            executionId:${JSON.stringify('cc-'+OLD_UUID)},generation:9,targetRef:null}));
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-live',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
           source:'host',role:'Manager',executionId:live.executionId,generation:1,targetRef:live.targetRef,liveState:{native_session_state:'idle',primary_turn_open:false}}));
         if(u.pathname==='/api/claude/state')return json(env({targetRef:live.targetRef,executionId:live.executionId,generation:1,uuid:live.uuid,source:'host',role:'Manager',capabilities:live.capabilities,
@@ -102,13 +130,171 @@
         if(u.pathname==='/api/tool-selection')return json(env({epoch:'mail',revision:1,selection:null}));
         if(u.pathname==='/api/opencode/programs')return json(ocv({status:'complete',error:null,sessions:[LIVE_OC]}));
         if(u.pathname.startsWith('/api/opencode/'))return json(ocv({status:'complete',error:null,sessions:[],active:[],observedAt:Date.now()/1000}));
+        // U23: one exact read-only identity to binding, as server.py's Handler._conversation_binding answers it.
+        if(u.pathname==='/api/conversation/binding'){
+          const session=q.sessionKey||'',row=U23.bind[session];
+          if(!row)return json({schemaVersion:1,backend:'conversation',outcome:'missing',descriptor:null,binding:null,error:'no archived conversation for that key',status:'missing'},404);
+          return json({schemaVersion:1,backend:'conversation',outcome:'ok',error:null,status:'ok',
+            descriptor:{viewId:q.projection+':'+session+':'+(q.scope||'')+':'+(q.leaf||''),sessionKey:session,
+              roleFacts:{role:row.role||'unknown',provenance:row.provenance||null,isManager:String(row.role||'').toLowerCase()==='manager',isMain:(q.scope||'main')==='main'},
+              program:row.program||null,title:row.title||null,label:row.title||null},
+            binding:{projection:q.projection,sessionKey:session,
+              sessionRef:row.sessionRef||refs(session).sessionRef,scopeRef:row.scopeRef||refs(session).scopeRef,
+              ...(q.projection==='host'?{executionId:row.executionId,generation:row.generation}:{}),
+              fileEpoch:q.projection==='history'?'h_e1':null,leaf:q.leaf||null}});
+        }
         return json(env({status:'unavailable',error:'offline fixture: '+u.pathname}),503);
       };`;
     // ---------------------------------------------------------------- desktop: the actual sidebar and conversation viewer
     const desk=document.getElementById('desktop');
-    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
+    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,...(selectionJs?[selectionJs]:[]),conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
     await new Promise(r=>desk.onload=r);
     const dw=desk.contentWindow,dd=dw.document,$=id=>dd.getElementById(id),api=fx.desk,reqs=(from=0,list=fx.requests)=>list.slice(from).map(([u])=>u);
+    // U23: each query flag runs only its piece's checks, over this fixture's real frame(s), and reports a non-empty result.
+    if(piece){
+      const record=(name,ok)=>check(name,ok,false);
+      try {
+        if(piece==='p5'){
+          const fixtureRef=value=>'h_'+btoa(unescape(encodeURIComponent(value))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+          const row=(key,over)=>Object.assign({storeRef:'history',backend:'history',key,archived:{key,archivedAt:1792400000,prunedAt:null},
+            sessionRef:fixtureRef(key),scopes:[{label:'main',scopeRef:fixtureRef(key+':main')}],
+            title:'U23 recorded row',lifecycle:'ended'},over||{});
+          await until(()=>dd.querySelector('#sessions-list .session-group > h3'),'list sections');
+          const open=async session=>{await api.browse(session,null,null,{readOnly:true});await until(()=>api.state.session===session&&!api.state.loading,'U23-P5 open');await sleep(30);};
+          const drew=text=>$('history-events').textContent.includes(text);
+          const worker=row(K5W,{title:'U23 worker with a Manager-shaped display label',source:'host',role:'worker',displayRole:'manager',roleSource:'host'});
+          await open(worker);
+          record('U23-P5 · a recorded worker whose display label says Manager is not a Manager conversation, and its row opens in the real viewer ['+
+            JSON.stringify({drew:drew('U23_P5_WORKER_ANSWER'),manager:api.managerConversation(api.state.session),title:$('history-title').textContent,errors:fx.errors})+']',
+            drew('U23_P5_WORKER_ANSWER')&&api.managerConversation(api.state.session)===false);
+          const manager=row(K5M,{title:'U23 recorded Manager',source:'host',role:'Manager',displayRole:'manager',roleSource:'host',program:'U23P05'});
+          await open(manager);
+          record('U23-P5 · a recorded Manager is a Manager conversation from its role facts ['+
+            JSON.stringify({drew:drew('U23_P5_MANAGER_ANSWER'),manager:api.managerConversation(api.state.session),program:api.state.session.program})+']',
+            drew('U23_P5_MANAGER_ANSWER')&&api.managerConversation(api.state.session)===true&&api.state.session.program==='U23P05');
+          const oc=row(K5O,{archivedBackend:'opencode',id:'ses_u23p5opencode01',kind:'manager',role:'worker',title:'U23 archived OpenCode copy'});
+          await open(oc);
+          record('U23-P5 · an archived OpenCode copy with a manager kind over a worker role is not a Manager conversation ['+
+            JSON.stringify({drew:drew('U23_P5_OPENCODE_ANSWER'),manager:api.managerConversation(api.state.session),key:api.state.session.key})+']',
+            drew('U23_P5_OPENCODE_ANSWER')&&api.managerConversation(api.state.session)===false);
+        } else if(piece==='p6'){
+          const select=$('sessions-view');
+          await until(()=>dd.querySelector('#sessions-list .session-group > h3'),'list sections');
+          for(const key of [...api.state.sections.collapsed])dd.querySelector('[data-group="'+key+'"] > h3')?.click();
+          await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list');
+          select.value='history';select.dispatchEvent(new dw.Event('change'));
+          await until(()=>$('sessions-list').textContent.includes('archived program'),'History list');
+          [...dd.querySelectorAll('#sessions-list .program')].find(p=>p.textContent.includes('archived program')).querySelector('.program-head').click();
+          let seat=null;await until(()=>seat=[...dd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat')),'archived seat row');
+          seat.querySelector('.session-conversation').click();
+          await until(()=>api.state.session?.key===fx.keys.seat&&$('history-events').textContent.includes('ARCHIVED_ANSWER'),'archived conversation');
+          check('U23-P6 prerequisite · the real list opened the archived seat conversation',api.state.session?.key===fx.keys.seat);
+          const late=await dw.opcShowTurn({session:{title:'the archived seat',descriptor:{identity:'history:'+fx.keys.seat,backend:'history',key:fx.keys.seat,scopeLabel:'main'}},seq:1,uuid:'h_aaaaaaaaaaaa_1',pressedAt:Date.now()-60000});
+          record('U23-P6 · a Show stamped before the page\'s latest press is superseded: the view stays on the seat and nothing flashes ['+
+            JSON.stringify({late,session:api.state.session?.key,flash:dd.querySelectorAll('.reveal-flash').length})+']',
+            late===false&&api.state.session?.key===fx.keys.seat&&dd.querySelectorAll('.reveal-flash').length===0);
+          const postsAt=fx.posts.length,at=fx.requests.length;
+          const shown=await dw.opcShowTurn({session:{title:'LATE_SHOW_TITLE',descriptor:{identity:'history:'+K6,backend:'history',key:K6,scopeLabel:'main'}},seq:1,uuid:'h_u23row_1'});
+          await sleep(80);
+          const flash=[...$('history-events').querySelectorAll('.reveal-flash')],row=flash[0],vp=$('history-viewport'),r=row?.getBoundingClientRect(),v=vp.getBoundingClientRect();
+          const centre=r?(r.top+r.bottom)/2-(v.top+vp.clientTop+vp.clientHeight/2):null;
+          const urls=fx.requests.slice(at).map(([u])=>u);
+          record('U23-P6 · a Show for an unlisted archived conversation opens it by the exact binding read, read-only, at its exact row ['+
+            JSON.stringify({shown,key:api.state.session?.key,title:$('history-title').textContent,flash:flash.length,centre,viewOnly:api.state.viewOnly,
+              binding:urls.filter(u=>u.startsWith('/api/conversation/binding')),listGate:urls.filter(u=>u.startsWith('/api/history/sessions')),posts:fx.posts.length})+']',
+            shown===true&&api.state.session?.key===K6&&api.state.session.backend==='history'&&/LATE_SHOW_TITLE/.test($('history-title').textContent)&&
+            $('history-events').textContent.includes('LATE_SHOW_PROMPT')&&$('history-events').textContent.includes('LATE_SHOW_ANSWER')&&
+             flash.length===1&&(row.querySelector('.event-prose')?.textContent||'').includes('LATE_SHOW_ANSWER')&&!!r&&r.top>=v.top-1&&r.bottom<=v.bottom+1&&
+             (Math.abs(centre)<=2||vp.scrollTop===0||Math.abs(vp.scrollTop-(vp.scrollHeight-vp.clientHeight))<=1)&&
+            api.state.viewOnly==='history:'+K6&&urls.some(u=>u.startsWith('/api/conversation/binding')&&u.includes('projection=history')&&u.includes(encodeURIComponent(K6)))&&
+             !urls.some(u=>u.startsWith('/api/history/sessions'))&&!urls.some(u=>u.startsWith('/api/claude/sessions'))&&fx.posts.length===postsAt);
+          const oldAt=fx.requests.length;
+          const oldShown=await dw.opcShowTurn({session:{kind:'viewer',title:'Old writer outside the sidebar',
+            descriptor:{backend:'claude',identity:'host:cc-'+OLD_UUID,source:'host',executionId:'cc-'+OLD_UUID,
+              uuid:OLD_UUID,scopeLabel:'main'}},seq:1,uuid:'h_oldwriter_1',readOnly:true});
+          await sleep(40);
+          const oldUrls=fx.requests.slice(oldAt).map(([url])=>url);
+          record('U23-P6 · a live writer outside the sidebar window opens while Programs stays in History',
+            oldShown===true&&api.state.archive&&api.state.session?.uuid===OLD_UUID&&
+            $('history-title').textContent.includes('Old writer outside the sidebar')&&
+            $('history-events').textContent.includes('OLD_WRITER_ANSWER')&&
+            oldUrls.some(url=>url.startsWith('/api/conversation/binding')&&url.includes('projection=host'))&&
+            oldUrls.some(url=>url.startsWith('/api/claude/events')&&url.includes('old-writer-session'))&&
+            !oldUrls.some(url=>url.startsWith('/api/claude/sessions')));
+        } else if(piece==='p12'){
+          const keysOf=frame=>{const ls=frame.localStorage,out=[];for(let i=0;i<ls.length;i++)out.push(ls.key(i));return out.sort();};
+          const measure=frame=>{const keys=keysOf(frame);return {keys:keys.length,serializedBytes:
+            new TextEncoder().encode(JSON.stringify(keys.map(key=>[key,frame.localStorage.getItem(key)]))).length};};
+          const words='  Protected unsent words 雪\nThe full original stays whole.  ';
+          const desktopProtected={pane_draft_v1:words,pane_originals_v1:JSON.stringify([{text:words,at:1}]),
+            pane_claude_send_v1:JSON.stringify({schemaVersion:2,slots:['cc-protected/7']}),
+            'pane_claude_send_v1:cc-protected/7':JSON.stringify({original:words,submitted:words.trim(),handledAck:false,
+              acknowledged:false,receipt:{durable:true,acknowledged:false}}),
+            'opc_note_draft_v1:protected':'An unsaved note is not a view intent.'};
+          for(const [key,value]of Object.entries(desktopProtected))dw.localStorage.setItem(key,value);
+          // Every key either page already uses. U23's owner keeps its intent, descriptor and binding in memory only.
+          const u23Key=name=>/u23|conversation.?selection|view.?(intent|identity)|selection.?intent/i.test(name);
+          await until(()=>dd.querySelector('#sessions-list .session-group > h3'),'list sections');
+          for(const key of [...api.state.sections.collapsed])dd.querySelector('[data-group="'+key+'"] > h3')?.click();
+          await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list');
+          const round=async()=>{
+            $('sessions-view').value='history';$('sessions-view').dispatchEvent(new dw.Event('change'));
+            await until(()=>$('sessions-list').textContent.includes('archived program'),'History list');
+            let seat=[...dd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat'));
+            if(!seat)[...dd.querySelectorAll('#sessions-list .program')].find(p=>p.textContent.includes('archived program')).querySelector('.program-head').click();
+            await until(()=>seat=[...dd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('the archived seat')),'seat row');
+            seat.querySelector('.session-conversation').click();
+            await until(()=>api.state.session?.key===fx.keys.seat&&$('history-events').textContent.includes('ARCHIVED_ANSWER'),'seat open');
+            await dw.opcShowTurn({session:{title:'the archived seat',descriptor:{identity:'history:'+fx.keys.seat,backend:'history',key:fx.keys.seat,scopeLabel:'main'}},seq:2,uuid:'h_aaaaaaaaaaaa_2'});
+            await sleep(30);
+            await api.reconnect();await until(()=>!api.state.reconnecting,'reconnect');
+            $('sessions-view').value='week';$('sessions-view').dispatchEvent(new dw.Event('change'));
+            await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list again');
+          };
+          await round();const first=keysOf(dw),desktopBefore=measure(dw);
+          await round();const second=keysOf(dw),desktopAfter=measure(dw);
+          // The phone page: two chip choices, a cross-frame Show and ✕, over its own real chip strip.
+          const frame=document.getElementById('phone');
+          frame.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
+          await new Promise(r=>frame.onload=r);
+          const pw=frame.contentWindow,pdoc=pw.document,m=id=>pdoc.getElementById('m-'+id),papi=fx.phone;
+          Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
+          await until(()=>m('managers').children.length>=1,'phone Manager chips');
+          const chip=m('managers').querySelector('[data-execution-id]');
+          check('U23-P12 prerequisite · the phone shows a real Manager chip',!!chip);
+          const phoneRound=async()=>{
+            chip.click();await until(()=>papi.state.selected&&!papi.state.listBusy,'chip selected');
+            const landed=await pw.opcShowTurn({session:{kind:'viewer',title:'Archived worker',label:'Worker',
+              descriptor:{backend:'history',key:fx.keys.seat,sessionRef:fx.keys.seatRef,scopeRef:fx.keys.seatScope,
+                title:'Archived worker',label:'Worker',role:'worker',roleSource:'archive',program:'HISTRY'}},
+              seq:2,uuid:'h_aaaaaaaaaaaa_2',role:'assistant',kind:'assistant',readOnly:true});
+            if(!landed)throw Error('The storage guard did not reach its real History Show');
+            await sleep(40);
+            if(papi.state.viewing)await papi.leaveViewer();
+            await until(()=>!papi.state.viewing,'leave viewer');
+          };
+          await phoneRound();
+          m('draft').value=words;m('draft').dispatchEvent(new pw.Event('input',{bubbles:true}));
+          const phoneProtected={'pane_m_v1:original':words,
+            'pane_m_v1:send:11111111-1111-4111-8111-111111111111':JSON.stringify({
+              state:'pending',original:words,submitted:words.trim(),handledAck:false,
+              receipt:{durable:true,acknowledged:false}})};
+          for(const [key,value]of Object.entries(phoneProtected))pw.localStorage.setItem(key,value);
+          const pfirst=keysOf(pw),phoneBefore=measure(pw);
+          await phoneRound();const psecond=keysOf(pw),phoneAfter=measure(pw);
+          const intact=(frame,entries)=>Object.entries(entries).every(([key,value])=>frame.localStorage.getItem(key)===value);
+          record('U23-P12 · repeated desktop History choices, Shows and a Reconnect, and phone chip choices, a Show and ✕, add no U23 key and keep every protected entry ['+
+            JSON.stringify({desktopBefore,desktopAfter,phoneBefore,phoneAfter,u23OwnedKeys:0,
+              protectedDesktop:Object.keys(desktopProtected).length,protectedPhone:Object.keys(phoneProtected).length,errors:fx.errors})+']',
+            JSON.stringify(first)===JSON.stringify(second)&&JSON.stringify(pfirst)===JSON.stringify(psecond)&&
+            ![...second,...psecond].some(u23Key)&&intact(dw,desktopProtected)&&intact(pw,phoneProtected)&&m('draft').value===words&&
+            pw.localStorage.getItem('pane_m_v1:target')===papi.state.selected);
+        } else throw new Error('unknown u23 piece '+piece);
+      } catch(e) { checks.push({name:'U23-'+piece.toUpperCase()+' · fixture: '+String(e&&e.message||e),passed:false}); }
+      document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+      document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+      return;
+    }
     // A page load starts Programs collapsed (README "Open/closed choices", 3dabcd2/4b1ae2a): home sections closed,
     // Pinned and Running now open. This fixture browses the live list, so open every folded section by hand, as Dan would.
     await until(()=>dd.querySelector('#sessions-list .session-group > h3'),'list sections');
@@ -226,13 +412,13 @@
     await api.setView('week');
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
-    phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
+    phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
     await new Promise(r=>phone.onload=r);
     const pw=phone.contentWindow,pdoc=pw.document,m=id=>pdoc.getElementById('m-'+id),papi=fx.phone;
     Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
     await until(()=>m('managers').children.length>=1,'phone Manager chips');
     const programs=m('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,...(selectionJs?[selectionJs]:[]),conversationReader,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
     m('view-programs').click();
     let pd;await until(()=>(pd=programs.contentDocument)&&pd.querySelector('#sessions-list .session-group > h3'),'phone Programs list sections');
     // Same fresh-load fold on the phone page; the fixture browses the phone Programs list.

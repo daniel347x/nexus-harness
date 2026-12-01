@@ -376,10 +376,11 @@ def release_state(facts, frozen_at, now):
 #   id=oc-archive-cut@ripeness,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin and no live session's socket in its subtree. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
+#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
 # ]
-def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now):
-    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays])."""
+def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
+    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays]). `above` is the
+    candidate's ancestors within the program, the root included: a live socket there holds it (CF-21)."""
     reasons, settings = [], facts["settings"]
     need, zone = int(settings["window_work_days"]), settings["day_zone"]
     status = (entry or {}).get("status")
@@ -411,9 +412,9 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
     pins = sorted(set(pinned) & members)
     if pins:
         reasons.append("pinned: " + ", ".join(p[:8] for p in pins))
-    for node in sorted(set((sockets or {}).get("ids") or {}) & members):
-        for session in sockets["ids"][node]:
-            reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}")
+    for where, _node, session in oc_freeze.socket_overlap(sockets, members, above):
+        reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}"
+                       + (", above this root" if where == "above" else ""))
     return (None, None, reasons) if reasons else (path, why, [])
 
 
@@ -421,7 +422,7 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unclear live socket or a parent cycle hold the whole program (A-3).,
+#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program (A-3).,
 # ]
 def plan_cut(root, rows, facts, *, interface=None, now=None):
     """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, summary)."""
@@ -473,6 +474,14 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
             current = program[current].get("parent_id")
         return "program"
 
+    def ancestors(identifier):
+        """The candidate's ancestors within the program, the root included (CF-21's direction above it)."""
+        chain, current = [], program[identifier].get("parent_id")
+        while current in program and current not in chain:
+            chain.append(current)
+            current = None if current == root_id else program[current].get("parent_id")
+        return chain
+
     moves, stays = [], []
     for identifier in found:
         row = program[identifier]
@@ -487,7 +496,7 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
         if readable:
             path, why, reasons = ripeness(identifier, entry=entry, marked=piece["marked"], members=members,
                                           facts=freeze, pinned=pinned, sockets=bundle.get("sockets"),
-                                          verified=bundle.get("verified"), now=now)
+                                          verified=bundle.get("verified"), now=now, above=ancestors(identifier))
         if holds:
             path, reasons = None, [*reasons, "the program is held: " + holds[0]]
         if path:
@@ -687,7 +696,7 @@ async def read_facts(wf, program, root, rows, interface=None):
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts. Any fact it cannot read keeps the root (A-3).,
+#   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts, with the ancestors the daemon just answered, so a live or unclear socket at, inside or above the root keeps it (CF-21). Any fact it cannot read keeps the root (A-3).,
 # ]
 async def read_move_evidence(wf, root, entry, plan):
     """{'eligible', 'reasons', 'read_seconds'} for ONE planned move: the facts asked again, never a second planner."""
@@ -736,7 +745,8 @@ async def read_move_evidence(wf, root, entry, plan):
         verified = {str(r["root"]): r.get("answer") for r in reply.get("results") or () if r.get("root")}
         ripe, _why, reasons = ripeness(identifier, entry=own, marked=bool(own and own.get("marked")),
                                        members=set(entry["member_ids"]), facts=facts, pinned=pinned, sockets=sockets,
-                                       verified=verified, now=time.time())
+                                       verified=verified, now=time.time(),
+                                       above=[str(row.get("id")) for row in above])
         if not ripe:
             return kept("; ".join(reasons))
         result["eligible"] = True
@@ -915,11 +925,15 @@ def workflowy_folder():
 
 
 def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
-    """The archive step by hand (§6.3, §4.8): export, the one refresh, verify every moved frozen root, then the
-    delete that names its verified export."""
+    """The archive step by hand (§6.3, §4.8): a refresh first (the moves just made keep their former sibling
+    positions in the daemon's cache until one, and the delete's fingerprint includes child order), export, the one
+    refresh, verify every moved frozen root, commit what is leaving to nexus-data (the hand path's checkpoint, plan
+    [ap:UGRFST] §C), then the delete that names its verified export."""
     path = str(path or archive_target(root, number)[1])
     print("Next calls (export/delete are the Manager's, not this script's):")
+    print("  First a refresh, so the export holds Workflowy's order for the roots just moved:")
     for family, verb, params in (
+        ("system", "cache.refresh", {}),
         ("node", "export", {"node_handle": dock_id, "output_file": path, "archive_name": name}),
         ("system", "cache.refresh", {}),
         ("node", "freeze.verify", {"handles": list(frozen)}),
@@ -927,8 +941,10 @@ def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
         ("system", "archives.list", {}),
     ):
         if verb == "delete":
+            print(f'  bash {Path(__file__).resolve().parent / "oc.sh"} export now "{dock_id}" --reason "{name}" '
+                  "(nexus-data: exit 1 stops here, nothing deleted; exit 2, not set up: go on)")
             print("  Only after export returns verified: true and freeze.verify answers equal for every root, "
-                  "delete the Dock:")
+                  "and the export now line above, delete the Dock:")
         print(f"  {family}(verb={verb!r}, params={json.dumps(params, ensure_ascii=False)})")
 
 
@@ -997,7 +1013,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention.,
+#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention. SIGTERM/SIGHUP interrupt the cut only while it runs: the caller's handlers come back on return.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1019,8 +1035,9 @@ def main(argv=None):
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt(f"signal {signum}")  # asyncio cancels the cut, which records its confirmed moves
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, interrupted)
+    # Restored on return: an in-process caller (tests, the daily) must not inherit a handler that turns
+    # its own later SIGTERM into a KeyboardInterrupt.
+    previous = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
         if args.apply:
             # oc.sh runs in WSL. Serialize cuts, waiting rather than overlapping writes.
@@ -1032,6 +1049,9 @@ def main(argv=None):
     except (ValueError, RuntimeError, KeyError, OSError) as error:
         print(f"archive_cut: {error}", file=sys.stderr)
         return 1
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
 if __name__ == "__main__":

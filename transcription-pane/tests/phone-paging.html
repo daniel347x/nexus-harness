@@ -10,7 +10,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<400;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
     const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');

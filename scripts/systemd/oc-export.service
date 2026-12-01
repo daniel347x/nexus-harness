@@ -1,0 +1,17 @@
+[Unit]
+Description=nexus-data export tick (opencode-companion oc.sh export run): commit each quiet program to Git
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# One tick: read the daemon's write journal, commit each program quiet two minutes (fifteen at most); once a night
+# (the first tick after 03:00 Eastern) the full sweep. A oneshot unit never overlaps itself: while a sweep runs, the
+# timer's next ticks find the unit active and start nothing.
+ExecStart=/bin/bash "@OC_SH@" export run
+RuntimeMaxSec=6h
+Nice=10
+ProtectSystem=full

@@ -6,7 +6,7 @@
   const checks=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw new Error(name);};
   const until=async(fn,what)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
   try {
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');

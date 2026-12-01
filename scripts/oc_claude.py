@@ -51,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account, asks_questions, busy_sessions,
+                        conductor_fork,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_rows, quota_snapshot, question_pages, report, resolve_claude_id, same_socket, seat_busy,
                         start_lock)
@@ -111,17 +112,55 @@ def released(receipt: dict) -> bool:
 
 
 # @beacon[
+#   id=oc-claude@undelivered,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Item 108: the pending inputs no process will answer as they stand, read off their receipts: withheld (never written; nothing reached the agent) or uncertain while the session is not working on a turn. Read only while it is not visibly working, so a running turn costs no extra host read; nothing is resent or released.,
+# ]
+def undelivered(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> list[dict]:
+    """The receipts of this session's pending inputs that will not be answered as they stand: every ``withheld`` one
+    (never written: nothing reached the agent) and every ``uncertain`` one (it may never have reached it). After a host
+    crash, adoption leaves such an input pending and never resends it (item 108), so `pending_message_uuids` alone
+    reads "running" for ever. While the process is visibly working on a turn (native running or requires_action),
+    nothing is read: that turn answers its own input. Otherwise one receipt read per pending input."""
+    pending = record.get("pending_message_uuids") or []
+    if not pending or (record.get("owner") in ("host", "draining")
+                       and record.get("native_session_state") in ("running", "requires_action")):
+        return []
+    stuck = []
+    for mid in pending:
+        receipt = host.call("receipt", execution_id=eid, message_uuid=mid,
+                            **({'wait': wait} if wait is not None else {})) or {}
+        if receipt.get("status") in ("withheld", "uncertain") and not receipt.get("completed"):
+            stuck.append(receipt)
+    return stuck
+
+
+def undelivered_line(record: dict, receipt: dict) -> str:
+    """One plain line for one such input, naming the way out: the host's `release_input` (never replayed)."""
+    mid, eid = receipt.get("message_uuid"), record.get("execution_id")
+    release = f"`{HINT} resolve {eid} --release-input --note \"…\"`"
+    if receipt.get("status") == "withheld":
+        return (f"its input {mid} was never delivered: nothing reached the agent (withheld; never resent). Release it "
+                f"({release}), then send it again: a new Send gets a new message UUID")
+    return (f"its input {mid} may not have reached the agent (uncertain; never resent): inspect the conversation, then "
+            f"release it ({release})")
+
+
+# @beacon[
 #   id=oc-claude@seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation.,
+#   comment=One host record (plus its pending recovery, last input's receipt and undelivered pending inputs) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation; a pending input no process will answer (withheld, or uncertain while it is not working) is attention naming the release, never running for ever (item 108).,
 # ]
 def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
-               now: float | None = None) -> tuple[str, list[str]]:
+               now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str]]:
     """The phase `wait` and `status` report. `done` needs the newest input's receipt completed, nothing busy, no
     pending recovery or escalation, and (for a live process that publishes native state) native idle. A live session
     with no input yet is `starting` for UNSENT_GRACE seconds after launch (its `start` is still sending), then
-    `attention`."""
+    `attention`. `stuck` (:func:`undelivered`) holds the pending inputs no process will answer as they stand: they
+    make the phase `attention`, each named with its release, where the pending set alone would read `running`. A
+    newest input that is `withheld` was never delivered, so it is never worded as effects uncertain."""
     owner, state = record.get("owner"), record.get("state")
     if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
@@ -152,6 +191,8 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
             return "attention", ["the initial settings readback did not verify the requested model/effort"]
         return "starting", ["initial settings readback"]
     busy = busy_reasons(record)
+    if stuck:  # item 108: pending, yet no process will answer it as it stands (never resent)
+        return "attention", [undelivered_line(record, pending) for pending in stuck]
     if busy:
         return "running", busy
     if owner == "draining":
@@ -169,6 +210,9 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
             return "starting", ["ready; its first message is being sent"]
         return "attention", ["no input was ever sent to this session"]
     if receipt is not None and not receipt.get("completed"):
+        if receipt.get("status") == "withheld":
+            return "attention", [f"its newest input was never delivered: nothing reached the agent (withheld; never "
+                                 f"resent){'; it was released' if released(receipt) else ''}"]
         if released(receipt):
             return "attention", [f"its newest input was superseded and never completed (status {receipt.get('status')})"]
         return "attention", [f"its newest input never completed (receipt {receipt.get('status')}); effects uncertain"]
@@ -251,14 +295,15 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Phase, provenance, recovery and receipt stay the same, and observers never hide a required wait.,
+#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Phase, provenance, recovery and receipt stay the same, and observers never hide a required wait. A busy session's undelivered pending inputs (item 108) are read for its phase.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
     record = host.call("state", execution_id=eid, wait=wait)
     recovery = _recovery(host, eid, record, wait=wait)
     receipt = _receipt(host, eid, record, wait=wait) if not seat_busy(record) else None
-    phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt)
+    stuck = undelivered(host, eid, record, wait=wait) if seat_busy(record) else []
+    phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
     return {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
             "labels": record.get("labels") or {}, "role": record.get("role"), "agent": record.get("agent"),
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
@@ -392,7 +437,7 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools and a pre-send host gap, then sends one exact UUID minted here or pinned by the caller, with its send stamp and idle admission when supported. A lost reply queries only that receipt. The ack watch retains acceptance through UNKNOWN laps without resending.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then sends one exact UUID minted here or pinned by the caller, with its send stamp and idle admission when supported. A lost reply queries only that receipt. The ack watch retains acceptance through UNKNOWN laps without resending; an uncertain or withheld receipt (never written: item 108) stops it with exit 4 and the next step.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
@@ -422,8 +467,12 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
     t0 = clock()
     while not (receipt.get("acknowledged") or receipt.get("completed")):
         if receipt.get("status") == "uncertain":
-            raise SeatError(f"❌ {eid}: message {mid} became uncertain before Claude acknowledged it (the process "
-                            f"ended); inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+            raise SeatError(f"❌ {eid}: message {mid} became uncertain before Claude acknowledged it (the host "
+                            f"cannot confirm delivery); inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+        if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
+            raise SeatError(f"❌ {eid}: message {mid} was never delivered: nothing reached Claude (withheld; it was "
+                            f"NOT resent). Release it (`{HINT} resolve {eid} --release-input --note \"…\"`), then send "
+                            "it again: a new Send gets a new message UUID", EXIT_ATTENTION)
         if clock() - t0 >= budget:
             out(f"⚠️  {eid}: message {mid} is accepted and durable but not yet acknowledged by Claude after "
                 f"{budget:.0f}s (observation only; nothing resent)")
@@ -506,6 +555,12 @@ def host_manager_forks(host: HostConnection | None) -> bool:
     """Whether the host's `launch` takes `fork_self_binding` (health `manager_fork`): a Manager forking itself into a
     worker from inside its own turn (oc_seat quick --fork-self); an older host activates it at the guarded restart."""
     return bool(host is not None and (host.health or {}).get("manager_fork"))
+
+
+def host_conductor_forks(host: HostConnection | None) -> bool:
+    """Whether the host's `launch` admits a Conductor's own self-fork (health `conductor_fork`: oc_seat fork --self, a
+    worker on the Conductor's binding); an older host activates it at the guarded restart."""
+    return bool(host is not None and (host.health or {}).get("conductor_fork"))
 
 
 FORK_HIT = 0.95
@@ -702,14 +757,15 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One steer UUID, minted here or pinned by the caller, after a connect-only host wait. Queued and delivered stay receipt facts with the caller's stamp when supported. A lost reply queries the same receipt and UNKNOWN ack laps keep acceptance; never resends.,
+#   comment=One steer UUID, minted here or pinned by the caller, after a connect-only host wait. Queued and delivered stay receipt facts with the caller's stamp when supported. A lost reply queries the same receipt and UNKNOWN ack laps keep acceptance; uncertain, cancelled or withheld (never written: item 108) stop it with exit 4; never resends.,
 # ]
 def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
           out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
           clock: Callable = time.monotonic, stamp: dict | None = None, message_uuid: str | None = None) -> dict:
     """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
     seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
-    or when it became uncertain (its process ended) or was cancelled (an interrupt dropped it) before delivery."""
+    or when it became uncertain (the host cannot confirm delivery), was cancelled (an interrupt dropped it) or was
+    withheld (never written after a host restart: nothing reached Claude) before delivery."""
     mid = message_uuid or str(uuid.uuid4())
     try:
         receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
@@ -736,8 +792,12 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
                                                                    else ""))
             return receipt
         if receipt.get("status") == "uncertain":
-            raise SeatError(f"❌ {eid}: steer {mid} became uncertain before delivery (the process ended); it was NOT "
-                            f"resent. Inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+            raise SeatError(f"❌ {eid}: steer {mid} became uncertain before delivery (the host cannot confirm "
+                            f"delivery); it was NOT resent. Inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+        if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
+            raise SeatError(f"❌ {eid}: steer {mid} was never delivered: nothing reached Claude (withheld; it was NOT "
+                            f"resent). Steer it again (a new message UUID); release this one with `{HINT} resolve "
+                            f"{eid} --release-input --note \"…\"`", EXIT_ATTENTION)
         if receipt.get("status") == "cancelled":
             raise SeatError(f"❌ {eid}: steer {mid} was dropped from Claude's queue before the model saw it (an "
                             f"interrupt cancelled it); it was NOT resent", EXIT_ATTENTION)
@@ -841,18 +901,19 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
 #   id=oc-claude@account_admission,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work.,
+#   comment=Pass the host's exact account and optional credential binding through to quota and the same launch ticket. Show any safe admission warning without a gate. Older hosts retain default admission and release never retries uncertain work. The seat cap's precondition goes wherever quota_guard applies the cap: never for a Conductor fork (labels fork_source conductor).,
 # ]
 def launch_preconditions(host, *, role: str, settings: dict | None, socket: str | None,
-                         enforce_quota: bool) -> dict | None:
+                         enforce_quota: bool, labels: dict | None = None) -> dict | None:
     """The launch's own preconditions (contract rev 1 §5) on a host whose health announces them, today's checks moved
-    under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it, and ``socket_idle``
-    where the caller's socket guard ran (``socket``). None on a host that does not announce them."""
-    from oc_backend import SEAT_ROLES
+    under the host's launch lock: the seat cap (``seats_below``) wherever quota_guard applies it (never for a Conductor
+    fork, oc_backend.conductor_fork of ``labels``), and ``socket_idle`` where the caller's socket guard ran
+    (``socket``). None on a host that does not announce them."""
+    from oc_backend import SEAT_ROLES, conductor_fork
     if not (getattr(host, "health", None) or {}).get("launch_preconditions"):
         return None
     preconditions = {}
-    if enforce_quota and role in SEAT_ROLES:
+    if enforce_quota and role in SEAT_ROLES and not conductor_fork(labels):
         preconditions["seats_below"] = (load_settings() if settings is None else settings)["claude_max_seats"]
     if socket:
         preconditions["socket_idle"] = socket
@@ -863,11 +924,11 @@ def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, set
                    account: dict | None) -> SeatError:
     """A host's LaunchRefused in today's words and exit codes: the seat cap's (exit 7, journaled, the busy seats
     listed) or the socket guard's (exit 1); any other error unchanged. Only a launch that raced another reaches it."""
-    from oc_backend import SEAT_ROLES, busy_sessions, seat_cap_refusal
+    from oc_backend import busy_sessions, counted_seat, seat_cap_refusal
     text = str(error)
     if "LaunchRefused: seat_cap" in text:
         try:
-            busy = [r for r in busy_sessions(host) if r.get("role") in SEAT_ROLES]
+            busy = [r for r in busy_sessions(host) if counted_seat(r)]
         except SeatError:
             busy = []
         return seat_cap_refusal(busy, (load_settings() if settings is None else settings)["claude_max_seats"],
@@ -954,9 +1015,9 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under one exact quota and credential admission and the existing cap; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
+#   comment=Start under one exact quota and credential admission and the existing cap (a Conductor fork, labels fork_source conductor, left out of the cap; its self-fork needs the host's conductor_fork health, else exit 8); a callable first message is composed once after the start lock, from what the precheck read inside it; on a host announcing launch_preconditions the launch carries the cap and the caller's socket guard as preconditions, and a host refusal keeps the guard's words and exit code. Show the fork choice and any login warning. Only a proved pre-spawn ticket expiry may retry after UUID observation; lost replies stay query-only.,
 # ]
-def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
+def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
           owning_conductor: str | None = None, context_target: float | None = None, labels: dict | None = None,
           execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
@@ -971,14 +1032,18 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     the host has registered it, before the first message is sent, so a later failure still leaves it on screen.
     `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
     base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
-    quota guard and the seat cap apply exactly as to any start.
+    quota guard and the seat cap apply exactly as to any start, except that a Conductor fork (labels `fork_source:
+    conductor`) is left out of the seat cap, counted and refused alike (oc_backend.conductor_fork).
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
-    Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed. `precheck`
+    Manager forks itself from inside its own turn (oc_seat quick --fork-self), or a Conductor does (oc_seat fork
+    --self, on a host whose health has `conductor_fork`, else exit 8); never logged or printed. `precheck`
     (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
     where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
-    leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
-    confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
-    this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
+    leaves nothing launched. `prompt` may be a callable: it is called once, after the start lock, so that a first
+    message can say what the precheck read inside it (a Conductor fork's beside line). Only `fork_self_binding` also
+    waits for native startup completion and may finish one confirmed-undelivered own-turn refusal once within the same
+    ready budget; definite unsent failures release this exact fork's live-count slot. An accepted or uncertain Send
+    never takes that path.
     A capable host captures one account before quota admission and consumes it at launch. ``login``
     is parent (the default), default, or an enrolled label on a Manager self-fork only; its selection
     never changes the default or the account of any fresh launch made from inside the fork.
@@ -989,7 +1054,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     cap where the quota guard applies it and, with `socket_guard` (the caller ran its socket guard on `socket`),
     socket_idle; the host judges them under its launch lock, so two racing launches admit one, and its refusal is
     shown in the guard's own words and exit code (launch_refusal)."""
-    labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
+    labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd,
+                              prompt="composed after the start lock" if callable(prompt) else prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
     eid = new_execution_id() if execution_id is None else execution_id
@@ -1008,6 +1074,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         if fork_self_binding is not None and not host_manager_forks(host):
             raise SeatError("❌ this Claude host predates Manager forks (its health has no `manager_fork`): they "
                             "activate at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
+        if fork_self_binding is not None and conductor_fork(labels) and not host_conductor_forks(host):
+            raise SeatError("❌ this Claude host predates Conductor forks (its health has no `conductor_fork`): they "
+                            "activate at the next guarded host restart. Nothing started.", EXIT_NO_HOST)
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
@@ -1021,9 +1090,10 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                 prechecked = True
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
-                            account=admission.get("account"), credential_binding=admission.get("credential_binding"))
+                            account=admission.get("account"), credential_binding=admission.get("credential_binding"),
+                            **({"labels": labels} if conductor_fork(labels) else {}))
             preconditions = launch_preconditions(host, role=role, settings=settings, enforce_quota=enforce_quota,
-                                                 socket=socket if socket_guard else None)
+                                                 socket=socket if socket_guard else None, labels=labels)
             try:
                 return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                  system_prompt=system_prompt, role=role, agent=agent, program=program,
@@ -1052,6 +1122,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                                     "never relaunch the same id.", EXIT_UNKNOWN) from None
             else:
                 raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
+    if callable(prompt):
+        prompt = prompt()
     if on_id:
         on_id(eid, record)
     else:
@@ -1192,7 +1264,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager fork with no final Result needs attention. Manager CLI notification exits are normalized outside this wait.,
+#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence. Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager's or a Conductor's fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1221,7 +1293,8 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             record = host.call("state", execution_id=eid, wait=False)
             recovery = _recovery(host, eid, record, wait=False)
             receipt = _receipt(host, eid, record, wait=False) if not seat_busy(record) else None
-            phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt)
+            stuck = undelivered(host, eid, record, wait=False) if seat_busy(record) else []
+            phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
         except SeatError as e:
             if "unknown exact execution ID" in str(e):
                 raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.") from None
@@ -1251,7 +1324,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             final = str((wake_result(record) or result or {}).get("result") or "").strip()
             if result_text is not None:
                 result_text.append(final)
-            if (record.get("labels") or {}).get("fork_source") == "manager" and not final:
+            if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
                 out(f"⚠️ needs attention: {eid} ended without a final Result.")
                 return EXIT_ATTENTION
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
@@ -1499,7 +1572,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
                     if enforce_quota:
                         quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                                     follow_up=True, account=admission.get("account"),
-                                    credential_binding=admission.get("credential_binding"))
+                                    credential_binding=admission.get("credential_binding"),
+                                    **({"labels": record["labels"]} if conductor_fork(record.get("labels")) else {}))
                     return host.call("resume", execution_id=eid, wait=True,
                                      **({'admission_id': admission['admission_id']} if admission else {}))
             try:

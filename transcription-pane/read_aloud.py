@@ -8,8 +8,9 @@ the next click on the same turn replays at once. A long turn's rewrite arrives i
 (~/.config/opencode-companion/elevenlabs.json, mode 600): it never reaches the browser, a response or a log.
 
 Storage: ~/.local/state/opencode-companion/read-aloud/items/<id>.json (the text, its chunks, the voice it was
-saved with) and audio/<id>/<n>.mp3. Bounded: least recently used items lose their audio first once the audio
-passes the configured ceiling (cache_max_mb, default 2048), and the oldest items go once there are MAX_ITEMS.
+saved with) and audio/<id>/<n>.mp3; a per-request voice is cached beside it at audio/<id>/v/<voice key>/<n>.mp3, so
+a live switch never changes the saved reading. Bounded: least recently used items lose their audio first once the
+audio passes the configured ceiling (cache_max_mb, default 2048), and the oldest items go once there are MAX_ITEMS.
 """
 from __future__ import annotations
 
@@ -537,8 +538,22 @@ class ReadAloudSettings:
 
 
 def voice_of(config):
-    """The voice a saved item keeps, so a replay sounds like its first play even if the config changes later."""
+    """The voice a saved item keeps, so a replay sounds like its first play even if the config changes later.
+
+    An explicit in-player switch overrides only this voice's `voice_id` per request: the captured `model_id`,
+    `voice_settings` and `output_format` still decide the sound, and the item keeps the voice above.
+    """
     return {k: config[k] for k in ("voice_id", "voice_name", "model_id", "voice_settings", "output_format")}
+
+
+def synthesis_identity(voice):
+    """What decides one part's audio: everything about a captured voice except its display name."""
+    return {k: voice.get(k) for k in ("voice_id", "model_id", "voice_settings", "output_format")}
+
+
+def synthesis_digest(voice):
+    """A stable key for one synthesis identity: the variant cache's directory and in-flight lock component."""
+    return hashlib.sha256(json.dumps(synthesis_identity(voice), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
 def mp3_seconds(size, output_format):
@@ -550,7 +565,7 @@ def mp3_seconds(size, output_format):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved readings and View sections retain their exact parts and MP3s; passes append stable parts with optional since replies. A lazy in-memory item/audio-size index drives the 2 GB default LRU cache without rescanning per synthesis; cache-use timestamps persist at most once a minute. Independent on-demand parts keep voice continuity and the original voice. Short cues share this cache by text and synthesis voice.,
+#   comment=Saved readings and View sections retain their exact parts and MP3s; passes append stable parts with optional since replies. A lazy in-memory item/audio-size index drives the 2 GB default LRU cache without rescanning per synthesis and counts every per-voice variant; cache-use timestamps persist at most once a minute. Independent on-demand parts keep voice continuity and the saved voice; an explicit per-request voiceId only changes the voice id and caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -590,7 +605,9 @@ class ReadAloudStore:
             entry.update(usedAt=item.get("usedAt", 0), writtenAt=item.get("usedAt", 0))
 
     def _ensure_index(self):
-        """One disk inventory on first use; subsequent saves/syntheses update only the affected entry."""
+        """One disk inventory on first use; subsequent saves/syntheses update only the affected entry.
+
+        Every MP3 under an item counts, a per-voice variant too, so the cache ceiling covers both."""
         if self.items is not None:
             return
         items, total = {}, 0
@@ -598,18 +615,36 @@ class ReadAloudStore:
             item = self._read(path.stem)
             if item is None:
                 continue
-            audio = {int(f.stem): f.stat().st_size for f in self._audio_dir(item["id"]).glob("*.mp3")
-                     if f.stem.isdecimal() and f.is_file()}
+            audio = {}
+            for f in self._audio_dir(item["id"]).rglob("*.mp3"):
+                slot = self._audio_slot(f, item["id"])
+                if slot is not None and f.is_file():
+                    audio[slot] = f.stat().st_size
             items[item["id"]] = {"usedAt": item.get("usedAt", 0), "writtenAt": item.get("usedAt", 0), "audio": audio}
             total += sum(audio.values())
         self.items, self.audio_bytes = items, total
 
-    def _audio_size(self, ident, index, size):
+    def _audio_slot(self, path, ident):
+        """The cache slot one MP3 on disk belongs to: its part number, or (voice key, part) for a variant."""
+        parts = path.relative_to(self._audio_dir(ident)).parts
+        if len(parts) == 1 and path.stem.isdecimal():
+            return int(path.stem)
+        if len(parts) == 3 and parts[0] == "v" and re.fullmatch(r"[0-9a-f]{32}", parts[1]) and path.stem.isdecimal():
+            return (parts[1], int(path.stem))
+        return None
+
+    def _audio_path(self, ident, slot):
+        """A saved part's own MP3, or one lazy per-voice variant keyed by synthesis identity."""
+        if isinstance(slot, int):
+            return self._audio_dir(ident) / f"{slot}.mp3"
+        return self._audio_dir(ident) / "v" / slot[0] / f"{slot[1]}.mp3"
+
+    def _audio_size(self, ident, slot, size):
         """Keep byte totals and per-part display metadata in step with one written or removed MP3."""
         audio = self.items[ident]["audio"]
-        self.audio_bytes -= audio.pop(index, 0)
+        self.audio_bytes -= audio.pop(slot, 0)
         if size is not None:
-            audio[index] = size
+            audio[slot] = size
             self.audio_bytes += size
 
     def _view(self, item, since=None):
@@ -751,16 +786,22 @@ class ReadAloudStore:
     #   id=opc-pane@ReadAloudStore.audio,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One independently deduplicated MP3 part: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. Matching generations synthesize/refetch normally; old unpinned and cue callers keep their interface and stored formats.,
+    #   comment=One independently deduplicated MP3 part: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. An optional per-request voiceId changes only the saved voice id, keeps the captured model/settings/format and caches a lazy per-voice variant keyed by synthesis identity, leaving the saved reading and other devices untouched. Old unpinned and cue callers keep their interface and stored formats.,
     # ]
-    def audio(self, ident, index, generation=None):
+    def audio(self, ident, index, generation=None, voice_id=None):
         """One part, optionally pinned to captured createdAt/sourceHash, never a replacement's cached or fresh speech.
 
+        `voice_id` re-voices this request only: the item's captured model, voice settings and output format still
+        decide the sound, and its audio goes in a lazy per-voice variant (keyed by synthesis identity, so identical
+        requests share one flight and one file) instead of the saved part. Saved words, parts, captured voice and text
+        generation stay unchanged; use/cost metadata still records the request.
         Matching generations use the existing per-part flight/cache; unpinned callers (including cue) are unchanged.
         New items voice saved speech, legacy items their original text. No old-generation MP3 retention is promised.
         """
         if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident) or type(index) is not int or index < 0:
             raise ReadAloudError(400, "schema", "audio needs an item id and a chunk number")
+        if voice_id is not None and (not isinstance(voice_id, str) or not VOICE_ID.fullmatch(voice_id)):
+            raise ReadAloudError(400, "schema", "an audio voiceId is an ElevenLabs voice id")
         if generation is not None and (not isinstance(generation, dict) or set(generation) != {"createdAt", "sourceHash"}
                 or type(generation["createdAt"]) not in (int, float)
                 or not -float("inf") < generation["createdAt"] < float("inf")
@@ -777,22 +818,40 @@ class ReadAloudStore:
                 raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; what was already loaded stays in this player")
             if index >= len(item["chunks"]):
                 raise ReadAloudError(400, "schema", "no such part")
-            flight = self.flights.setdefault((ident, index), threading.Lock())
-        path = self._audio_dir(ident) / f"{index}.mp3"
+            override = None
+            if voice_id is None:
+                slot, flight_key = index, (ident, index)
+            else:
+                base = item.get("voice")
+                if base is None:
+                    base = voice_of(self.config.load())  # saved before setup: today's capture, never a second one
+                override = {**base, "voice_id": voice_id, "voice_name": None}
+                digest = synthesis_digest(override)
+                slot = index if digest == synthesis_digest(base) else (digest, index)
+                flight_key = (ident, index) if isinstance(slot, int) else (ident, index, digest)
+            flight = self.flights.setdefault(flight_key, threading.Lock())
+        path = self._audio_path(ident, slot)
         with flight:  # the player's fetch and its prefetch of the same part never pay twice
             with self.lock:
                 current = self._read(ident)
                 if current is None or (current["createdAt"], current["sourceHash"]) != captured:
                     raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; play it again")
+                if override is not None:
+                    # A legacy caller may have fixed a previously unset captured voice while we waited for its
+                    # base-part flight. Re-evaluate before a cache hit too, never return that caller's other voice.
+                    base_now = current.get("voice") or base
+                    slot = index if synthesis_digest(override) == synthesis_digest(base_now) else (digest, index)
+                    path = self._audio_path(ident, slot)
                 if path.is_file():
                     data = path.read_bytes()
-                    self._audio_size(ident, index, len(data))
+                    self._audio_size(ident, slot, len(data))
                     self._touch(ident)
-                    return data, True, mp3_seconds(len(data), (current.get("voice") or DEFAULTS)["output_format"])
-                self._audio_size(ident, index, None)
+                    fmt = (override or current.get("voice") or DEFAULTS)["output_format"]
+                    return data, True, mp3_seconds(len(data), fmt)
+                self._audio_size(ident, slot, None)
                 item = current
             config = self.config.load()  # no key: a plain-words "set it up" error, the saved text untouched
-            voice = item.get("voice") or voice_of(config)
+            voice = override or item.get("voice") or voice_of(config)
             chunks, keep = item.get("speech", item["chunks"]), int(item.get("continuity", 0))
             previous = "\n\n".join(chunks[:index])[-keep:] if keep and index else ""
             following = "\n\n".join(chunks[index + 1:])[:keep] if keep else ""
@@ -802,16 +861,26 @@ class ReadAloudStore:
                 if current is None or (current["createdAt"], current["sourceHash"]) != captured:
                     # Regenerated or evicted while this part was synthesized: never mix voices or texts.
                     raise ReadAloudError(409, "replaced", "this result was regenerated meanwhile; play it again")
-                if current.get("voice") not in (None, voice):
-                    raise ReadAloudError(409, "replaced", "this result's voice changed meanwhile; play it again")
+                if override is None:
+                    if current.get("voice") not in (None, voice):
+                        raise ReadAloudError(409, "replaced", "this result's voice changed meanwhile; play it again")
+                    cost_key = str(index)
+                else:
+                    # Another device may have fixed the captured voice while this part synthesized: write where
+                    # that identity belongs now, never over the reading's own part.
+                    base_now = current.get("voice") or voice_of(config)
+                    slot = index if synthesis_digest(override) == synthesis_digest(base_now) else (digest, index)
+                    cost_key = str(index) if isinstance(slot, int) else f"v:{slot[0]}:{slot[1]}"
+                path = self._audio_path(ident, slot)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".tmp")
                 tmp.write_bytes(data)
                 os.replace(tmp, path)
-                current["voice"] = voice  # the first synthesis fixes the voice of an item saved before setup
-                current.setdefault("costs", {})[str(index)] = cost if cost is not None else len(chunks[index])
+                if override is None or (isinstance(slot, int) and current.get("voice") is None):
+                    current["voice"] = voice  # the first base synthesis fixes the voice of an item saved before setup
+                current.setdefault("costs", {})[cost_key] = cost if cost is not None else len(chunks[index])
                 current["usedAt"] = self.clock()
-                self._audio_size(ident, index, len(data))
+                self._audio_size(ident, slot, len(data))
                 self._write(current)
                 self._prune(keep=ident)
             return data, False, mp3_seconds(len(data), voice["output_format"])

@@ -361,6 +361,124 @@ def test_manager_fork_admission_and_launch_keep_parent_but_nested_fresh_work_kee
     asyncio.run(scenario())
 
 
+def test_a_conductor_fork_runs_on_the_login_its_bases_live_generation_runs_on_now(
+        tmp_path, real_builder, logins, weekly_meter):
+    """R4: a Conductor's fork --self keeps the login of the base's live generation at the moment of the call, whatever
+    new work is sent to; after the base's own account switch (a resume on the new default), the new one, not the
+    login it was first launched on."""
+    from test_claude_fork_host import CONDUCTOR_FORK_LABELS, conductor_mid_turn
+
+    async def fork_on(client, host, conductor, binding):
+        sid = str(uuid.uuid4())
+        admission = await client.acall('admit_account', execution_id='cc-' + sid, fork_from=conductor['execution_id'],
+                                       fork_self_binding=binding, model='haiku')
+        row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                 role='worker', fork_from=conductor['execution_id'], fork_self_binding=binding,
+                                 labels=CONDUCTOR_FORK_LABELS, admission_id=admission['admission_id'])
+        await until(lambda: ready(host, sid))
+        return admission, row
+
+    async def scenario():
+        host, serving, client = await start_host(tmp_path)
+        try:
+            conductor, binding = await conductor_mid_turn(client, host, tmp_path, real_builder)
+            assert conductor['account']['label'] == 'personal'
+            weekly_meter(logins[0], 40)
+            await client.acall('use_account', label='work')               # new work now goes to work
+            admission, row = await fork_on(client, host, conductor, binding)
+            assert admission['account']['label'] == 'personal' == row['account']['label']
+            assert row['fork_login']['source'] == 'parent' and accounts.selected_account()['label'] == 'work'
+
+            # The base switches: its next generation starts on the default (work); the default then moves back.
+            eid, sid = conductor['execution_id'], conductor['native_uuid']
+            transcript = conductor['native_transcript_path_expected']
+            host.sessions[sid].update(primary_turn_open=False, pending_message_uuids=[], native_session_state='idle')
+            await client.acall('close_input', execution_id=eid, generation=conductor['generation'])
+            await until(lambda: host.state(eid)['owner'] == 'gone')
+            again = await client.acall('resume', execution_id=eid)
+            assert again['account']['label'] == 'work' and again['generation'] == conductor['generation'] + 1
+            await until(lambda: ready(host, sid))
+            await turn(client, host, again, 'the next return')
+            binding = next(spec['env']['CC_CONTEXT_BINDING'] for spec in reversed(real_builder)
+                           if spec['env'].get('CC_CONTEXT_EXECUTION_ID') == eid)
+            host.sessions[sid].update(primary_turn_open=True, pending_message_uuids=['notice'],
+                                      native_session_state='running', native_transcript_path_expected=transcript)
+            weekly_meter(logins[1], 40)
+            await client.acall('use_account', label='personal')
+            admission, row = await fork_on(client, host, host.state(eid), binding)
+            assert admission['account']['label'] == 'work' == row['account']['label']   # its current login
+            assert row['fork_login']['source'] == 'parent' and accounts.selected_account()['label'] == 'personal'
+            assert real_builder[-1]['env']['CLAUDE_CONFIG_DIR'] == str(tmp_path / '.claude-work')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['no reading', 'stale', 'other identity', 'high', 'switched, no reading'])
+def test_a_conductor_fork_keeps_its_bases_login_on_unknown_or_stale_room_and_falls_back_only_when_measured_high(
+        tmp_path, real_builder, logins, weekly_meter, case):
+    """R4 as clarified (R15, WorkOrder [ap:E2MFPL]): with the base live on login A and new work going to B, a Conductor
+    self-fork whose weekly room for A is unknown (no reading, another identity's) or stale is admitted on A, recorded on
+    A and launched on A; only a current reading at or above 90% takes B, and that still starts. After the base's own
+    switch (a later generation on work), its current login is A. Manager forks keep their rule (the Manager tests
+    beside this one, unchanged)."""
+    from test_claude_fork_host import CONDUCTOR_FORK_LABELS, conductor_mid_turn
+
+    async def scenario():
+        host, serving, client = await start_host(tmp_path)
+        try:
+            conductor, binding = await conductor_mid_turn(client, host, tmp_path, real_builder)
+            base, default = 'personal', 'work'
+            if case.startswith('switched'):   # a later generation of the base runs on work; new work then goes back
+                eid, sid = conductor['execution_id'], conductor['native_uuid']
+                await client.acall('use_account', label='work')
+                host.sessions[sid].update(primary_turn_open=False, pending_message_uuids=[], native_session_state='idle')
+                await client.acall('close_input', execution_id=eid, generation=conductor['generation'])
+                await until(lambda: host.state(eid)['owner'] == 'gone')
+                again = await client.acall('resume', execution_id=eid)
+                await until(lambda: ready(host, sid))
+                await turn(client, host, again, 'the next return')
+                binding = next(spec['env']['CC_CONTEXT_BINDING'] for spec in reversed(real_builder)
+                               if spec['env'].get('CC_CONTEXT_EXECUTION_ID') == eid)
+                host.sessions[sid].update(primary_turn_open=True, pending_message_uuids=['notice'],
+                                          native_session_state='running',
+                                          native_transcript_path_expected=conductor['native_transcript_path_expected'])
+                conductor = host.state(eid)
+                assert conductor['account']['label'] == 'work'
+                base, default = 'work', 'personal'
+            if case == 'stale':
+                weekly_meter(logins[0], 40, age=7201)
+            elif case == 'other identity':
+                weekly_meter(logins[0], 40, identity='another identity')
+            elif case == 'high':
+                weekly_meter(logins[0], 90)
+            await client.acall('use_account', label=default)
+            sid = str(uuid.uuid4())
+            admission = await client.acall('admit_account', execution_id='cc-' + sid, fork_from=conductor['execution_id'],
+                                           fork_self_binding=binding, model='haiku')
+            row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                     role='worker', fork_from=conductor['execution_id'], fork_self_binding=binding,
+                                     labels=CONDUCTOR_FORK_LABELS, admission_id=admission['admission_id'])
+            await until(lambda: ready(host, sid))
+            expected = default if case == 'high' else base
+            assert admission['account']['label'] == row['account']['label'] == expected
+            assert host.state(sid)['account']['label'] == expected                   # the host record agrees
+            assert row['fork_login']['source'] == ('default' if case == 'high' else 'parent')
+            env = real_builder[-1]['env']                                            # and the launch environment
+            if expected == 'work':
+                assert env['CLAUDE_CONFIG_DIR'] == str(tmp_path / '.claude-work')
+            else:
+                assert 'CLAUDE_CONFIG_DIR' not in env
+            if case == 'high':
+                assert '90' in row['fork_login']['reason']
+            else:
+                assert "a Conductor fork keeps its base's login" in row['fork_login']['reason']
+            assert accounts.selected_account()['label'] == default                   # the selector is untouched
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('case', ['high', 'unknown', 'stale', 'different identity', 'model'])
 def test_manager_fork_room_falls_back_to_default_before_quota_check(
         tmp_path, real_builder, logins, weekly_meter, monkeypatch, case):

@@ -53,6 +53,21 @@ def test_the_allocator_agent_has_its_own_row_beside_the_watch():
     assert S.row_refusal("MGR_TOOL.allocator") == ("MGR_TOOL.allocator", None)
 
 
+def test_a_conductor_fork_has_its_own_row_and_launcher_and_its_helpers_are_the_conductors():
+    """oc_seat fork --self stamps CONDUCTOR.fork by launcher oc_seat.fork_self_conductor (contract [ap:CCKOJZ] §9.4);
+    the row sits beside CONDUCTOR, --row accepts it, and a Conductor fork's helpers map to HELPER.Conductor."""
+    assert S.ROWS["CONDUCTOR.fork"] == "Conductor fork"
+    codes = list(S.ROWS)
+    assert codes.index("CONDUCTOR.fork") == codes.index("CONDUCTOR") + 1
+    assert S.row_refusal("CONDUCTOR.fork") == ("CONDUCTOR.fork", None)
+    assert "oc_seat.fork_self_conductor" in S.LAUNCHERS
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.fork_self_conductor", row="CONDUCTOR.fork", row_by="default",
+                                     program="[ap:PROGRM]")
+    assert (stamp["row"], stamp["row_by"], stamp["launcher"], stamp["program"], warnings) == (
+        "CONDUCTOR.fork", "default", "oc_seat.fork_self_conductor", "[ap:PROGRM]", [])
+    assert S.t3_helper_row("CONDUCTOR.fork") == "HELPER.Conductor"
+
+
 def test_the_inbox_agent_has_its_own_row_beside_the_allocator():
     """`oc.sh inbox_agent start` launches Inbox-NNN on MGR_TOOL.inbox; --row accepts it; it sends as kind inbox."""
     assert S.ROWS["MGR_TOOL.inbox"] == "inbox agent (Inbox-NNN)"
@@ -376,13 +391,13 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert "oc_relay" in S.LAUNCHERS
     # Frozen at fd254255, including dictionary order and every existing description. Later additive rows (the
     # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch) are left out of the frozen hash the same way.
-    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox"}
+    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
         "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
-        "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x != "oc_relay"),
+        "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in ("oc_relay", "oc_seat.fork_self_conductor")),
                       "58ccd1abee9ebc3a069a9edbcc4c287cb08f6a2c9c414f54505929937f7e1460"),
         "T3_ROW_NAMES": (S.T3_ROW_NAMES, "99a486a3c7fa8587a8dd06a55cbd70f8d64e2b573e3a55d029000c4e0b385a0d"),
     }

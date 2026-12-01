@@ -33,6 +33,7 @@ import time
 
 from oc_claude_view import queued_message
 from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
+from opencode_parts import has_parts, message_parts, parts_signature, with_parts
 from usage_db_store import READ_COLUMNS, TURN_TABLE_SQL
 
 try:  # the shared module Piece A owns; without it every kind falls back to wording
@@ -419,9 +420,11 @@ def _claude_notice(text, at):
             "run_id": (TAG("task-id", text) or "").strip() or None, "status": status, "exit_code": _exit_code(text)}
 
 
-def opencode_message(row_id, row_type, created, data):
-    """One OpenCode database row in the API's message shape (the data column carries neither id nor type)."""
-    message = dict(data) if isinstance(data, dict) else {}
+def opencode_message(row_id, row_type, created, data, parts=None):
+    """One OpenCode database row in the API's message shape (the data column carries neither id nor type). An
+    assistant row's split parts (OpenCode 2.4.2's `session_part`, in ordinal order) go into its content as the API
+    puts them (opencode_parts.with_parts), so a 2.4.2 row and an older inline row read alike."""
+    message = with_parts(row_type, dict(data) if isinstance(data, dict) else {}, parts)
     message["id"], message["type"] = row_id, row_type
     message.setdefault("time", {}).setdefault("created", created)
     return message
@@ -826,7 +829,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tool-time class (TT_VERSION), what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
+#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock, plus part count/update clock for a session with OpenCode 2.4.2's split parts, which are read back into each assistant row's content): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tool-time class (TT_VERSION), what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
 # ]
 def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
@@ -873,6 +876,7 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
             receipt["last_failure"] = f"{session_id}: {type(error).__name__}"
     if source is not None:
         low = 0 if everything else int((since - OLD_FILE_MARGIN) * 1000)
+        split = has_parts(source)   # OpenCode 2.4.2 on: an assistant row's parts live in session_part
         for sid, raw_md, agent, created, updated in source.execute(
                 "SELECT id, metadata, agent, time_created, time_updated FROM session_v2 WHERE time_updated>=?", (low,)):
             try:
@@ -880,6 +884,9 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                     "SELECT count(*), coalesce(max(seq),-1), coalesce(max(time_updated),0) FROM session_message "
                     "WHERE session_id=?", (sid,)).fetchone()
                 signature = f"opencode:{count}:{max_seq}:{max_tu}"
+                parts = parts_signature(source, sid) if split else None
+                if parts:   # only a session with split parts signs them: an older session keeps its signature
+                    signature += f":{parts[0]}:{parts[1]}"
                 if not count or state.get(sid) == signature:
                     continue
                 try:
@@ -888,9 +895,11 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                     md = {}
                 info = {"id": sid, "agent": agent, "metadata": md if isinstance(md, dict) else {},
                         "time": {"created": created, "updated": updated}}
-                messages = (opencode_message(mid, typ, tc, json.loads(data)) for mid, typ, tc, data in source.execute(
-                    "SELECT id, type, time_created, data FROM session_message WHERE session_id=? "
-                    "ORDER BY seq, time_created, id", (sid,)))
+                messages = (opencode_message(mid, typ, tc, json.loads(data),
+                                             message_parts(source, mid) if parts and typ == "assistant" else None)
+                            for mid, typ, tc, data in source.execute(
+                                "SELECT id, type, time_created, data FROM session_message WHERE session_id=? "
+                                "ORDER BY seq, time_created, id", (sid,)))
                 facts = opencode_facts(sid, info, messages)
                 counted = write_rows(db, sid, facts, "live", signature)
                 receipt["opencode_sessions"] += 1

@@ -24,7 +24,7 @@
   // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/desktop-view.html?shot=turn).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
@@ -209,7 +209,7 @@
               .some(node=>node.textContent.includes(manager.title)),'the fixture Manager is listed');
             const seedOffset=fx.requests.length;
             fx.shortManagerOpen=false;
-            await api.browse(manager,null,null,{readOnly:true});
+            await api.browse(manager,null,null,{readOnly:true,reload:true});
             api.setFollow(false,{byScroll:true});
             phase='previous run';
             let lastBox=null;
@@ -236,7 +236,7 @@
             const inputAtReset=inputs.length,openOffset=fx.requests.length,previousNodes=nodes();
             phase='short reopen';
             fx.shortManagerOpen=true;
-            await api.browse(manager,null,null,{readOnly:true});
+            await api.browse(manager,null,null,{readOnly:true,reload:true});
             await until(()=>eligible(observed.reopen=image()),'eligible short reopen for '+arm);
             const before=nodes(),run=rows(before),openReads=managerReads(fx.requests.slice(openOffset));
             observed.reopenReads=openReads;
@@ -599,7 +599,8 @@
     const bar137=()=>rowOf(137).calls[0].node;bar137().click();  // a deliberate Inspect (the fixture never ACKs it)
     fx.mail={epoch:'mail',revision:1,selection:{backend:'claude',callRef:CALL,fileEpoch:t.fileEpoch,toolName:'Bash',identity:{}}};
     await until(()=>w.opcToolInspector.heldCallRef()===CALL,'the inspector holds row 137\'s call');
-    api.setFollow(false,{byScroll:true});fx.shortManagerOpen=true;openRow('Manager-Session-185');
+    api.setFollow(false,{byScroll:true});fx.shortManagerOpen=true;
+    await api.browse(api.state.session,api.state.scope,null,{reload:true});
     await until(()=>!fx.shortManagerOpen&&!api.state.loading,'the deliberate short-page reopen');
     const shortRun=mounted(),short=coverage(shortRun);
     check('the short-page reopen leaves the inspector holding the same call, but row 137 is genuinely not resident',

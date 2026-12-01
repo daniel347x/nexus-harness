@@ -415,7 +415,7 @@
       const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';
       const bytes=await (await fetch(new URL(name,base))).text();
       const presenter=(name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-      if(name!=='conversation.js')return row+bytes+presenter;
+      if(name!=='conversation.js')return ((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+row+bytes+presenter;
       const r=await fetch(new URL('conversation-rounds.js',base));
       if(r.status===404){window.u26RoundsModule='absent';return row+bytes+presenter;}
       if(!r.ok)throw Error('Rounds loader response: '+r.status);
@@ -970,7 +970,7 @@
     const u26Open=async (events,settled=true)=>{
       if(!dpanel.hidden)de('history-rounds-close').click();
       deskFixture.E1=events;
-      await dapi.browse(dapi.state.inventory[0]);
+      await dapi.browse(dapi.state.inventory[0],null,null,{reload:true});
       await until(()=>!dapi.state.loading&&drow('D40 answer'),'represented fixture words');
       badge.click();await until(()=>!dpanel.hidden&&(!settled||dli('D40')),'represented list row');
       await sleep(30);

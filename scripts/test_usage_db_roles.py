@@ -88,6 +88,20 @@ class RoleLadder(unittest.TestCase):
         s = {"title": "[ap:6MU3WV]-170 ▸ ⚡ quick worker · [ap:S3X29O] · RECON · recon · U06", "metadata": {"quick": True}}
         self.assertEqual(role(s)[0], "RECON")
 
+    def test_a_conductor_fork_is_a_slice_of_its_own_on_both_backends(self):
+        title = "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]"
+        # Claude: kind fork with a fork parent, which alone would read as a pre-pass fork.
+        claude = {"title": title, "metadata": {"kind": "fork", "fork_source": "conductor", "forked_from": "cc-base"}}
+        self.assertEqual(role(claude, forked=True), ("Conductor fork", "Stored Conductor fork metadata"))
+        # OpenCode: a fork keeps its base's conductor agent, and the shared view may count it a Conductor.
+        opencode = {"title": title, "agent": "conductor",
+                    "metadata": {"kind": "fork", "fork_source": "conductor", "conductor_sid": "ses_base"}}
+        self.assertEqual(role(opencode, conductor=True, forked=True)[0], "Conductor fork")
+        # A Manager's fork is untouched.
+        manager = {"title": "Manager-Session-272 ▸ ⚡ quick fork worker · x",
+                   "metadata": {"quick": True, "forked_from": "cc-manager", "fork_source": "manager", "kind": "fork"}}
+        self.assertEqual(role(manager, forked=True)[0], "fork / forklift")
+
     def test_no_evidence_stays_unknown(self):
         self.assertEqual(role({"title": "[ap:Q2M7XJ]-003 ▸ seat · [ap:FWXG83]", "metadata": {"kind": "seat"}})[0],
                          "unknown")
@@ -145,6 +159,39 @@ class Classification(unittest.TestCase):
         self.assertEqual(got["cc-seat"][0], "pre-pass / base")
         self.assertEqual(got["cc-child"][0], "pre-pass fork")
         self.assertEqual(got["cc-lone"][0], "unknown")
+
+    def test_claude_conductor_fork_beside_its_base(self):
+        base = {"execution_id": "cc-cbase", "native_uuid": "cbase", "role": "conductor", "agent": "conductor",
+                "program": PROG, "labels": {"title": "[ap:ZN65YR]-004 · Unified archiving", "kind": "conductor",
+                                            "registry_n": 4, "program_core": "ZN65YR"}}
+        fork = claude_record("cfork", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]",
+                             kind="fork", fork_source="conductor", forked_from="cc-cbase", fork_point="call",
+                             fork_call="toolu_x", program="[ap:ZN65YR]", program_core="ZN65YR", conductor_n=4,
+                             conductor_id="cc-cbase", returns="[ap:AAAAAA] [ap:BBBBBB]")
+        note = claude_record("cnote", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · note", kind="fork",
+                             fork_source="conductor", forked_from="cc-cbase", conductor_n=4,
+                             conductor_id="cc-cbase", returns="")
+        got = self.roles([base, fork, note])
+        self.assertEqual(got["cc-cbase"][0], "Conductor")
+        self.assertEqual(got["cc-cfork"][0], "Conductor fork")
+        self.assertEqual(got["cc-cfork"][1].get("fork_source"), "conductor")
+        self.assertEqual(got["cc-cnote"][0], "Conductor fork")
+
+    def test_opencode_conductor_fork_beside_its_base(self):
+        rows = [("ses_cbase", "[ap:ZN65YR]-004 · Unified archiving",
+                 {"kind": "conductor", "program": PROG, "conductor_n": 4}, None),
+                ("ses_cfork", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA]",
+                 {"kind": "fork", "fork_source": "conductor", "forked_from": "ses_cbase", "program": PROG,
+                  "program_core": "ZN65YR", "conductor_n": 4, "conductor_id": "ses_cbase",
+                  "conductor_sid": "ses_cbase", "returns": "[ap:AAAAAA]"}, "ses_cbase")]
+        for sid, title, md, fork_of in rows:
+            self.src.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (sid, None, title, "conductor", json.dumps({"providerID": "openai", "id": "gpt"}),
+                              json.dumps(md), 1, 2, fork_of, None))
+        self.src.commit()
+        got = self.roles([])
+        self.assertEqual(got["ses_cbase"][0], "Conductor")
+        self.assertEqual(got["ses_cfork"][0], "Conductor fork")
 
 
 if __name__ == "__main__":

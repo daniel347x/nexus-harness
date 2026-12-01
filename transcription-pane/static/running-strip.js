@@ -23,6 +23,7 @@
   const RECENT_RANGES = Object.freeze([['1h', 3600], ['3h', 10800], ['6h', 21600], ['1d', 86400], ['3d', 259200]]);
   const RECENT_COUNT_KEY = 'pane_running_recent_count', RECENT_COUNTS = Object.freeze([1, 3, 5, 10, 30]), RECENT_COUNT_DEFAULT = 5;
   const RECENT_PROGRAMS_KEY = 'pane_running_recent_programs_only';
+  const RECENT_FILTERS = Object.freeze([['programs', 'Programs'], ['pinned', 'Pinned'], ['favorites', 'Favorites'], ['all', 'All']]);
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
   const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
@@ -97,7 +98,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The shared Running list: desktop hover and click stay unchanged; both lists show current star and pin markers and a one-line preview only for an existing note. Phone entry taps pin full Programs details; a still 450 ms hold opens Details, View session, Star or Unstar, Pin or Unpin, Show in Programs and View note through existing owners. Menu buttons retain their identity through source repaints. Scroll or cancellation cancels a hold and its following tap is swallowed; chart and key taps keep their own cards. Close, an outside press or Escape dismisses them. Recently finished alone has a remembered All or Programs toggle before count and window; filtering precedes count and never hides the toggle when only workers finished. Running stays unfiltered. The existing visible-only tick, held row order, gauge tracks, activity spans, progress and separate finished scale remain.,
+   //   comment=One Running / Recently finished component on desktop and phone. Recently finished cycles Programs → Pinned → Favorites → All in its existing device preference (legacy true / false retained), enriching every candidate with runningEntry before filtering and window / cap selection. Empty filters keep their button; marks arriving or changing repaint on the existing tick; Running and hidden bulk selections stay unchanged. Every entry's existing ⋯ menu sits below its own button within the pane and viewport, with bounded titles and hover / keyboard highlights; the phone hold opens that same menu. Star, pin and notes use runningAction; program seals, status lines and selection use Programs' existing controls and hosted bar, including Undo, queue progress and Cancel. Native row and menu buttons are siblings; keyed menus survive repaints. No new route, store, action path or poll.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -105,12 +106,18 @@
     openEntry = null, showEntry = null, entryAction = null, touch = false} = {}) {
     const box = doc.getElementById(rootId); if (!box) return null;
     const toggle = box.querySelector('.rs-toggle'), summary = box.querySelector('.rs-summary'), list = box.querySelector('.rs-list'), card = box.querySelector('.rs-card');
+    const selectionHost = element(doc, 'div', undefined, 'rs-selection');
+    selectionHost.dataset.sealVia = touch ? 'app:phone' : 'app:desktop'; list.before?.(selectionHost);
+    let selecting = false, selectionApi = null;
     // The token gauges (running-gauges.js): absent, the strip is exactly as it was without them.
     if (gauges === undefined) { try { gauges = globalThis.opcRunningGauges?.mount?.(box, {list, storage}) || null; } catch (_) { gauges = null; } }
     let open = true; try { open = storage?.getItem(OPEN_KEY) !== 'false'; } catch (_) { /* display preference only */ }
     // The Recently finished section, built here (index.html carries none): its fold and its window are remembered.
-    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentProgramsOnly = false;
-    try { recentProgramsOnly = storage?.getItem(RECENT_PROGRAMS_KEY) === 'true'; } catch (_) { /* display preference only */ }
+    let recentOpen = true, recentRange = RECENT_DEFAULT, recentCount = RECENT_COUNT_DEFAULT, recentFilter = 'all';
+    try {
+      const saved = storage?.getItem(RECENT_PROGRAMS_KEY);
+      recentFilter = saved === 'true' ? 'programs' : RECENT_FILTERS.some(([id]) => id === saved) ? saved : 'all';
+    } catch (_) { /* display preference only */ }
     try { const n = Number(storage?.getItem(RECENT_COUNT_KEY)); if (RECENT_COUNTS.includes(n)) recentCount = n; } catch (_) { /* display preference only */ }
     try { recentOpen = storage?.getItem(RECENT_OPEN_KEY) !== 'false'; const saved = storage?.getItem(RECENT_RANGE_KEY); if (RECENT_RANGES.some(([id]) => id === saved)) recentRange = saved; } catch (_) { /* display preference only */ }
     const recentBox = element(doc, 'div', undefined, 'rs-recent'), recentHead = element(doc, 'div', undefined, 'rs-recent-head');
@@ -121,7 +128,6 @@
     // Left of the window: how many to show, so a long finished list never drowns the running count.
     const recentCountSelect = element(doc, 'select', undefined, 'rs-recent-count'); recentCountSelect.title = 'How many finished entries to show (remembered)';
     const recentKinds = element(doc, 'button', '', 'rs-recent-kinds'); recentKinds.type = 'button';
-    recentKinds.setAttribute('aria-label', 'Recently finished: programs only');
     recentCountSelect.setAttribute('aria-label', 'Recently finished: how many to show');
     for (const n of RECENT_COUNTS) { const option = element(doc, 'option', 'show ' + n); option.value = String(n); recentCountSelect.append(option); }
     recentCountSelect.value = String(recentCount);
@@ -165,6 +171,7 @@
       paintSpan(doc, own.span, span);
       row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', ' + state + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text) + entryLabel(item));
+      own.main.setAttribute('aria-label', row.getAttribute('aria-label')); own.menu.setAttribute('aria-label', 'More actions for ' + name);
     }
     // Its progress, on the entry's second line: a bar and the number when the card's line starts with a percentage, else its words.
     function progressCell(cell, item) {
@@ -209,20 +216,28 @@
       paintSpan(doc, own.span, span);
       row.setAttribute('aria-label', (KIND[item.kind] || item.kind) + ': ' + name + ', not running, last active ' + ago + (span ? ', ' + own.span.title : '') + (touch ? '. Tap for details' : '. Opens ' + (item.opens || 'it') + ' in the Conversation pane') +
         (cell.hidden ? '' : ', progress ' + item.progress.text) + entryLabel(item));
+      own.main.setAttribute('aria-label', row.getAttribute('aria-label')); own.menu.setAttribute('aria-label', 'More actions for ' + name);
     }
     function line(item) {
-      const row = element(doc, 'button', undefined, 'rs-line'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
+      const row = element(doc, 'div', undefined, 'rs-line'); row.dataset.key = item.key; row.setAttribute('role', 'group');
+      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span'),
+        main: element(doc, 'button', undefined, 'rs-entry'), menu: element(doc, 'button', '⋯', 'rs-menu'),
+        select: element(doc, 'span', undefined, 'rs-select'), seal: element(doc, 'div', undefined, 'rs-seal')}; parts.set(row, own);
+      own.main.type = own.menu.type = 'button'; own.select.hidden = own.seal.hidden = true;
+      own.menu.setAttribute('aria-haspopup', 'menu'); own.menu.setAttribute('aria-expanded', 'false');
+      own.menu.onclick = event => { event.stopPropagation(); showMenu(row); };
+      own.menu.onkeydown = event => { if (event.key === 'ArrowDown') { event.preventDefault(); event.stopPropagation(); showMenu(row); card.querySelector('[role="menuitem"]')?.focus(); } };
       // Its token gauge, at the left. The pointer on it turns the row's hover card into the gauge's own numbers.
       appendGauge(row, item);
-      row.append(own.name, own.state, own.progress, own.note, own.span);
+      own.main.append(own.name, own.state, own.progress, own.note, own.span);
+      row.append(own.select, own.main, own.menu, own.seal);
       return wire(row);
     }
     function appendGauge(row, item) {
       const gauge = gauges ? gauges.slot(item.key) : null;
       if (gauge) {
         parts.get(row).gauge = gauge;
-        row.append(gauge);
+        parts.get(row).main.append(gauge);
         gauge.onpointerenter = () => { if (!touch) { overGauge = true; showCard(row.dataset.key, row); } };
         gauge.onpointerleave = () => { if (touch) return; overGauge = false; if (hover?.key === row.dataset.key) { fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); } };
         if (touch) {
@@ -240,13 +255,16 @@
     }
     // The hover and the click every entry shares, running or recently finished.
     function wire(row) {
-      row.onpointerenter = () => { if (!touch) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
+      row.onpointerenter = () => { if (!touch && !hover?.pinned) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
       row.onpointerleave = () => { if (!hover?.pinned) { overGauge = false; hideCard(); } };
-      row.onfocus = () => { if (!touch) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
+      row.onfocus = () => { if (!touch && !hover?.pinned) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
+      parts.get(row).main.onfocus = row.onfocus; parts.get(row).main.onblur = row.onblur;
       let holdTimer = null, start = null, fired = false, swallowUntil = 0;
       const cancel = () => { timers.clearTimeout(holdTimer); holdTimer = null; start = null; };
       row.onclick = event => {
         if (touch && clock() < swallowUntil) { swallowUntil = 0; event?.preventDefault(); event?.stopPropagation(); return; }
+        const item = items.get(row.dataset.key) || recentMap.get(row.dataset.key);
+        if (selecting && item?.entry?.canSelect) return runAction(() => changeEntry(item.key, 'select'));
         return touch ? pinCard(row.dataset.key, row) : activate(row.dataset.key);
       };
       if (touch) {
@@ -254,7 +272,8 @@
         // The existing Manager-chip/handle hold: keep native scrolling, cancel on slop or lift, and swallow its tap.
         row.addEventListener('pointerdown', event => {
           cancel(); fired = false;
-          if (!event.isPrimary || event.button !== 0 || parts.get(row)?.gauge?.contains(event.target)) return;
+          const own = parts.get(row);
+          if (!event.isPrimary || event.button !== 0 || own.gauge?.contains(event.target) || own.menu.contains(event.target) || own.select.contains(event.target) || own.seal.contains(event.target)) return;
           cancelPress?.(); cancelPress = cancel;
           start = {id: event.pointerId, x: event.clientX, y: event.clientY};
           holdTimer = timers.setTimeout(() => { holdTimer = null; fired = true; swallowUntil = clock() + SWALLOW_MS; showMenu(row); }, HOLD_MS);
@@ -276,19 +295,19 @@
       return row;
     }
     function recentLine(item) {
-      const row = element(doc, 'button', undefined, 'rs-line rs-ended'); row.type = 'button'; row.dataset.key = item.key;
-      const own = {name: element(doc, 'span', '', 'rs-name'), state: element(doc, 'span', '', 'rs-state'), progress: element(doc, 'span', undefined, 'rs-progress'), note: element(doc, 'span', '', 'rs-note'), span: element(doc, 'span', '', 'rs-span')}; parts.set(row, own);
-      appendGauge(row, item); row.append(own.name, own.state, own.progress, own.note, own.span);
-      return wire(row);
+      const row = line(item); row.className = 'rs-line rs-ended'; return row;
     }
     // The section's header (▾ Recently finished · N in 1d, the window at the right) and its entries, kept by key like the running ones.
     function paintRecent() {
       recentToggle.textContent = (recentOpen ? '▾' : '▸') + ' Recently finished'; recentToggle.setAttribute('aria-expanded', String(recentOpen));
-      recentKinds.textContent = recentProgramsOnly ? 'Programs' : 'All'; recentKinds.setAttribute('aria-pressed', String(recentProgramsOnly));
-      recentKinds.title = (recentProgramsOnly ? 'Showing only finished programs; tap to include sessions' : 'Showing all finished entries; tap for programs only') + ' (remembered)';
+      const filterAt = RECENT_FILTERS.findIndex(([id]) => id === recentFilter), label = RECENT_FILTERS[filterAt][1], nextLabel = RECENT_FILTERS[(filterAt + 1) % RECENT_FILTERS.length][1];
+      recentKinds.textContent = label; recentKinds.dataset.filter = recentFilter;
+      recentKinds.title = 'Recently finished: ' + label + '; ' + (touch ? 'tap' : 'click') + ' to show ' + nextLabel + ' (remembered on this device)';
+      recentKinds.setAttribute('aria-label', recentKinds.title);
       if (recentSelect.value !== recentRange) recentSelect.value = recentRange;
       if (recentCountSelect.value !== String(recentCount)) recentCountSelect.value = String(recentCount);
-      recentSummary.textContent = '· ' + (!recent.total ? 'none' : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
+      const empty = {all: 'none', programs: 'no programs', pinned: 'none pinned', favorites: 'no favorites'}[recentFilter];
+      recentSummary.textContent = '· ' + (!recent.total ? empty : recent.total > recent.items.length ? recent.items.length + ' of ' + recent.total : String(recent.total)) + ' in ' + recentRange;
       recentMap = new Map(recent.items.map(item => [item.key, item]));
       for (const [key, row] of recentRows) if (!recentMap.has(key)) { row.remove(); recentRows.delete(key); parts.delete(row); if (!items.has(key)) gauges?.drop(key); }
       const ordered = recent.items.map(item => { let row = recentRows.get(item.key); if (!row) { row = recentLine(item); recentRows.set(item.key, row); } fillRecent(row, item); return row; });
@@ -296,7 +315,7 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentProgramsOnly, recent, recentAvail]);
+      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
@@ -318,8 +337,8 @@
     }
     function tick(force = false) {
       const native = enabled();
-      if (!native) { box.hidden = true; hideCard(); gauges?.sync([], false); return; }
-      if (!visible()) { hideCard(); gauges?.sync([], false); return; }
+      if (!native) { box.hidden = true; hideCard(); sidebar()?.runningSelection?.(selectionHost, [], false); gauges?.sync([], false); return; }
+      if (!visible()) { hideCard(); sidebar()?.runningSelection?.(selectionHost, [], false); gauges?.sync([], false); return; }
       if (doc.hidden && !force) return;
       let snap = read();
       if (snap.source === 'live') {
@@ -338,14 +357,33 @@
       // The finished entries, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
       const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
-      const candidates = recentProgramsOnly ? recentAll.filter(item => item.kind === 'full' || item.kind === 'quick') : recentAll;
+      // Read the existing marks afresh on every tick, including candidates hidden by the filter or show count.
+      const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
+      const candidates = recentAll.map(enrich).filter(item => recentFilter === 'programs' ? item.kind === 'full' || item.kind === 'quick' :
+        recentFilter === 'pinned' ? item.entry?.pinned : recentFilter === 'favorites' ? item.entry?.starred : true);
       recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount); recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
       box.hidden = !liveItems && snap.source !== 'history';
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
-      const api = sidebar(), enrich = item => { const entry = api?.runningEntry?.(item.key); return entry ? {...item, entry} : item; };
-      snap = {...snap, items: snap.items.map(enrich)}; recent.items = recent.items.map(enrich);
+      if (api !== selectionApi) { selectionHost.replaceChildren(); selectionApi = api; }
+      snap = {...snap, items: snap.items.map(enrich)};
+      selecting = !!api?.runningSelection?.(selectionHost, open ? [...snap.items, ...(recentOpen ? recent.items : [])].map(item => item.key) : [])?.on;
       paint(snap, force);
+      for (const [key, row] of [...rows, ...recentRows]) {
+        const own = parts.get(row), item = items.get(key) || recentMap.get(key);
+        const checked = selecting && item?.entry?.canSelect ? String(!!item.entry.selected) : null;
+        if (own.checked !== checked) {
+          own.checked = checked; const control = checked === null ? null : api?.runningControls?.(key, 'box', selectionHost);
+          own.select.replaceChildren(...(control ? [control] : [])); own.select.hidden = !control;
+          if (control) { const click = control.onclick; control.onclick = event => { click(event); tick(true); }; }
+        }
+        const status = api?.runningControls?.(key, 'line', selectionHost), signature = status?.outerHTML || status?.textContent || '';
+        if (own.sealSignature !== signature || own.sealApi !== api) {
+          own.sealSignature = signature; own.sealApi = api; own.seal.replaceChildren(...(status ? [status] : [])); own.seal.hidden = !status;
+        }
+      }
+      if (box.checkVisibility && !box.checkVisibility()) api?.runningSelection?.(selectionHost, [], false);
+      if (hover?.menu) { fillMenu(items.get(hover.key) || recentMap.get(hover.key)); place(hover.anchor); }
       // Sync the displayed list, including held rows: their gauges and the shared scale must not vanish early either.
       if (gauges?.sync(snap.items, !list.hidden && !doc.hidden, recentList.hidden || !recentMap.size ? [] : recent.items) && hover) {
         if (hover.key === KEY) { renderCard(gauges.keyCard()); place(hover.anchor); }
@@ -382,50 +420,66 @@
       renderCard(parts);
     }
     function renderCard(nodes) {
-      const menuKey = touch && hover?.menu ? hover.key : null, sameMenu = menuKey && renderedMenuKey === menuKey;
+      const menuKey = hover?.menu ? hover.key : null, sameMenu = menuKey && renderedMenuKey === menuKey;
       if (sameMenu) nodes = nodes.map(node => {
         const old = [...card.children].find(child => node.dataset.action ? child.dataset.action === node.dataset.action : child.className === node.className);
         if (!old) return node;
         if (old.textContent !== node.textContent) old.textContent = node.textContent;
-        old.onclick = node.onclick; return old;
+        old.onclick = node.onclick; old.disabled = node.disabled; old.title = node.title; return old;
       });
-      if (touch) {
+      if (touch || hover?.menu) {
         const close = sameMenu ? card.querySelector('.rs-card-close') : element(doc, 'button', 'Close', 'rs-card-close');
         close.type = 'button'; close.onclick = hideCard; nodes.push(close);
       }
       if (nodes.length !== card.children.length || nodes.some((node, i) => card.children[i] !== node)) card.replaceChildren(...nodes);
       renderedMenuKey = menuKey;
-      if (touch) { card.setAttribute('role', hover?.menu ? 'menu' : 'dialog'); card.setAttribute('aria-label', hover?.menu ? 'Running entry actions' : 'Running entry details'); }
+      card.setAttribute('role', hover?.menu ? 'menu' : 'dialog'); card.setAttribute('aria-label', hover?.menu ? 'Running entry actions' : 'Running entry details');
     }
     function showMenu(row) {
       const item = items.get(row.dataset.key) || recentMap.get(row.dataset.key); if (!item || !row.isConnected) return;
+      if (hover?.menu && hover.key === item.key) { hideCard(); return; }
       timers.clearTimeout(hoverTimer); overGauge = false;
       hover = {key: item.key, anchor: row, pinned: true, menu: true}; fillMenu(item); card.hidden = false; place(row);
+      parts.get(row).menu.setAttribute('aria-expanded', 'true');
+    }
+    function changeEntry(key, name) { return entryAction ? entryAction(key, name, selectionHost) : sidebar()?.runningAction?.(key, name, null, selectionHost); }
+    function runAction(run) {
+      const failure = error => { note = {text: error?.message || 'The change was not saved', until: Date.now() + NOTE_MS}; tick(true); };
+      try { return Promise.resolve(run()).then(() => tick(true), failure); } catch (error) { failure(error); }
     }
     function fillMenu(item) {
+      if (!item) return;
       const nodes = [element(doc, 'div', item.name || item.title, 'rs-card-title')], entry = item.entry;
       const action = (label, name, run) => {
         const button = element(doc, 'button', label, 'rs-card-action'); button.type = 'button'; button.dataset.action = name; button.setAttribute('role', 'menuitem');
         button.onclick = () => {
           hideCard();
-          try { Promise.resolve(run()).then(() => tick(true), failure); } catch (error) { failure(error); }
+          return runAction(run);
         };
         nodes.push(button);
       };
-      const failure = error => { note = {text: error?.message || 'The change was not saved', until: Date.now() + NOTE_MS}; tick(true); };
       action('Details', 'details', () => pinCard(item.key, rows.get(item.key) || recentRows.get(item.key)));
       action('View session', 'session', () => activate(item.key));
-      const change = name => entryAction ? entryAction(item.key, name) : sidebar()?.runningAction?.(item.key, name);
+      const change = name => changeEntry(item.key, name);
       if (entry?.canStar) action(entry.starred ? 'Unstar' : 'Star', 'star', () => change('star'));
       if (entry?.canPin) action(entry.pinned ? 'Unpin' : 'Pin', 'pin', () => change('pin'));
-      if (showEntry && entry?.revealKey) action('Show in Programs', 'programs', () => showEntry(entry.revealKey));
+      for (const control of sidebar()?.runningControls?.(item.key, 'menu', selectionHost) || []) {
+        const name = control.dataset.sealAction || 'select';
+        action([control.textContent, control.dataset.menuLabel].filter(Boolean).join(' '), name, () => change(name));
+        nodes.at(-1).disabled = control.disabled; nodes.at(-1).title = control.title;
+      }
+      if (entry?.revealKey) action('Show in Programs', 'programs', () => showEntry ? showEntry(entry.revealKey) : (revealPane('sidebar'), sidebar()?.reveal?.(entry.revealKey)));
       if (entry?.noteKey && entry.note) action('View note', 'note', () => change('note'));
       renderCard(nodes);
     }
     function place(anchor) {
-      const view = doc.defaultView, at = anchor.getBoundingClientRect(), width = card.offsetWidth, height = card.offsetHeight;
+      const view = doc.defaultView, menu = hover?.menu, at = (menu ? parts.get(anchor)?.menu || anchor : anchor).getBoundingClientRect();
       const room = view?.innerHeight || 800, screenWidth = touch ? doc.documentElement?.clientWidth || view?.innerWidth || 1200 : view?.innerWidth || 1200;
-      const left = Math.max(4, Math.min(at.left, screenWidth - width - 4));
+      const pane = menu ? box.getBoundingClientRect() : null, low = menu ? Math.max(4, pane.left + 4) : 4;
+      const high = menu ? Math.min(screenWidth - 4, (pane.right ?? screenWidth) - 4) : screenWidth - 4;
+      card.style.maxWidth = menu ? Math.max(0, Math.min(360, high - low)) + 'px' : '';
+      const width = card.offsetWidth, height = card.offsetHeight;
+      const left = Math.max(low, Math.min(menu ? (at.right ?? at.left) - width : at.left, high - width));
       card.style.left = left + 'px';
       card.style.top = (at.bottom + 2 + height > room ? Math.max(4, at.top - height - 2) : at.bottom + 2) + 'px';
     }
@@ -434,7 +488,11 @@
       const item = items.get(key) || recentMap.get(key); if (!item || !anchor?.isConnected) return;
       hover = {key, anchor}; fillCard(item); card.hidden = false; place(anchor);
     }
-    function hideCard() { timers.clearTimeout(hoverTimer); hover = null; overGauge = false; card.hidden = true; }
+    function hideCard() {
+      timers.clearTimeout(hoverTimer);
+      if (hover?.menu) parts.get(hover.anchor)?.menu.setAttribute('aria-expanded', 'false');
+      hover = null; overGauge = false; card.hidden = true;
+    }
     function pinCard(key, anchor, numbers = false) {
       if (hover?.pinned && !hover.menu && hover.key === key && overGauge === numbers) { hideCard(); return; }
       overGauge = numbers;
@@ -476,8 +534,8 @@
       tick(true);
     };
     recentKinds.onclick = () => {
-      recentProgramsOnly = !recentProgramsOnly;
-      try { storage?.setItem(RECENT_PROGRAMS_KEY, String(recentProgramsOnly)); } catch (_) { /* display preference only */ }
+      recentFilter = RECENT_FILTERS[(RECENT_FILTERS.findIndex(([id]) => id === recentFilter) + 1) % RECENT_FILTERS.length][0];
+      try { storage?.setItem(RECENT_PROGRAMS_KEY, recentFilter); } catch (_) { /* display preference only */ }
       tick(true);
     };
     recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; ' +
@@ -490,10 +548,15 @@
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +
       'Under them, past a dotted line, ▾ Recently finished: programs and freestanding workers not running now, last active within the window at its right (1h, 3h, 6h, 1d, 3d; remembered), newest first together, with how long ago and a program’s last progress line. Their gauges use the key’s range ending at their last activity, on a separate shared scale; hover for their numbers.';
     doc.addEventListener?.('visibilitychange', () => tick());
-    if (touch) {
-      doc.addEventListener?.('pointerdown', event => { if (hover?.pinned && !card.contains(event.target) && !hover.anchor.contains(event.target)) hideCard(); });
-      doc.addEventListener?.('keydown', event => { if (event.key === 'Escape') hideCard(); });
-    }
+    doc.addEventListener?.('pointerdown', event => { if (hover?.pinned && !card.contains(event.target) && !hover.anchor.contains(event.target)) hideCard(); });
+    doc.addEventListener?.('keydown', event => {
+      if (!hover?.pinned) return;
+      if (event.key === 'Escape') { const button = parts.get(hover.anchor)?.menu; hideCard(); button?.focus?.({preventScroll: true}); }
+      if (!hover?.menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault(); event.stopPropagation();
+      const buttons = [...card.children].filter(node => node.getAttribute('role') === 'menuitem' && !node.disabled), at = buttons.indexOf(doc.activeElement);
+      buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (at + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length]?.focus({preventScroll: true});
+    });
     doc.defaultView?.addEventListener?.('resize', hideCard);
     list.addEventListener?.('scroll', () => { cancelPress?.(); hideCard(); });
     const timer = timers.setInterval(() => tick(), TICK_MS);

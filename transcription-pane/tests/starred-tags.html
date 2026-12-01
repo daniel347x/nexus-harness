@@ -1,0 +1,989 @@
+<!doctype html><meta charset="utf-8">
+<title>★ Starred tags: the tag bar, a row's chips, the item's and the manage panel, the filter, tag-all-shown and Undo, NOT, picking and the hover card, desktop and phone; ?scale=N measures the tagged list at N items</title>
+<style>iframe{display:block;border:0;margin:6px;background:#111}body{background:#111;color:#eee;font:13px/1.4 system-ui,sans-serif}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+// The actual ★ list (item-stars.js) with the actual tags module (item-tags.js) and the actual marks client (marks.js) on
+// a real Starred host of each device, in headless Chrome. Every API and storage state is fixture-local: this page
+// answers /api/marks/item-favorites (the item index), /api/item-stars (a saved copy) and /api/marks/item-tags with the
+// kind's own merge rules (marks.py ItemTagsKind, proved against the real store by tests/test_item_tags.py). Membership,
+// rows, menus, the hold gesture, the bar and the panel are the product's own; each row here observes them and the
+// requests they make. ?scale=N runs only the measurement scenario at N fixture items (real frames: the CDP driver).
+(async () => {
+  'use strict';
+  const SCALE = Number(new URLSearchParams(location.search).get('scale')) || 0;
+  // ?cv=1 (scale only, opt-in evidence for a recommendation, never the product): the same measurements with
+  // content-visibility:auto on the list's rows, which the product does not set.
+  const CV = new URLSearchParams(location.search).get('cv') === '1';
+  const ROW = {
+    absent: 'without item-tags.js the list is exactly as it was: no bar, no chips, no 🏷 Tags action, and the kind is never asked',
+    older: 'a pane server from before the kind (404): the bar stays hidden, a remembered chip filters nothing, every item shows and no menu offers 🏷 Tags',
+    bar: 'desktop: the bar stands under the head with 🏷 Tags, All, Untagged and one chip per tag with its count; a tagged row shows its coloured chips under its heading and above its note; an untagged row gains no element',
+    filter: 'a lit chip shows only the items carrying that tag, two lit chips either of them, Untagged only the untagged, All everything; the count says N shown and the choice is remembered per device',
+    item: "an entry's ⋯ offers 🏷 Tags; a press on a tag puts it on that item with one command to the item-tags kind and the row gains its chip; a second press takes it off",
+    create: "a new name in the item's panel makes the tag and puts it on the item in one command, with a colour no other tag uses; a name already there is that tag",
+    sticky: 'under a tag filter an item being tagged stays listed while its panel is open and leaves when the panel closes',
+    manage: 'rename and recolour are one command each and repaint every row carrying the tag; delete asks once, takes the tag off every item and puts its lit chip out',
+    bulk: "Tag all shown tags every item the list shows in chunks of 100 keys, Untag takes it off them, and Undo restores each item's tags exactly",
+    bulkConcurrent: 'bulk Undo restores only the intended tag membership and preserves unrelated tags added by another device before the command or before Undo',
+    keyed: 'tagging one item repaints its row alone: every other row keeps its node (U19) and the list keeps its place',
+    wayIn: 'a way in (aimList) puts the lit chips out as it clears the text filter; an unchanged aim repaints nothing',
+    phone: 'phone: the bar is one line that slides sideways, the hold menu offers 🏷 Tags, and a tagged row keeps its one-line head at 375 and 390 px',
+    untouched: 'no tag action writes a star, a note or a saved copy: the item store sees only GETs',
+    not: 'NOT always wins: an item carrying any excluded tag never shows, even with a lit positive tag or while its own panel is open; several exclusions hide any item carrying one; with no positive lit, everything else shows; Untagged plus NOT leaves an excluded-only item out; All and a way in put both out',
+    notChip: 'an excluded chip reads − NOT with its own name and count, is remembered per device as !<id>, and a press on it makes it positive; an older positive choice still filters as it did',
+    notGesture: 'desktop right-click on a chip and the phone\'s 500 ms hold offer NOT without changing the positive state; choosing NOT again clears it',
+    picking: 'picking entries on desktop and phone: a checkbox per row and a strip with the picked count, picks kept across filters with hidden ones counted, rows keep their nodes and nothing is written; Clear, Done, a closed list and a reload clear them',
+    pickedBulk: 'Tag picked and Untag the picked feed the existing bulk add/remove and exact Undo: only the picked keys that need it, no action on all shown with none picked, and only the picked rows change',
+    hover: 'the desktop hover card opens after a short dwell, leaves on scroll until a press inside makes it persist, then survives scrolling, sends exact tag commands and closes',
+    phoneHover: 'the phone opens no card on hover',
+    listen: 'Read Aloud follows the NOT filter: the real items playlist reports the filtered count and its next entry from the positive-plus-NOT list',
+  };
+  const SCALE_ROW = 'scale' + (CV ? ' (content-visibility evidence)' : '') + ': the tagged ★ list at ' + SCALE + ' items mounts, repaints one tag change, filters by tag and by text, and reaches every item (observations, no latency threshold)';
+  const checks = [], timings = {};
+  const check = (name, ok, detail) => {
+    const said = detail === undefined ? undefined : (typeof detail === 'string' ? detail : JSON.stringify(detail));
+    checks.push(said === undefined ? {name, passed: !!ok} : {name, passed: !!ok, detail: said}); return !!ok;
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, what, tries = 800) => {
+    for (let i = 0; i < tries; i++) { let ok = false; try { ok = !!fn(); } catch (_) { ok = false; } if (ok) return true; await sleep(5); }
+    throw new Error(what + ' did not settle');
+  };
+  const scenario = async (name, fn) => {
+    try { await fn(); } catch (e) {
+      const found = checks.find(c => c.name === name);
+      if (found) { found.passed = false; found.detail = ((found.detail ? found.detail + ' · ' : '') + 'threw: ' + ((e && e.message) || e)).trim(); }
+      else check(name, false, 'scenario threw: ' + ((e && e.stack) || e));
+    }
+  };
+
+  // ---------------------------------------------------------------- keys, entries and the tag document
+  const NOW = Math.floor(Date.UTC(2026, 10, 29, 15, 0, 0) / 1000);
+  const SES = 'opencode:ses_fixture256', SES_B = 'opencode:ses_fixture999';
+  const itemKey = (session, message) => 'item:' + session + '@' + message;
+  const manager = index => ({role: 'Manager', managerSession: index, title: 'Manager-Session-' + index});
+  const message = ({session = SES, id, labels = manager('256'), excerpt = null, time = NOW - 3600, pinned = NOW - 120, note = null, kind = 'message'}) => {
+    const entry = {kind, role: 'assistant', session, excerpt: excerpt === null ? 'Saved message ' + id : excerpt, availability: 'full', label: labels, time, pinned_at: pinned};
+    if (kind === 'call') { entry.tool = 'shell'; entry.status = 'stored'; }
+    if (note) { entry.note = note; entry.noted = pinned; }
+    return entry;
+  };
+  const tag = (name, color, created = 1000) => ({name, color, created});
+  const SWARM = 'swarm001', IDEA = 'idea0002', BUG = 'bug00003';
+  const COLORS = ['red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray'];
+
+  // ---------------------------------------------------------------- the product files, read once
+  const JS = ['manager-order.js', 'marks.js', 'item-stars.js'], TAGS = 'item-tags.js', SHEETS = ['sessions.css', 'm.css'];
+  let ASSETS = null;
+  const assets = async () => ASSETS || (ASSETS = Object.fromEntries(await Promise.all([...JS, TAGS, ...SHEETS].map(async n => [n, await (await fetch('../static/' + n)).text()]))));
+
+  // ---------------------------------------------------------------- one isolated Starred host in its own frame
+  // opts: {phone, width, height, prefs, scope, here, entries: [{key, entry}], retained: [{key, entry}], tags: {<entity key>: value},
+  //        module: false (no item-tags.js), tagsStatus: 404 (an older server)}
+  async function mount(opts = {}) {
+    const {phone = false, width = 760, height = 800, prefs = {}, scope = 'all', here = null, module = true, tagsStatus = 200} = opts;
+    const files = await assets();
+    const frame = document.createElement('iframe');
+    frame.style.width = width + 'px'; frame.style.height = height + 'px'; frame.title = 'starred-tags fixture at ' + width + ' px';
+    document.body.append(frame);
+    const loaded = new Promise(r => { frame.onload = r; });
+    frame.srcdoc = '<!doctype html><meta charset="utf-8"><body style="margin:0">' +
+      '<section id="stars-pane" style="height:' + (height - 6) + 'px;display:flex"><div id="host" style="display:flex;flex-direction:column;flex:1;min-height:0;min-width:0"></div></section>' +
+      '<div id="overlay"></div></body>';
+    await loaded;
+    const w = frame.contentWindow, d = w.document;
+    const style = d.createElement('style'); style.textContent = files[phone ? 'm.css' : 'sessions.css'] +
+      (SCALE && CV ? '\n.opc-stars-item{content-visibility:auto;contain-intrinsic-size:auto 120px}' : ''); d.head.append(style);
+    const pane = d.getElementById('stars-pane'), hostEl = d.getElementById('host'), overlay = d.getElementById('overlay');
+    if (phone) { pane.removeAttribute('id'); hostEl.id = 'm-starred'; }
+    const mem = new Map(Object.entries(prefs).map(([k, v]) => [k, String(v)]));
+    Object.defineProperty(w, 'localStorage', {configurable: true, value: {
+      get length() { return mem.size; }, key: i => [...mem.keys()][i] ?? null,
+      getItem: k => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: k => mem.delete(k), clear: () => mem.clear()}});
+    const F = {S: {}, R: {}, tags: JSON.parse(JSON.stringify(opts.tags || {})), rev: 1, tagRev: 1, tagsStatus, requests: [], tagPosts: [], tagGets: 0, starWrites: [],
+      unexpected: [], errors: [], confirms: [], confirm: true, hold: null};
+    for (const {key, entry} of opts.entries || []) F.S[key] = entry;
+    for (const {key, entry} of opts.retained || []) F.R[key] = entry;
+    w.confirm = text => { F.confirms.push(String(text)); return F.confirm; };
+    w.addEventListener('error', e => F.errors.push('page: ' + (e.message || 'error')));
+    w.addEventListener('unhandledrejection', e => F.errors.push('rejection: ' + String((e.reason && (e.reason.stack || e.reason.message)) || e.reason).slice(0, 300)));
+    const indexDoc = () => {
+      const entries = {};
+      for (const [k, e] of Object.entries(F.S)) entries[k] = Object.assign({}, e, {starred: true});
+      for (const [k, e] of Object.entries(F.R)) entries[k] = Object.assign({}, e, {starred: false});
+      return {schemaVersion: 1, kind: 'item-favorites', revision: String(F.rev), entries, retainedNotes: {}, retainedNoted: {}};
+    };
+    const tagDoc = () => ({schemaVersion: 1, kind: 'item-tags', revision: String(F.tagRev), entries: JSON.parse(JSON.stringify(F.tags))});
+    // The kind's own merge rules (marks.py ItemTagsKind.check and write), for the fixture's document.
+    const applyTags = set => {
+      const changes = Object.assign({}, set), gone = Object.keys(changes).filter(k => k.startsWith('tag:') && changes[k] === null).map(k => k.slice(4));
+      if (gone.length) for (const [k, v] of Object.entries(F.tags)) if (k.startsWith('item:') && !(k in changes) && v.tags.some(id => gone.includes(id))) changes[k] = {remove: gone};
+      for (const [k, v] of Object.entries(changes)) {
+        const old = F.tags[k];
+        if (v === null) { delete F.tags[k]; continue; }
+        if (k.startsWith('tag:')) { F.tags[k] = {name: 'name' in v ? v.name : old.name, color: v.color || (old && old.color) || 'gray', created: (old && old.created) || v.created || 2000}; continue; }
+        let tags;
+        if (Array.isArray(v.tags)) tags = [...v.tags];
+        else { tags = ((old && old.tags) || []).filter(id => !(v.remove || []).includes(id)); for (const id of v.add || []) if (!tags.includes(id)) tags.push(id); }
+        if (tags.length) F.tags[k] = {tags}; else delete F.tags[k];
+      }
+    };
+    const response = (data, status = 200) => new w.Response(JSON.stringify(data), {status, headers: {'Content-Type': 'application/json'}});
+    w.fetch = async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase(), u = new w.URL(String(url), d.baseURI), path = u.pathname;
+      let parsed = null;
+      if (init.body && typeof init.body === 'string') { try { parsed = JSON.parse(init.body); } catch (_) { parsed = null; } }
+      F.requests.push({method, path, query: u.search, body: parsed});
+      if (path === '/api/marks/item-tags') {
+        if (F.tagsStatus !== 200) return response({schemaVersion: 1, status: 'missing', error: 'no mark kind item-tags'}, F.tagsStatus);
+        if (method === 'POST') { F.tagPosts.push(parsed); if (F.hold) await F.hold; applyTags((parsed && parsed.set) || {}); F.tagRev++; return response(tagDoc()); }
+        F.tagGets++;
+        if (u.searchParams.get('rev') === String(F.tagRev)) return response({schemaVersion: 1, kind: 'item-tags', revision: String(F.tagRev), unchanged: true});
+        return response(tagDoc());
+      }
+      if (path === '/api/marks/item-favorites' || path === '/api/item-stars') {
+        if (method !== 'GET') { F.starWrites.push({path, body: parsed}); return response(indexDoc()); }
+        const key = path === '/api/item-stars' ? u.searchParams.get('key') : null;
+        if (key) return response({schemaVersion: 1, body: {kind: 'message', text: 'Saved words for ' + key + '.'}, entry: F.S[key] || F.R[key]});
+        if (u.searchParams.get('rev') === String(F.rev)) return response({schemaVersion: 1, kind: 'item-favorites', revision: String(F.rev), unchanged: true});
+        return response(indexDoc());
+      }
+      if (path.startsWith('/api/marks/')) return response({schemaVersion: 1, kind: path.slice('/api/marks/'.length), revision: '1', entries: {}});
+      F.unexpected.push(method + ' ' + path + u.search);
+      return response({error: 'unexpected fixture request ' + path}, 404);
+    };
+    for (const name of [...JS, ...(module ? [TAGS] : [])]) { const s = d.createElement('script'); s.textContent = files[name]; d.body.append(s); }
+    try { w.opcItemStars.setNotifier(text => F.errors.push('notice: ' + text)); w.opcMarksNote = text => F.errors.push('marks note: ' + text); } catch (_) { /* optional hooks */ }
+    await until(() => !!(w.opcItemStars && typeof w.opcItemStars.openList === 'function'), 'the product modules');
+    const api = w.opcItemStars, kind = () => w.opcMarks.kind('item-tags');
+    const rows = () => [...hostEl.querySelectorAll('.opc-stars-item')];
+    const rowOf = key => rows().find(n => n.dataset.key === key) || null;
+    const keys = () => rows().map(n => n.dataset.key);
+    const barNode = () => hostEl.querySelector('.opc-tags-bar');
+    const barChips = () => [...hostEl.querySelectorAll('.opc-tags-bar .opc-tag-chip')].map(b => ({id: b.dataset.tag, name: b.children[1].textContent, n: b.children[2].textContent,
+      lit: b.getAttribute('aria-pressed') === 'true', pressed: b.getAttribute('aria-pressed'), excluded: b.dataset.excluded === 'true', color: b.dataset.tagColor, node: b}));
+    const chip = id => hostEl.querySelector('.opc-tags-bar .opc-tag-chip[data-tag="' + id + '"]');
+    const chipsOf = li => [...(li ? li.querySelectorAll(':scope > .opc-stars-tags > .opc-tag') : [])].map(n => ({name: n.children[1].textContent, color: n.dataset.tagColor}));
+    const panel = () => d.querySelector('.opc-tags-panel');
+    const panelOpen = () => !!panel() && panel().matches(':popover-open');
+    const pick = id => panel().querySelector('.opc-tag-pick[data-tag="' + id + '"]');
+    const picks = () => [...panel().querySelectorAll('.opc-tag-pick')].map(b => ({id: b.dataset.tag, name: b.children[1].textContent, n: b.children[2].textContent, on: b.getAttribute('aria-pressed') === 'true', color: b.dataset.tagColor}));
+    const count = () => (hostEl.querySelector('.opc-stars-count') || {}).textContent || '';
+    const topMenu = li => li.querySelector(':scope > .opc-stars-menu');
+    const menuTags = li => { const m = topMenu(li); return m ? [...m.children].find(b => b.classList.contains('opc-stars-menu-tags')) || null : null; };
+    // The entry's own ⋯ (desktop) opens its menu; its 🏷 Tags opens the panel on that item.
+    const openItemPanel = async li => {
+      const more = li.querySelector(':scope > .opc-stars-heading > .opc-stars-entry-more'); more.click(); await sleep(10);
+      const action = menuTags(li); if (!action) return false;
+      action.click(); await sleep(10);
+      return panelOpen();
+    };
+    const closePanel = async () => { if (panelOpen()) panel().hidePopover(); await sleep(15); };
+    const settled = async (posts, what = 'the tag command') => { await until(() => F.tagPosts.length >= posts, what); await sleep(25); };
+    const h = {frame, w, d, F, api, kind, hostEl, rows, rowOf, keys, barNode, barChips, chip, chipsOf, panel, panelOpen, pick, picks, count, topMenu, menuTags, openItemPanel, closePanel, settled,
+      pref: k => mem.get(k), visible: el => !!el && el.getClientRects().length > 0,
+      tagWrites: () => F.requests.filter(r => r.method !== 'GET' && r.path === '/api/marks/item-tags').length,
+      selectControl: () => hostEl.querySelector('.opc-tags-select'),
+      strip: () => hostEl.querySelector('.opc-tags-picked'),
+      pickedCount: () => { const el = hostEl.querySelector('.opc-tags-picked-count'); const m = el && /\d+/.exec(el.textContent); return m ? Number(m[0]) : null; },
+      pickOf: li => (li ? li.querySelector(':scope > .opc-tags-entry-pick') : null),
+      pickedKeys: () => rows().filter(li => li.dataset.tagPicked === 'true').map(li => li.dataset.key),
+      notMenu: () => d.querySelector('.opc-tags-not-menu'),
+      notToggle: () => { const menu = d.querySelector('.opc-tags-not-menu'); return menu && menu.querySelector('.opc-tags-not-toggle'); },
+      // The product's desktop dwell is a mouse pointerover on the existing keyed list; the phone host never arms it.
+      hoverEntry: async (li, ms = 420) => {
+        const head = li.querySelector(':scope > .opc-stars-heading > .opc-stars-head') || li;
+        head.dispatchEvent(new w.PointerEvent('pointerover', {bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true, pointerId: 3, clientX: 12, clientY: 12}));
+        await sleep(ms);
+      },
+      leaveEntry: async li => {
+        const head = li.querySelector(':scope > .opc-stars-heading > .opc-stars-head') || li;
+        head.dispatchEvent(new w.PointerEvent('pointerout', {bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true, pointerId: 3, relatedTarget: d.body, clientX: 12, clientY: 12}));
+        await sleep(200);
+      },
+      scrollList: async (by = 140) => {
+        const items = hostEl.querySelector('.opc-stars-items');
+        if (items) { items.scrollTop += by; items.dispatchEvent(new w.Event('scroll')); }
+        await sleep(80);
+      },
+      remove: () => frame.remove()};
+    await Promise.race([Promise.resolve(api.ready).catch(() => false), sleep(1500)]);
+    // The tags kind is asked only once the list mounts its bar, or as the module loads when a chip is remembered as lit.
+    h.asked = () => F.requests.filter(r => r.path === '/api/marks/item-tags').length;
+    h.askedAtLoad = h.asked();
+    const answered = () => until(() => { try { const k = kind(); return k.gone() || k.listKnown(); } catch (_) { return false; } }, 'the first item-tags read', 400).catch(() => {});
+    if (module && h.askedAtLoad) await answered();
+    if (opts.deferOpen) { h.open = () => api.openList({host: hostEl, overlay, scope, here: here || null}); return h; }
+    api.openList({host: hostEl, overlay, scope, here: here || null});
+    if (module) await answered();
+    await until(() => rows().length > 0 || (!Object.keys(F.S).length && !Object.keys(F.R).length), 'the ★ list rows', 600).catch(() => {});
+    await sleep(30);
+    return h;
+  }
+  const withMount = async (opts, fn) => {
+    const h = await mount(opts);
+    try {
+      const result = await fn(h);
+      if (h.F.errors.length || h.F.unexpected.length) throw new Error('fixture page or transport error: ' + JSON.stringify({errors: h.F.errors.slice(0, 4), unexpected: h.F.unexpected.slice(0, 4)}));
+      return result;
+    } finally { h.remove(); }
+  };
+  // Five items of one conversation, one of another; a, b tagged Sample Swarm, b also Idea, c Idea; d, e and the other untagged.
+  const K = {a: itemKey(SES, 'msg-a'), b: itemKey(SES, 'msg-b'), c: itemKey(SES, 'msg-c'), d: itemKey(SES, 'msg-d'), e: itemKey(SES, 'msg-e'), z: itemKey(SES_B, 'msg-z')};
+  const six = () => [
+    {key: K.a, entry: message({id: 'a', time: NOW - 600, note: 'A note that stays under the chips.'})},
+    {key: K.b, entry: message({id: 'b', time: NOW - 500})},
+    {key: K.c, entry: message({id: 'c', time: NOW - 400})},
+    {key: K.d, entry: message({id: 'd', time: NOW - 300})},
+    {key: K.e, entry: message({id: 'e', time: NOW - 200, kind: 'call'})},
+    {key: K.z, entry: message({session: SES_B, id: 'z', labels: manager('257'), time: NOW - 100})},
+  ];
+  const tagged = () => ({['tag:' + SWARM]: tag('Sample Swarm', 'blue'), ['tag:' + IDEA]: tag('Idea', 'amber'),
+    [K.a]: {tags: [SWARM]}, [K.b]: {tags: [SWARM, IDEA]}, [K.c]: {tags: [IDEA]}});
+  // Three tags for NOT: a carries Sample Swarm, b both, c Idea, d Bug alone; e and z carry none.
+  const tagged3 = () => ({['tag:' + SWARM]: tag('Sample Swarm', 'blue'), ['tag:' + IDEA]: tag('Idea', 'amber'), ['tag:' + BUG]: tag('Bug', 'red'),
+    [K.a]: {tags: [SWARM]}, [K.b]: {tags: [SWARM, IDEA]}, [K.c]: {tags: [IDEA]}, [K.d]: {tags: [BUG]}});
+
+  if (SCALE) {
+    // ================================================================ scale: observations at N items (real frames only)
+    await scenario(SCALE_ROW, async () => {
+      const N = SCALE, TAGS = 12, entries = [], tags = {};
+      const ids = Array.from({length: TAGS}, (_, n) => 'scale' + String(n).padStart(3, '0'));
+      ids.forEach((id, n) => { tags['tag:' + id] = tag('Topic ' + String(n + 1).padStart(2, '0'), COLORS[n % COLORS.length]); });
+      const words = 'The scheduler holds each wave until its predecessors report, then releases the next batch of workers and records why. ';
+      for (let n = 0; n < N; n++) {
+        const session = 'opencode:ses_scale' + String(1000 + (n % 97)), key = itemKey(session, 'msg-' + n);
+        entries.push({key, entry: message({session, id: String(n), labels: manager(String(200 + (n % 97))), time: NOW - 86400 * 90 + n * 60, pinned: NOW - 86400 * 60 + n * 30,
+          excerpt: (n % 7 === 0 ? 'Sample Swarm: ' : '') + 'Saved message ' + n + ' about the plan for wave ' + (n % 40), note: n % 3 === 0 ? ('Note ' + n + '. ' + words.repeat(1 + (n % 4))) : null})});
+        if (n % 5 !== 4) tags[key] = {tags: n % 11 === 0 ? [ids[n % TAGS], ids[(n + 5) % TAGS]] : [ids[n % TAGS]]};  // four in five tagged
+      }
+      const t = () => performance.now(), frames = w => new Promise(r => w.requestAnimationFrame(() => w.requestAnimationFrame(r)));
+      const measure = async (h, name, act, ready) => {
+        const start = t(); act(); const sync = t() - start;
+        if (ready) await until(ready, name, 4000);
+        h.hostEl.querySelector('.opc-stars-items').getBoundingClientRect(); const laid = t() - start;
+        await frames(h.w); timings[name] = {syncMs: Math.round(sync * 10) / 10, layoutMs: Math.round(laid * 10) / 10, framesMs: Math.round((t() - start) * 10) / 10, rows: h.rows().length};
+      };
+      const untaggedCount = entries.filter(e => !tags[e.key]).length, taggedCount = N - untaggedCount, first = ids[0], firstCount = entries.filter(e => (tags[e.key] || {tags: []}).tags.includes(first)).length;
+      for (const phone of [false, true]) {
+        const device = phone ? 'phone' : 'desktop';
+        // 0 · the same mount without the tags module: what the list cost before tags
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, module: false, deferOpen: true}, async h => {
+          await measure(h, device + ' · mount all ' + N + ' without the tags module', () => h.open(), () => h.rows().length === N);
+          // What one changed note costs this list today (read from the store, adopted and painted): the tag change's yardstick.
+          const key = entries[Math.floor(N / 2) + 1].key; h.F.S[key] = Object.assign({}, h.F.S[key], {note: 'A note changed on another device.', noted: NOW}); h.F.rev++;
+          const start = t(); await h.api.refresh(); await until(() => /another device/.test(h.rowOf(key).textContent), 'the note repaint', 4000);
+          h.hostEl.querySelector('.opc-stars-items').getBoundingClientRect();
+          timings[device + ' · one note change read from the store at ' + N + ' without the tags module'] = {syncMs: null, layoutMs: Math.round((t() - start) * 10) / 10, framesMs: null, rows: h.rows().length};
+        });
+        // 1a · this device's very first tagged mount: the kind is asked at the mount, so the chips arrive in a second pass
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, deferOpen: true}, async h => {
+          await measure(h, device + ' · first ever mount of all ' + N + ' on this device (chips in a second pass)', () => h.open(), () => h.rows().length === N && h.hostEl.querySelectorAll('.opc-stars-tags').length === taggedCount);
+        });
+        // 1 · the mount of everything, no chip lit, on a device that has shown the tagged list before (asked at load)
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, prefs: {pane_stars_tags_v1: '[]'}, deferOpen: true}, async h => {
+          await measure(h, device + ' · mount all ' + N, () => h.open(), () => h.rows().length === N && h.hostEl.querySelectorAll('.opc-stars-tags').length === taggedCount);
+          const all = h.rows().length === N && h.count() === N + ' starred';
+          const bar = h.barChips(), okBar = bar.length === TAGS + 2 && bar[1].n === String(untaggedCount);
+          // 2 · one item's tag changes, no chip lit: its row alone is patched (optimistic, before the reply)
+          const target = entries[Math.floor(N / 2)].key, node = h.rowOf(target), other = h.rowOf(entries[10].key);
+          await measure(h, device + ' · one tag change at ' + N + ', no chip lit', () => void h.kind().set(target, {add: [ids[7]]}), () => h.chipsOf(h.rowOf(target)).some(c => c.name === 'Topic 08'));
+          const keyed = h.rowOf(target) === node && h.rowOf(entries[10].key) === other && h.barChips().find(c => c.id === ids[7]).n === String(entries.filter(e => (tags[e.key] || {tags: []}).tags.includes(ids[7])).length + 1);
+          await h.settled(1);
+          // 3 · a lit chip: only that tag's items stay mounted; a tag change under it reconciles that smaller list; All mounts everything again
+          await measure(h, device + ' · light one chip at ' + N, () => h.chip(first).click(), () => h.rows().length === firstCount);
+          const filtered = h.rows().length === firstCount && h.count() === firstCount + ' shown';
+          const inside = h.keys()[3];
+          await measure(h, device + ' · one tag change at ' + N + ' under a lit chip', () => void h.kind().set(inside, {add: [ids[9]]}), () => h.chipsOf(h.rowOf(inside)).some(c => c.name === 'Topic 10'));
+          await h.settled(2);
+          await measure(h, device + ' · back to All at ' + N, () => h.chip('').click(), () => h.rows().length === N);
+          await measure(h, device + ' · Untagged at ' + N, () => h.chip('-').click(), () => h.rows().length === untaggedCount);
+          const untaggedOk = h.rows().length === untaggedCount;
+          h.chip('').click(); await until(() => h.rows().length === N, 'all again', 4000);
+          // 4 · the text filter (every keystroke reconciles): seven matching characters, then cleared
+          const box = h.hostEl.querySelector('.opc-stars-filter'), swarmCount = entries.filter(e => e.entry.excerpt.startsWith('Sample Swarm')).length;
+          await measure(h, device + ' · text filter "sample swarm" at ' + N, () => { box.value = 'sample swarm'; box.dispatchEvent(new h.w.Event('input', {bubbles: true})); }, () => h.rows().length === swarmCount);
+          const texted = h.rows().length === swarmCount;
+          await measure(h, device + ' · text filter cleared at ' + N, () => { box.value = ''; box.dispatchEvent(new h.w.Event('input', {bubbles: true})); }, () => h.rows().length === N);
+          // 5 · every item is still reachable: the last key is mounted, in document order
+          const reach = h.rowOf(entries[N - 1].key) !== null && h.rowOf(entries[0].key) !== null;
+          // 5b · one transient pick patches that row and no other, with no marks write
+          const pickKey = entries[Math.floor(N / 3)].key, pickRow = h.rowOf(pickKey), writesBeforePick = h.tagWrites();
+          h.hostEl.querySelector('.opc-tags-select').click(); await sleep(30);
+          await measure(h, device + ' · one entry picked at ' + N, () => h.rowOf(pickKey).querySelector('.opc-tags-entry-pick').click(), () => h.rowOf(pickKey).dataset.tagPicked === 'true');
+          const picked = h.rowOf(pickKey) === pickRow && h.rows().length === N && h.rowOf(pickKey).querySelector('.opc-tags-entry-pick').getAttribute('aria-checked') === 'true' &&
+            h.rows().filter(li => li.dataset.tagPicked === 'true').length === 1 && h.tagWrites() === writesBeforePick && h.pickedCount() === 1;
+          check(SCALE_ROW + ' · ' + device, all && okBar && keyed && filtered && untaggedOk && texted && reach && picked, {all, okBar, keyed, filtered, untaggedOk, texted, reach, picked, count: h.count(), bar: bar.length});
+        });
+        // 6 · a mount with a chip already lit (the remembered choice): only its items are ever built
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, prefs: {pane_stars_tags_v1: JSON.stringify([first])}, deferOpen: true}, async h => {
+          await measure(h, device + ' · mount with one chip lit at ' + N, () => h.open(), () => h.rows().length === firstCount);
+          check(SCALE_ROW + ' · ' + device + ' · a lit chip mounts only its items', h.rows().length === firstCount, {rows: h.rows().length, firstCount});
+        });
+        // 7 · a NOT-only mount: everything except that tag's items, in one pass
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, prefs: {pane_stars_tags_v1: JSON.stringify(['!' + first])}, deferOpen: true}, async h => {
+          await measure(h, device + ' · mount all ' + N + ' with one NOT chip at ' + N, () => h.open(), () => h.rows().length === N - firstCount);
+          check(SCALE_ROW + ' · ' + device + ' · a NOT chip mounts everything else', h.rows().length === N - firstCount && h.count() === (N - firstCount) + ' shown' && h.barChips().find(c => c.id === first).excluded,
+            {rows: h.rows().length, expected: N - firstCount, count: h.count()});
+        });
+        // 8 · a positive chip and a NOT chip together: the positive's items except the excluded ones
+        const mixedCount = entries.filter(e => { const list = (tags[e.key] || {tags: []}).tags; return list.includes(first) && !list.includes(ids[1]); }).length;
+        await withMount({phone, width: phone ? 390 : 560, height: 844, entries, tags, prefs: {pane_stars_tags_v1: JSON.stringify([first, '!' + ids[1]])}, deferOpen: true}, async h => {
+          await measure(h, device + ' · mount all ' + N + ' with one chip lit and one NOT at ' + N, () => h.open(), () => h.rows().length === mixedCount);
+          check(SCALE_ROW + ' · ' + device + ' · a positive chip with a NOT', h.rows().length === mixedCount && h.count() === mixedCount + ' shown' &&
+            h.barChips().find(c => c.id === first).lit && h.barChips().find(c => c.id === ids[1]).excluded, {rows: h.rows().length, expected: mixedCount});
+        });
+      }
+      check(SCALE_ROW, true, timings);
+    });
+  } else try {
+    // ================================================================ the deletion test, at run time
+    await scenario(ROW.absent, async () => {
+      await withMount({module: false, entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM])}}, async h => {
+        const li = h.rowOf(K.a); li.querySelector('.opc-stars-entry-more').click(); await sleep(10);
+        const asked = h.F.requests.filter(r => r.path === '/api/marks/item-tags').length;
+        check(ROW.absent, h.rows().length === 6 && !h.barNode() && !h.d.querySelector('.opc-stars-tags, .opc-tags-panel, #opc-item-tags-style') && !h.menuTags(li) &&
+          asked === 0 && h.count() === '6 starred' && typeof h.w.opcItemTags === 'undefined' && li.children[1].classList.contains('opc-stars-note'),
+          {rows: h.rows().length, bar: !!h.barNode(), asked, count: h.count(), second: li.children[1].className});
+      });
+    });
+    await scenario(ROW.older, async () => {
+      await withMount({tagsStatus: 404, entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM])}}, async h => {
+        const li = h.rowOf(K.a); li.querySelector('.opc-stars-entry-more').click(); await sleep(10);
+        const bar = h.barNode();
+        check(ROW.older, h.rows().length === 6 && !!bar && bar.hidden && !h.visible(bar) && !h.d.querySelector('.opc-stars-tags') && !h.menuTags(li) && h.count() === '6 starred' &&
+          h.kind().gone() && h.pref('pane_stars_tags_v1') === JSON.stringify([SWARM]) && !h.w.opcItemTags.edit(K.a, li),
+          {rows: h.rows().length, barHidden: bar && bar.hidden, count: h.count(), gone: h.kind().gone(), kept: h.pref('pane_stars_tags_v1')});
+        h.F.errors.length = 0;  // the refused edit says why on the host's status line: that notice is this row's own
+      });
+      // No chip remembered: the kind is first asked as the list mounts, so the rows are painted before the 404 lands;
+      // they repaint once and their menus offer no 🏷 Tags.
+      await withMount({tagsStatus: 404, entries: six(), tags: tagged()}, async h => {
+        const li = h.rowOf(K.a); li.querySelector('.opc-stars-entry-more').click(); await sleep(10);
+        check(ROW.older + ' · asked at the list\'s mount', h.askedAtLoad === 0 && h.asked() === 1 && h.kind().gone() && h.rows().length === 6 && h.barNode().hidden &&
+          !h.menuTags(li) && !h.d.querySelector('.opc-stars-tags'), {askedAtLoad: h.askedAtLoad, asked: h.asked(), rows: h.rows().length, menu: !!h.menuTags(li)});
+      });
+    });
+
+    // ================================================================ the bar and the rows' chips (desktop)
+    await scenario(ROW.bar, async () => {
+      await withMount({entries: six(), tags: tagged()}, async h => {
+        const bar = h.barNode(), top = h.hostEl.querySelector('.opc-stars-top'), chips = h.barChips();
+        const said = chips.map(c => [c.id, c.name, c.n, c.lit, c.color]);
+        const want = [['', 'All', '', true, 'gray'], ['-', 'Untagged', '3', false, 'gray'], [IDEA, 'Idea', '2', false, 'amber'], [SWARM, 'Sample Swarm', '2', false, 'blue']];
+        const placed = !!bar && top.nextElementSibling === bar && h.visible(bar) && bar.firstElementChild.classList.contains('opc-tags-manage');
+        const a = h.rowOf(K.a), b = h.rowOf(K.b), dd = h.rowOf(K.d);
+        const order = a.children[0].classList.contains('opc-stars-heading') && a.children[1].classList.contains('opc-stars-tags') && a.children[2].classList.contains('opc-stars-note');
+        const rowChips = JSON.stringify(h.chipsOf(a)) === JSON.stringify([{name: 'Sample Swarm', color: 'blue'}]) &&
+          JSON.stringify(h.chipsOf(b)) === JSON.stringify([{name: 'Idea', color: 'amber'}, {name: 'Sample Swarm', color: 'blue'}]);
+        const none = !dd.querySelector('.opc-stars-tags') && dd.children.length === h.rowOf(K.e).children.length;
+        // The chip's own colour reaches the pixel: a blue tag's dot is the palette's blue, an amber one's amber.
+        const dot = li => h.w.getComputedStyle(li.querySelector('.opc-stars-tags .opc-tag-dot')).backgroundColor;
+        const hues = dot(a) === 'rgb(91, 157, 255)' && h.w.getComputedStyle(b.querySelector('.opc-stars-tags .opc-tag-dot')).backgroundColor === 'rgb(255, 215, 94)';
+        // The lit chip (All) is filled; an unlit one is an outline.
+        const fill = id => h.w.getComputedStyle(h.chip(id)).backgroundColor, filled = fill('') !== fill(SWARM) && fill(SWARM) === 'rgba(0, 0, 0, 0)';
+        // A page that has not shown the list has asked the kind nothing; the list's mount is what asks.
+        // and its first usable answer puts this device's chip choice on record, lit or not.
+        check(ROW.bar, placed && JSON.stringify(said) === JSON.stringify(want) && order && rowChips && none && hues && filled && h.count() === '6 starred' && h.askedAtLoad === 0 && h.asked() >= 1 &&
+          h.pref('pane_stars_tags_v1') === '[]',
+          {placed, said, order, rowChips, none, hues, filled, dotA: dot(a), fills: [fill(''), fill(SWARM)], count: h.count(), askedAtLoad: h.askedAtLoad, asked: h.asked(), record: h.pref('pane_stars_tags_v1')});
+      });
+      // A device with that record asks as the page loads, so the list's first paint already carries the chips: the
+      // rows are built once and not patched again when the tags arrive.
+      await withMount({entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: '[]'}, deferOpen: true}, async h => {
+        let later = 0; h.open();
+        const first = h.rows().filter(li => li.querySelector('.opc-stars-tags')).length;
+        const observer = new h.w.MutationObserver(list => { later += list.length; }); observer.observe(h.hostEl.querySelector('.opc-stars-items'), {childList: true, subtree: true});
+        await sleep(60); observer.disconnect();
+        check(ROW.bar + ' · a device that has shown the tagged list asks at load and paints once', h.askedAtLoad === 1 && first === 3 && later === 0 && h.rows().length === 6,
+          {askedAtLoad: h.askedAtLoad, first, later, rows: h.rows().length});
+      });
+    });
+
+    // ================================================================ the filter
+    await scenario(ROW.filter, async () => {
+      const prefs = {};
+      await withMount({entries: six(), tags: tagged(), here: () => ({session: SES, program: null, title: 'Manager-Session-256'})}, async h => {
+        h.chip(SWARM).click(); await sleep(20);
+        const one = {keys: h.keys().sort(), count: h.count(), lit: h.barChips().filter(c => c.lit).map(c => c.id), kept: h.pref('pane_stars_tags_v1')};
+        h.chip(IDEA).click(); await sleep(20);
+        const two = {keys: h.keys().sort(), count: h.count()};
+        h.chip(SWARM).click(); h.chip(IDEA).click(); h.chip('-').click(); await sleep(20);
+        const untagged = {keys: h.keys().sort(), count: h.count(), bar: h.barChips().map(c => c.n)};
+        // The counts stay those of the whole scope while a chip is lit: they say what each chip would show.
+        const counts = JSON.stringify(untagged.bar) === JSON.stringify(['', '3', '2', '2']);
+        // This conversation narrows what the chips count and filter.
+        h.hostEl.querySelector('.opc-stars-scopes [data-scope="conversation"]').click(); await sleep(20);
+        const scoped = {keys: h.keys().sort(), bar: h.barChips().map(c => c.n)};
+        h.hostEl.querySelector('.opc-stars-scopes [data-scope="all"]').click(); await sleep(20);
+        h.chip('').click(); await sleep(20);
+        const all = {keys: h.keys().length, count: h.count(), lit: h.barChips().filter(c => c.lit).map(c => c.id), kept: h.pref('pane_stars_tags_v1')};
+        h.chip(IDEA).click(); await sleep(20);
+        prefs.pane_stars_tags_v1 = h.pref('pane_stars_tags_v1');
+        const ok = JSON.stringify(one.keys) === JSON.stringify([K.a, K.b].sort()) && one.count === '2 shown' && JSON.stringify(one.lit) === JSON.stringify([SWARM]) && one.kept === JSON.stringify([SWARM]) &&
+          JSON.stringify(two.keys) === JSON.stringify([K.a, K.b, K.c].sort()) && two.count === '3 shown' &&
+          JSON.stringify(untagged.keys) === JSON.stringify([K.d, K.e, K.z].sort()) && untagged.count === '3 shown' && counts &&
+          JSON.stringify(scoped.keys) === JSON.stringify([K.d, K.e].sort()) && JSON.stringify(scoped.bar) === JSON.stringify(['', '2', '2', '2']) &&
+          all.keys === 6 && all.count === '6 starred' && JSON.stringify(all.lit) === JSON.stringify(['']) && all.kept === '[]';
+        check(ROW.filter, ok, {one, two, untagged, scoped, all});
+      });
+      // The remembered choice comes back with the page: a fresh mount shows only Idea's items.
+      await withMount({entries: six(), tags: tagged(), prefs}, async h => {
+        check(ROW.filter + ' · remembered', JSON.stringify(h.keys().sort()) === JSON.stringify([K.b, K.c].sort()) && h.count() === '2 shown' && h.barChips().find(c => c.id === IDEA).lit && h.askedAtLoad === 1,
+          {keys: h.keys(), count: h.count(), kept: prefs.pane_stars_tags_v1, askedAtLoad: h.askedAtLoad});
+      });
+    });
+
+    // ================================================================ tagging one item from its ⋯
+    await scenario(ROW.item, async () => {
+      await withMount({entries: six(), tags: tagged()}, async h => {
+        const li = h.rowOf(K.d), opened = await h.openItemPanel(li);
+        const title = opened ? h.panel().querySelector('.opc-tags-panel-title').textContent : '', before = opened ? h.picks() : [];
+        h.pick(SWARM).click();
+        const optimistic = JSON.stringify(h.chipsOf(h.rowOf(K.d))) === JSON.stringify([{name: 'Sample Swarm', color: 'blue'}]) && h.picks().find(p => p.id === SWARM).on;
+        await h.settled(1);
+        const first = h.F.tagPosts[0], stays = h.panelOpen() && h.rowOf(K.d) === li;
+        h.pick(SWARM).click(); await h.settled(2);
+        const second = h.F.tagPosts[1], off = !h.rowOf(K.d).querySelector('.opc-stars-tags') && !h.picks().find(p => p.id === SWARM).on;
+        // The row's own chips open the same panel on that item.
+        await h.closePanel();
+        const b = h.rowOf(K.b); b.querySelector(':scope > .opc-stars-tags').click(); await sleep(15);
+        const viaChips = h.panelOpen() && JSON.stringify(h.picks().filter(p => p.on).map(p => p.id).sort()) === JSON.stringify([IDEA, SWARM].sort()) && b.dataset.open !== 'true';
+        await h.closePanel();
+        check(ROW.item, opened && title === '🏷 Tags · 💬 Manager-Session-256' && before.every(p => !p.on) && before.length === 2 && optimistic && stays &&
+          JSON.stringify(first) === JSON.stringify({schemaVersion: 1, set: {[K.d]: {add: [SWARM]}}}) && JSON.stringify(second) === JSON.stringify({schemaVersion: 1, set: {[K.d]: {remove: [SWARM]}}}) &&
+          off && viaChips && h.tagWrites() === 2 && !(K.d in h.F.tags),
+          {opened, title, before, optimistic, stays, first, second, off, viaChips, writes: h.tagWrites()});
+      });
+    });
+
+    await scenario(ROW.create, async () => {
+      await withMount({entries: six(), tags: tagged()}, async h => {
+        await h.openItemPanel(h.rowOf(K.e));
+        const box = h.panel().querySelector('.opc-tags-new-name'), form = h.panel().querySelector('.opc-tags-new');
+        box.value = '  Follow   up '; form.requestSubmit(); await h.settled(1);
+        const post = h.F.tagPosts[0], made = Object.keys(post.set).find(k => k.startsWith('tag:')), id = made && made.slice(4);
+        const one = Object.keys(post.set).length === 2 && /^tag:[a-z0-9]{8}$/.test(made || '') && post.set[made].name === 'Follow up' && !['blue', 'amber', 'gray'].includes(post.set[made].color) &&
+          COLORS.includes(post.set[made].color) && JSON.stringify(post.set[K.e]) === JSON.stringify({add: [id]});
+        const shown = JSON.stringify(h.chipsOf(h.rowOf(K.e)).map(c => c.name)) === JSON.stringify(['Follow up']) && h.picks().find(p => p.id === id).on && box.value === '' &&
+          h.barChips().some(c => c.id === id && c.n === '1');
+        // A name already there, in any letter case, is that tag: it goes on the item and no second tag is made.
+        box.value = 'sample swarm'; form.requestSubmit(); await h.settled(2);
+        const again = JSON.stringify(h.F.tagPosts[1]) === JSON.stringify({schemaVersion: 1, set: {[K.e]: {add: [SWARM]}}}) && Object.keys(h.F.tags).filter(k => k.startsWith('tag:')).length === 3;
+        await h.closePanel();
+        check(ROW.create, one && shown && again, {post, shown, again, tags: Object.keys(h.F.tags).filter(k => k.startsWith('tag:'))});
+      });
+    });
+
+    await scenario(ROW.sticky, async () => {
+      await withMount({entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: JSON.stringify(['-'])}}, async h => {
+        const start = h.keys().sort(), li = h.rowOf(K.d);
+        await h.openItemPanel(li);
+        h.pick(IDEA).click(); await h.settled(1);
+        const held = h.rowOf(K.d) === li && h.keys().length === 3 && h.chipsOf(li).length === 1 && h.panelOpen();
+        h.pick(SWARM).click(); await h.settled(2);  // a second tag on the same item: the row is still there to take it
+        const both = h.rowOf(K.d) === li && h.chipsOf(li).length === 2;
+        await h.closePanel();
+        const left = h.rowOf(K.d) === null && JSON.stringify(h.keys().sort()) === JSON.stringify([K.e, K.z].sort()) && h.count() === '2 shown' && h.barChips()[1].n === '2';
+        check(ROW.sticky, JSON.stringify(start) === JSON.stringify([K.d, K.e, K.z].sort()) && held && both && left, {start, held, both, left, keys: h.keys(), count: h.count()});
+      });
+    });
+
+    // ================================================================ managing the tags
+    await scenario(ROW.manage, async () => {
+      await withMount({entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM])}}, async h => {
+        h.hostEl.querySelector('.opc-tags-manage').click(); await sleep(15);
+        const opened = h.panelOpen() && h.panel().querySelector('.opc-tags-panel-title').textContent === '🏷 Tags' && h.panel().querySelector('.opc-tags-editor').hidden;
+        const usage = JSON.stringify(h.picks().map(p => [p.name, p.n])) === JSON.stringify([['Idea', '2'], ['Sample Swarm', '2']]);
+        h.pick(SWARM).click(); await sleep(10);
+        const editor = h.panel().querySelector('.opc-tags-editor'), name = h.panel().querySelector('.opc-tags-rename');
+        const editing = !editor.hidden && name.value === 'Sample Swarm' && h.panel().querySelector('.opc-tags-swatch[aria-pressed="true"]').dataset.tagColor === 'blue';
+        // rename: one command naming the tag alone; both rows carrying it repaint
+        const a = h.rowOf(K.a), b = h.rowOf(K.b);
+        name.value = 'Swarm'; name.dispatchEvent(new h.w.Event('change', {bubbles: true})); await h.settled(1);
+        const renamed = JSON.stringify(h.F.tagPosts[0]) === JSON.stringify({schemaVersion: 1, set: {['tag:' + SWARM]: {name: 'Swarm'}}}) &&
+          h.chipsOf(h.rowOf(K.a))[0].name === 'Swarm' && h.chipsOf(h.rowOf(K.b)).some(c => c.name === 'Swarm') && h.rowOf(K.a) === a && h.rowOf(K.b) === b &&
+          h.barChips().some(c => c.id === SWARM && c.name === 'Swarm' && c.lit);
+        // a name another tag has is refused, said in the panel, and nothing is sent
+        name.value = 'idea'; name.dispatchEvent(new h.w.Event('change', {bubbles: true})); await sleep(20);
+        const refused = h.F.tagPosts.length === 1 && name.value === 'Swarm' && /already exists/.test(h.panel().querySelector('.opc-tags-status').textContent);
+        // recolour: one command; the chips' colour follows
+        h.panel().querySelector('.opc-tags-swatch[data-tag-color="pink"]').click(); await h.settled(2);
+        const recoloured = JSON.stringify(h.F.tagPosts[1]) === JSON.stringify({schemaVersion: 1, set: {['tag:' + SWARM]: {color: 'pink'}}}) &&
+          h.chipsOf(h.rowOf(K.a))[0].color === 'pink' && h.barChips().find(c => c.id === SWARM).color === 'pink';
+        // delete: declined changes nothing; accepted is one command, the chips leave every row and the lit chip goes out
+        h.F.confirm = false; h.panel().querySelector('.opc-tags-delete').click(); await sleep(20);
+        const declined = h.F.tagPosts.length === 2 && h.F.confirms.length === 1 && /“Swarm”/.test(h.F.confirms[0]) && /2 items/.test(h.F.confirms[0]);
+        h.F.confirm = true; h.panel().querySelector('.opc-tags-delete').click(); await h.settled(3);
+        const deleted = JSON.stringify(h.F.tagPosts[2]) === JSON.stringify({schemaVersion: 1, set: {['tag:' + SWARM]: null}}) && h.F.confirms.length === 2 &&
+          !h.barChips().some(c => c.id === SWARM) && h.barChips()[0].lit && h.rows().length === 6 && h.count() === '6 starred' &&
+          !h.rowOf(K.a).querySelector('.opc-stars-tags') && JSON.stringify(h.chipsOf(h.rowOf(K.b))) === JSON.stringify([{name: 'Idea', color: 'amber'}]) &&
+          h.pref('pane_stars_tags_v1') === '[]' && !(K.a in h.F.tags) && JSON.stringify(h.F.tags[K.b]) === JSON.stringify({tags: [IDEA]}) && h.panel().querySelector('.opc-tags-editor').hidden;
+        await h.closePanel();
+        check(ROW.manage, opened && usage && editing && renamed && refused && recoloured && declined && deleted, {opened, usage, editing, renamed, refused, recoloured, declined, deleted, posts: h.F.tagPosts, confirms: h.F.confirms});
+      });
+    });
+
+    // ================================================================ everything shown, in chunks of 100, and Undo
+    await scenario(ROW.bulk, async () => {
+      const many = [];
+      for (let n = 0; n < 250; n++) many.push({key: itemKey(SES, 'bulk-' + n), entry: message({id: 'bulk' + n, time: NOW - 9000 + n, excerpt: (n < 230 ? 'Sample Swarm wave ' : 'Something else ') + n})});
+      const start = {['tag:' + SWARM]: tag('Sample Swarm', 'blue'), ['tag:' + IDEA]: tag('Idea', 'amber')};
+      for (let n = 0; n < 20; n++) start[many[n].key] = {tags: n < 10 ? [SWARM] : [IDEA]};  // ten already carry it, ten carry another
+      await withMount({entries: many, tags: start}, async h => {
+        const box = h.hostEl.querySelector('.opc-stars-filter');
+        box.value = 'sample swarm'; box.dispatchEvent(new h.w.Event('input', {bubbles: true})); await sleep(30);
+        const shown = h.rows().length;
+        h.hostEl.querySelector('.opc-tags-manage').click(); await sleep(15);
+        h.pick(SWARM).click(); await sleep(10);
+        const all = h.panel().querySelector('.opc-tags-all'), none = h.panel().querySelector('.opc-tags-none');
+        const labels = all.textContent === '＋ Tag all 230 shown' && none.textContent === '− Untag the 10 shown';
+        all.click(); await h.settled(3, 'the three chunks'); await until(() => /Tagged 220 items/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the bulk receipt');
+        const firstAdds = h.F.tagPosts.length === 3 && h.F.tagPosts.every(p => Object.values(p.set).every(v => JSON.stringify(v) === JSON.stringify({add: [SWARM]})));
+        const carried = many.slice(0, 230).every(e => h.F.tags[e.key].tags.includes(SWARM)) && many.slice(230).every(e => !(e.key in h.F.tags));
+        const kept = JSON.stringify(h.F.tags[many[15].key]) === JSON.stringify({tags: [IDEA, SWARM]});  // an item's other tag stays
+        const sizes = h.F.tagPosts.map(p => Object.keys(p.set).length);
+        const painted = h.rows().every(li => h.chipsOf(li).some(c => c.name === 'Sample Swarm')) && h.barChips().find(c => c.id === SWARM).n === '230';
+        const undo = h.panel().querySelector('.opc-tags-undo'), offered = !undo.hidden;
+        undo.click(); await h.settled(6, 'the undo chunks'); await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the undo receipt');
+        const back = Object.fromEntries(Object.entries(h.F.tags).filter(([k]) => k.startsWith('item:')));
+        const exact = JSON.stringify(back) === JSON.stringify(Object.fromEntries(Object.entries(start).filter(([k]) => k.startsWith('item:')))) &&
+          h.F.tagPosts.slice(3).every(p => Object.values(p.set).every(v => JSON.stringify(v) === JSON.stringify({remove: [SWARM]})));
+        // Untag the shown: only the ten that carry it are named.
+        h.panel().querySelector('.opc-tags-none').click(); await h.settled(7, 'the untag'); await sleep(30);
+        const untag = Object.keys(h.F.tagPosts[6].set).length === 10 && many.slice(0, 10).every(e => !(e.key in h.F.tags)) && JSON.stringify(h.F.tags[many[15].key]) === JSON.stringify({tags: [IDEA]});
+        await h.closePanel();
+        check(ROW.bulk, shown === 230 && labels && JSON.stringify(sizes.slice(0, 3)) === JSON.stringify([100, 100, 20]) && firstAdds && carried && kept && painted && offered && exact && untag,
+          {shown, labels, sizes, firstAdds, carried, kept, painted, offered, exact, untag});
+      });
+    });
+
+    await scenario(ROW.bulkConcurrent, async () => {
+      await withMount({entries: six(), tags: tagged3()}, async h => {
+        const has = (key, ids) => JSON.stringify([...(h.F.tags[key]?.tags || [])].sort()) === JSON.stringify([...ids].sort());
+        // A second device changes the store without this page first learning the new assignment.
+        h.F.tags[K.a].tags.push(BUG); h.F.tagRev++;
+        h.selectControl().click();
+        h.pickOf(h.rowOf(K.a)).click(); h.pickOf(h.rowOf(K.d)).click();
+        h.strip().querySelector('.opc-tags-picked-edit').click(); await sleep(20);
+        h.pick(IDEA).click(); await sleep(10);
+        h.panel().querySelector('.opc-tags-all').click(); await h.settled(1);
+        await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the concurrent add receipt');
+        const added = has(K.a, [SWARM, BUG, IDEA]) && has(K.d, [BUG, IDEA]);
+        // Another unrelated assignment lands between the command's reply and the Undo tap.
+        h.F.tags[K.d].tags.push(SWARM); h.F.tagRev++;
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(2);
+        await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the concurrent add Undo');
+        const addUndo = has(K.a, [SWARM, BUG]) && has(K.d, [BUG, SWARM]) &&
+          Object.values(h.F.tagPosts[1].set).every(value => JSON.stringify(value) === JSON.stringify({remove: [IDEA]}));
+        h.pick(SWARM).click(); await sleep(10);
+        h.panel().querySelector('.opc-tags-none').click(); await h.settled(3);
+        await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the concurrent remove receipt');
+        h.F.tags[K.a].tags.push(IDEA); h.F.tagRev++;
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(4);
+        await until(() => /Undone/.test(h.panel().querySelector('.opc-tags-status').textContent), 'the concurrent remove Undo');
+        const removeUndo = has(K.a, [SWARM, BUG, IDEA]) && has(K.d, [BUG, SWARM]) &&
+          Object.values(h.F.tagPosts[3].set).every(value => JSON.stringify(value) === JSON.stringify({add: [SWARM]}));
+        check(ROW.bulkConcurrent, added && addUndo && removeUndo && !h.F.starWrites.length, {added, addUndo, removeUndo});
+      });
+    });
+
+    // ================================================================ U19's keyed list stands
+    await scenario(ROW.keyed, async () => {
+      const many = [];
+      for (let n = 0; n < 60; n++) many.push({key: itemKey(SES, 'k-' + n), entry: message({id: 'k' + n, time: NOW - 9000 + n, note: n % 2 ? 'Note ' + n : null})});
+      await withMount({entries: many, tags: tagged(), height: 500}, async h => {
+        const items = h.hostEl.querySelector('.opc-stars-items'); items.scrollTop = 900; await sleep(30);
+        const before = new Map(h.rows().map(li => [li.dataset.key, li])), at = items.scrollTop, target = many[40].key;
+        const top = () => { const edge = items.getBoundingClientRect().top; const li = h.rows().find(n => n.getBoundingClientRect().bottom > edge); return [li.dataset.key, Math.round(li.getBoundingClientRect().top - edge)]; };
+        const place = top();
+        await h.kind().set(target, {add: [SWARM]}); await sleep(30);
+        const same = h.rows().every(li => before.get(li.dataset.key) === li) && h.rows().length === 60;
+        const chipped = h.chipsOf(h.rowOf(target)).length === 1 && h.rows().filter(li => li.querySelector('.opc-stars-tags')).length === 1;
+        const steady = JSON.stringify(top()) === JSON.stringify(place);
+        check(ROW.keyed, same && chipped && steady && at === 900, {same, chipped, steady, at, scrollTop: items.scrollTop, place, now: top()});
+      });
+    });
+
+    // ================================================================ a way in drops the tag filter
+    await scenario(ROW.wayIn, async () => {
+      await withMount({entries: six(), tags: tagged(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM])}}, async h => {
+        const filtered = h.rows().length === 2;
+        h.api.aimList({scope: 'all', kind: 'starred'}); await sleep(20);
+        const cleared = h.rows().length === 6 && h.barChips()[0].lit && h.pref('pane_stars_tags_v1') === '[]' && h.count() === '6 starred';
+        const nodes = h.rows(); let mutations = 0;
+        const observer = new h.w.MutationObserver(list => { mutations += list.length; }); observer.observe(h.hostEl.querySelector('.opc-stars-items'), {childList: true, subtree: true, attributes: true, characterData: true});
+        h.api.aimList({scope: 'all', kind: 'starred'}); await sleep(20); observer.disconnect();
+        check(ROW.wayIn, filtered && cleared && mutations === 0 && h.rows().every((li, n) => li === nodes[n]), {filtered, cleared, mutations});
+      });
+    });
+
+    // ================================================================ the phone
+    await scenario(ROW.phone, async () => {
+      const lots = Object.assign(tagged(), Object.fromEntries(Array.from({length: 9}, (_, n) => ['tag:more' + String(n).padStart(4, '0'), tag('Another topic ' + (n + 1), COLORS[n])])));
+      const at = async width => withMount({phone: true, width, height: 780, entries: six(), tags: lots}, async h => {
+        const bar = h.barNode(), chips = bar.querySelector('.opc-tags-chips'), manage = bar.querySelector('.opc-tags-manage');
+        const oneLine = chips.scrollWidth > chips.clientWidth + 40 && bar.getBoundingClientRect().height <= 52 && h.w.getComputedStyle(chips).overflowX === 'auto' &&
+          [...chips.children].every(b => Math.abs(b.getBoundingClientRect().top - chips.children[0].getBoundingClientRect().top) <= 1) && bar.scrollWidth <= bar.clientWidth + 1;
+        const targets = [...chips.children].every(b => b.getBoundingClientRect().height >= 38) && manage.getBoundingClientRect().height >= 38;
+        // A tagged and an untagged row: the same one-line head, Show beside it, no sideways overflow.
+        const line = key => { const li = h.rowOf(key), l = li.querySelector('.opc-stars-line').getBoundingClientRect(), g = li.querySelector('.opc-stars-heading'); return {h: Math.round(l.height), over: g.scrollWidth - g.clientWidth, heading: Math.round(g.getBoundingClientRect().height)}; };
+        const ta = line(K.b), un = line(K.d);
+        const head = ta.h <= 26 && ta.h === un.h && ta.over <= 1 && ta.heading === un.heading;
+        const box = h.rowOf(K.b).querySelector(':scope > .opc-stars-tags'), fits = box.getBoundingClientRect().right <= h.rowOf(K.b).getBoundingClientRect().right;
+        // The real press-and-hold (holdEntries), with the click a finger ends it in: the menu opens at the lift, with 🏷 Tags.
+        const li = h.rowOf(K.d), headButton = li.querySelector('.opc-stars-head'), r = headButton.getBoundingClientRect();
+        const ev = (type, x, y) => new h.w.PointerEvent(type, {bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, pointerId: 9, button: 0, clientX: x, clientY: y});
+        headButton.dispatchEvent(ev('pointerdown', r.left + 24, r.top + 10)); await sleep(520);
+        headButton.dispatchEvent(ev('pointerup', r.left + 24, r.top + 10)); headButton.click(); await sleep(40);
+        const action = h.menuTags(li), menu = h.topMenu(li), held = !!action && menu.matches(':popover-open') && action.textContent === '🏷 Tags';
+        if (action) action.click(); await sleep(20);
+        const opened = h.panelOpen() && li.dataset.open !== 'true';
+        const p = opened ? h.panel().getBoundingClientRect() : {left: 0, right: 0, top: 0, bottom: 0};
+        const inside = opened && p.left >= 0 && p.right <= width && p.top >= 0 && p.bottom <= 780 && [...h.panel().querySelectorAll('.opc-tag-pick')].every(b => b.getBoundingClientRect().height >= 36);
+        if (opened) { h.pick(IDEA).click(); await h.settled(1); }
+        const tagged1 = opened && h.chipsOf(h.rowOf(K.d)).some(c => c.name === 'Idea');
+        await h.closePanel();
+        return {oneLine, targets, head, fits, held, opened, inside, tagged1, ta, un, bar: Math.round(bar.getBoundingClientRect().height), scroll: [chips.scrollWidth, chips.clientWidth]};
+      });
+      const a = await at(375), b = await at(390), ok = r => r.oneLine && r.targets && r.head && r.fits && r.held && r.opened && r.inside && r.tagged1;
+      check(ROW.phone, ok(a) && ok(b), {at375: a, at390: b});
+    });
+
+    // ================================================================ stars and notes are never written
+    await scenario(ROW.untouched, async () => {
+      await withMount({entries: six(), tags: tagged(), retained: [{key: itemKey(SES, 'msg-r'), entry: message({id: 'r', note: 'A note that outlived its star.'})}]}, async h => {
+        const r = itemKey(SES, 'msg-r'), before = JSON.stringify([h.F.S, h.F.R]);
+        // an unstarred item that keeps its note is tagged like any other, by the same key
+        await h.kind().set(r, {add: [IDEA]}); await sleep(20);
+        const retained = h.chipsOf(h.rowOf(r)).some(c => c.name === 'Idea') && h.rowOf(r).dataset.noted === 'true';
+        await h.openItemPanel(h.rowOf(K.d)); h.pick(SWARM).click(); await h.settled(2);
+        const box = h.panel().querySelector('.opc-tags-new-name'); box.value = 'Later'; h.panel().querySelector('.opc-tags-new').requestSubmit(); await h.settled(3);
+        await h.closePanel();
+        h.chip(SWARM).click(); await sleep(20); h.chip('').click(); await sleep(20);
+        const writes = h.F.requests.filter(q => q.method !== 'GET');
+        check(ROW.untouched, retained && writes.length === 3 && writes.every(q => q.path === '/api/marks/item-tags') && h.F.starWrites.length === 0 && JSON.stringify([h.F.S, h.F.R]) === before &&
+          h.F.requests.every(q => q.path !== '/api/item-stars' || q.method === 'GET'),
+          {retained, writes: writes.map(q => q.method + ' ' + q.path), starWrites: h.F.starWrites.length});
+      });
+    });
+
+    // ================================================================ NOT: the exclusion that always wins
+    await scenario(ROW.not, async () => {
+      const sorted = h => h.keys().sort();
+      const offerNot = async (h, id) => {
+        const c = h.chip(id), r = c.getBoundingClientRect();
+        c.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6}));
+        await sleep(40);
+        const toggle = h.notToggle();
+        if (!toggle) return false;
+        toggle.click(); await sleep(50);
+        return true;
+      };
+      await withMount({entries: six(), tags: tagged3()}, async h => {
+        await offerNot(h, SWARM);
+        const one = {keys: sorted(h), count: h.count(), excluded: h.barChips().filter(c => c.excluded).map(c => c.id), pref: h.pref('pane_stars_tags_v1')};
+        await offerNot(h, IDEA);
+        const two = {keys: sorted(h), count: h.count(), excluded: h.barChips().filter(c => c.excluded).map(c => c.id)};
+        h.chip('').click(); await sleep(30);
+        const cleared = {keys: sorted(h), pref: h.pref('pane_stars_tags_v1'), excluded: h.barChips().filter(c => c.excluded).length, lit: h.barChips().filter(c => c.lit).map(c => c.id)};
+        h.chip(SWARM).click(); await sleep(20); await offerNot(h, IDEA);
+        const wins = {keys: sorted(h), count: h.count(), a: h.rowOf(K.a) !== null, b: h.rowOf(K.b) === null};
+        await offerNot(h, SWARM);  // the positive goes; only the two exclusions remain
+        const excludedOnly = {keys: sorted(h), count: h.count(), excluded: h.barChips().filter(c => c.excluded).map(c => c.id)};
+        h.chip('').click(); await sleep(30);
+        h.chip('-').click(); await sleep(20); await offerNot(h, BUG);
+        const untagged = {keys: sorted(h), count: h.count(), n: h.barChips().find(c => c.id === '-').n};
+        h.chip('').click(); await sleep(30);
+        // An excluded tag hides the entry whose card is open; the card stays open as it adds that tag.
+        await offerNot(h, IDEA);
+        const listedBefore = h.rowOf(K.a) !== null;
+        const opened = await h.openItemPanel(h.rowOf(K.a));
+        h.pick(IDEA).click(); await h.settled(1); await sleep(40);
+        const editing = {listedBefore, opened, listed: h.rowOf(K.a) !== null, panel: h.panelOpen(), keys: sorted(h), added: (h.F.tags[K.a] || {tags: []}).tags.includes(IDEA)};
+        await h.closePanel();
+        await offerNot(h, IDEA);  // clear the exclusion again
+        const ok = JSON.stringify(one.keys) === JSON.stringify([K.c, K.d, K.e, K.z].sort()) && one.count === '4 shown' && JSON.stringify(one.excluded) === JSON.stringify([SWARM]) && one.pref === JSON.stringify(['!' + SWARM]) &&
+          JSON.stringify(two.keys) === JSON.stringify([K.d, K.e, K.z].sort()) && two.count === '3 shown' && JSON.stringify(two.excluded) === JSON.stringify([IDEA, SWARM]) &&
+          JSON.stringify(cleared.keys) === JSON.stringify([K.a, K.b, K.c, K.d, K.e, K.z].sort()) && cleared.pref === '[]' && cleared.excluded === 0 && JSON.stringify(cleared.lit) === JSON.stringify(['']) &&
+          JSON.stringify(wins.keys) === JSON.stringify([K.a]) && wins.count === '1 shown' && wins.a && wins.b &&
+          JSON.stringify(excludedOnly.keys) === JSON.stringify([K.d, K.e, K.z].sort()) && excludedOnly.count === '3 shown' && JSON.stringify(excludedOnly.excluded) === JSON.stringify([IDEA, SWARM]) &&
+          JSON.stringify(untagged.keys) === JSON.stringify([K.e, K.z].sort()) && untagged.count === '2 shown' && untagged.n === '2' &&
+          editing.listedBefore && editing.opened && editing.listed === false && editing.panel && editing.added && JSON.stringify(editing.keys) === JSON.stringify([K.d, K.e, K.z].sort());
+        check(ROW.not, ok, {one, two, cleared, wins, excludedOnly, untagged, editing});
+      });
+      // All and a way in put positive and NOT choices out together.
+      await withMount({entries: six(), tags: tagged3(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM, '!' + IDEA])}}, async h => {
+        const start = {keys: sorted(h), pref: h.pref('pane_stars_tags_v1'), excluded: h.barChips().filter(c => c.excluded).map(c => c.id), lit: h.barChips().filter(c => c.lit).map(c => c.id)};
+        h.chip('').click(); await sleep(30);
+        const byAll = {keys: sorted(h), pref: h.pref('pane_stars_tags_v1'), excluded: h.barChips().filter(c => c.excluded).length, lit: h.barChips().filter(c => c.lit).map(c => c.id)};
+        h.chip(SWARM).click(); await sleep(20);
+        await offerNot(h, IDEA);
+        const both = {keys: sorted(h), pref: h.pref('pane_stars_tags_v1'), excluded: h.barChips().filter(c => c.excluded).length, lit: h.barChips().filter(c => c.lit).map(c => c.id)};
+        h.api.aimList({scope: 'all', kind: 'starred'}); await sleep(30);
+        const byAim = {keys: sorted(h), pref: h.pref('pane_stars_tags_v1'), excluded: h.barChips().filter(c => c.excluded).length, lit: h.barChips().filter(c => c.lit).map(c => c.id)};
+        const ok = JSON.stringify(start.keys) === JSON.stringify([K.a]) && start.pref === JSON.stringify([SWARM, '!' + IDEA]) && JSON.stringify(start.excluded) === JSON.stringify([IDEA]) && JSON.stringify(start.lit) === JSON.stringify([SWARM]) &&
+          JSON.stringify(byAll.keys) === JSON.stringify([K.a, K.b, K.c, K.d, K.e, K.z].sort()) && byAll.pref === '[]' && byAll.excluded === 0 && JSON.stringify(byAll.lit) === JSON.stringify(['']) &&
+          JSON.stringify(both.keys) === JSON.stringify([K.a]) && both.pref === JSON.stringify([SWARM, '!' + IDEA]) && both.excluded === 1 && JSON.stringify(both.lit) === JSON.stringify([SWARM]) &&
+          JSON.stringify(byAim.keys) === JSON.stringify([K.a, K.b, K.c, K.d, K.e, K.z].sort()) && byAim.pref === '[]' && byAim.excluded === 0 && JSON.stringify(byAim.lit) === JSON.stringify(['']);
+        check(ROW.not + ' · All and a way in clear both', ok, {start, byAll, both, byAim});
+      });
+    });
+
+    // ================================================================ the excluded chip's look, count and memory
+    await scenario(ROW.notChip, async () => {
+      await withMount({entries: six(), tags: tagged3(), prefs: {pane_stars_tags_v1: JSON.stringify(['!' + SWARM])}}, async h => {
+        const c = h.chip(SWARM), style = h.w.getComputedStyle(c), before = h.w.getComputedStyle(c, '::before'), n = c.children[2];
+        const look = c.dataset.excluded === 'true' && c.getAttribute('aria-pressed') === 'mixed' && c.children.length === 3 && c.children[1].textContent === 'Sample Swarm' &&
+          n.textContent === '2' && h.w.getComputedStyle(n).display !== 'none' && /NOT/.test(String(before.content)) && String(before.content) !== 'none' &&
+          (style.borderStyle.includes('dashed') || style.outlineStyle.includes('dashed')) && h.visible(c);
+        const remembered = JSON.stringify(h.keys().sort()) === JSON.stringify([K.c, K.d, K.e, K.z].sort()) && h.count() === '4 shown' &&
+          h.pref('pane_stars_tags_v1') === JSON.stringify(['!' + SWARM]) && h.askedAtLoad === 1;
+        c.click(); await sleep(30);
+        const positive = c.dataset.excluded !== 'true' && c.getAttribute('aria-pressed') === 'true' && h.pref('pane_stars_tags_v1') === JSON.stringify([SWARM]) &&
+          JSON.stringify(h.keys().sort()) === JSON.stringify([K.a, K.b].sort()) && h.count() === '2 shown';
+        check(ROW.notChip, look && remembered && positive, {look, remembered, positive, not: String(before.content), border: style.borderStyle, count: h.count()});
+      });
+      // Several remembered exclusions come back together, and older positive choices are untouched.
+      await withMount({entries: six(), tags: tagged3(), prefs: {pane_stars_tags_v1: JSON.stringify(['!' + SWARM, '!' + IDEA])}}, async h => {
+        check(ROW.notChip + ' · several remembered', JSON.stringify(h.keys().sort()) === JSON.stringify([K.d, K.e, K.z].sort()) && h.barChips().filter(c => c.excluded).length === 2 && h.count() === '3 shown',
+          {keys: h.keys(), excluded: h.barChips().filter(c => c.excluded).map(c => c.id), count: h.count()});
+      });
+      await withMount({entries: six(), tags: tagged3(), prefs: {pane_stars_tags_v1: JSON.stringify([SWARM])}}, async h => {
+        check(ROW.notChip + ' · an older positive choice', JSON.stringify(h.keys().sort()) === JSON.stringify([K.a, K.b].sort()) && h.count() === '2 shown' &&
+          h.barChips().find(c => c.id === SWARM).lit && h.askedAtLoad === 1 && !h.barChips().some(c => c.excluded),
+          {keys: h.keys(), count: h.count(), askedAtLoad: h.askedAtLoad, excluded: h.barChips().filter(c => c.excluded).length});
+      });
+      await withMount({entries: six(), tags: tagged3(), prefs: {pane_stars_tags_v1: JSON.stringify(['-', SWARM])}}, async h => {
+        check(ROW.notChip + ' · an older Untagged choice', JSON.stringify(h.keys().sort()) === JSON.stringify([K.a, K.b, K.e, K.z].sort()) && h.count() === '4 shown',
+          {keys: h.keys(), count: h.count()});
+      });
+    });
+
+    // ================================================================ the NOT gesture on both devices
+    await scenario(ROW.notGesture, async () => {
+      await withMount({entries: six(), tags: tagged3()}, async h => {
+        const c = h.chip(SWARM), r = c.getBoundingClientRect();
+        const open = () => c.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6}));
+        open(); await sleep(40);
+        const toggle = h.notToggle();
+        const offered = h.visible(h.notMenu()) && !!toggle && /NOT/.test(toggle.textContent) && c.getAttribute('aria-pressed') === 'false' && h.pref('pane_stars_tags_v1') === '[]' && h.rows().length === 6;
+        toggle.click(); await sleep(50);
+        const excluded = c.dataset.excluded === 'true' && c.getAttribute('aria-pressed') === 'mixed' && h.pref('pane_stars_tags_v1') === JSON.stringify(['!' + SWARM]) && h.rows().length === 4;
+        open(); await sleep(40);
+        const again = h.notToggle(), stop = /Stop excluding/.test(again.textContent);
+        again.click(); await sleep(50);
+        const cleared = c.dataset.excluded !== 'true' && h.pref('pane_stars_tags_v1') === '[]' && h.rows().length === 6;
+        check(ROW.notGesture, offered && excluded && stop && cleared, {offered, excluded, stop, cleared});
+      });
+      await withMount({phone: true, width: 390, height: 780, entries: six(), tags: tagged3()}, async h => {
+        const c = h.chip(SWARM);
+        const ev = type => { const b = c.getBoundingClientRect(); return new h.w.PointerEvent(type, {bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, pointerId: 13, button: 0, clientX: b.left + 8, clientY: b.top + 8}); };
+        c.dispatchEvent(ev('pointerdown')); await sleep(540);
+        const mid = {pressed: c.getAttribute('aria-pressed'), rows: h.rows().length, menu: !!h.notMenu() && h.visible(h.notMenu())};
+        c.dispatchEvent(ev('pointerup')); c.click(); await sleep(60);  // the lift's one click is consumed by the hold
+        const offered = h.visible(h.notMenu()) && !!h.notToggle() && c.getAttribute('aria-pressed') === 'false' && h.pref('pane_stars_tags_v1') === '[]' && h.rows().length === 6;
+        c.click(); await sleep(40);  // no timed lockout: the next ordinary click is a positive choice
+        const afterHold = c.getAttribute('aria-pressed') === 'true' && h.pref('pane_stars_tags_v1') === JSON.stringify([SWARM]) && h.rows().length === 2;
+        c.click(); await sleep(40);
+        const off = c.getAttribute('aria-pressed') === 'false' && h.rows().length === 6;
+        c.dispatchEvent(ev('pointerdown')); await sleep(540); c.dispatchEvent(ev('pointerup')); c.click(); await sleep(60);
+        h.notToggle().click(); await sleep(50);
+        const excluded = c.dataset.excluded === 'true' && c.getAttribute('aria-pressed') === 'mixed' && h.pref('pane_stars_tags_v1') === JSON.stringify(['!' + SWARM]) && h.rows().length === 4;
+        check(ROW.notGesture + ' · phone', mid.pressed === 'false' && mid.rows === 6 && !mid.menu && offered && afterHold && off && excluded, {mid, offered, afterHold, off, excluded});
+      });
+    });
+
+    // ================================================================ Read Aloud follows the NOT filter
+    await scenario(ROW.listen, async () => {
+      await withMount({entries: six(), tags: tagged3()}, async h => {
+        const specs = [], published = [];
+        h.w.opcReadAloud = {open: spec => specs.push(spec)};
+        const more = h.rowOf(K.a).querySelector(':scope > .opc-stars-heading > .opc-stars-entry-more');
+        more.click(); await sleep(20);
+        const action = h.rowOf(K.a).querySelector('.opc-stars-entry-menu .opc-stars-menu-listen');
+        if (action) action.click();
+        await until(() => specs.length === 1, 'the read aloud spec');
+        const spec = specs[0], playlist = spec && spec.playlist;
+        const real = !!playlist && typeof playlist.state === 'function' && typeof playlist.go === 'function' && spec.itemKey === K.a;
+        h.chip(SWARM).click(); await sleep(20);
+        const c = h.chip(IDEA), r = c.getBoundingClientRect();
+        c.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6})); await sleep(40);
+        h.notToggle().click(); await sleep(60);
+        const filtered = h.keys(), one = playlist.state();
+        h.chip('').click(); await sleep(30);
+        const c2 = h.chip(IDEA), r2 = c2.getBoundingClientRect();
+        c2.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: r2.left + 6, clientY: r2.top + 6})); await sleep(40);
+        h.notToggle().click(); await sleep(60);
+        const many = h.keys(), two = playlist.state(), at = many.indexOf(K.a), nextKey = many[at + 1] || null;
+        await playlist.go({direction: 'next', open: next => published.push(next)});
+        const followed = nextKey ? published.length === 1 && published[0].itemKey === nextKey : published.length === 0;
+        const ok = !!action && real && JSON.stringify(filtered) === JSON.stringify([K.a]) && one && one.count === 1 && one.position === 1 && one.next === false && one.upcoming === null &&
+          many.length === 4 && two.count === 3 && two.position === at + 1 && two.next === !!nextKey &&  // the tool call is visible but never speakable
+          (!nextKey || (two.upcoming && two.upcoming.message === nextKey.split('@')[1])) && followed;
+        check(ROW.listen, ok, {offered: !!action, real, filtered, one, many, two, at, nextKey, followed});
+      });
+    });
+
+    // ================================================================ picking entries, transient and counted
+    await scenario(ROW.picking, async () => {
+      const desktop = await withMount({entries: six(), tags: tagged()}, async h => {
+        const nodes = new Map(h.rows().map(li => [li.dataset.key, li]));
+        const before = h.tagWrites();
+        h.selectControl().click(); await sleep(30);
+        const strip = h.strip();
+        const on = h.visible(strip) && h.rows().every(li => { const b = h.pickOf(li); return !!b && b.getAttribute('role') === 'checkbox' && b.getAttribute('aria-checked') === 'false'; }) &&
+          h.pickedKeys().length === 0 && h.pickedCount() === 0 && h.rows().every(li => li.dataset.tagPicking === 'true');
+        const items = h.hostEl.querySelector('.opc-stars-items');
+        let children = 0;
+        const observer = new h.w.MutationObserver(list => { children += list.length; });
+        observer.observe(items, {childList: true});
+        h.pickOf(h.rowOf(K.a)).click(); h.pickOf(h.rowOf(K.d)).click(); await sleep(30); observer.disconnect();
+        const picked = JSON.stringify(h.pickedKeys().sort()) === JSON.stringify([K.a, K.d].sort()) && h.rowOf(K.a).dataset.tagPicked === 'true' && h.rowOf(K.d).dataset.tagPicked === 'true' &&
+          h.rowOf(K.b).dataset.tagPicked !== 'true' && h.pickOf(h.rowOf(K.a)).getAttribute('aria-checked') === 'true' && h.pickedCount() === 2;
+        const identity = h.rows().every(li => nodes.get(li.dataset.key) === li) && children === 0 && h.keys().length === 6 && h.rowOf(K.a).querySelector('.opc-stars-head').getAttribute('aria-expanded') === 'false';
+        const quiet = h.tagWrites() === before && h.F.starWrites.length === 0;
+        const labelled = /Tag picked/.test(strip.querySelector('.opc-tags-picked-edit').textContent);
+        h.chip(SWARM).click(); await sleep(30);
+        const filtered = JSON.stringify(h.keys().sort()) === JSON.stringify([K.a, K.b].sort()) && h.rowOf(K.d) === null && h.rowOf(K.a).dataset.tagPicked === 'true' && h.pickedCount() === 2 &&
+          /hidden/.test(strip.querySelector('.opc-tags-picked-count').textContent);
+        h.chip('').click(); await sleep(30);
+        const back = h.rowOf(K.d) !== null && h.rowOf(K.d).dataset.tagPicked === 'true' && h.pickOf(h.rowOf(K.d)).getAttribute('aria-checked') === 'true' &&
+          JSON.stringify(h.pickedKeys().sort()) === JSON.stringify([K.a, K.d].sort()) && h.pickedCount() === 2;
+        strip.querySelector('.opc-tags-picked-clear').click(); await sleep(20);
+        const cleared = h.pickedCount() === 0 && h.pickedKeys().length === 0 && h.visible(strip) && h.rows().every(li => li.dataset.tagPicked !== 'true') && strip.querySelector('.opc-tags-picked-edit').disabled;
+        h.pickOf(h.rowOf(K.c)).click(); await sleep(20);
+        strip.querySelector('.opc-tags-picked-done').click(); await sleep(30);
+        const done = !h.visible(h.strip()) && h.pickedKeys().length === 0 && h.rows().every(li => !h.pickOf(li) || !h.visible(h.pickOf(li))) && h.rows().every(li => li.dataset.tagPicked === undefined);
+        h.selectControl().click(); await sleep(20); h.pickOf(h.rowOf(K.e)).click(); await sleep(20);
+        const held = h.pickedCount() === 1;
+        h.api.closeList(); await sleep(30);
+        h.api.openList({host: h.hostEl, overlay: h.d.getElementById('overlay'), scope: 'all'});
+        await until(() => h.rows().length === 6 && h.barNode(), 'the reopened list');
+        await sleep(30);
+        const reopened = !h.visible(h.strip()) && h.pickedKeys().length === 0 && h.rows().every(li => li.dataset.tagPicked === undefined);
+        return {on, picked, identity, quiet, labelled, filtered, back, cleared, done, held, reopened, children};
+      });
+      const phone = await withMount({phone: true, width: 390, height: 780, entries: six(), tags: tagged()}, async h => {
+        h.selectControl().click(); await sleep(30);
+        const on = h.visible(h.strip()) && h.rows().every(li => h.visible(h.pickOf(li))) && h.pickedCount() === 0;
+        h.pickOf(h.rowOf(K.a)).click(); h.pickOf(h.rowOf(K.b)).click(); await sleep(30);
+        const picked = h.pickedCount() === 2 && h.rowOf(K.a).dataset.tagPicked === 'true' && h.rowOf(K.b).dataset.tagPicked === 'true' && h.pickedKeys().length === 2;
+        const rect = h.strip().getBoundingClientRect(), inside = rect.left >= 0 && rect.right <= 390 && rect.height > 0;
+        const targets = [h.strip().querySelector('.opc-tags-picked-edit'), h.strip().querySelector('.opc-tags-picked-clear'), h.strip().querySelector('.opc-tags-picked-done')].every(b => b.getBoundingClientRect().height >= 30);
+        h.strip().querySelector('.opc-tags-picked-done').click(); await sleep(30);
+        const done = !h.visible(h.strip()) && h.pickedKeys().length === 0;
+        return {on, picked, inside, targets, done};
+      });
+      check(ROW.picking, desktop.on && desktop.picked && desktop.identity && desktop.quiet && desktop.labelled && desktop.filtered && desktop.back && desktop.cleared && desktop.done && desktop.held && desktop.reopened &&
+        phone.on && phone.picked && phone.inside && phone.targets && phone.done, {desktop, phone});
+    });
+
+    // ================================================================ the picked keys feed the existing bulk add/remove
+    await scenario(ROW.pickedBulk, async () => {
+      const itemDoc = h => Object.fromEntries(Object.entries(h.F.tags).filter(([k]) => k.startsWith('item:')));
+      const desktop = await withMount({entries: six(), tags: tagged()}, async h => {
+        const before = JSON.parse(JSON.stringify(itemDoc(h)));
+        h.selectControl().click(); await sleep(30);
+        // no picks: the bulk buttons act on none, never on all shown
+        h.hostEl.querySelector('.opc-tags-manage').click(); await sleep(20);
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + IDEA + '"]').click(); await sleep(20);
+        const zeroAll = h.panel().querySelector('.opc-tags-all'), zeroLabel = zeroAll.textContent === '＋ Tag all 0 picked' && zeroAll.disabled;
+        zeroAll.click(); await sleep(80);
+        const zero = h.F.tagPosts.length === 0;
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + IDEA + '"]').click(); await sleep(10);  // put the editor back to no tag
+        await h.closePanel();
+        for (const key of [K.a, K.b, K.d]) { h.pickOf(h.rowOf(key)).click(); await sleep(10); }
+        h.strip().querySelector('.opc-tags-picked-edit').click(); await sleep(30);
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + IDEA + '"]').click(); await sleep(20);
+        h.panel().querySelector('.opc-tags-all').click(); await h.settled(1); await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the undo');
+        await sleep(40);
+        const add = h.F.tagPosts[0].set, addOk = JSON.stringify(add) === JSON.stringify({[K.a]: {add: [IDEA]}, [K.d]: {add: [IDEA]}});
+        const addPaint = h.chipsOf(h.rowOf(K.a)).some(c => c.name === 'Idea') && h.chipsOf(h.rowOf(K.d)).some(c => c.name === 'Idea') &&
+          JSON.stringify(h.chipsOf(h.rowOf(K.b))) === JSON.stringify([{name: 'Idea', color: 'amber'}, {name: 'Sample Swarm', color: 'blue'}]);
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(2); await sleep(40);
+        const undone = JSON.stringify(itemDoc(h)) === JSON.stringify(before);
+        h.panel().querySelector('.opc-tags-none').click(); await h.settled(3); await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the undo again');
+        await sleep(40);
+        const remove = h.F.tagPosts[2].set, removeOk = JSON.stringify(remove) === JSON.stringify({[K.b]: {remove: [IDEA]}});
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(4); await sleep(40);
+        const back = JSON.stringify(itemDoc(h)) === JSON.stringify(before);
+        const others = JSON.stringify(h.chipsOf(h.rowOf(K.c))) === JSON.stringify([{name: 'Idea', color: 'amber'}]) && !h.rowOf(K.e).querySelector('.opc-stars-tags') && h.keys().length === 6;
+        h.strip().querySelector('.opc-tags-picked-done').click(); await sleep(30);
+        const ended = !h.visible(h.strip()) && h.pickedKeys().length === 0;
+        return {zeroLabel, zero, add, addOk, addPaint, undone, remove, removeOk, back, others, ended};
+      });
+      const phone = await withMount({phone: true, width: 390, height: 780, entries: six(), tags: tagged()}, async h => {
+        const before = JSON.parse(JSON.stringify(itemDoc(h)));
+        h.selectControl().click(); await sleep(30);
+        h.pickOf(h.rowOf(K.a)).click(); h.pickOf(h.rowOf(K.b)).click(); await sleep(20);
+        const picked = h.pickedCount() === 2;
+        h.strip().querySelector('.opc-tags-picked-edit').click(); await sleep(30);
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + IDEA + '"]').click(); await sleep(20);
+        h.panel().querySelector('.opc-tags-all').click(); await h.settled(1); await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the phone undo');
+        await sleep(40);
+        const add = JSON.stringify(h.F.tagPosts[0].set) === JSON.stringify({[K.a]: {add: [IDEA]}});
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(2); await sleep(40);
+        h.panel().querySelector('.opc-tags-none').click(); await h.settled(3); await until(() => !h.panel().querySelector('.opc-tags-undo').hidden, 'the phone undo again');
+        await sleep(40);
+        const remove = JSON.stringify(h.F.tagPosts[2].set) === JSON.stringify({[K.b]: {remove: [IDEA]}});
+        h.panel().querySelector('.opc-tags-undo').click(); await h.settled(4); await sleep(40);
+        const back = JSON.stringify(itemDoc(h)) === JSON.stringify(before);
+        return {picked, add, remove, back};
+      });
+      check(ROW.pickedBulk, desktop.zeroLabel && desktop.zero && desktop.addOk && desktop.addPaint && desktop.undone && desktop.removeOk && desktop.back && desktop.others && desktop.ended &&
+        phone.picked && phone.add && phone.remove && phone.back, {desktop, phone});
+    });
+
+    // ================================================================ the desktop hover card
+    await scenario(ROW.hover, async () => {
+      await withMount({entries: six(), tags: tagged()}, async h => {
+        const li = h.rowOf(K.d);
+        await h.hoverEntry(li, 420);
+        const opened = h.panelOpen() && h.panel().dataset.hover === 'true' && h.panel().dataset.sticky === 'false';
+        await h.leaveEntry(li);
+        const left = !h.panelOpen();
+        await h.hoverEntry(li, 420);
+        const reopened = h.panelOpen() && h.panel().dataset.sticky === 'false';
+        await h.scrollList(140);
+        const scrolled = !h.panelOpen();
+        await h.hoverEntry(li, 420);
+        const again = h.panelOpen();
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + SWARM + '"]').click();
+        await h.settled(1); await sleep(40);
+        const sticky = h.panelOpen() && h.panel().dataset.sticky === 'true';
+        const add = JSON.stringify(h.F.tagPosts[0]) === JSON.stringify({schemaVersion: 1, set: {[K.d]: {add: [SWARM]}}});
+        const chipped = h.chipsOf(h.rowOf(K.d)).some(c => c.name === 'Sample Swarm');
+        const panelNode = h.panel();
+        await h.scrollList(140);
+        const stayed = h.panelOpen() && h.panel().dataset.sticky === 'true' && h.panel() === panelNode;
+        h.panel().querySelector('.opc-tag-pick[data-tag="' + SWARM + '"]').click();
+        await h.settled(2); await sleep(40);
+        const remove = JSON.stringify(h.F.tagPosts[1]) === JSON.stringify({schemaVersion: 1, set: {[K.d]: {remove: [SWARM]}}});
+        h.panel().querySelector('.opc-tags-panel-close').click(); await sleep(30);
+        const closed = !h.panelOpen();
+        // A previous persistent card must not let a later, already-left entry's pending dwell open a ghost card.
+        await h.hoverEntry(li, 80); await h.leaveEntry(li); await sleep(320);
+        const pendingCancelled = !h.panelOpen();
+        check(ROW.hover, opened && left && reopened && scrolled && again && sticky && add && chipped && stayed && remove && closed && pendingCancelled,
+          {opened, left, reopened, scrolled, again, sticky, add, chipped, stayed, remove, closed, pendingCancelled});
+      });
+    });
+
+    await scenario(ROW.phoneHover, async () => {
+      await withMount({phone: true, width: 390, height: 780, entries: six(), tags: tagged()}, async h => {
+        await h.hoverEntry(h.rowOf(K.d), 500);
+        check(ROW.phoneHover, !h.panelOpen() && !h.d.querySelector('.opc-tags-panel'), {panel: h.panelOpen(), node: !!h.d.querySelector('.opc-tags-panel')});
+      });
+    });
+  } catch (e) {
+    for (const name of Object.values(ROW)) if (!checks.some(c => c.name === name)) check(name, false, 'fixture bootstrap failed: ' + ((e && e.stack) || e));
+  }
+
+  for (const name of SCALE ? [SCALE_ROW] : Object.values(ROW)) if (!checks.some(c => c.name === name)) check(name, false, 'not reported');
+  document.getElementById('results').textContent = JSON.stringify({passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length,
+    ...(SCALE ? {timings} : {}), checks}, null, 2);
+  document.body.dataset.testPassed = String(checks.length > 0 && checks.every(c => c.passed));
+})();
+</script>

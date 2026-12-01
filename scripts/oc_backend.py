@@ -958,6 +958,19 @@ def busy_sessions(host: Any, *, wait: bool | None = None) -> list[dict]:
     return [row for row in list_all(_host_call(host, wait), live=True, summary=True) if seat_busy(row)]
 
 
+def conductor_fork(labels) -> bool:
+    """Whether a session's launch labels make it a Conductor fork (`fork_source: conductor`, oc_seat fork --self;
+    contract [ap:CCKOJZ] §9.4): left out of the Claude seat cap, never counted toward it and never refused by it
+    (§9.7, rulings R2 and R11). The host's check_launch makes the same test on its cards."""
+    return isinstance(labels, dict) and labels.get("fork_source") == "conductor"
+
+
+def counted_seat(row: dict) -> bool:
+    """Whether a session counts toward the seat cap (Dan's ruling D5): role worker, helper or base, and not a
+    Conductor fork (conductor_fork). Busy-ness is the caller's (seat_busy)."""
+    return row.get("role") in SEAT_ROLES and not conductor_fork(row.get("labels"))
+
+
 def seat_cap_refusal(busy: list[dict], cap: int, *, role: str | None, account: dict | None) -> SeatError:
     """The seat cap's one refusal (exit 7, Dan's ruling D5), journaled, listing up to eight busy seats."""
     listing = "\n".join(f"   {r.get('execution_id')} · {r.get('role')} · {r.get('socket') or '—'}" for r in busy[:8])
@@ -1254,19 +1267,21 @@ def _annual_guard_snapshot(rows, account, binding, now) -> dict:
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles. On a host that answers the questions the quota comes from quota_rows and the cap from the busy set (v1 live=True), never the default window; an older host keeps today's one read for both.,
+#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles; Conductor forks (labels fork_source conductor) are left out of the cap, counted and refused alike, while the quota still applies to them. On a host that answers the questions the quota comes from quota_rows and the cap from the busy set (v1 live=True), never the default window; an older host keeps today's one read for both.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
                 follow_up: bool = False,
-                account: dict | None = None, credential_binding: dict | None = None) -> dict:
+                account: dict | None = None, credential_binding: dict | None = None,
+                labels: dict | None = None) -> dict:
     """Admit on weekly room OR usable subscription extra usage ([ap:6932VR]). Follow-up weekly
     quota only warns; known disabled/exhausted paid entitlement stops overage, never the mere use
     of overage. The unchanged global cap still applies. Callers without a launch ticket,
     such as quick preflight, observe a separate default admission and release it without starting work.
     ``records`` (a caller's own rows) answers both the quota and the cap with no host call. Otherwise a host that
     answers the questions gives the quota through quota_rows and the cap's population through busy_sessions; an
-    older host keeps today's one default-window read for both.
+    older host keeps today's one default-window read for both. ``labels`` (the session's launch labels): a Conductor
+    fork's (conductor_fork) is never refused by the cap, and busy Conductor forks are never counted toward it.
     """
     from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
@@ -1310,10 +1325,11 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     elif problems:
         journal_guard_refusal("quota", problems[0], role=role, account=account, follow_up=follow_up)
         raise SeatError(f"❌ {problems[0]}; no new Claude seat: " + fallback, EXIT_QUOTA)
-    # The cap's population (Dan's ruling D5): roles worker · helper · base, busy by seat_busy, less the follow-up itself.
+    # The cap's population (Dan's ruling D5): roles worker · helper · base, busy by seat_busy, less the follow-up itself
+    # and less Conductor forks (counted_seat).
     busy = [r for r in (records if records is not None else busy_sessions(host))
-            if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
+            if counted_seat(r) and r.get("execution_id") != exclude and seat_busy(r)]
     cap = settings["claude_max_seats"]
-    if role in SEAT_ROLES and len(busy) >= cap:
+    if role in SEAT_ROLES and not conductor_fork(labels) and len(busy) >= cap:
         raise seat_cap_refusal(busy, cap, role=role, account=account)
     return {"quota": snap, "busy_seats": len(busy), "cap": cap}

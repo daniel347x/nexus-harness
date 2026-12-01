@@ -187,5 +187,19 @@ class RenameRoute(unittest.TestCase):
         self.assertIsNone(self.names.get(MANAGER))
 
 
+class ConductorForkRole(unittest.TestCase):
+    def test_a_conductor_fork_is_its_own_role_never_a_manager_a_conductor_or_a_worker(self):
+        """A Conductor's fork of itself ([ap:CCKOJZ] §9.4): host role worker, labels kind fork, fork_source conductor."""
+        labels = {'kind': 'fork', 'fork_source': 'conductor', 'forked_from': 'cc-' + CONDUCTOR, 'fork_point': 'call',
+                  'program_core': 'UHZREM', 'conductor_n': 4, 'conductor_id': 'cc-' + CONDUCTOR, 'returns': ''}
+        for role in ('worker', 'manager', 'Manager', 'conductor'):
+            self.assertEqual(ClaudeFacade._display_role({'role': role, 'labels': labels}), 'conductor-fork', role)
+        # A Manager's fork, a role-less fork and the Manager itself keep today's roles.
+        self.assertEqual(ClaudeFacade._display_role(
+            {'role': 'worker', 'labels': {'kind': 'fork', 'quick': True, 'fork_source': 'manager'}}), 'quick-worker')
+        self.assertEqual(ClaudeFacade._display_role({'role': 'worker', 'labels': {'kind': 'fork'}}), 'worker')
+        self.assertEqual(ClaudeFacade._display_role({'role': 'Manager', 'labels': {}}), 'manager')
+
+
 if __name__ == '__main__':
     unittest.main()

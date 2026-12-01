@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type
 from oc_running import CONDUCTOR_RE, brief, metadata, program_handle
+from opencode_parts import has_parts, message_parts, with_parts
 
 DB = Path.home() / ".local/share/opencode/opencode.db"
 WINDOW = "48h"
@@ -636,21 +637,23 @@ def starred_beyond(rows: list[Row], cards=None) -> list[str]:
 # ----------------------------------------------------------------------------- verbose: messages
 
 def _db_messages(sid: str, types, limit: int) -> list[dict] | None:
-    """Newest-first messages of one OpenCode session from its database, API-shaped; None when unreadable."""
+    """Newest-first API-shaped rows, including split assistant parts through opencode_parts; None when unreadable."""
     where = "session_id = ?" + (f" and type in ({','.join('?' * len(types))})" if types else "")
+    out = []
     try:
         with _connect() as con:
-            rows = con.execute(f"select type, time_created, data from session_message where {where} "
+            rows = con.execute(f"select id, type, time_created, data from session_message where {where} "
                                "order by seq desc limit ?", (sid, *(types or ()), limit)).fetchall()
+            parts_table = has_parts(con)
+            for mid, mtype, created, data in rows:
+                m = _json(data)
+                if isinstance(m, dict):
+                    m = with_parts(mtype, m, message_parts(con, mid) if parts_table and mtype == "assistant" else None)
+                    m["type"] = mtype
+                    m.setdefault("time", {}).setdefault("created", created)
+                    out.append(m)
     except (OSError, sqlite3.Error):
         return None
-    out = []
-    for mtype, created, data in rows:
-        m = _json(data)
-        if isinstance(m, dict):
-            m["type"] = mtype
-            m.setdefault("time", {}).setdefault("created", created)
-            out.append(m)
     return out
 
 
@@ -734,7 +737,7 @@ def _card_lines(card: dict | None) -> list[str]:
     if not card:
         return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose … writes one)"]
     out = []
-    for key in ("purpose", "progress", "result", "owed"):
+    for key in ("purpose", "progress", "result", "reports", "owed"):
         part = card.get(key)
         if not part:
             continue
@@ -744,6 +747,9 @@ def _card_lines(card: dict | None) -> list[str]:
         out.append(f"📇 {key.title()} · {stamp}")
         if key == "owed":
             out.extend(f"   - {item}" for item in part.get("items") or ["none"])
+        elif key == "reports":
+            from program_cards import report_line
+            out.extend(f"   - {report_line(item)}" for item in part.get("items") or [])
         else:
             out.extend("   " + line for line in str(part.get("text") or "").splitlines() if line.strip())
     resumed = card.get("resumed_at")

@@ -1,0 +1,860 @@
+<!doctype html><meta charset="utf-8">
+<title>🏷 Rounds tags: the shared Rounds list paints the one item-tags kind's chips on every settled row, its ⋯ opens the real tags panel, desktop hover and phone hold, no bar, picker or bulk, a 404 and no module; ?scale=1 measures 650 rounds (1,300 rows) against a 10,000-item tag document, with and without item-tags.js, on both device hosts</title>
+<style>iframe{display:block;border:0;margin:6px;background:#111}body{background:#111;color:#eee;font:13px/1.4 system-ui,sans-serif}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+// The real shared rounds list (seen-latest.js paintRounds) on a real desktop and a real phone host, with the real marks
+// client (marks.js), the real ★ store and menus (item-stars.js) and the real tags module (item-tags.js) on each device,
+// in headless Chrome. Every API and storage state is fixture-local: this page answers /api/marks/item-favorites (the item
+// index), /api/item-stars (a saved copy) and /api/marks/item-tags with the kind's own merge rules (marks.py ItemTagsKind,
+// proved against the real store by tests/test_item_tags.py). The rounds list is always painted by the product's own
+// opcSeenLatest.paintRounds with fixture rounds; no page recreates the conversation, the ★ list apart from the one
+// both-lists case, or the server. Each scenario observes the DOM and the recorded requests only.
+//
+// The DOM named here is the product's: a row's ⋯ is .round-more (itemMenu), its 🏷 Tags action is menuControls'
+// .opc-stars-menu-tags, the panel is item-tags' .opc-tags-panel and a row's chips are item-tags' .opc-tag pills inside
+// its .round-tags box, whose dataset.key is the row's existing permanent item key (li.noteItem.key; no new row identity).
+// ?scale=1 runs only the measurement scenario at 650 rounds / 1,300 rows and a 10,000-item tag document (real frames:
+// the CDP driver), observations only, no latency threshold.
+(async () => {
+  'use strict';
+  const SCALE = Number(new URLSearchParams(location.search).get('scale')) || 0;
+  const ROW = {
+    cold: 'cold rounds load the one tags kind even though no Starred list ever mounted, and every settled row then carries the chips of its own item key',
+    panel: "a never-starred row's ⋯ opens the real Tags panel, and add, remove and create send only item-tags commands",
+    explain: 'the panel opened over the rounds list visibly says that tagging neither stars nor saves a copy, and that Starred lists starred turns and kept notes',
+    bothKeys: "a message row's panel tags that message's own key and a reply row's panel tags that reply's own key",
+    quiet: 'tagging from a rounds row never stars an item, writes a note or makes a saved copy',
+    chips: "a row's chips reopen that row's panel without jumping to the round",
+    external: 'a tag change read from the one kind repaints only the rows whose chips changed, and every other node and the reading place stay',
+    manage: 'rename, recolour, delete and a stale tag id change chips alone: stars and notes are untouched and no star is written',
+    remembered: 'a remembered positive or NOT Starred filter never hides a rounds row, and a tag change under it still paints',
+    hover: 'the desktop hover card leaves when untouched, left or scrolled, pins once used and keeps that panel; the phone opens none',
+    escape: "Escape over the tags panel closes it and never reaches the rounds host's Escape handler",
+    phone: 'the phone rounds rows at 375 and 390 px keep their chips inside the row and their jump, ☆ and ⋯ controls',
+    phoneEdit: 'the phone menu and chips edit a never-starred turn through the same panel without a jump, star, note or saved copy',
+    above: 'tag chips wrapping above the reading place keep the same row and pixel offset in view',
+    phoneHold: "a phone rounds row's press and hold still reads the row whole, not a new menu",
+    alone: 'no tag bar, Select picker or bulk command appears in rounds, even with a real Starred list mounted in the same document, and the one panel and kind serve both lists',
+    absent: 'without item-tags.js the rounds list is exactly as it was: no chips, no 🏷 Tags action, and the tags kind is never asked',
+    older: "a pane server from before the kind (404) leaves the rounds list working and hides every tag control and the last-good tags stay usable through a transient read failure",
+    coldEdit: 'a direct item-tags edit on a cold page loads its kind first and then opens the panel',
+    retiredEdit: 'a cold opener whose anchor left view opens nothing late and a later explicit opener still works',
+  };
+  const SCALE_ROW = 'scale: 650 rounds of 1,300 visible message and reply rows, with a 10,000-item tagged document, measured with and without item-tags.js on both device hosts (observations, no latency threshold)';
+  const checks = [], timings = {};
+  const check = (name, ok, detail) => {
+    const said = detail === undefined ? undefined : (typeof detail === 'string' ? detail : JSON.stringify(detail));
+    checks.push(said === undefined ? {name, passed: !!ok} : {name, passed: !!ok, detail: said}); return !!ok;
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, what, tries = 800) => {
+    for (let i = 0; i < tries; i++) { let ok = false; try { ok = !!fn(); } catch (_) { ok = false; } if (ok) return true; await sleep(5); }
+    throw new Error(what + ' did not settle');
+  };
+  const scenario = async (name, fn) => {
+    try { await fn(); } catch (e) {
+      const found = checks.find(c => c.name === name);
+      if (found) { found.passed = false; found.detail = ((found.detail ? found.detail + ' · ' : '') + 'threw: ' + ((e && e.message) || e)).trim(); }
+      else check(name, false, 'scenario threw: ' + ((e && e.stack) || e));
+    }
+  };
+  const ms1 = n => Math.round(n * 10) / 10;
+
+  // ---------------------------------------------------------------- canonical keys, three rounds and the tag document
+  const NOW = Math.floor(Date.UTC(2026, 10, 29, 15, 0, 0) / 1000);
+  const SES = 'opencode:ses_fixture256';
+  const ITEM = n => 'item:' + SES + '@msg-' + n;
+  const TAG = {swarm: 'swarm001', idea: 'idea0002', bug: 'bug00003'};
+  const COLORS = ['red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray'];
+  const tag = (name, color, created = 1000) => ({name, color, created});
+  const savedEntry = id => ({kind: 'message', role: 'assistant', session: SES, excerpt: 'Saved message ' + id, availability: 'full',
+    label: {role: 'Manager', managerSession: 256, title: 'Manager-Session-256'}, time: NOW - 3600, pinned_at: NOW - 120});
+  // One round: Dan's message, then its final reply. Their stars are the server-stamped item keys the page never invents.
+  const roundOf = (n, youN, replyN) => ({
+    id: 'round-' + n,
+    info: {
+      epoch: NOW - 7200 + n * 600, seq: n, start: NOW - 7100 + n * 600, end: NOW - 7000 + n * 600, tools: n,
+      whole: true, final: true, wake: {kind: 'you', icon: '💬', label: 'You'},
+      you: [{seq: 10 + n * 3, uuid: 'you-uuid-' + n, time: NOW - 7100 + n * 600, head: 'Question ' + n + ' about the wave',
+        tail: 'and what came back', star: {key: ITEM(youN), ref: 'ref-' + youN}}],
+      reply: {seq: 11 + n * 3, uuid: 'reply-uuid-' + n, time: NOW - 7000 + n * 600, head: 'Answer ' + n + ' for the round',
+        tail: 'The wave reported back.', star: {key: ITEM(replyN), ref: 'ref-' + replyN}},
+      star: {key: ITEM(replyN), ref: 'ref-' + replyN}, readKey: ITEM(replyN),
+    },
+    read: true,
+  });
+  const ROUNDS = {rounds: [roundOf(1, 1, 4), roundOf(2, 2, 5), roundOf(3, 3, 6)], total: 0, first: null, live: null};
+  // a = Sample Swarm on R1's message; b = Idea + Sample Swarm on R1's reply; c = Bug on R2's reply; d = Idea on R3's message.
+  const tagDoc = () => ({
+    ['tag:' + TAG.swarm]: tag('Sample Swarm', 'blue'), ['tag:' + TAG.idea]: tag('Idea', 'amber'), ['tag:' + TAG.bug]: tag('Bug', 'red'),
+    [ITEM(1)]: {tags: [TAG.swarm]}, [ITEM(4)]: {tags: [TAG.idea, TAG.swarm]}, [ITEM(5)]: {tags: [TAG.bug]}, [ITEM(3)]: {tags: [TAG.idea]},
+  });
+  const starDocs = () => [{key: ITEM(1), entry: savedEntry('1')}, {key: ITEM(4), entry: savedEntry('4')}];
+
+  // ---------------------------------------------------------------- the product files, read once
+  const JS = ['manager-order.js', 'marks.js', 'item-stars.js', 'seen-latest.js'], TAGS = 'item-tags.js', SHEETS = ['sessions.css', 'm.css'];
+  let ASSETS = null;
+  const assets = async () => ASSETS || (ASSETS = Object.fromEntries(await Promise.all([...JS, TAGS, ...SHEETS].map(async n => [n, await (await fetch('../static/' + n)).text()]))));
+
+  // ---------------------------------------------------------------- one isolated rounds host in its own frame
+  // opts: {phone, width, height, prefs, module:false (no item-tags.js), tagsStatus:404 (an older server), tags, stars,
+  //        rounds, starsHost:true (a real ★ list in the same document), paint:false (the scenario paints)}
+  async function mount(opts = {}) {
+    const phone = !!opts.phone, width = opts.width || (phone ? 390 : 760), height = opts.height || (phone ? 780 : 800);
+    const withTags = opts.module !== false, tagsStatus = opts.tagsStatus || 200, starsHost = !!opts.starsHost;
+    const rounds = opts.rounds || ROUNDS;
+    const files = await assets();
+    const frame = document.createElement('iframe');
+    frame.style.width = width + 'px'; frame.style.height = (height + (starsHost ? 260 : 0)) + 'px';
+    frame.title = 'rounds-tags fixture at ' + width + ' px';
+    document.body.append(frame);
+    const loaded = new Promise(r => { frame.onload = r; });
+    const headButton = '<div class="rounds-head"><strong id="history-rounds-title">Rounds</strong><span id="history-rounds-summary" role="status"></span>' +
+      '<button id="history-rounds-close" type="button">✕</button></div>';
+    const noteActions = '<div class="round-note-actions" role="group" aria-label="Round notes" hidden>' +
+      '<button type="button" data-note-fold="collapse">Collapse all</button><button type="button" data-note-fold="expand">Expand all</button></div>';
+    const desktop = '<div id="pane" style="position:relative;height:' + height + 'px">' +
+      '<section id="history-rounds" role="dialog" aria-labelledby="history-rounds-title">' + headButton +
+      '<ol id="history-rounds-list" data-opc-no-handles aria-label="Rounds, oldest first: click one to jump to it"></ol>' +
+      '<p id="history-rounds-empty" hidden>No finished round here yet.</p>' + noteActions +
+      '</section></div>';
+    const mobile = '<section id="m-rounds" role="dialog" aria-modal="true" aria-labelledby="m-rounds-title">' +
+      '<div id="m-rounds-backdrop"></div><div id="m-rounds-panel">' +
+      '<div class="m-rounds-head"><div><h2 id="m-rounds-title">Rounds</h2><span id="m-rounds-summary" role="status"></span></div>' +
+      '<button id="m-rounds-close" type="button" class="m-small">Close</button></div>' +
+      '<ol id="m-rounds-list" data-opc-no-handles aria-label="Rounds, oldest first: tap one to jump to it"></ol>' +
+      '<p id="m-rounds-empty" hidden>No finished round here yet.</p>' + noteActions +
+      '</div></section>';
+    const starPane = starsHost ? '<section id="stars-pane" class="opc-stars-host" style="height:260px;display:flex"><div id="stars-list" style="display:flex;flex-direction:column;flex:1;min-height:0"></div></section>' : '';
+    frame.srcdoc = '<!doctype html><meta charset="utf-8"><body style="margin:0">' + (phone ? mobile : desktop) + starPane +
+      '<div id="overlay"></div></body>';
+    await loaded;
+    const w = frame.contentWindow, d = w.document;
+    // The host's own stylesheet, plus this fixture's pane geometry only (the product's #history-rounds is absolutely
+    // positioned inside the conversation pane; here the frame's #pane supplies that room). No product rule is edited.
+    const style = d.createElement('style');
+    style.textContent = files[phone ? 'm.css' : 'sessions.css'] + (phone ? '' : '\n#history-rounds{position:absolute;inset:0}');
+    d.head.append(style);
+    const mem = new Map(Object.entries(opts.prefs || {}).map(([k, v]) => [k, String(v)]));
+    Object.defineProperty(w, 'localStorage', {configurable: true, value: {
+      get length() { return mem.size; }, key: i => [...mem.keys()][i] ?? null,
+      getItem: k => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: k => mem.delete(k), clear: () => mem.clear()}});
+    const F = {S: {}, R: {}, tags: JSON.parse(JSON.stringify(opts.tags || {})), rev: 1, tagRev: 1, tagsStatus, tagsFail: false,
+      requests: [], tagPosts: [], tagGets: 0, starWrites: [], unexpected: [], errors: [], notices: [], confirms: [], confirm: true};
+    for (const {key, entry} of opts.stars || []) F.S[key] = entry;
+    w.confirm = text => { F.confirms.push(String(text)); return F.confirm; };
+    w.addEventListener('error', e => F.errors.push('page: ' + (e.message || 'error')));
+    w.addEventListener('unhandledrejection', e => F.errors.push('rejection: ' + String((e.reason && (e.reason.stack || e.reason.message)) || e.reason).slice(0, 300)));
+    const indexDoc = () => {
+      const entries = {};
+      for (const [k, e] of Object.entries(F.S)) entries[k] = Object.assign({}, e, {starred: true});
+      for (const [k, e] of Object.entries(F.R)) entries[k] = Object.assign({}, e, {starred: false});
+      return {schemaVersion: 1, kind: 'item-favorites', revision: String(F.rev), entries, retainedNotes: {}, retainedNoted: {}};
+    };
+    const tagDocument = () => ({schemaVersion: 1, kind: 'item-tags', revision: String(F.tagRev), entries: JSON.parse(JSON.stringify(F.tags))});
+    // The kind's own merge rules (marks.py ItemTagsKind.check and write), for the fixture's document.
+    const applyTags = set => {
+      const changes = Object.assign({}, set), gone = Object.keys(changes).filter(k => k.startsWith('tag:') && changes[k] === null).map(k => k.slice(4));
+      if (gone.length) for (const [k, v] of Object.entries(F.tags)) if (k.startsWith('item:') && !(k in changes) && v.tags.some(id => gone.includes(id))) changes[k] = {remove: gone};
+      for (const [k, v] of Object.entries(changes)) {
+        const old = F.tags[k];
+        if (v === null) { delete F.tags[k]; continue; }
+        if (k.startsWith('tag:')) { F.tags[k] = {name: 'name' in v ? v.name : old.name, color: v.color || (old && old.color) || 'gray', created: (old && old.created) || v.created || 2000}; continue; }
+        let ids;
+        if (Array.isArray(v.tags)) ids = [...v.tags];
+        else { ids = ((old && old.tags) || []).filter(id => !(v.remove || []).includes(id)); for (const id of v.add || []) if (!ids.includes(id)) ids.push(id); }
+        if (ids.length) F.tags[k] = {tags: ids}; else delete F.tags[k];
+      }
+    };
+    const response = (data, status = 200) => new w.Response(JSON.stringify(data), {status, headers: {'Content-Type': 'application/json'}});
+    w.fetch = async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase(), u = new w.URL(String(url), d.baseURI), path = u.pathname;
+      let parsed = null;
+      if (init.body && typeof init.body === 'string') { try { parsed = JSON.parse(init.body); } catch (_) { parsed = null; } }
+      F.requests.push({method, path, query: u.search, body: parsed});
+      if (path === '/api/marks/item-tags') {
+        if (method === 'GET' && F.readGate) await F.readGate;
+        if (F.tagsStatus !== 200) return response({schemaVersion: 1, status: 'missing', error: 'no mark kind item-tags'}, F.tagsStatus);
+        if (F.tagsFail && method === 'GET') return response({error: 'the tag store is briefly away'}, 500);
+        if (method === 'POST') { F.tagPosts.push(parsed); applyTags((parsed && parsed.set) || {}); F.tagRev++; return response(tagDocument()); }
+        F.tagGets++;
+        if (u.searchParams.get('rev') === String(F.tagRev)) return response({schemaVersion: 1, kind: 'item-tags', revision: String(F.tagRev), unchanged: true});
+        return response(tagDocument());
+      }
+      if (path === '/api/marks/item-favorites' || path === '/api/item-stars') {
+        if (method !== 'GET') { F.starWrites.push({path, body: parsed}); return response(indexDoc()); }
+        const key = path === '/api/item-stars' ? u.searchParams.get('key') : null;
+        if (key) return response({schemaVersion: 1, body: {kind: 'message', text: 'Saved words for ' + key + '.'}, entry: F.S[key] || F.R[key]});
+        if (u.searchParams.get('rev') === String(F.rev)) return response({schemaVersion: 1, kind: 'item-favorites', revision: String(F.rev), unchanged: true});
+        return response(indexDoc());
+      }
+      if (path.startsWith('/api/marks/')) return response({schemaVersion: 1, kind: path.slice('/api/marks/'.length), revision: '1', entries: {}});
+      F.unexpected.push(method + ' ' + path + u.search);
+      return response({error: 'unexpected fixture request ' + path}, 404);
+    };
+    for (const name of [...JS, ...(withTags ? [TAGS] : [])]) { const s = d.createElement('script'); s.textContent = files[name]; d.body.append(s); }
+    try { w.opcItemStars.setNotifier(text => F.notices.push('notice: ' + text)); w.opcMarksNote = text => F.notices.push('marks note: ' + text); } catch (_) { /* optional hooks */ }
+    await until(() => !!(w.opcSeenLatest && typeof w.opcSeenLatest.paintRounds === 'function' && w.opcItemStars && (!withTags || w.opcItemTags)), 'the product modules');
+    // A saved-star fixture needs the existing item index known before its first paint; nothing initializes item-tags here.
+    if (opts.stars && opts.stars.length) await until(() => w.opcMarks.kind('item-favorites').listKnown(), 'the item index', 400);
+    const api = w.opcItemStars;
+    const list = d.getElementById(phone ? 'm-rounds-list' : 'history-rounds-list');
+    const shown = new w.Set(), jumps = [];
+    const rows = () => [...list.children].filter(li => li.tagName === 'LI');
+    const rowOf = key => rows().find(li => li.dataset.key === key) || null;
+    const ownTags = li => li ? [...li.querySelectorAll('.opc-tag')].filter(n => !n.closest('.opc-stars-menu, .opc-tags-panel')) : [];
+    const chipNames = li => ownTags(li).map(n => { const name = n.querySelector('.opc-tag-name'); return name ? name.textContent : ''; });
+    const chipBox = li => { const first = ownTags(li)[0]; return first ? (first.closest('.opc-stars-tags') || first.parentElement) : null; };
+    const panel = () => d.querySelector('.opc-tags-panel');
+    const panelOpen = () => !!panel() && panel().matches(':popover-open');
+    const pick = id => panel() && panel().querySelector('.opc-tag-pick[data-tag="' + id + '"]');
+    const picks = () => panel() ? [...panel().querySelectorAll('.opc-tag-pick')].map(b => ({id: b.dataset.tag, name: b.children[1].textContent,
+      full: b.dataset.tag + '\n' + b.dataset.tagColor + '\n' + b.children[1].textContent, on: b.getAttribute('aria-pressed') === 'true', color: b.dataset.tagColor})) : [];
+    const menuOf = li => li ? li.querySelector(':scope > .opc-item-menu') : null;
+    const topMore = li => li ? li.querySelector(':scope > .round-more') : null;
+    const menuOpen = li => !!menuOf(li) && menuOf(li).matches(':popover-open');
+    const h = {
+      frame, w, d, F, api, list, shown, jumps, rounds, width, height,
+      rows, rowOf, ownTags, chipNames, chipBox, panel, panelOpen, pick, picks,
+      visible: el => !!el && el.getClientRects().length > 0,
+      paint: (s = rounds, extra = {}) => w.opcSeenLatest.paintRounds(list, s, Object.assign({shown, jump: id => { jumps.push(id); },
+        stars: {store: w.opcItemStars, only: false}}, extra)),
+      rowsKey: () => rows().map(li => li.dataset.key),
+      taggedRows: () => rows().filter(li => ownTags(li).length > 0),
+      tagGets: () => F.requests.filter(r => r.method === 'GET' && r.path === '/api/marks/item-tags').length,
+      tagWrites: () => F.requests.filter(r => r.method !== 'GET' && r.path === '/api/marks/item-tags').length,
+      kind: () => w.opcMarks.kind('item-tags'),
+      settled: async (chipCount = null) => {
+        await until(() => rows().length > 0, 'the rounds rows', 600);
+        if (chipCount !== null) await until(() => h.taggedRows().length === chipCount, 'the row chips', 800);
+        await sleep(20);
+      },
+      waitChips: n => until(() => h.taggedRows().length === n, 'the row chips', 800),
+      settledWrites: async (n, what) => { await until(() => F.tagPosts.length >= n, what || 'the tag command'); await sleep(30); },
+      openMenu: async li => { const more = topMore(li); if (!more) return false; more.click(); await sleep(20); return menuOpen(li); },
+      openTagsFrom: async li => {
+        if (!(await h.openMenu(li))) return false;
+        const action = li.querySelector('.opc-item-menu .opc-stars-menu-tags');
+        if (!action) return false;
+        action.click(); await sleep(30);
+        return panelOpen();
+      },
+      closeTags: async () => { const node = panel(); if (node && node.matches(':popover-open')) node.hidePopover(); await sleep(20); },
+      hoverRow: async (li, ms = 430) => {
+        const jump = li.querySelector(':scope > .round-jump') || li, r = jump.getBoundingClientRect();
+        jump.dispatchEvent(new w.PointerEvent('pointerover', {bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true, pointerId: 7,
+          clientX: r.left + 20, clientY: r.top + 8, relatedTarget: d.body}));
+        await sleep(ms);
+      },
+      leaveRow: async li => {
+        const jump = li.querySelector(':scope > .round-jump') || li, r = jump.getBoundingClientRect();
+        jump.dispatchEvent(new w.PointerEvent('pointerout', {bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true, pointerId: 7,
+          clientX: r.left + 20, clientY: r.top + 8, relatedTarget: d.body}));
+        await sleep(250);
+      },
+      scrollList: async (by = 60) => { list.scrollTop += by; list.dispatchEvent(new w.Event('scroll')); await sleep(140); },
+      place: () => {
+        const view = list.getBoundingClientRect();
+        const li = rows().find(n => n.getBoundingClientRect().bottom > view.top);
+        return {scrollTop: Math.round(list.scrollTop), key: li ? li.dataset.key : null, offset: li ? Math.round(li.getBoundingClientRect().top - view.top) : null};
+      },
+      watchRows: () => {
+        const changed = new Set();
+        const observer = new w.MutationObserver(records => {
+          for (const record of records) {
+            const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+            const li = node && node.closest ? node.closest('li') : null;
+            if (li && li.dataset.key) changed.add(li.dataset.key);
+          }
+        });
+        observer.observe(list, {childList: true, subtree: true, characterData: true, attributes: true});
+        return {stop: () => { observer.disconnect(); return [...changed]; }};
+      },
+      remove: () => frame.remove(),
+    };
+    h.asked = () => F.requests.filter(r => r.path === '/api/marks/item-tags').length;
+    h.askedAtLoad = h.asked();
+    if (opts.paint !== false) { h.paint(); await h.settled(); }
+    return h;
+  }
+  const withMount = async (opts, fn) => {
+    const h = await mount(opts);
+    try {
+      const result = await fn(h);
+      if (h.F.errors.length || h.F.unexpected.length) throw new Error('fixture page or transport error: ' + JSON.stringify({errors: h.F.errors.slice(0, 4), unexpected: h.F.unexpected.slice(0, 4)}));
+      return result;
+    } finally { h.remove(); }
+  };
+  const row = {you1: 'you:you-uuid-1', reply1: 'round-1', you2: 'you:you-uuid-2', reply2: 'round-2', you3: 'you:you-uuid-3', reply3: 'round-3'};
+
+  if (SCALE) {
+    // ================================================================ scale: observations at 650 rounds (real frames only)
+    await scenario(SCALE_ROW, async () => {
+      const N = 650, VISIBLE = N * 2, TOPICS = 12;
+      const ids = Array.from({length: TOPICS}, (_, n) => 'topic' + String(n).padStart(3, '0'));
+      const nameOf = new Map(ids.map((id, n) => [id, 'Topic ' + String(n + 1).padStart(2, '0')]));
+      const tags = {};
+      ids.forEach((id, n) => { tags['tag:' + id] = tag(nameOf.get(id), COLORS[n % COLORS.length]); });
+      // The preloaded document: ten thousand tagged items under twelve definitions, about two tags on every visible row.
+      for (let n = 0; n < 10000; n++) {
+        const key = 'item:' + SES + '@msg-' + n, a = ids[n % TOPICS], b = ids[(n * 5 + 7) % TOPICS];
+        tags[key] = {tags: a === b ? [a] : [a, b]};
+      }
+      const rounds = [];
+      for (let n = 0; n < N; n++) {
+        const youKey = 'item:' + SES + '@msg-' + (2 * n), replyKey = 'item:' + SES + '@msg-' + (2 * n + 1);
+        rounds.push({id: 'round-' + n, info: {epoch: NOW - 86400 + n * 30, seq: n, start: NOW - 86000 + n * 30, end: NOW - 85900 + n * 30, tools: n % 4,
+          whole: true, final: true, wake: {kind: 'you', icon: '💬', label: 'You'},
+          you: [{seq: 3 * n, uuid: 'u-' + n, time: NOW - 86000 + n * 30, head: 'Question ' + n + ' about the plan for wave ' + (n % 40),
+            tail: 'and what the wave reported', star: {key: youKey, ref: 'u-' + n}}],
+          reply: {seq: 3 * n + 1, uuid: 'a-' + n, time: NOW - 85900 + n * 30, head: 'Answer ' + n + ': the wave finished',
+            tail: 'All workers reported and the next wave starts.', star: {key: replyKey, ref: 'a-' + n}},
+          star: {key: replyKey, ref: 'a-' + n}, readKey: replyKey}, read: true});
+      }
+      const doc = {rounds, total: 0, first: null, live: null};
+      const t = h => h.w.performance.now();
+      const frames = h => new Promise(r => h.w.requestAnimationFrame(() => h.w.requestAnimationFrame(r)));
+      const measure = async (h, name, act, ready) => {
+        const start = t(h); act(); const sync = t(h) - start;
+        if (ready) await until(ready, name, 3200);
+        h.list.getBoundingClientRect(); const laid = t(h) - start;
+        await frames(h);
+        timings[name] = {syncMs: ms1(sync), layoutMs: ms1(laid), framesMs: ms1(t(h) - start), rows: h.rows().length, chips: h.taggedRows().length};
+      };
+      const watch = h => {
+        const changed = new Set();
+        const observer = new h.w.MutationObserver(records => {
+          for (const record of records) {
+            const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+            const li = node && node.closest ? node.closest('li') : null;
+            if (li && li.dataset.key) changed.add(li.dataset.key);
+          }
+        });
+        observer.observe(h.list, {childList: true, subtree: true, characterData: true, attributes: true});
+        return {stop: () => { observer.disconnect(); return [...changed]; }};
+      };
+      for (const phone of [false, true]) {
+        const device = phone ? 'phone' : 'desktop', width = phone ? 390 : 760, height = phone ? 844 : 820;
+        // 0 · the same rounds list without the tags module: what this list costs before tags.
+        await withMount({phone, width, height, rounds: doc, module: false, paint: false}, async h => {
+          const before = h.rows().length;
+          await measure(h, device + ' · first paint of ' + VISIBLE + ' rows without item-tags.js', () => h.paint(), () => h.rows().length === VISIBLE);
+          const watcher = watch(h);
+          await measure(h, device + ' · an unchanged paint of ' + VISIBLE + ' rows without item-tags.js', () => h.paint());
+          const unchanged = watcher.stop();
+          check(SCALE_ROW + ' · ' + device + ' · without item-tags.js', before === 0 && h.rows().length === VISIBLE && h.taggedRows().length === 0 && unchanged.length === 0,
+            {rows: h.rows().length, chips: h.taggedRows().length, unchanged: unchanged.length});
+        });
+        // 1 · the tagged rounds list, cold: one timer from before the first paint through the chips and two real frames.
+        await withMount({phone, width, height, rounds: doc, tags, paint: false}, async h => {
+          const cold = {askedAtLoad: h.askedAtLoad, gets: h.tagGets()};
+          const start = t(h);
+          h.paint();
+          const sync = t(h) - start;
+          await until(() => h.rows().length === VISIBLE, 'the cold rows', 3200);
+          const rowsAt = t(h) - start;
+          await until(() => h.taggedRows().length === VISIBLE, 'the cold chips', 3200);
+          const chipsAt = t(h) - start;
+          h.list.getBoundingClientRect();
+          await frames(h);
+          const settled = t(h) - start;
+          timings[device + ' · cold first paint through the ' + VISIBLE + ' chips'] = {syncMs: ms1(sync), rowsMs: ms1(rowsAt), chipsMs: ms1(chipsAt), settledMs: ms1(settled),
+            rows: h.rows().length, chips: h.taggedRows().length};
+          const firstRows = h.rows().length, tagged = h.taggedRows().length;
+          const watcher = watch(h);
+          await measure(h, device + ' · an unchanged paint of ' + VISIBLE + ' tagged rows', () => h.paint(), () => h.taggedRows().length === VISIBLE);
+          const unchanged = watcher.stop();
+          // 2 · one tag change: the row's handler time, its chip, and the real-frame settle.
+          const at = Math.floor(N / 2), targetKey = 'item:' + SES + '@msg-' + (2 * at + 1), targetRow = h.rowOf('round-' + at);
+          const extra = ids.find(id => !tags[targetKey].tags.includes(id));
+          const before = new Map(h.rows().map(li => [li.dataset.key, li]));
+          const changeWatch = watch(h);
+          const t0 = t(h); void h.kind().set(targetKey, {add: [extra]}); const syncChange = t(h) - t0;
+          await until(() => h.chipNames(targetRow).includes(nameOf.get(extra)), 'the changed row chip', 2400);
+          const chipAt = t(h) - t0;
+          h.list.getBoundingClientRect();
+          await frames(h);
+          const changeSettled = t(h) - t0;
+          const changed = changeWatch.stop();
+          const stable = h.rows().length === VISIBLE && h.rows().every(li => before.get(li.dataset.key) === li);
+          timings[device + ' · one tag change at ' + VISIBLE + ' rows'] = {syncMs: ms1(syncChange), chipMs: ms1(chipAt), settledMs: ms1(changeSettled),
+            changedRows: changed.length, changed: changed.slice(0, 4), nodeStable: stable, rows: h.rows().length, chips: h.taggedRows().length, writes: h.F.tagPosts.length};
+          const one = changed.length === 1 && changed[0] === 'round-' + at && stable && h.chipNames(targetRow).length === 3;
+          check(SCALE_ROW + ' · ' + device, cold.askedAtLoad === 0 && cold.gets === 0 && firstRows === VISIBLE && tagged === VISIBLE && unchanged.length === 0 && one,
+            {cold, firstRows, tagged, unchanged: unchanged.length, one, changed: changed.slice(0, 4), coldMs: timings[device + ' · cold first paint through the ' + VISIBLE + ' chips']});
+        });
+        // 1b · a warm mount on a device that already has the tags kind: the chips are in the first paint.
+        await withMount({phone, width, height, rounds: doc, tags, prefs: {pane_stars_tags_v1: '[]'}, paint: false}, async h => {
+          await until(() => h.w.opcItemTags.usable(), 'the tags kind before the warm paint', 3200);
+          const start = t(h);
+          h.paint();
+          const sync = t(h) - start;
+          const chipsInFirst = h.taggedRows().length;
+          await until(() => h.rows().length === VISIBLE && h.taggedRows().length === VISIBLE, 'the warm rows and chips', 3200);
+          const rowsAt = t(h) - start;
+          h.list.getBoundingClientRect();
+          await frames(h);
+          timings[device + ' · warm first paint of ' + VISIBLE + ' tagged rows'] = {syncMs: ms1(sync), rowsMs: ms1(rowsAt), settledMs: ms1(t(h) - start),
+            chipsInFirst, rows: h.rows().length, chips: h.taggedRows().length, askedAtLoad: h.askedAtLoad};
+          check(SCALE_ROW + ' · ' + device + ' · warm first paint', h.rows().length === VISIBLE && chipsInFirst === VISIBLE && h.taggedRows().length === VISIBLE,
+            {rows: h.rows().length, chipsInFirst, chips: h.taggedRows().length, askedAtLoad: h.askedAtLoad});
+        });
+      }
+      check(SCALE_ROW, true, timings);
+    });
+  } else try {
+    // ================================================================ cold: the one kind, the chips and the stamped keys
+    await scenario(ROW.cold, async () => {
+      await withMount({paint: false, tags: tagDoc()}, async h => {
+        const before = {askedAtLoad: h.askedAtLoad, gets: h.tagGets()};
+        h.paint();
+        await until(() => h.rows().length === 6, 'the six rounds rows');
+        const firstGets = h.tagGets();
+        await h.waitChips(4);
+        const stamp = [];
+        const want = [[row.you1, ITEM(1)], [row.reply1, ITEM(4)], [row.you2, ITEM(2)], [row.reply2, ITEM(5)], [row.you3, ITEM(3)], [row.reply3, ITEM(6)]];
+        const chips = {[row.you1]: ['Sample Swarm'], [row.reply1]: ['Idea', 'Sample Swarm'], [row.you2]: [], [row.reply2]: ['Bug'], [row.you3]: ['Idea'], [row.reply3]: []};
+        for (const [key, item] of want) {
+          const li = h.rowOf(key);
+          stamp.push([key, li && li.noteItem && li.noteItem.key, li && h.chipBox(li) && h.chipBox(li).dataset.key]);
+        }
+        const stamped = stamp.every(([key, itemKey]) => itemKey === want.find(([k]) => k === key)[1]) &&
+          h.taggedRows().every(li => h.chipBox(li) && h.chipBox(li).dataset.key === (li.noteItem && li.noteItem.key));
+        const painted = Object.entries(chips).every(([key, names]) => JSON.stringify(h.chipNames(h.rowOf(key))) === JSON.stringify(names));
+        const colours = h.ownTags(h.rowOf(row.reply1)).map(n => n.dataset.tagColor).sort();
+        check(ROW.cold, before.askedAtLoad === 0 && before.gets === 0 && firstGets === 1 && h.tagGets() === 1 && h.taggedRows().length === 4 && stamped && painted &&
+          JSON.stringify(colours) === JSON.stringify(['amber', 'blue']) && h.jumps.length === 0,
+          {before, firstGets, after: h.tagGets(), rows: h.rows().length, tagged: h.taggedRows().length, stamp, painted, colours, chips});
+      });
+    });
+
+    // ================================================================ a never-starred row's ⋯, its panel, and only item-tags writes
+    await scenario(ROW.panel, async () => {
+      // Keep the scrollbar present: this one-key oracle is not a global preview-width change.
+      await withMount({height: 360, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const li = h.rowOf(row.reply3), node = li;
+        const opened = await h.openTagsFrom(li);
+        const title = opened ? h.panel().querySelector('.opc-tags-panel-title').textContent : '';
+        const before = opened ? h.picks() : [];
+        const watcher = h.watchRows();
+        const widthBefore = h.list.clientWidth;
+        h.pick(TAG.bug).click(); await h.settledWrites(1);
+        const add = h.F.tagPosts[0], changedAdd = watcher.stop();
+        const widthAfter = h.list.clientWidth;
+        const optimistic = h.chipNames(h.rowOf(row.reply3)).includes('Bug') && h.rowOf(row.reply3) === node && h.panelOpen();
+        h.pick(TAG.bug).click(); await h.settledWrites(2);
+        const remove = h.F.tagPosts[1];
+        const off = h.chipNames(h.rowOf(row.reply3)).length === 0 && h.pick(TAG.bug).getAttribute('aria-pressed') === 'false';
+        // A new name makes the tag and puts it on this item in one command.
+        const box = h.panel().querySelector('.opc-tags-new-name'), form = h.panel().querySelector('.opc-tags-new');
+        box.value = '  Follow   up '; form.requestSubmit(); await h.settledWrites(3);
+        const create = h.F.tagPosts[2], made = Object.keys(create.set).find(k => k.startsWith('tag:')), id = made && made.slice(4);
+        const created = !!id && /^tag:[a-z0-9]{8}$/.test(made) && create.set[made].name === 'Follow up' && COLORS.slice(0, 9).includes(create.set[made].color) &&
+          JSON.stringify(create.set[ITEM(6)]) === JSON.stringify({add: [id]}) && h.chipNames(h.rowOf(row.reply3)).includes('Follow up');
+        await h.closeTags();
+        const writes = h.F.requests.filter(r => r.method !== 'GET');
+        const only = writes.every(r => r.path === '/api/marks/item-tags');
+        check(ROW.panel, opened && title.indexOf('🏷 Tags') === 0 && before.length === 3 && before.every(p => !p.on) &&
+          JSON.stringify(add) === JSON.stringify({schemaVersion: 1, set: {[ITEM(6)]: {add: [TAG.bug]}}}) &&
+           optimistic && widthBefore === widthAfter && changedAdd.length === 1 && changedAdd[0] === row.reply3 &&
+          JSON.stringify(remove) === JSON.stringify({schemaVersion: 1, set: {[ITEM(6)]: {remove: [TAG.bug]}}}) && off && created && only &&
+          h.F.starWrites.length === 0 && !h.api.isStarred(ITEM(6)),
+           {opened, title, before, add, remove, createId: id, created, changedAdd, widthBefore, widthAfter, only, writes: writes.map(r => r.method + ' ' + r.path), starWrites: h.F.starWrites.length});
+      });
+    });
+
+    // ================================================================ the panel's own explanation
+    await scenario(ROW.explain, async () => {
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const opened = await h.openTagsFrom(h.rowOf(row.reply3));
+        const node = opened ? h.panel() : null;
+        const text = node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        const hintNode = node && node.querySelector('.opc-tags-hint');
+        const hint = hintNode ? hintNode.textContent.trim() : '';
+        const says = /star/i.test(text) && /note/i.test(text) && /(?:not|never|n't)[^.]{0,60}(?:star|save)/i.test(text);
+        check(ROW.explain, opened && says, {opened, says, hint, text: text.slice(0, 400)});
+      });
+    });
+
+    // ================================================================ both row kinds carry their own keys
+    await scenario(ROW.bothKeys, async () => {
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const openedMessage = await h.openTagsFrom(h.rowOf(row.you1));
+        h.pick(TAG.idea).click(); await h.settledWrites(1);
+        const messagePost = h.F.tagPosts[0];
+        await h.closeTags();
+        const openedReply = await h.openTagsFrom(h.rowOf(row.reply1));
+        h.pick(TAG.bug).click(); await h.settledWrites(2);
+        const replyPost = h.F.tagPosts[1];
+        const both = JSON.stringify(messagePost) === JSON.stringify({schemaVersion: 1, set: {[ITEM(1)]: {add: [TAG.idea]}}}) &&
+          JSON.stringify(replyPost) === JSON.stringify({schemaVersion: 1, set: {[ITEM(4)]: {add: [TAG.bug]}}}) &&
+          h.chipNames(h.rowOf(row.you1)).includes('Idea') && h.chipNames(h.rowOf(row.reply1)).includes('Bug');
+        check(ROW.bothKeys, openedMessage && openedReply && both && h.F.starWrites.length === 0, {openedMessage, openedReply, messagePost, replyPost, both});
+      });
+    });
+
+    // ================================================================ tagging writes no star, note or copy
+    await scenario(ROW.quiet, async () => {
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const before = JSON.stringify([h.F.S, h.F.R]);
+        const opened = await h.openTagsFrom(h.rowOf(row.reply3));
+        h.pick(TAG.swarm).click(); await h.settledWrites(1);
+        const box = h.panel().querySelector('.opc-tags-new-name');
+        box.value = 'Later'; h.panel().querySelector('.opc-tags-new').requestSubmit(); await h.settledWrites(2);
+        await h.closeTags();
+        const writes = h.F.requests.filter(r => r.method !== 'GET');
+        const quiet = opened && writes.length === 2 && writes.every(r => r.path === '/api/marks/item-tags') && h.F.starWrites.length === 0 &&
+          JSON.stringify([h.F.S, h.F.R]) === before && !h.api.isStarred(ITEM(6)) && h.F.requests.every(r => r.path !== '/api/item-stars' || r.method === 'GET');
+        check(ROW.quiet, quiet, {opened, writes: writes.map(r => r.method + ' ' + r.path), starWrites: h.F.starWrites.length, starred: h.api.isStarred(ITEM(6))});
+      });
+    });
+
+    // ================================================================ a row's chips reopen that row's panel; no jump
+    await scenario(ROW.chips, async () => {
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const li = h.rowOf(row.reply1), box = h.chipBox(li);
+        box.click(); await sleep(30);
+        const on = {idea: h.pick(TAG.idea), swarm: h.pick(TAG.swarm)};
+        const opened = h.panelOpen() && !!on.idea && !!on.swarm &&
+          on.idea.getAttribute('aria-pressed') === 'true' && on.swarm.getAttribute('aria-pressed') === 'true' && h.jumps.length === 0 &&
+          li.dataset.opened !== 'true' && li.dataset.open !== 'true';
+        const firstPanel = h.panel();
+        await h.closeTags();
+        const viaMenu = await h.openTagsFrom(li);
+        const samePanel = viaMenu && h.panel() === firstPanel;
+        await h.closeTags();
+        h.jumps.length = 0;
+        h.rowOf(row.reply1).querySelector(':scope > .round-jump').click(); await sleep(30);
+        check(ROW.chips, opened && samePanel && h.jumps.length === 1 && h.jumps[0] === 'round-1', {opened, samePanel, jumps: h.jumps.slice()});
+      });
+    });
+
+    // ================================================================ an external tag change: one row, all nodes, same place
+    await scenario(ROW.external, async () => {
+      await withMount({height: 300, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        h.list.scrollTop = 120; await sleep(40);
+        const place = h.place(), nodes = new Map(h.rows().map(li => [li.dataset.key, li]));
+        h.F.tags[ITEM(6)] = {tags: [TAG.bug]}; h.F.tagRev++;
+        const watcher = h.watchRows();
+        await h.kind().refresh();
+        await until(() => h.chipNames(h.rowOf(row.reply3)).includes('Bug'), 'the refreshed chips');
+        await sleep(40);
+        const changed = watcher.stop(), now = h.place();
+        const same = h.rows().every(li => nodes.get(li.dataset.key) === li);
+        const steady = now.scrollTop === place.scrollTop && now.key === place.key && now.offset === place.offset;
+        check(ROW.external, !!place.key && changed.length === 1 && changed[0] === row.reply3 && same && steady && h.taggedRows().length === 5,
+          {place, now, changed, same, steady, tagged: h.taggedRows().length});
+      });
+    });
+
+    await scenario(ROW.above, async () => {
+      const many = {rounds: Array.from({length: 20}, (_, n) => roundOf(n + 1, 2 * n + 1, 2 * n + 2)), total: 0, first: null, live: null};
+      const tags = tagDoc(), ids = Array.from({length: 12}, (_, n) => 'wide' + String(n).padStart(4, '0'));
+      ids.forEach((id, n) => { tags['tag:' + id] = tag('A long topic ' + n, COLORS[n % COLORS.length]); });
+      await withMount({width: 520, height: 300, tags, rounds: many}, async h => {
+        await h.settled(4);
+        const reading = h.rowOf('round-12'), first = h.rowOf('you:you-uuid-1');
+        h.list.scrollTop += reading.getBoundingClientRect().top - h.list.getBoundingClientRect().top - 16;
+        await sleep(40);
+        const before = h.place(), height = first.getBoundingClientRect().height, nodes = h.rows();
+        await h.kind().set(ITEM(1), {add: ids});
+        await until(() => h.chipNames(first).length === 13, 'the wrapped chips above the reading place');
+        await sleep(40);
+        const after = h.place(), grew = first.getBoundingClientRect().height > height + 20;
+        const stable = nodes.every((node, n) => h.rows()[n] === node);
+        check(ROW.above, grew && stable && before.key === after.key && Math.abs(before.offset - after.offset) <= 1 && after.scrollTop > before.scrollTop,
+          {before, after, grew, stable});
+      });
+    });
+
+    // ================================================================ manage: chips change, stars and notes never do
+    await scenario(ROW.manage, async () => {
+      await withMount({tags: tagDoc(), stars: starDocs()}, async h => {
+        await h.settled(4);
+        const starredRow = h.rowOf(row.reply1), starBefore = starredRow.querySelector(':scope > .round-star');
+        const starState = () => { const b = h.rowOf(row.reply1).querySelector(':scope > .round-star'); return b && b.getAttribute('aria-pressed'); };
+        const before = {star: starState(), starred: h.api.isStarred(ITEM(4)), stars: JSON.stringify(h.F.S)};
+        void h.kind().set('tag:' + TAG.swarm, {name: 'Swarm'}); await h.settledWrites(1);
+        await until(() => h.chipNames(h.rowOf(row.you1)).includes('Swarm'), 'the renamed chip');
+        const renamed = h.chipNames(h.rowOf(row.reply1)).includes('Swarm') && h.chipNames(h.rowOf(row.you1)).includes('Swarm');
+        void h.kind().set('tag:' + TAG.swarm, {color: 'pink'}); await h.settledWrites(2);
+        await until(() => h.ownTags(h.rowOf(row.you1)).some(n => n.dataset.tagColor === 'pink'), 'the recoloured chip');
+        const recoloured = h.ownTags(h.rowOf(row.you1)).every(n => n.dataset.tagColor !== 'blue');
+        void h.kind().remove('tag:' + TAG.swarm); await h.settledWrites(3);
+        await until(() => !h.chipNames(h.rowOf(row.you1)).includes('Swarm'), 'the deleted chip');
+        const deleted = h.chipNames(h.rowOf(row.you1)).length === 0 && JSON.stringify(h.chipNames(h.rowOf(row.reply1))) === JSON.stringify(['Idea']);
+        // A stale id (a tag definition another device deleted) paints no chip and breaks nothing.
+        h.F.tags[ITEM(3)] = {tags: ['ghost9999']}; h.F.tagRev++;
+        await h.kind().refresh();
+        await sleep(80);
+        const stale = h.chipNames(h.rowOf(row.you3)).length === 0 && h.rows().length === 6;
+        const after = {star: starState(), starred: h.api.isStarred(ITEM(4)), stars: JSON.stringify(h.F.S), same: h.rowOf(row.reply1) === starredRow && h.rowOf(row.reply1).querySelector(':scope > .round-star') === starBefore};
+        check(ROW.manage, renamed && recoloured && deleted && stale && after.star === before.star && after.star === 'true' && after.starred &&
+          after.stars === before.stars && after.same && h.F.starWrites.length === 0 && h.rows().length === 6,
+          {renamed, recoloured, deleted, stale, before, after, starWrites: h.F.starWrites.length});
+      });
+    });
+
+    // ================================================================ remembered Starred filters never hide rounds
+    await scenario(ROW.remembered, async () => {
+      const allSix = h => JSON.stringify(h.rowsKey()) === JSON.stringify([row.you1, row.reply1, row.you2, row.reply2, row.you3, row.reply3]);
+      const mounts = [];
+      for (const kept of [JSON.stringify([TAG.swarm]), JSON.stringify(['!' + TAG.idea]), JSON.stringify([TAG.swarm, '!' + TAG.idea])]) {
+        await withMount({tags: tagDoc(), prefs: {pane_stars_tags_v1: kept}}, async h => {
+          await h.settled(4);
+          const rows = h.rowsKey(), bar = !!h.list.querySelector('.opc-tags-bar, .opc-tags-select');
+          // A change under the remembered exclusion still paints its row and never removes it.
+          h.F.tags[ITEM(6)] = {tags: [TAG.idea]}; h.F.tagRev++;
+          await h.kind().refresh();
+          await until(() => h.chipNames(h.rowOf(row.reply3)).includes('Idea'), 'the chip under a remembered NOT');
+          await sleep(30);
+          mounts.push({kept, rows, bar, all: allSix(h), after: h.rowsKey(), chips: h.chipNames(h.rowOf(row.reply3))});
+        });
+      }
+      const ok = mounts.length === 3 && mounts.every(m => m.all && JSON.stringify(m.after) === JSON.stringify(m.rows) && !m.bar && m.chips.length === 1);
+      check(ROW.remembered, ok, {mounts});
+    });
+
+    // ================================================================ desktop hover and no phone hover
+    await scenario(ROW.hover, async () => {
+      await withMount({height: 300, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const li = h.rowOf(row.you1);
+        await h.hoverRow(li, 430);
+        const opened = h.panelOpen() && h.panel().dataset.hover === 'true' && h.panel().dataset.sticky === 'false' && h.jumps.length === 0;
+        await h.leaveRow(li);
+        const left = !h.panelOpen();
+        await h.hoverRow(li, 430);
+        const reopened = h.panelOpen() && h.panel().dataset.sticky === 'false';
+        await h.scrollList(140);
+        const scrolled = !h.panelOpen();
+        h.list.scrollTop = 0; await sleep(60);
+        await h.hoverRow(li, 430);
+        const again = h.panelOpen();
+        h.pick(TAG.bug).click(); await h.settledWrites(1); await sleep(40);
+        const sticky = h.panelOpen() && h.panel().dataset.sticky === 'true';
+        const chipped = h.chipNames(h.rowOf(row.you1)).includes('Bug');
+        const same = h.panel();
+        await h.scrollList(140);
+        const stayed = h.panelOpen() && h.panel().dataset.sticky === 'true' && h.panel() === same;
+        await h.closeTags();
+        check(ROW.hover, opened && left && reopened && scrolled && again && sticky && chipped && stayed, {opened, left, reopened, scrolled, again, sticky, chipped, stayed});
+      });
+      await withMount({phone: true, width: 390, height: 780, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        await h.hoverRow(h.rowOf(row.reply3), 520);
+        check(ROW.hover + ' · phone', !h.panelOpen() && !h.d.querySelector('.opc-tags-panel'), {panel: h.panelOpen(), node: !!h.d.querySelector('.opc-tags-panel')});
+      });
+    });
+
+    // ================================================================ Escape belongs to the panel, not the host
+    await scenario(ROW.escape, async () => {
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        let host = 0;
+        const onEsc = event => { if (event.key === 'Escape') host++; };
+        // sessions.js' own rounds Escape handler is a bubble listener on the document; so is this one.
+        h.d.addEventListener('keydown', onEsc);
+        const opened = await h.openTagsFrom(h.rowOf(row.reply3));
+        const panel = h.panel();
+        panel.dispatchEvent(new h.w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+        await sleep(40);
+        h.d.removeEventListener('keydown', onEsc);
+        check(ROW.escape, opened && !h.panelOpen() && host === 0, {opened, open: h.panelOpen(), host});
+      });
+    });
+
+    // ================================================================ the phone rows at 375 and 390 px
+    await scenario(ROW.phone, async () => {
+      const at = async width => withMount({phone: true, width, height: 780, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const list = h.list.getBoundingClientRect();
+        const rows = h.rows().map(li => {
+          const box = h.chipBox(li), r = li.getBoundingClientRect();
+          const jump = li.querySelector(':scope > .round-jump'), star = li.querySelector(':scope > .round-star'), more = li.querySelector(':scope > .round-more');
+          const inside = !box || (box.getBoundingClientRect().left >= r.left - 1 && box.getBoundingClientRect().right <= r.right + 1);
+          const column = !box || !jump || box.getBoundingClientRect().left >= jump.getBoundingClientRect().left - 1;
+          const clash = box ? [star, more].filter(Boolean).some(el => { const a = el.getBoundingClientRect(), b = box.getBoundingClientRect(); return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top; }) : false;
+          return {key: li.dataset.key, chips: h.chipNames(li), inside, column, clash,
+            jump: !!jump && jump.getBoundingClientRect().height > 20, star: !!star && star.getBoundingClientRect().width >= 36,
+            more: !!more && more.getBoundingClientRect().width >= 34, boxH: box ? Math.round(box.getBoundingClientRect().height) : 0};
+        });
+        const overflow = h.list.scrollWidth - h.list.clientWidth;
+        const controls = rows.every(r => r.jump && r.star && r.more);
+        const contained = rows.every(r => r.inside && r.column && !r.clash);
+        return {width, rows, overflow, controls, contained, listH: Math.round(list.height), panel: Math.round(h.d.getElementById('m-rounds-panel').getBoundingClientRect().width)};
+      });
+      const a = await at(375), b = await at(390);
+      const ok = r => r.contained && r.controls && r.overflow <= 1 && r.rows.length === 6 && r.panel <= r.width;
+      check(ROW.phone, ok(a) && ok(b), {at375: a, at390: b});
+    });
+
+    await scenario(ROW.phoneEdit, async () => {
+      await withMount({phone: true, width: 390, height: 780, tags: tagDoc()}, async h => {
+        await h.settled(4);
+        const li = h.rowOf(row.reply3), before = JSON.stringify([h.F.S, h.F.R]);
+        const opened = await h.openTagsFrom(li), panel = h.panel();
+        h.pick(TAG.bug).click(); await h.settledWrites(1);
+        const added = h.chipNames(li).includes('Bug') && h.F.tagPosts[0].set[ITEM(6)].add[0] === TAG.bug;
+        const inside = h.d.getElementById('m-rounds-panel').contains(panel);
+        await h.closeTags();
+        h.chipBox(li).click(); await sleep(20);
+        const same = h.panelOpen() && h.panel() === panel && h.pick(TAG.bug).getAttribute('aria-pressed') === 'true';
+        h.pick(TAG.bug).click(); await h.settledWrites(2);
+        const removed = !h.chipNames(li).length && h.F.tagPosts[1].set[ITEM(6)].remove[0] === TAG.bug;
+        check(ROW.phoneEdit, opened && added && inside && same && removed && h.jumps.length === 0 && !h.F.starWrites.length &&
+          JSON.stringify([h.F.S, h.F.R]) === before && !h.api.isStarred(ITEM(6)),
+          {opened, added, inside, same, removed, jumps: h.jumps.length, starWrites: h.F.starWrites.length});
+      });
+    });
+
+    // ================================================================ the phone hold still reads the row whole
+    await scenario(ROW.phoneHold, async () => {
+      const holds = [], h = await mount({phone: true, width: 390, height: 780, tags: tagDoc(), paint: false});
+      try {
+        h.paint(undefined, {hold: info => holds.push({round: info.round, what: info.what, key: info.item && info.item.star && info.item.star.key})});
+        await h.settled(4);
+        const li = h.rowOf(row.reply1), jump = li.querySelector(':scope > .round-jump'), r = jump.getBoundingClientRect();
+        const ev = type => jump.dispatchEvent(new h.w.PointerEvent(type, {bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, pointerId: 11, button: 0,
+          clientX: r.left + 24, clientY: r.top + 12}));
+        ev('pointerdown'); await sleep(520);
+        const pressed = jump.hasAttribute('data-round-press');
+        ev('pointerup'); jump.click(); await sleep(80);
+        const held = holds.length === 1 && holds[0].round === 'round-1' && holds[0].key === ITEM(4) && /💬 You|↳ Reply/.test(holds[0].what);
+        const noMenu = !h.d.querySelector('.opc-item-menu:popover-open');
+        check(ROW.phoneHold, pressed && held && noMenu && h.jumps.length === 0, {pressed, holds, noMenu, jumps: h.jumps.length});
+      } finally { h.remove(); }
+    });
+
+    // ================================================================ no bar, picker or bulk in rounds; one panel, one kind
+    await scenario(ROW.alone, async () => {
+      await withMount({starsHost: true, stars: starDocs(), tags: tagDoc(), height: 560}, async h => {
+        await h.settled(4);
+        const roundKeys = h.rowsKey(), roundChips = h.taggedRows().length;
+        h.api.openList({host: h.d.getElementById('stars-list'), overlay: h.d.getElementById('overlay'), scope: 'all'});
+        await until(() => h.d.querySelectorAll('#stars-list .opc-stars-item').length === 2, 'the Starred rows');
+        await sleep(40);
+        h.paint(); await h.settled(4);
+        const barInStars = !!h.d.querySelector('#stars-list .opc-tags-bar');
+        const roundsClear = !h.list.querySelector('.opc-tags-bar, .opc-tags-select, .opc-tags-entry-pick, .opc-tags-picked') && JSON.stringify(h.rowsKey()) === JSON.stringify(roundKeys) && h.taggedRows().length === roundChips;
+        // Select adds pickers to the Starred rows only.
+        h.d.querySelector('#stars-list .opc-tags-select').click(); await sleep(40);
+        const starsPickers = [...h.d.querySelectorAll('#stars-list .opc-tags-entry-pick')].filter(b => !b.hidden).length;
+        const roundsPickers = h.list.querySelectorAll('.opc-tags-entry-pick').length;
+        h.d.querySelector('#stars-list .opc-tags-picked-done').click(); await sleep(30);
+        // A panel opened from a rounds row never offers bulk over the Starred list's shown keys.
+        const opened = await h.openTagsFrom(h.rowOf(row.reply3));
+        const panelNode = h.panel();
+        h.panel().querySelector('.opc-tags-panel-mode').click(); await sleep(20);
+        h.pick(TAG.bug).click(); await sleep(30);
+        const bulk = h.panel().querySelector('.opc-tags-bulk');
+        const bulkShown = !!bulk && h.visible(bulk) && [...bulk.querySelectorAll('button')].some(b => h.visible(b) && /Tag all/.test(b.textContent));
+        await h.closeTags();
+        // The same panel and kind serve a Starred row, where bulk is the Starred list's own.
+        const srow = [...h.d.querySelectorAll('#stars-list .opc-stars-item')].find(li => li.dataset.key === ITEM(4));
+        srow.querySelector('.opc-stars-entry-more').click(); await sleep(20);
+        const tagsAction = srow.querySelector('.opc-stars-entry-menu .opc-stars-menu-tags');
+        if (tagsAction) tagsAction.click(); await sleep(30);
+        const samePanel = !!tagsAction && h.panel() === panelNode;
+        if (samePanel) { h.panel().querySelector('.opc-tags-panel-mode').click(); await sleep(20); h.pick(TAG.bug).click(); await sleep(30); }
+        const starsBulk = samePanel && !!h.panel().querySelector('.opc-tags-bulk') && h.visible(h.panel().querySelector('.opc-tags-bulk'));
+        await h.closeTags();
+        // A tag set once paints in both lists.
+        void h.kind().set(ITEM(1), {add: [TAG.bug]});
+        await until(() => h.chipNames(h.rowOf(row.you1)).includes('Bug') && [...h.d.querySelectorAll('#stars-list .opc-stars-tags .opc-tag-name')].some(n => n.textContent === 'Bug'), 'the shared tag paint');
+        const shared = h.chipNames(h.rowOf(row.you1)).includes('Bug');
+        check(ROW.alone, barInStars && roundsClear && starsPickers === 2 && roundsPickers === 0 && opened && !bulkShown && samePanel && starsBulk && shared,
+          {barInStars, roundsClear, starsPickers, roundsPickers, opened, bulkShown, samePanel, starsBulk, shared});
+      });
+    });
+
+    // ================================================================ no module: exactly as before
+    await scenario(ROW.absent, async () => {
+      await withMount({module: false, tags: tagDoc(), paint: false}, async h => {
+        h.paint(); await h.settled();
+        const li = h.rowOf(row.reply3);
+        li.querySelector(':scope > .round-more').click(); await sleep(20);
+        const action = li.querySelector('.opc-stars-menu-tags');
+        const before = h.jumps.length;
+        li.querySelector(':scope > .round-jump').click(); await sleep(20);
+        check(ROW.absent, h.rows().length === 6 && h.taggedRows().length === 0 && !h.d.querySelector('.opc-tags-panel, .opc-tags-bar') && !action &&
+          typeof h.w.opcItemTags === 'undefined' && h.tagGets() === 0 && h.jumps.length === before + 1,
+          {rows: h.rows().length, chips: h.taggedRows().length, action: !!action, tags: typeof h.w.opcItemTags, asked: h.tagGets(), jumps: h.jumps.slice()});
+      });
+    });
+
+    // ================================================================ 404 and last-good
+    await scenario(ROW.older, async () => {
+      await withMount({tagsStatus: 404, tags: tagDoc()}, async h => {
+        await h.settled();
+        await until(() => h.tagGets() >= 1, 'the list\'s first tags read');
+        await until(() => h.w.opcMarks.kind('item-tags').gone(), 'the 404 kind', 600);
+        const li = h.rowOf(row.reply3);
+        li.querySelector(':scope > .round-more').click(); await sleep(20);
+        const action = li.querySelector('.opc-stars-menu-tags');
+        check(ROW.older, h.rows().length === 6 && h.taggedRows().length === 0 && h.kind().gone() && !action && !h.d.querySelector('.opc-tags-panel, .opc-tags-bar'),
+          {rows: h.rows().length, chips: h.taggedRows().length, gone: h.kind().gone(), action: !!action});
+      });
+      // The last good tags survive a transient read failure and stay taggable.
+      await withMount({tags: tagDoc()}, async h => {
+        await h.settled(4);
+        h.F.tagsFail = true;
+        await h.kind().recoverRead();
+        const kept = h.taggedRows().length === 4 && !h.kind().gone() && h.kind().listKnown() && h.kind().status() === 'unavailable';
+        const opened = await h.openTagsFrom(h.rowOf(row.reply3));
+        h.pick(TAG.idea).click(); await h.settledWrites(1);
+        const usable = opened && h.chipNames(h.rowOf(row.reply3)).includes('Idea') && JSON.stringify(h.F.tagPosts[0]) === JSON.stringify({schemaVersion: 1, set: {[ITEM(6)]: {add: [TAG.idea]}}});
+        h.F.tagsFail = false;
+        check(ROW.older + ' · last good', kept && usable && h.rows().length === 6, {kept, usable, status: h.kind().status(), known: h.kind().listKnown(), gone: h.kind().gone()});
+      });
+    });
+
+    // ================================================================ a cold direct edit loads the kind first
+    await scenario(ROW.coldEdit, async () => {
+      await withMount({paint: false, tags: tagDoc()}, async h => {
+        const before = {askedAtLoad: h.askedAtLoad, gets: h.tagGets()};
+        const anchor = h.d.createElement('button'); anchor.type = 'button'; anchor.textContent = 'anchor'; h.d.body.append(anchor);
+        let returned;
+        try { returned = h.w.opcItemTags.edit(ITEM(6), anchor, '🏷 Tags · 💬 You'); } catch (e) { returned = 'threw: ' + e.message; }
+        await until(() => h.panelOpen(), 'the panel from a cold edit', 600);
+        const picks = h.picks();
+        check(ROW.coldEdit, before.askedAtLoad === 0 && before.gets === 0 && h.tagGets() === 1 && h.panelOpen() && picks.length === 3 &&
+          h.panel().querySelector('.opc-tags-panel-title').textContent.indexOf('🏷 Tags') === 0,
+          {before, gets: h.tagGets(), returned: String(returned), open: h.panelOpen(), picks: picks.length});
+      });
+    });
+
+    await scenario(ROW.retiredEdit, async () => {
+      await withMount({paint: false, tags: tagDoc()}, async h => {
+        let release;
+        h.F.readGate = new Promise(resolve => { release = resolve; });
+        const anchor = h.d.createElement('button'); anchor.textContent = 'Tags'; h.d.body.append(anchor);
+        const waiting = h.w.opcItemTags.edit(ITEM(6), anchor, 'A turn whose view left');
+        await until(() => h.tagGets() === 1, 'the held initial read');
+        anchor.hidden = true;
+        h.F.readGate = null; release();
+        const retired = await waiting;
+        const quiet = retired === false && !h.panelOpen() && !h.F.tagPosts.length;
+        anchor.hidden = false;
+        const later = await h.w.opcItemTags.edit(ITEM(6), anchor, 'A turn opened explicitly');
+        check(ROW.retiredEdit, quiet && later === true && h.panelOpen() && h.tagGets() === 1,
+          {retired, quiet, later, open: h.panelOpen(), gets: h.tagGets()});
+      });
+    });
+  } catch (e) {
+    for (const name of Object.values(ROW)) if (!checks.some(c => c.name === name)) check(name, false, 'fixture bootstrap failed: ' + ((e && e.stack) || e));
+  }
+
+  for (const name of SCALE ? [SCALE_ROW] : Object.values(ROW)) if (!checks.some(c => c.name === name)) check(name, false, 'not reported');
+  document.getElementById('results').textContent = JSON.stringify({passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length,
+    ...(SCALE ? {timings} : {}), checks}, null, 2);
+  document.body.dataset.testPassed = String(checks.length > 0 && checks.every(c => c.passed));
+})();
+</script>

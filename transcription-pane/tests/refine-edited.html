@@ -16,7 +16,7 @@
   try {
     for(const kind of ['desktop','phone']){
       const mobile=kind==='phone',fx=refineEditedFixture[kind]={errors:[],calls:[],requests:[]};
-      const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','drafts.js','conversation-reader.js'];
+      const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','drafts.js','conversation-reader.js','conversation-selection.js'];
       const [html,css,...scripts]=await Promise.all([mobile?'m.html':'index.html',mobile?'m.css':'style.css',...names,mobile?'m.js':'app.js'].map(read));
       const mock=`{
         const fx=parent.refineEditedFixture[${JSON.stringify(kind)}],store=new Map([

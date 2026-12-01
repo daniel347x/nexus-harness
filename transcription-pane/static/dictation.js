@@ -21,7 +21,9 @@
 // The microphone is opened on the first tap and HELD for the page session, each later recording reusing it (iOS
 // announces each new microphone use); it is released when the page is hidden or goes away, when another text box takes
 // the focus (Wispr's keyboard may want the microphone there), when its sound stops (a call), or after IDLE_MS (an hour)
-// without a recording (tests/phone-no-microphone.test.cjs). Between recordings the capture node is paused: nothing is kept.
+// without a recording (tests/phone-no-microphone.test.cjs). Read Aloud also releases it: any current recording finishes
+// without sending, its last chunk still delivered, before speech plays. The next 🎙 tap acquires a fresh stream.
+// Between ordinary recordings the capture node is paused: nothing is kept.
 //
 // A held stream can die under it (Leg 11, 2026-11-24: after Wispr Flow's keyboard used the microphone, the page went on
 // recording 218 s of exact digital zeros, transcribed as nothing, with no word to Dan). So a stream is DEAD when its track
@@ -87,7 +89,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 on the phone's text box, in chunks: the first tap on the big button opens the page's own microphone (getUserMedia and an AudioContext started inside the tap, held for the page session; dictation-worklet.js brings it to 16 kHz mono PCM off the main thread, paused between recordings). Since Leg 8 the big button starts, then pauses (⏸: the chunk so far goes and the held microphone rests) and resumes (▶), with no press and hold (a long press is a tap). The button beside the box (options.pauseButton) is ⏎ while recording (a tap ends a chunk at the worklet's flush with no gap and keeps recording; its face shows the time since the last chunk) and 📤 while paused (a tap is Finish and send through options.send once every chunk is in and refined; a press and hold opens the finish menu: Finish and send · Finish, nothing sent · Cancel, still paused; the hold's own lift never chooses an item); ⌨ (options.keyboardButton) shows there otherwise. Each chunk posts as one WAV to /api/dictation at once (three retries) and reaches the draft strictly in recorded order, one at a time, through options.deliver (append after a blank line, then Refine as a highlighted passage; the next waits for it), with the words ElevenLabs doubted in it (deliver's third argument, the reply's doubted list, or null; its status note counts them). A Finish and send waiting for its last chunks reports options.pending(id, on); cancelSend(id) turns THAT recording's finish into a plain Finish (nothing sent; the chunks still land; without an id, the oldest waiting finish). Every finish that sends nothing (Finish, a cancelled send, a Finish and send stopped by an unapplied chunk Refine or no words, an automatic stop) ends in options.finished (m.js: the final structure pass). Each finished recording owns its drain (its draft id, its queue share, its cancel) and completes it on its own when none of its chunks is on its way any more, so several turns may finish at once and each sends exactly once; a tap on 🎙 while the SHOWN draft's turn is still finishing (its own drain, or its gate wait: options.busyDraft) refuses with a status word — the busy pill stays frozen, ＋ opens a fresh pill — and the big button shows the state (idle · starting · recording red ⏸ with a count of this recording's chunks on their way · paused ▶ · finishing … (a tap starts the next turn's recording while the old turn drains) · failed ↻, the failed chunk kept and the later ones waiting, a long press discarding it). The held microphone is released on a hidden page, another text box's focus or IDLE_MS (an hour) idle. A dead stream (its track muted or ended: another app such as Wispr's keyboard took the microphone; or DEAD_MS of EXACT digital zeros, never a low level) is replaced, at once while recording (reconnect: a new getUserMedia into the same capture node, the recording carries on, Dan is told) and inside the next tap otherwise; a healthy one is never re-taken (iOS mutes or ends a live track on a second request); dead again before any sound, or refused, the recording stops deaf ("🎙 isn't hearing you: tap 🎙 to reconnect", the big button marked until the next tap). A chunk whose words come back empty says so in the status line, its recording kept on the pane server. The screen is held awake while recording (options.awake). No press takes the draft's focus.,
+  //   comment=Phone microphone owner: the big button starts pauses and resumes; beside the box are ⏎ for another chunk and 📤 for Finish and send. Healthy held streams are reused except when Read Aloud takes playback: finish the current recording without sending flush its chunk stop every track and close the context before speech. Recording requests play-and-record before acquisition or resume; cancelled acquisitions and reconnects stop late streams. Capture stays 16 kHz with ordered chunks Refine and per-draft detached finishes. Busy drafts cancellation focus hold menus retries and the bounded passive diagnostics retain their existing owners.,
   // ]
   function create(options) {
     const button = options.button, say = options.notice || (() => {});
@@ -100,7 +102,18 @@
     const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
     const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
     const worklet = options.workletUrl || '/dictation-worklet.js', limit = options.maxSeconds || 1200;
-    let state = 'idle', mic = null, rec = null, seq = 0, pumping = false;
+    let state = 'idle', mic = null, openingMic = null, rec = null, seq = 0, pumping = false, turn = 0;
+    let playbackHandoff = null, closingMic = null;
+    const diagnostics = [];
+    // Passive evidence only: no text/audio/key capture, storage, IO, timers or effect on dispatch.
+    function trace(r, phase, detail = {}) {
+      try {
+        diagnostics.push({ at: new Date().toISOString(), turn: r?.turn ?? null, draftId: r?.id ?? null,
+          managerId: options.targetId?.() ?? null, managerLifecycle: options.targetLifecycle?.() ?? null,
+          boxDraftId: draftId(), phase, ...detail });
+        if (diagnostics.length > 200) diagnostics.shift();
+      } catch (_) { /* Diagnostics never stop a recording or Send. */ }
+    }
     const finishes = [];  // each finished recording's drain: {send, recording}, completed on its own (Leg 18)
     let deafened = false;  // the last recording stopped deaf: the big button says so until the next tap (the status line moves on)
     let liftedAt = -Infinity, menuPressed = false;  // the hold's lift, and a press of the menu's own since it opened
@@ -152,6 +165,8 @@
     // replaced at once, inside this tap; a healthy one simply goes on.
     function resume() {
       const r = rec; if (!r || state !== 'paused') return;
+      globalThis.opcReadAloud?.close?.();
+      globalThis.opcReadAloud?.applyAudioRoute?.(true);
       try { mic?.node.port.postMessage('resume'); } catch (_) {}
       r.started = now(); r.zeros = 0; r.reconnected = false; state = 'recording'; paint();
       r.ticker = timers.setInterval(paint, 500);
@@ -170,9 +185,28 @@
       try { m.node && (m.node.port.onmessage = null); } catch (_) {}
       for (const track of m.stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} }
       try { m.source?.disconnect(); m.node?.disconnect(); m.mute?.disconnect(); } catch (_) {}
-      try { m.ctx?.close?.()?.catch?.(() => {}); } catch (_) {}
+      try { closingMic = Promise.resolve(m.ctx?.close?.()).catch(() => {}); } catch (_) {}
     }
     function releaseMic() { const m = mic; if (!m || rec) return; mic = null; closeMic(m); }
+    // @beacon[
+    //   id=opc-pane@dictationPreparePlayback,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Read Aloud handoff: finish and flush any current recording without sending then release all held capture tracks and await context closure. Concurrent playback calls share one handoff. A permission request already in flight is cancelled by recording identity and its late stream is stopped by start. Transcription Refine and detached Send drains keep running on their captured drafts.,
+    // ]
+    function preparePlayback() {
+      if (playbackHandoff) return playbackHandoff;
+      if (!mic && !rec && !openingMic) return null;
+      playbackHandoff = (async () => {
+        if (rec) await finish(false, 'playback');
+        releaseMic();
+        if (openingMic) closeMic(openingMic);
+        await closingMic;
+      })().finally(() => { playbackHandoff = null; });
+      return playbackHandoff;
+    }
+    // This page has one recorder. The player calls the module delegate for every entrance, including Starred playlists.
+    globalThis.opcDictation.preparePlayback = preparePlayback;
     function idleLater() { if (!mic || rec) return; timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(releaseMic, IDLE_MS); }
     const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
     const current = (m, track) => (m.stream?.getAudioTracks?.() || []).includes(track);
@@ -213,8 +247,13 @@
       let stream = null;
       try {
         if (!media()?.getUserMedia) throw new Error('this browser gives the page no microphone');
+        globalThis.opcReadAloud?.applyAudioRoute?.(true);
         stream = await media().getUserMedia(AUDIO);
-        if (rec !== r || mic !== m || r.finishing) { stopAll(stream); return; }
+        if (rec !== r || mic !== m || r.finishing) {
+          stopAll(stream);
+          if (!mic && !rec) globalThis.opcReadAloud?.applyAudioRoute?.();
+          return;
+        }
         const source = m.ctx.createMediaStreamSource(stream);
         try { m.source?.disconnect(); } catch (_) {}
         stopAll(m.stream);
@@ -264,21 +303,26 @@
         return;
       }
       deafened = false; state = 'starting'; paint();
-      const r = { id: target, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      const r = { id: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
       rec = r;
+      trace(r, 'recording started');
       try { options.began?.(r.id); } catch (_) {}  // m.js: the draft this recording targets is not empty for a sweep
       let m = mic, retook = null;
       try {
         if (!media()?.getUserMedia || !Context || !Worklet) throw new Error('this browser gives the page no microphone recorder');
+        // Playback can leave a playback-only session. Switch before getUserMedia or AudioContext creation, not after.
+        globalThis.opcReadAloud?.close?.();
+        globalThis.opcReadAloud?.applyAudioRoute?.(true);
         // A held stream known dead (its track muted or ended, or found so by the zero check) is not reused: a new one is
         // opened inside this tap. A healthy one is reused as it is, never re-taken (see the top).
         retook = m && (deadMic(m) || (m.ctx.state === 'closed' ? 'closed' : null));
         if (retook) { mic = null; closeMic(m); m = null; }
         if (m) { timers.clearTimeout(m.idle); m.ctx.resume?.()?.catch?.(() => {}); }  // inside the tap, as iOS wants
         else {
-          m = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
+          m = openingMic = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
           const resumed = m.ctx.resume?.();
           m.stream = await media().getUserMedia(AUDIO);
+          if (rec !== r) { closeMic(m); globalThis.opcReadAloud?.applyAudioRoute?.(); return; }
           await resumed;
           await m.ctx.audioWorklet.addModule(worklet);
           m.source = m.ctx.createMediaStreamSource(m.stream);
@@ -309,28 +353,32 @@
           ? '🎙 The microphone was not allowed. Allow it for this site in Chrome, then tap 🎙 again.'
           : name === 'NotFoundError' ? '🎙 No microphone was found.'
           : '🎙 Could not start recording: ' + (error?.message || name || 'unknown error'), true);
-      }
+      } finally { if (openingMic === m) openingMic = null; }
     }
 
     // One chunk: everything heard since the last cut (or the start), up to the worklet's flush, where the next chunk
     // begins with no gap. The timer starts again at the tap.
-    async function cut() {
+    function cut() {
       const r = rec, m = mic;
-      if (!r || !m || r.cutting) return;
-      r.cutting = true; r.started = now(); paint();
-      await new Promise(done => {
-        m.flushed = done;
-        try { m.node.port.postMessage('flush'); } catch (_) { done(); }
-        timers.setTimeout(done, 400);
-      });
-      const chunks = r.chunks, samples = r.samples, live = r.live;
-      r.chunks = []; r.samples = 0; r.live = 0; r.cutting = false;
-      if (samples / m.rate < MIN_CHUNK) return;  // a tap with (almost) nothing said
-      // silent: (almost) every sample an exact zero, a dead stream's chunk, so an empty answer can say why.
-      const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0,
-        silent: live < samples / 1000 };
-      queue.push(item); paint();
-      void transcribe(item);
+      if (!r || !m) return;
+      if (r.cutting) return r.cutting;
+      r.started = now(); paint();
+      r.cutting = (async () => {
+        await new Promise(done => {
+          m.flushed = done;
+          try { m.node.port.postMessage('flush'); } catch (_) { done(); }
+          timers.setTimeout(done, 400);
+        });
+        const chunks = r.chunks, samples = r.samples, live = r.live;
+        r.chunks = []; r.samples = 0; r.live = 0;
+        if (samples / m.rate < MIN_CHUNK) return;  // a tap with (almost) nothing said
+        // silent: (almost) every sample an exact zero, a dead stream's chunk, so an empty answer can say why.
+        const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0,
+          silent: live < samples / 1000 };
+        queue.push(item); paint();
+        void transcribe(item);
+      })().finally(() => { r.cutting = null; });
+      return r.cutting;
     }
 
     async function transcribe(item) {
@@ -346,6 +394,7 @@
             { retry: response.status >= 500 || response.status === 429 });
         }
         item.text = String(reply?.text || '').trim(); item.state = 'ready'; item.saved = reply?.saved || null;
+        trace(item.recording, 'chunk transcribed', { chunk: item.seq, words: words(item.text) });
         item.doubted = Array.isArray(reply?.doubted) ? reply.doubted : null;  // the words ElevenLabs doubted, for Refine
         item.timing = { back: (now() - item.sentAt) / 1000, provider: reply?.seconds };
         paint(); void pump();
@@ -370,6 +419,7 @@
       try {
         while (queue.length && queue[0].state === 'ready') {
           const item = queue[0]; item.state = 'delivering'; paint();
+          trace(item.recording, 'chunk Refine entered', { chunk: item.seq });
           let outcome = 'empty';
           if (item.text) {
             try { outcome = await deliver(item.text, item.id, item.doubted); }
@@ -383,6 +433,7 @@
               ': nothing was added. Its recording is kept on the pane server' + (item.saved ? ' as ' + item.saved : '') + '.', true);
           }
           item.recording.outcomes.push(outcome);
+          trace(item.recording, 'chunk Refine returned', { chunk: item.seq, outcome });
           queue.shift(); paint();
         }
       } finally { pumping = false; }
@@ -413,9 +464,11 @@
       }
     }
     function complete(f) {
+      trace(f.recording, 'chunks drained', { sendRequested: !!f.send, outcomes: [...f.recording.outcomes] });
       try { options.ended?.(f.recording.id); } catch (_) {}  // m.js: its pill may be empty again for a sweep
       const id = f.recording.id, outcomes = f.recording.outcomes, bad = outcomes.findIndex(o => o !== 'applied' && o !== 'empty');
       const unsent = (text, error, stopped) => {
+        trace(f.recording, 'plain Finish entered', { sendStopped: !!stopped });
         if (text) say(text, error);
         if (stopped) try { options.pending?.(id, false); } catch (_) {}  // a Finish and send that will not send
         try { options.finished?.(id); } catch (_) {}  // the final structure pass (m.js), nothing sent
@@ -426,28 +479,40 @@
       // The chunks-phase pending carries on into the Send's own wait (the final pass) without a gap: its ✕ never
       // flickers and its guard never restarts. A press that finds this finish already spent is taken by that wait
       // (the gate's cancel falls through when cancelSend reports false).
-      void Promise.resolve().then(() => sendDraft?.(id)).catch(error => {
+      void Promise.resolve().then(() => {
+        trace(f.recording, 'automatic Send entered');
+        return sendDraft?.(id);
+      }).then(result => {
+        trace(f.recording, 'automatic Send returned', { outcome: result === 'cancelled' ? 'structure wait cancelled' :
+          result?.reason ? 'Send stopped' : 'returned to receipt owner', reasonAvailable: !!result?.reason });
+      }).catch(error => {
+        trace(f.recording, 'automatic Send threw');
         say('🎙 Finished, but Send failed: ' + (error?.message || error), true);
         try { options.pending?.(id, false); } catch (_) {}
       });
     }
 
-    async function finish(send, why) {
+    function finish(send, why) {
       const r = rec;
-      if (!r || r.finishing) return;
+      if (!r) return;
+      if (r.finishing) return r.finishPromise;
+      trace(r, 'finish requested', { sendRequested: !!send, reason: why || 'unspecified' });
       r.finishing = true; setMenu(false);
-      await cut();  // the last chunk, as the others
-      rec = null;
-      timers.clearInterval(r.ticker); timers.clearTimeout(r.silent);
-      try { mic?.node.port.postMessage('pause'); } catch (_) {}
-      try { r.awake?.(); } catch (_) {}
-      finishes.push({ send, recording: r });
-      if (send) try { options.pending?.(r.id, true); } catch (_) {}  // m.js: ✕ Cancel send while the last chunks come in
-      const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
-        interrupted: ' (the audio was interrupted)' }[why];
-      if (reason) say('🎙 Recording finished' + reason + '; its last chunk is on its way.', false);
-      if (why === 'ended' || why === 'deaf') releaseMic();  // deaf: the next tap opens a new microphone inside that tap
-      settle();
+      r.finishPromise = (async () => {
+        await cut();  // the last chunk, as the others; an in-flight ⏎ flush is shared, not bypassed
+        if (rec === r) rec = null;
+        timers.clearInterval(r.ticker); timers.clearTimeout(r.silent);
+        try { mic?.node.port.postMessage('pause'); } catch (_) {}
+        try { r.awake?.(); } catch (_) {}
+        finishes.push({ send, recording: r });
+        if (send) try { options.pending?.(r.id, true); } catch (_) {}  // m.js: ✕ Cancel send while the last chunks come in
+        const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
+          interrupted: ' (the audio was interrupted)', playback: ' (Read Aloud is taking the speaker)' }[why];
+        if (reason) say('🎙 Recording finished' + reason + '; its last chunk is on its way.', false);
+        if (why === 'ended' || why === 'deaf') releaseMic();  // deaf: the next tap opens a new microphone inside that tap
+        settle();
+      })();
+      return r.finishPromise;
     }
 
     // ✕ Cancel send (m.js) while a Finish and send waits for its last chunks: it becomes a plain Finish, for THAT
@@ -457,6 +522,7 @@
       const f = id == null ? finishes.find(x => x.send) : finishes.find(x => x.send && x.recording.id === id);
       if (!f) return false;
       f.send = false; paint();
+      trace(f.recording, 'automatic Send cancelled');
       say('🎙 Send cancelled: nothing will be sent; the chunks still coming in land as usual.', false);
       try { options.pending?.(f.recording.id, false); } catch (_) {}
       return true;
@@ -545,6 +611,7 @@
     });
     paint();
     return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, sending: () => finishes.some(f => f.send),
+      diagnostics: () => diagnostics.map(row => ({ ...row, ...(row.outcomes ? { outcomes: [...row.outcomes] } : {}) })),
       draining: id => finishes.some(f => f.recording.id === id),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }

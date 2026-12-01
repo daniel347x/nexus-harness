@@ -100,6 +100,13 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def done_rule_off(monkeypatch):
+    """The done rule is tested on its own, both ways (the Reports tests below); every other test here pins it off, so
+    the release's one-line switch (DONE_NEEDS_REPORT = True) changes no unrelated expectation."""
+    monkeypatch.setattr(pc, 'DONE_NEEDS_REPORT', False)
+
+
 @pytest.mark.parametrize("quick,state,expected", [(True, "done", 1), (True, "halted", 0), (False, "done", 0)])
 def test_only_quick_transition_to_done_queues_allocator_removal(tmp_path, monkeypatch, quick, state, expected):
     import oc_allocator_queue
@@ -149,8 +156,9 @@ def test_progress_round_trip_order_and_old_reader_safety(monkeypatch):
     original = parts(result='What landed.', owed='Dan: try it.')
     complete = pc.replace_parts(original, by='Conductor -001', at=AT + 180, progress='~40% · Leg 3 of 5')
     note = pc.render_note(complete)
-    assert [note.index(f'**{key.title()}**') for key in pc.PARTS] == sorted(
-        note.index(f'**{key.title()}**') for key in pc.PARTS)
+    present = [key for key in pc.PARTS if complete.get(key)]
+    assert [note.index(f'**{key.title()}**') for key in present] == sorted(
+        note.index(f'**{key.title()}**') for key in present)
     assert pc.parse_note(note) == complete
     with monkeypatch.context() as old:
         old.setattr(pc, 'PARTS', ('purpose', 'result', 'owed'))
@@ -599,11 +607,12 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     assert wf.children[0]['id'] == CARD and wf.children[1]['note'] == 'unchanged'
     assert wf.children[0]['name'] == '📇 Card · Title: long — not cropped #prog-card'
     assert result == cards.load(ROOT)
-    assert result['root'] == ROOT and result['kind'] == 'quick' and result['progress'] is result['result'] is result['owed'] is None
+    assert result['root'] == ROOT and result['kind'] == 'quick'
+    assert result['progress'] is result['result'] is result['reports'] is result['owed'] is None
     assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
     assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
     assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'progress', 'result',
-                           'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
+                           'reports', 'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
     assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
     assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700
     for path in cards.folder.iterdir():
@@ -1027,3 +1036,224 @@ def test_state_reads_a_root_note_stored_with_escaped_quotes():
             '  state: done\n  question: null\n  updated: &quot;2026-10-18 00:26&quot;\n```\n')
     kind, state = pc._state({'note': note})
     assert kind == 'quick' and state['value'] == 'done' and state['at'] == pc._at('2026-10-18 00:26')
+
+
+# ----------------------------------------------------------------------------- the Reports part (HTML reports)
+
+ORIGIN = 'https://workstation1.tailnet42a.ts.net:8505'
+
+
+def landed(ident, name=None):
+    return {'id': ident, 'name': name or f'Report {ident}', 'address': f'{ORIGIN}/r/{ident}/'}
+
+
+def with_reports(card, *items, at=AT + 300):
+    for minute, item in enumerate(items):   # whole minutes, so a parsed note equals the parts
+        card = pc.replace_parts(card, by='oc.sh html', at=at + 60 * minute, report_add=item)
+    return card
+
+
+@pytest.fixture
+def repository_origin(monkeypatch, tmp_path):
+    """address() reads the repository's config/pane-remote.json, never this machine's live copy."""
+    import phone_links_server
+    monkeypatch.setattr(phone_links_server, 'LIVE_REMOTE_CONFIG', tmp_path / 'no-live-copy.json')
+
+
+def test_a_card_with_no_reports_part_renders_byte_for_byte_as_before():
+    card = pc.replace_parts(parts(result='What landed.\n\nWhat it means.', owed=['Dan: try it.']),
+                            by='C', at=AT + 120, progress='~40% · Leg 3 of 5')
+    note = ('**Purpose** · 2026-10-28 19:30 · forklift of Manager-Session-232\n\nA clear purpose.\n\n'
+            '**Progress** · 2026-10-28 19:32 · C\n\n~40% · Leg 3 of 5\n\n'
+            '**Result** · 2026-10-28 19:31 · Conductor -001 · done\n\nWhat landed.\n\nWhat it means.\n\n'
+            '**Owed** · 2026-10-28 19:31 · Conductor -001\n\n- Dan: try it.\n\n' + pc.FOOTER)
+    assert card['reports'] is None and pc.render_note(card) == note
+    assert pc.parse_note(note) == card
+
+
+def test_reports_round_trip_between_result_and_owed():
+    card = with_reports(parts(result='What landed.', owed='Dan: try it.'),
+                        {'id': 'RPT001', 'name': 'Who writes reports today', 'since': '18:02'},
+                        landed('RPT002', 'Automatic HTML reports: the design · edge cases'))
+    note = pc.render_note(card)
+    assert note.index('**Result**') < note.index('**Reports**') < note.index('**Owed**')
+    assert ('**Reports** · 2026-10-28 19:36 · oc.sh html\n\n'
+            f'- Automatic HTML reports: the design · edge cases · [ap:RPT002] · {ORIGIN}/r/RPT002/\n'
+            '- Who writes reports today · [ap:RPT001] · being written since 18:02\n\n**Owed**') in note
+    assert card['reports'] == {'items': [landed('RPT002', 'Automatic HTML reports: the design · edge cases'),
+                                         {'id': 'RPT001', 'name': 'Who writes reports today', 'since': '18:02'}],
+                               'at': AT + 360, 'by': 'oc.sh html'}
+    assert pc.parse_note(note) == card
+    assert card['result'] == parts(result='What landed.', owed='Dan: try it.')['result']  # a report edits no Result
+
+
+@pytest.mark.parametrize('owed', ['Dan: try it.', 'none'])
+def test_an_older_reader_folds_reports_into_the_result_and_files_the_program_the_same(monkeypatch, owed):
+    original = parts(result='What landed.', owed=owed)
+    complete = with_reports(original, landed('RPT001'))
+    note = pc.render_note(complete)
+    with monkeypatch.context() as old:
+        old.setattr(pc, 'PARTS', ('purpose', 'progress', 'result', 'owed'))
+        old.setattr(pc, '_HEADER', re.compile(
+            r'^\*\*(Purpose|Progress|Result|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M))
+        old.setattr(pc, '_SECTION', re.compile(
+            r'^\*\*(Purpose|Progress|Result|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M))
+        folded = pc.parse_note(note)
+        rewritten = pc.render_note(folded)
+    assert folded['result']['text'].startswith('What landed.\n\n**Reports** · ')
+    assert folded['result']['text'].endswith(f'- Report RPT001 · [ap:RPT001] · {ORIGIN}/r/RPT001/')
+    assert folded['owed'] == original['owed'] and folded['purpose'] == original['purpose']
+    assert rewritten == note          # an older writer keeps the block, byte for byte, as Result text
+    facts = dict(live=True, quiet_since=None, sealed=False, mark=None)
+    assert pc.group(folded, **facts) == pc.group(original, **facts) == pc.group(complete, **facts)
+
+
+def test_reports_keep_five_lines_newest_first_and_count_the_rest():
+    card = with_reports(parts(), *(landed(f'RPT00{n}') for n in range(1, 8)))
+    items = card['reports']['items']
+    assert [i.get('id') for i in items[:5]] == ['RPT007', 'RPT006', 'RPT005', 'RPT004', 'RPT003']
+    assert items[5:] == [{'earlier': 2}]
+    assert pc.render_note(card).count('\n- ') == 6
+    assert '- +2 earlier, tagged #prog-html under this program\n\n' in pc.render_note(card)
+    card = with_reports(card, landed('RPT008'))
+    assert card['reports']['items'][-1] == {'earlier': 3}
+    assert pc.parse_note(pc.render_note(card))['reports'] == card['reports']
+
+
+def test_the_same_report_is_replaced_and_moved_first_never_repeated():
+    card = with_reports(parts(), {'id': '[ap:RPT001]', 'name': 'The design', 'since': '18:02'}, landed('RPT002'))
+    card = with_reports(card, landed('RPT001', 'The design, landed'), at=AT + 900)
+    assert card['reports']['items'] == [landed('RPT001', 'The design, landed'), landed('RPT002')]
+    card = with_reports(card, landed('RPT002'), at=AT + 960)
+    assert [i['id'] for i in card['reports']['items']] == ['RPT002', 'RPT001']
+
+
+def test_report_add_takes_epoch_seconds_and_refuses_what_is_not_a_report():
+    card = with_reports(parts(), {'id': 'RPT001', 'name': '  The\n design ', 'since': pc._at('2026-11-30 18:02')})
+    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '18:02'}]
+    for bad in ({'id': 'rpt001', 'name': 'x', 'since': '18:02'}, {'id': 'RPT001', 'name': ' ', 'since': '18:02'},
+                {'id': 'RPT001', 'name': 'x'}, {'id': 'RPT001', 'name': 'x', 'since': '18:02', 'address': ORIGIN},
+                {'id': 'RPT001', 'name': 'x', 'since': '6pm'}, {'id': 'RPT001', 'name': 'x', 'address': 'a b'},
+                ['RPT001']):
+        with pytest.raises(ValueError):
+            pc.replace_parts(parts(), by='oc.sh html', at=AT, report_add=bad)
+
+
+def test_a_hand_edited_reports_line_is_kept_as_text():
+    card = with_reports(parts(), landed('RPT001'))
+    note = pc.render_note(card).replace(f'- Report RPT001 · [ap:RPT001] · {ORIGIN}/r/RPT001/',
+                                        '- Report RPT001 [ap:RPT001], now kept on the wiki')
+    edited = pc.parse_note(note)
+    assert edited['reports']['items'] == [{'text': 'Report RPT001 [ap:RPT001], now kept on the wiki'}]
+    assert pc.render_note(edited) == note
+    later = with_reports(edited, landed('RPT002'), at=AT + 900)
+    assert later['reports']['items'] == [landed('RPT002'), {'text': 'Report RPT001 [ap:RPT001], now kept on the wiki'}]
+
+
+@pytest.mark.parametrize('rule', [False, True])
+def test_a_done_result_names_its_report_or_says_why_none(monkeypatch, rule, repository_origin):
+    monkeypatch.setattr(pc, 'DONE_NEEDS_REPORT', rule)
+    card = with_reports(parts(), {'id': 'RPT001', 'name': 'The design', 'since': '18:02'})
+    if rule:
+        with pytest.raises(ValueError) as refused:
+            pc.replace_parts(card, by='C', at=AT + 600, result='Delivered.', state='done')
+        text = str(refused.value)
+        assert text.startswith('❌ A done Result names its HTML report, or says why there is none. Nothing was written.')
+        assert '(newest on this card: The design [ap:RPT001])' in text and '--no-report "‹why, in a line›"' in text
+        assert 'oc.sh html open --about "[ap:‹ROOT›]"' in text and '[ap:GHP6FU] §0' in text
+        with pytest.raises(ValueError, match='newest on this card: none yet'):
+            pc.replace_parts(parts(), by='C', at=AT + 600, result='Delivered.', state_seen={'value': 'done'})
+    else:
+        assert pc.replace_parts(card, by='C', at=AT + 600, result='Delivered.', state='done')['result']['text'] == 'Delivered.'
+    named = pc.replace_parts(card, by='C', at=AT + 600, result='Delivered.', state='done', report='[ap:RPT001]')
+    assert named['result']['text'] == f'Delivered.\n\nHTML report → The design · [ap:RPT001] · {ORIGIN}/r/RPT001/ (being written)'
+    assert named['progress']['text'] == '100% · done — Delivered.'
+    none = pc.replace_parts(card, by='C', at=AT + 600, result='Delivered.', state='done',
+                            no_report=' the round changed\n nothing a reader needs ')
+    assert none['result']['text'] == 'Delivered.\n\nHTML report: none — the round changed nothing a reader needs'
+    assert pc.parse_note(pc.render_note(none)) == none
+    for state in ('halted', 'running'):        # not a done stop: neither is needed, either may ride along
+        assert pc.replace_parts(card, by='C', at=AT, result='Waiting.', state=state)['result']['text'] == 'Waiting.'
+        assert pc.replace_parts(card, by='C', at=AT, result='Waiting.', state=state,
+                                no_report='a halt').get('result')['text'].endswith('HTML report: none — a halt')
+
+
+def test_report_must_be_on_this_card_and_the_flags_ride_only_with_a_result():
+    card = with_reports(parts(), landed('RPT001'))
+    with pytest.raises(ValueError, match=r'HTML report \[ap:ZZZZZZ\] is not on this card \(newest: Report RPT001'):
+        pc.replace_parts(card, by='C', at=AT, result='Done.', state='done', report='[ap:ZZZZZZ]')
+    long = 'x' * 201
+    for kwargs, message in (({'report': '[ap:RPT001]'}, 'accompany --result'),
+                            ({'no_report': 'why'}, 'accompany --result'),
+                            ({'result': 'Done.', 'state': 'done', 'report': '[ap:RPT001]', 'no_report': 'why'}, 'not both'),
+                            ({'result': 'Done.', 'state': 'done', 'no_report': ' \n '}, 'needs its reason'),
+                            ({'result': 'Done.', 'state': 'done', 'no_report': long}, 'maximum 200'),
+                            ({'result': 'Done.', 'state': 'done', 'report': 'RPT01'}, "report's"),):
+        with pytest.raises(ValueError, match=message):
+            pc.replace_parts(card, by='C', at=AT, **kwargs)
+    limit = pc.replace_parts(card, by='C', at=AT, result='x' * 1400, state='done', report='RPT001',
+                             warn=lambda _: None)
+    assert limit['result']['text'].startswith('x' * 1400) and limit['result']['text'].endswith('/r/RPT001/')
+
+
+def test_a_landing_clears_being_written_and_keeps_the_results_stamp(repository_origin):
+    card = with_reports(parts(), {'id': 'RPT001', 'name': 'The design', 'since': '18:02'})
+    done = pc.replace_parts(card, by='Conductor -002', at=AT + 600.5, result='Delivered.', state='done',
+                            report='[ap:RPT001]')
+    assert done['result']['text'].endswith(' (being written)')
+    later = with_reports(done, landed('RPT001', 'The design'), at=AT + 1500)
+    assert later['result'] == {**done['result'], 'text': f'Delivered.\n\nHTML report → The design · [ap:RPT001] · '
+                                                        f'{ORIGIN}/r/RPT001/'}
+    assert later['reports']['at'] == AT + 1500 and later['progress'] == done['progress']
+    other = with_reports(done, landed('RPT009'), at=AT + 1500)   # another report's landing leaves the mark
+    assert other['result'] == done['result']
+
+
+def test_report_add_on_a_program_with_no_card_writes_nothing(tmp_path):
+    wf, cards = Workflowy(), store(tmp_path)
+    with pytest.raises(ValueError, match='a new card needs Purpose'):
+        run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'x', 'since': '18:02'}))
+    assert not any(call[:2] in (('anchor', 'point.capture'), ('node', 'edit')) for call in wf.calls)
+    assert cards.load(ROOT) is None
+    with pytest.raises(ValueError, match="report_add needs the report's id"):
+        run(cards.write(wf, ROOT, by='oc.sh html', report_add={'name': 'x', 'since': '18:02'}))
+
+
+def test_the_door_writes_reports_and_the_done_call_names_one_with_the_rule_on(tmp_path, monkeypatch, repository_origin):
+    monkeypatch.setattr(pc, 'DONE_NEEDS_REPORT', True)
+    wf = Workflowy()
+    clock = [AT + 120.25]
+    cards = store(tmp_path, clock=lambda: clock[0])
+    run(cards.write(wf, ROOT, by='forklift', purpose='Why'))
+    opened = run(cards.write(wf, ROOT, by='oc.sh html', report_add={'id': 'RPT001', 'name': 'The design',
+                                                                     'since': '18:02'}))
+    assert opened['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '18:02'}]
+    wf.root['note'] = quick_note('done')
+    wf.calls.clear()
+    with pytest.raises(ValueError) as refused:
+        run(cards.write(wf, ROOT, by='Conductor -001', result='Delivered.'))
+    assert 'oc.sh html open --about "[ap:ABC123]"' in str(refused.value)
+    assert '(newest on this card: The design [ap:RPT001])' in str(refused.value)
+    assert not any(call[:2] in (('node', 'edit'), ('anchor', 'point.capture')) for call in wf.calls)
+    clock[0] = wf.now = AT + 180.5
+    done = run(cards.write(wf, ROOT, by='Conductor -001', result='Delivered.', report='[ap:RPT001]'))
+    assert done['result']['text'].endswith('/r/RPT001/ (being written)') and done['result']['at'] == AT + 180.5
+    clock[0] = wf.now = AT + 900.75
+    landed_card = run(cards.write(wf, ROOT, by='oc.sh html', report_add=landed('RPT001', 'The design')))
+    assert landed_card['result'] == {**done['result'], 'text': done['result']['text'][:-len(' (being written)')]}
+    assert landed_card['reports'] == {'items': [landed('RPT001', 'The design')], 'at': AT + 900.75, 'by': 'oc.sh html'}
+    assert pc.parse_note(wf.children[0]['note'])['reports']['items'] == [landed('RPT001', 'The design')]
+    assert run(cards.sync(wf, ROOT)) == {**landed_card, 'source': 'sync', 'written_at': AT + 900.75}
+    assert pc.group(landed_card, live=True, quiet_since=None, sealed=False, mark=None) == ('forgettable',
+                                                                                            'done; nothing owed')
+
+
+def test_report_add_repairs_a_damaged_reports_stamp_and_other_doors_name_the_repair(tmp_path):
+    card = with_reports(parts(result='Landed'), landed('RPT001'))
+    note = pc.render_note(card).replace('**Reports** · 2026-10-28 19:35 · oc.sh html', '**Reports** · broken')
+    wf, cards = Workflowy(existing=[record(note=note)]), store(tmp_path)
+    with pytest.raises(ValueError, match='Reports stamp is not recognized; the next oc.sh html land rewrites the part'):
+        run(cards.write(wf, ROOT, by='C', owed='Dan: look'))
+    repaired = run(cards.write(wf, ROOT, by='oc.sh html', report_add=landed('RPT002')))
+    assert [i['id'] for i in repaired['reports']['items']] == ['RPT002']   # nothing local to recover the old line from
+    assert repaired['result']['text'] == 'Landed' and repaired['purpose']['text'] == 'A clear purpose.'

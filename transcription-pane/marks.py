@@ -6,9 +6,10 @@ answering the reply, its GET fields and its body limit. The route (server.Handle
 guard, the method, the body bound and /api/pins' envelopes, so a later mark is a declaration in KINDS, not a hand-built
 route, loader and toggler. Two shapes: sharded per conversation (`round-reads`, round_reads.RoundReads: item-keyed
 booleans, high churn) and single-document (DocumentKind over mark_document.MarkDocument: one permanent document of
-valued entries, rarely written; `view-saved` is the first). The marks that predate the layer (U2: ★ `stars`, 📌
-`showcase`, 🔖 `bookmarks`, `session-notes` and Recent roots' `view-roots`) are LegacyKind adapters: the same
-single-document envelope over each one's existing store, file, format and lock, unchanged.
+valued entries, rarely written; `view-saved` is the first, `item-tags` the ★ list's colour-coded tags). The marks
+that predate the layer (U2: ★ `stars`, 📌 `showcase`, 🔖 `bookmarks`, `session-notes` and Recent roots' `view-roots`)
+are LegacyKind adapters: the same single-document envelope over each one's existing store, file, format and lock,
+unchanged.
 Every mark is attached by an entity key of one grammar (ENTITY). Pages read every kind through static/marks.js.
 """
 from __future__ import annotations
@@ -32,9 +33,10 @@ import view_roots  # the View-root key (KEY) and inner-history checks Recent roo
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
 # The entity-key grammar every mark is attached by: the canonical forms (a program by its core, a session by its
 # session key, a message or call by its item key), a View root by Recent roots' own root key (view_roots.KEY), so a
-# root's marks and its Recent-roots entry join by key at read time, and a model by the OpenCode catalog's
+# root's marks and its Recent-roots entry join by key at read time, a model by the OpenCode catalog's
 # provider/model: the provider one nonempty segment without a slash, the model free-form (slashes, colons, hyphens,
-# dots and other release-name characters), never whitespace or a control character in either part.
+# dots and other release-name characters), never whitespace or a control character in either part, and an item tag
+# by its own opaque, permanent id (`item-tags`: the items and saved views that carry a tag name that id).
 _CONTROL = r'\x00-\x1f\x7f-\x9f'
 ENTITY = {
     'program': re.compile(r'program:[A-Z0-9]{6}\Z'),
@@ -42,17 +44,18 @@ ENTITY = {
     'item': item_keys.KEY,
     'view': re.compile(r'view:(?:' + view_roots.KEY.pattern + r')\Z'),
     'model': re.compile(r'model:[^\s' + _CONTROL + r'/]+/[^\s' + _CONTROL + r']+\Z'),
+    'tag': re.compile(r'tag:[a-z0-9]{4,24}\Z'),
 }
 
 
 def entity(key):
-    """The form of an entity key: 'program', 'session', 'item', 'view' or 'model'; ValueError for anything else."""
+    """The form of an entity key: 'program', 'session', 'item', 'view', 'model' or 'tag'; ValueError for anything else."""
     if isinstance(key, str) and len(key) <= 512:
         for form, pattern in ENTITY.items():
             if pattern.fullmatch(key) and (form != 'item' or item_keys.valid(key)):
                 return form
     raise ValueError('an entity key is program:<CORE>, session:<session key>, item:<session key>@<message>[/<call>], '
-                     'view:<root key> or model:<provider>/<model>')
+                     'view:<root key>, model:<provider>/<model> or tag:<id>')
 
 
 def _number(value):
@@ -364,6 +367,121 @@ class ModelChoicesKind(DocumentKind):
         if 'variant' in value and not (isinstance(value['variant'], str) and bool(value['variant'])):
             return False
         return True
+
+
+# @beacon[
+#   id=opc-marks@ItemTagsKind,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=One shared tag vocabulary for permanent item and saved-view entity keys in the existing Library document through MarkDocument. Definitions keep stable ids and partial name or colour edits; assignment add/remove commands merge under the fresh-read lock without changing stored shapes. No tag-count cap or expiry. Deleting a definition strips its id from known item and view assignments in one publication; readers ignore undefined ids. Saved views versions item stars notes and bodies are never read or written here.,
+# ]
+class ItemTagsKind(DocumentKind):
+    """`item-tags`: one colour-tag vocabulary for permanently keyed items and saved views, in one Library document.
+
+    Three key forms. `tag:<id>` is a tag, {name, color, created}: the id is opaque and permanent, so renaming or
+    recolouring a tag is one entry however many entities carry it. `item:<item key>` is an item's tags, {tags: [<id>, …]},
+    keyed by the ★ list's own permanent item key (item_keys.KEY), so a tag stays with its item through unstar, restar,
+    trimming and archiving. `view:<root key>` uses the marks layer's existing view entity grammar for the same {tags}
+    value, independently of the saved trail, note and versions. Unstar, Undo and Save again never change its identity
+    or its assignments. Nothing here copies, reads or changes an item or saved view, its star, note or versions.
+
+    A command is partial and merges into the entry a fresh locked read yields (as model-choices does), so a phone and
+    a desktop tagging at once keep each other's changes: a tag takes {name?, color?} (a new tag needs its name; the
+    colour is one of COLORS, grey by default); an item or view takes {add?: [ids], remove?: [ids]}, or {tags: [ids]} to set its
+    list whole (an explicit whole-list restore). Bulk tagging undoes with inverse partial commands, preserving
+    unrelated device edits. An item left with no tag has no entry. null removes
+    an entry; removing a tag also takes its id off every item and view, in that same publication (write). An id no tag defines
+    is ignored by readers. No cap on tags or on tagged items, and nothing expires.
+    """
+
+    name, mark, forms = 'item-tags', 'item_tags', frozenset({'item', 'view', 'tag'})
+    COLORS = ('red', 'orange', 'amber', 'green', 'teal', 'cyan', 'blue', 'purple', 'pink', 'gray')
+    NAME_MAX = 40   # a tag's name, after its whitespace is folded
+    ID = re.compile(r'[a-z0-9]{4,24}\Z')
+
+    @classmethod
+    def _name(cls, value):
+        """A tag's name: one line of printable text, whitespace folded; ValueError for anything else."""
+        name = ' '.join(value.split()) if isinstance(value, str) else ''
+        if not name or len(name) > cls.NAME_MAX or not name.isprintable():
+            raise ValueError(f'a tag name is 1 to {cls.NAME_MAX} printable characters on one line')
+        return name
+
+    @classmethod
+    def _ids(cls, value, what):
+        """A list of tag ids, each once, in the order given; ValueError for anything else."""
+        if (not isinstance(value, list)
+                or not all(isinstance(tag, str) and cls.ID.fullmatch(tag) for tag in value)):
+            raise ValueError(f'{what} is a list of tag ids')
+        return list(dict.fromkeys(value))
+
+    def _tag(self, value, old, now):
+        if set(value) - {'name', 'color', 'created'} or not set(value) & {'name', 'color'}:
+            raise ValueError('a tag command is {name} and/or {color}')
+        kept = old if isinstance(old, dict) else {}
+        if 'name' not in value and 'name' not in kept:
+            raise ValueError('a new tag needs a name')
+        color = value.get('color', kept.get('color', 'gray'))
+        if color not in self.COLORS:
+            raise ValueError('a tag colour is one of ' + ', '.join(self.COLORS))
+        # The first write's time stands. A tag written back whole (Undo of a delete) brings the time it had.
+        created = next((stamp for stamp in (kept.get('created'), value.get('created')) if _number(stamp)), now)
+        return {'name': self._name(value['name']) if 'name' in value else kept['name'], 'color': color, 'created': created}
+
+    def _item(self, value, old):
+        if 'tags' in value:
+            if set(value) != {'tags'}:
+                raise ValueError('an item tag command is {tags: [ids]}, or {add: [ids]} and/or {remove: [ids]}')
+            tags = self._ids(value['tags'], 'tags')
+        else:
+            if set(value) - {'add', 'remove'}:
+                raise ValueError('an item tag command is {tags: [ids]}, or {add: [ids]} and/or {remove: [ids]}')
+            gone = set(self._ids(value.get('remove', []), 'remove'))
+            tags = [tag for tag in (old or {}).get('tags', []) if tag not in gone]
+            tags += [tag for tag in self._ids(value.get('add', []), 'add') if tag not in tags]
+        return {'tags': tags} if tags else None
+
+    def check(self, key, value, old, now):
+        """Merge one partial command into `old` (the locked fresh read's entry). An item whose list ends empty is
+        stored as no entry at all (None)."""
+        if not isinstance(value, dict) or not value:
+            raise ValueError('an item-tags command is an object, or null to remove the entry')
+        return self._tag(value, old, now) if key.startswith('tag:') else self._item(value, old)
+
+    def valid(self, key, value):
+        """A stored entry: a tag's canonical {name, color, created}, or an item/view's unchanged non-empty {tags}."""
+        try:
+            form = entity(key)
+        except ValueError:
+            return False
+        if not isinstance(value, dict):
+            return False
+        if form == 'tag':
+            return (set(value) == {'name', 'color', 'created'} and isinstance(value['name'], str)
+                    and 0 < len(value['name']) <= self.NAME_MAX and value['color'] in self.COLORS
+                    and _number(value['created']))
+        return (form in {'item', 'view'} and set(value) == {'tags'} and isinstance(value['tags'], list)
+                and bool(value['tags'])
+                and all(isinstance(tag, str) and bool(self.ID.fullmatch(tag)) for tag in value['tags']))
+
+    def write(self, shard, body):
+        """A removed tag's id comes off known item and view assignments in the same locked publication.
+        Assignments are found by one read before the lock; one tagged between that read and the lock keeps an id no
+        tag defines, which readers ignore. An entity the same request already names keeps its own command."""
+        changes = dict(body['set'])
+        gone = [key[len('tag:'):] for key, value in changes.items() if key.startswith('tag:') and value is None]
+        if gone:
+            try:
+                entries = self.store.read()['entries']
+            except mark_document.ReadFailure as error:
+                raise MarkError(502, 'read-failure', str(error)) from None
+            for key, value in entries.items():
+                if key.startswith(('item:', 'view:')) and key not in changes and not set(gone).isdisjoint(value['tags']):
+                    changes[key] = {'remove': gone}
+        try:
+            return self.store.write(changes, self.check)
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
 
 
 def operation_id(body):
@@ -864,15 +982,15 @@ class ItemFavoritesKind:
         return reply
 
 
-KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoicesKind, StarsKind, ShowcaseKind,
-                                      BookmarksKind, SessionNotesKind, ViewRootsKind, ItemFavoritesKind)}
+KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoicesKind, ItemTagsKind, StarsKind,
+                                      ShowcaseKind, BookmarksKind, SessionNotesKind, ViewRootsKind, ItemFavoritesKind)}
 
 
 # @beacon[
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, item-tags, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""

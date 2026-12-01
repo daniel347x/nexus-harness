@@ -44,6 +44,8 @@ import sys
 import time
 from pathlib import Path
 
+from opencode_parts import has_parts, message_parts, with_parts
+
 DB = Path.home() / ".local/share/opencode/opencode.db"
 WS = re.compile(r"\s+")
 
@@ -239,7 +241,8 @@ def _history_batch(reads):
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
              _history=_UNSET, accounting=None, _decoded=False):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
-    Literal searches prefilter JSON text before parsing searchable rows, without changing positions.
+    Live assistant rows regain split parts through opencode_parts before literal prefiltering, without
+    changing positions; rows with no parts keep their original JSON bytes.
     History still validates each whole admitted body once; proven misses skip only unrendered work.
     Private literal renderers batch bounded snapshot-acquired bodies through the same router continuation.
     SQLite stays on this thread; results/errors are consumed in admission order and workers always drain.
@@ -251,6 +254,7 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
     import oc_history_settings
     from oc_claude_view import conversation, CopyUnavailable
     settings = oc_history_settings.load()
+    parts_table = con is not None and has_parts(con)
     owned = _history is _UNSET
     archive = None
     pool = None
@@ -337,8 +341,15 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
                         (m['type'], (m.get('time') or {}).get('created') or 0,
                          m if _decoded else json.dumps(m, separators=(',', ':'))) for m in read['messages']]
                 else:
-                    rows = con.execute('SELECT type,time_created,data FROM session_message WHERE session_id=? '
-                                       'ORDER BY seq,time_created,id', (sid,)).fetchall()
+                    stored = con.execute('SELECT id,type,time_created,data FROM session_message WHERE session_id=? '
+                                         'ORDER BY seq,time_created,id', (sid,)).fetchall()
+                    rows = []
+                    for mid, mtype, created, data in stored:
+                        parts = message_parts(con, mid) if parts_table and mtype == 'assistant' else None
+                        if parts:
+                            merged = with_parts(mtype, json.loads(data), parts)
+                            data = merged if _decoded else json.dumps(merged, separators=(',', ':'))
+                        rows.append((mtype, created, data))
                     read = {'copy': 'live', 'label': 'live', 'row': None}
             except (CopyUnavailable, OSError, sqlite3.Error) as error:
                 read, rows = error, None

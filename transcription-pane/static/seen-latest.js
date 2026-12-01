@@ -1241,19 +1241,29 @@
       ctx.opened != null && ctx.opened === id,
       !!ctx.store && !!item && ctx.store.isStarred(item.key),
       !!ctx.store, ctx.notes, ctx.menus, !!ctx.marks, !!ctx.press.open, ctx.you, ctx.width,
+      ctx.tags && item ? ctx.tags.appearance(item.key) : '',
       ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null];
   }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared desktop and phone Rounds list. Stars, notes, menus and read dots stay while a marks read is unavailable and the last list remains; only a 404 removes them. Controls are siblings of the jump. No request or conversation scroll of its own. Each entry keeps the paint key it was drawn from and is left untouched while that key holds; only entries whose key moved are rewritten or created. Geometry is read before the writes, then in one batch after them, a second only for a clip above the reading position; a classic phone scrollbar pin has its own reads before its width writes. Reading-place correction adds only what native scroll anchoring left, and every pass that changed an entry flushes handle-links after its mutation records, leaving no scan for an unchanged pass. The phone pin keeps a hidden document scrollbar from rewrapping previews; an overlay scrollbar pins nothing. Each entry's ⋯ takes the host's Copy text source (rowSource), a getter for that row's whole message that is not a paint input; the phone passes none.,
+  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Copy text and hold remain host callbacks; no conversation scroll or body request is owned here.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
+    const tags = globalThis.opcItemTags || null;
+    tags?.attach(list, {
+      key: li => li.noteItem?.key, title: li => li.what || 'this turn', phone: list.id === 'm-rounds-list',
+      changed(keys, all) {
+        if (!all && ![...list.children].some(li => keys.has(li.noteItem?.key))) return;
+        paintRounds(list, rounds, {shown, jump, stars, reads, opened, you, hold, onNoteLayout, rowSource});
+        onNoteLayout?.();
+      },
+    });
     const folds = notes ? roundNoteFolds(list) : list.roundNoteFolds;
     if (folds) { folds.actions.hidden = !notes; folds.onLayout = (...args) => { list._roundSpansStale = true; return onNoteLayout?.(...args); }; }
     const press = wireHold(list); press.open = typeof hold === 'function' ? li => hold({round: li.dataset.round, message: li.message, item: li.whole, what: li.what, li}) : null;
@@ -1275,7 +1285,7 @@
     // The pass's plan, from the paint keys alone: an entry whose key is unchanged is reused with no DOM call of any kind.
     const view = list.getBoundingClientRect?.(), width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    const ctx = {store, notes, menus, marks, press, opened, you, width};
+    const ctx = {store, notes, menus, marks, press, opened, you, width, tags};
     const plan = rows.filter(row => shown.has(row.key)).map(row => {
       const li = keep.get(row.key) || null, sig = rowPaintKey(row, ctx);
       return {row, li, sig, reuse: !!li && samePaint(li.paintKey, sig)};
@@ -1379,6 +1389,11 @@
       // What the row knows of its item, for an item the store does not hold (its record: the Edit Note window's title, the
       // ⋯'s Copy and ↩ Reply): who said it, when, and the start of its text.
       if (item) { li.noteItem = item; li.noteHint = {kind: 'message', role: message ? 'user' : 'assistant', time: whole?.time ?? null, excerpt: said.head}; }
+      else li.noteItem = null;
+      const tagBox = item ? tags?.chips(item.key, li.tagBox || null, doc) || null : null;
+      if (tagBox) { tagBox.classList.add('round-tags'); if (tagBox !== li.tagBox) li.append(tagBox); }
+      if (li.tagBox && li.tagBox !== tagBox) li.tagBox.remove();
+      li.tagBox = tagBox;
       if (notes && item) {
         if (!li.noteLine) {
           li.noteAdd = store.noteButton(() => li.noteItem, () => li.noteHint, 'opc-item-note-add round-note-add');
@@ -1403,7 +1418,7 @@
       // never asked: one conversation's view), ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and
       // Delete note. Only with the real store, on a row with a starrable item, as its ☆.
       if (menus && item) {
-        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', large: press.open ? () => press.open?.(li) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
+        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', tags: true, large: press.open ? () => press.open?.(li) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
         else store.paint?.(li.more, li.noteItem);
       } else if (li.more) { li.more.remove(); li.more = null; }
       if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;

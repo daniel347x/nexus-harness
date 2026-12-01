@@ -60,6 +60,12 @@ def parser():
     p.add_argument('--progress', help="how far along the program is, its Conductor's rough estimate: start with a "
                    "percentage when one number fits (~40%%, ~40%% · Leg 3 of 5), else one short sentence")
     p.add_argument('--owed', action='append', help='repeatable Dan: … / Manager: … item, or none')
+    report = p.add_mutually_exclusive_group()
+    report.add_argument('--report', metavar='"[ap:ID]"',
+                        help="with --result: this stop's HTML report, on this card (landed, or being written); "
+                             "the Result ends with its line")
+    report.add_argument('--no-report', metavar='WHY',
+                        help='with --result: why this stop has no HTML report, in a line (shown on the card)')
     state = p.add_mutually_exclusive_group()
     state.add_argument('--done', dest='state', action='store_const', const='done')
     state.add_argument('--halted', dest='state', action='store_const', const='halted')
@@ -78,13 +84,15 @@ def parser():
 #   id=oc-card@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing.,
+#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. No flag adds a Reports line: that part is oc.sh html's.,
 # ]
 async def run(args):
     cards = ProgramCards()
     writing = any(value is not None for value in (args.purpose, args.progress, args.result, args.owed))
     if args.state and args.result is None:
         raise ValueError('--done/--halted accompanies --result')
+    if (args.report is not None or args.no_report is not None) and args.result is None:
+        raise ValueError('--report and --no-report accompany --result')
     if args.pin and args.state != 'halted':
         raise ValueError('--pin accompanies --halted')
     note, pinned = None, None
@@ -95,7 +103,8 @@ async def run(args):
                 try:
                     card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
                                              progress=args.progress, result=args.result, owed=args.owed,
-                                             state=args.state, why=args.why)
+                                             state=args.state, why=args.why, report=args.report,
+                                             no_report=args.no_report)
                 except OSError:
                     # An acknowledged Workflowy write is not the Library publish.
                     # Heal that projection on its own; never repeat cards.write.

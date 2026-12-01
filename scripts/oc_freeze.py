@@ -193,11 +193,18 @@ async def check_frozen(wf, roots):
 #   id=oc-freeze@archive_delete,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused: nothing deleted, never retried without verified_export (A-3).,
+#   comment=The one node.delete of archived material (§4.8): the cut's archive step, the sealed heads and carry_forward. First the nexus-data checkpoint (oc_export.checkpoint): what is leaving is committed to Git, or ArchiveRefused and nothing is deleted; with the export not set up it lets the delete through as before. With no frozen root exactly the old plain delete; with frozen roots (after check_frozen) it names the verified export file node.export wrote. forbidden_parameter (a daemon before the restart) or a frozen_target refusal raises ArchiveRefused, led by the daemon's rule (export_mismatch: the file's fingerprint is not the live subtree's): nothing deleted, never retried without verified_export (A-3).,
 # ]
 async def archive_delete(wf, handle, *, export=None):
     """node.delete of one archived subtree → the daemon's reply. `export` (the verified file, as the daemon's path)
-    is passed only for frozen material; without it the call is the plain delete the archive paths always made."""
+    is passed only for frozen material; without it the call is the plain delete the archive paths always made.
+    Nothing leaves Workflowy before nexus-data has committed it (plan [ap:UGRFST] §C): the checkpoint runs first."""
+    try:
+        import oc_export
+        await oc_export.checkpoint(wf, handle, archive=export)
+    except Exception as error:  # noqa: BLE001 — fail closed: a set-up export that did not commit deletes nothing
+        raise ArchiveRefused(f"the nexus-data checkpoint did not commit what is leaving ({str(error)[:300]}); "
+                             "nothing deleted") from None
     params = {"node_handle": handle}
     if export is not None:
         params["verified_export"] = str(export)
@@ -212,9 +219,11 @@ async def archive_delete(wf, handle, *, export=None):
     if export is not None and code in (UNKNOWN_PARAMETER, UNKNOWN_VERB):
         raise ArchiveRefused("the daemon does not know node.delete verified_export yet (it arrives with Dan's "
                              "attended restart): frozen material is never deleted without it")
-    if code == "frozen_target":
-        message = ((reply.get("error") or {}).get("message") or "")[:300]
-        raise ArchiveRefused(f"node.delete refused the frozen material: {message}")
+    if code == "frozen_target":  # the rule first: the receipts shorten the message
+        error = reply.get("error") or {}
+        rule = (error.get("extra") or {}).get("rule")
+        raise ArchiveRefused(f"node.delete refused the frozen material{f' ({rule})' if rule else ''}: "
+                             f"{(error.get('message') or '')[:300]}")
     if reply.get("error") or reply.get("success") is not True:
         raise RuntimeError(f"node.delete: {str(text)[:400]}")
     return reply
@@ -663,7 +672,7 @@ def daemon_handle(token):
 async def live_sockets(wf, live, rows):
     """{'ids': {node id: [session, …]}, 'unresolved': [{'session', 'socket', 'why'}]} for the live sessions of
     `live` (live_sessions) that record a socket. A node the inventory lacks resolves through the daemon: wherever
-    it is, it protects only itself, so a node outside the program protects nothing in it."""
+    it is, it protects only its own subtree (socket_overlap), so a node outside the program protects nothing in it."""
     from oc_archive_inventory import HandleIndex
     index = HandleIndex(rows)
     out = {"ids": {}, "unresolved": []}
@@ -693,6 +702,24 @@ async def live_sockets(wf, live, rows):
             found = [str(chain[-1]["id"])]
         out["ids"].setdefault(found[0], []).append(session)
     return out
+
+
+# @beacon[
+#   id=oc-freeze@socket_overlap,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=CF-21 (MasterSpec §6.2(4) and §7.3, rev 5): the one reading of overlap with a live or unclear session's socket subtree, shared by the sweep's gate and the cut's ripeness at plan time and in the per-move recheck. A socket inside the candidate's subtree (the candidate is that socket or encloses it) and a socket above it (the candidate lies beneath that socket) both overlap; a sibling does not. Unresolved and unreadable readings keep their own whole-program holds.,
+# ]
+def socket_overlap(sockets, members, above=()):
+    """[(where, node, session)] for live_sockets' `sockets`: 'inside' for a socket in `members` (the candidate's own
+    subtree, itself included), 'above' for one in `above` (the nodes between the candidate and the program root,
+    the root included). Empty when the candidate and every live socket's subtree are disjoint."""
+    ids = (sockets or {}).get("ids") or {}
+    found = []
+    for where, nodes in (("inside", members), ("above", above)):
+        for node in sorted(set(ids) & set(nodes or ())):
+            found.extend((where, node, session) for session in ids[node])
+    return found
 
 
 async def read_rows(wf, program):

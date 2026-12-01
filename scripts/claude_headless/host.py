@@ -28,7 +28,8 @@ import uuid
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
-from .supervision import Supervisor, clear_stale_native_markers, quota_halt_active, usage_lockout, user_origin
+from .supervision import (Supervisor, activity_event, clear_stale_native_markers, quota_halt_active, usage_lockout,
+                          user_origin)
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
@@ -389,8 +390,8 @@ def fork_blockers(record, *, self_call=False):
     process has ended (collected, closed) is forkable; background tasks after its turn closed are not a
     blocker. An idle live base is forkable too (Part A, T10).
 
-    ``self_call``: the base is a Manager forking itself from inside its own turn (Host.fork_base has proved
-    it). That open turn, and the input it answers, are the conversation being copied, so they are not
+    ``self_call``: the base is a Manager or a Conductor forking itself from inside its own turn (Host.fork_base
+    has proved it). That open turn, and the input it answers, are the conversation being copied, so they are not
     blockers; starting, a pending recovery and unknown ownership still are."""
     reasons = []
     if record.get('owner') == 'unknown' or record.get('state') == 'ownership_unknown':
@@ -664,10 +665,12 @@ class NativeSession:
         self.adopted_turn = False  # adopted mid-turn: which Bash calls are running is unknown until its result
         self.infrastructure_error = None
         self.channel_space_loss = False  # statvfs observed zero; lost native output length is unknowable
-        # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
-        # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
+        # While storage fails: bytes read and not retained, inputs never written, inputs written (or maybe) whose
+        # evidence never committed, and whether the stdout parser lost its place (clear_infrastructure_error journals
+        # the bytes, marks the inputs withheld and uncertain, and resyncs the parser).
         self.lost_bytes = {'stdout': 0, 'stderr': 0}
         self.withheld = set()
+        self.unrecorded = set()  # fix zeta leg 4: the writer's handoff to the release, never stored
         self.stdout_broken = False
         self.stdout_resync = False  # False · 'boundary' (restart at the file end) · 'fragment' (and skip to a newline)
         self.stdout_at_boundary = True  # the last stdout chunk read, retained or not, ended with a newline
@@ -676,6 +679,10 @@ class NativeSession:
         self.context_stream = None
         self.call_timings = CallTimings(getattr(host, 'root', None), self.sid, self.generation)
         self.settled_since = None  # monotonic, never restored across host/process generations
+        # Fix θ: supervision's own silence clock (the supervisor's clock): the last chunk read from this process or input
+        # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
+        # session's own activity (supervision.activity_event).
+        self.seen_at = None
         self.work_revision = 0
         self.frame_number = 0
         self.collection_in_progress = False
@@ -784,22 +791,24 @@ class NativeSession:
     def admission(self, group):
         """R2 leg 13 (WorkOrder [ap:NXP6NK] §3), a Send's admission under group sync: its live state shares its one
         transaction's commit/abort boundary (clarification 144). Entered just before that transaction, it keeps what the
-        admission may change in memory (the record, the pending set, the settle clock and revisions) and yields the
-        list its writer's input goes on. If the transaction rolls back, all of it is put back exactly as it was (and the
-        row cache reloaded, as :meth:`restore_committed` does), and nothing reaches the writer; once it has committed,
-        the input is queued, even when the commit's own sync hook then fails (a committed input is admitted, and the
-        writer's storage guard withholds it). Inline (``group`` False) it does nothing: today's commits and queuing."""
+        admission may change in memory (the record, the pending set, the settle clock, supervision's seen clock and
+        revisions) and yields the list its writer's input goes on. If the transaction rolls back, all of it is put back
+        exactly as it was (and the row cache reloaded, as :meth:`restore_committed` does), and nothing reaches the
+        writer; once it has committed, the input is queued, even when the commit's own sync hook then fails (a committed
+        input is admitted, and the writer's storage guard withholds it). Inline (``group`` False) it does nothing:
+        today's commits and queuing."""
         if not group:
             yield None
             return
         kept = (copy.deepcopy(self.record), set(self.pending), self.work_revision, self.settled_since,
-                self.context_revision)
+                self.context_revision, self.seen_at)
         seq, queued = self.store.commit_seq, []
         try:
             yield queued
         except BaseException:
             if self.store.commit_seq == seq:    # rolled back: no commit counted since it began
-                record, self.pending, self.work_revision, self.settled_since, self.context_revision = kept
+                (record, self.pending, self.work_revision, self.settled_since, self.context_revision,
+                 self.seen_at) = kept
                 self.record.clear()
                 self.record.update(record)
                 try:
@@ -848,13 +857,18 @@ class NativeSession:
     #   id=opc@NativeSession.clear_infrastructure_error,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Journal storage release before opening input: channels rewind readers to committed frame/byte checkpoints without output gaps or resync; pipes retain their counted-loss reconciliation. Disk-full channel loss stays unknown and visible, with one native readback and no continue.,
+    #   comment=Journal storage release before opening input: channels rewind readers to committed frame/byte checkpoints without output gaps or resync; pipes retain their counted-loss reconciliation. Disk-full channel loss stays unknown and visible, with one native readback and no continue. Before the writer can write again, an input it never wrote is marked withheld and one it wrote (or may have) whose evidence failed uncertain, never withheld (fix zeta leg 4).,
     # ]
     def clear_infrastructure_error(self, disposition):
         """Resume durable retention after a storage failure, with the gap journaled, never hidden.
 
         Inputs the gap may have answered stay pending (uncertain): ``release_input`` dispositions them. An input
-        the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later)."""
+        the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later). One it wrote,
+        or may have, whose evidence never committed (its ``stdin_written`` transaction failed: the writer's failure
+        handling) is marked ``uncertain``: it may have reached the CLI, so it is never called withheld, and it is never
+        resent (fix zeta leg 4, Audit 3 check 9 F1). Both happen here, before the writer can write again, so the live
+        session's receipts say what is known before any restart; adoption resolves any other input not journaled as
+        written the same way, each by its own record and never by its order (:func:`adoption.resolve_unwritten`)."""
         prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
                  'since': self.record.get('infrastructure_error_at'),
                  'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
@@ -880,6 +894,11 @@ class NativeSession:
             if receipt and not receipt.get('written') and not receipt.get('completed'):
                 receipt.update(status='withheld', withheld=True)
                 self.store.put('receipts', self.sid, receipt, mid)
+        for mid in sorted(self.unrecorded):
+            receipt = self.store.get('receipts', self.sid, mid)
+            if receipt and not receipt.get('written') and receipt.get('status') == 'accepted':  # an echo is evidence
+                receipt['status'] = 'uncertain'  # it may have reached the CLI: never withheld, never resent
+                self.store.put('receipts', self.sid, receipt, mid)
         gap = {**prior, 'cursor': cursor, 'raw_gaps': gaps, 'disposition': disposition}
         values = {'infrastructure_error': None, 'incident_unpersisted': None, 'infrastructure_error_at': None,
                   'state_before_infrastructure_error': None, 'retention_gap': gap}
@@ -892,7 +911,7 @@ class NativeSession:
             values.update(state='exited_draining', owner='draining')  # exited() completes it once drained
         self.infrastructure_error = None
         self.stdout_broken, self.stdout_resync = False, resync
-        self.lost_bytes, self.withheld = {'stdout': 0, 'stderr': 0}, set()
+        self.lost_bytes, self.withheld, self.unrecorded = {'stdout': 0, 'stderr': 0}, set(), set()
         self.update(**values)
         if self.on_channels:
             self.process.resume(*ends)
@@ -948,6 +967,7 @@ class NativeSession:
                 self.update()
 
     def start(self):
+        self.seen_at = self.host.supervisor.clock()  # fix θ: supervision's clock starts at the attach (launch or adoption)
         if self.on_channels:
             self.process.start()
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
@@ -985,7 +1005,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1). A close is never re-attempted; one that does not end input (revoked, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
+    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1); a user input that failed past its guard (its write or its stdin_written evidence) goes to the release, which marks it uncertain before the writer writes again, never withheld (fix zeta leg 4). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -999,18 +1019,26 @@ class NativeSession:
         Every failure while it takes an item goes to its one failure handling, the close and an uncertain write's
         evidence included (P1, clarification 146): the record back to the committed one, the session storage-failed and
         the writer on to its next item, so a storage error never ends it and it serves again once storage is released.
-        A close it took is never re-attempted. It stands once its ``stdin_closed`` commit is counted (the store's commit
-        witness; adoption likewise keeps a close only if ``stdin_closed`` is journaled). Before that it is resolved as
-        its revocation is, with no close fields, and on channels its end request is dropped (an end_session it queued is
-        withheld by the storage guard in this same pass, never written), so the next admitted close sends the only one.
-        A close revoked while storage has failed leaves the failed state standing and sets the release target instead.
+        A user input that failed past its storage guard, its write or its ``stdin_written`` evidence, may have reached
+        the CLI with nothing journaled: it goes to the release, which marks it ``uncertain`` before this writer writes
+        again (fix zeta leg 4, F1); one the guard or the barrier held back is ``withheld`` as before. A close it took is
+        never re-attempted. Its evidence (``stdin_closed``, then a collected close's proof) is
+        journaled once its input has ended: on pipes just after the stdin close in the close branch, on channels just
+        after the write of its ``end_session`` control, which is the EOF there (H1), so a close journaled as ended has
+        always ended input, as adoption reads it (closing only if ``stdin_closed`` is journaled). It stands once that
+        ``stdin_closed`` commit is counted (the store's commit witness). Before that it is resolved as its revocation
+        is, with no close fields, and on channels its end request is dropped, so the next admitted close sends the only
+        end_session: a failure in the close branch, an end_session the storage guard withholds (found before its write
+        or at the barrier's release), or any failure before its ``stdin_closed`` counted. A close revoked while storage
+        has failed leaves the failed state standing and sets the release target instead.
 
-        A close that does not end input (revoked with storage working or while storage has failed, or failed before its
-        ``stdin_closed`` commit counted) returns the session to the readiness its facts warrant by adoption's rule,
-        :func:`adoption.restored_state` with the storage error set aside (clarification 147): its state at once, or the
-        release target. A launch-blocked session (its route unconfirmed) stays blocked; a session whose facts warrant
-        ready gets today's record update, the same call, fields and order."""
-        if getattr(self, 'on_channels', False):
+        A close that does not end input (revoked with storage working or while storage has failed, its end_session
+        withheld, or failed before its ``stdin_closed`` commit counted) returns the session to the readiness its facts
+        warrant by adoption's rule, :func:`adoption.restored_state` with the storage error set aside (clarification
+        147): its state at once, or the release target. A launch-blocked session (its route unconfirmed) stays blocked;
+        a session whose facts warrant ready gets today's record update, the same call, fields and order."""
+        channel = getattr(self, 'on_channels', False)
+        if channel:
             try:
                 await self.process.connect()
             except OSError as error:
@@ -1019,6 +1047,20 @@ class NativeSession:
 
         def readiness():  # 147: what a close that did not end input returns to, by adoption's rule once released
             return adoption.restored_state({**self.record, 'infrastructure_error': None}, False)
+
+        def unended():  # P1, H1: a close not journaled as ended under a storage failure, never re-attempted (147)
+            self.record.update(state_before_infrastructure_error=readiness(), **revoked)
+            if channel:
+                self.process.end_request = None  # its end_session, if queued, is withheld: never written
+
+        def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
+            self.event('stdin_closed')
+            if self.record.get('close_reason') == 'collected':
+                age = (max(0, self.host.monotonic() - self.close_settled_since)
+                    if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
+                proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
+                self.update(collection_proof=proof, collected_settled_age_seconds=age)
+                self.event('process_collected', proof)
         while True:
             self.writer_busy = False
             item = await self.writes.get()
@@ -1026,6 +1068,9 @@ class NativeSession:
                 return
             self.writer_busy = True
             ending = None  # P1: a close's commit count just before its stdin_closed, the witness that it stands
+            end = getattr(self.process, 'end_request', None) if channel else None
+            closes = item == 'close_input' or (end is not None and item[2] == 'control'  # H1: on channels, its EOF
+                                              and item[3].get('request_id') == end.get('request_id'))
             try:
                 if item == 'close_input':
                     blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
@@ -1037,14 +1082,9 @@ class NativeSession:
                             self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
                         continue
                     self.process.end_input()
-                    ending = self.store.commit_seq
-                    self.event('stdin_closed')
-                    if self.record.get('close_reason') == 'collected':
-                        age = (max(0, self.host.monotonic() - self.close_settled_since)
-                            if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
-                        proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
-                        self.update(collection_proof=proof, collected_settled_age_seconds=age)
-                        self.event('process_collected', proof)
+                    if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
+                        ending = self.store.commit_seq
+                        closed()
                     continue
                 data, cursor, kind, detail = item
                 retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
@@ -1054,6 +1094,8 @@ class NativeSession:
                 if self.infrastructure_error:
                     if kind == 'user':
                         self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                    elif closes:
+                        unended()  # H1: the close's end_session is never written, so its input has not ended
                     continue  # no input with false durable acceptance
                 try:
                     if kind == 'control':
@@ -1099,6 +1141,8 @@ class NativeSession:
                     if outcome == 'withheld':
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
+                        elif closes:
+                            unended()  # H1: held back at its write, as one found before the wait
                         continue  # no input with false durable acceptance, as above
                     if isinstance(outcome, BaseException):
                         raise outcome  # the release's write failed as this one would have: stdin_uncertain below
@@ -1115,6 +1159,9 @@ class NativeSession:
                             pending = dict(self.record.get('pending_native_requests') or {})
                             pending.pop(detail['request_id'], None)
                             self.update(pending_native_requests=pending)
+                    if closes:  # H1: the close's end_session is written, so its input has ended: its evidence now
+                        ending = self.store.commit_seq
+                        closed()
                 except (BrokenPipeError, ConnectionResetError):
                     self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                     if kind == 'user':
@@ -1126,12 +1173,15 @@ class NativeSession:
                 ended = ending is not None and self.store.commit_seq > ending  # read before this handling's own writes
                 self.restore_committed()
                 self.failed_storage(error)
-                if item == 'close_input' and not ended:
+                if closes and not ended:
                     # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
-                    # restore it; the release returns the session to the readiness its facts warrant (147).
-                    self.record.update(state_before_infrastructure_error=readiness(), **revoked)
-                    if getattr(self, 'on_channels', False):
-                        self.process.end_request = None  # an end_session it queued meets the storage guard next
+                    # restore it; the release returns the session to the readiness its facts warrant (147). An
+                    # end_session of it still queued meets the storage guard, never written.
+                    unended()
+                if item != 'close_input' and kind == 'user' and detail['message_uuid'] not in self.withheld:
+                    # Fix zeta leg 4 (F1): past its storage guard, so its bytes may have reached the CLI, and its
+                    # evidence never committed. The release marks it uncertain before this writer writes again.
+                    self.unrecorded.add(detail['message_uuid'])
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
@@ -1241,13 +1291,26 @@ class NativeSession:
                     # Stay a drain awaited by exited(); release rewinds before this loop reads again.
                     return await self.stdout()
 
+    @staticmethod
+    def dated(kind, detail, raw_ref):
+        """Fix θ: the record change that dates one journaled frame, ``last_activity_at`` set to its arrival (its event
+        row's own time, so the journal's reading, ``supervision.newest_activity``, gives the same value), when the frame
+        is the session's own activity (``supervision.activity_event``); nothing for a host-provoked one."""
+        return {'last_activity_at': raw_ref['arrival_time']} if activity_event(kind, detail) else {}
+
+    # @beacon[
+    #   id=opc@NativeSession.frame,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Journals one stdout frame (unsupported, malformed, native or unknown) with its raw reference and arrival, then projects it; fix θ: a frame that is the session's own activity (supervision.activity_event: not a control_response or a readback's task snapshot) sets last_activity_at to its arrival, the event's own time.,
+    # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
                    'arrival_time': time.time() if arrival_time is None else arrival_time}
         if unsupported:
-            self.event('unsupported_frame', {'reason': 'over 64 MiB parsing limit; raw retained',
-                                             'unterminated': unterminated}, **raw_ref)
-            self.update(protocol_attention=True)
+            detail = {'reason': 'over 64 MiB parsing limit; raw retained', 'unterminated': unterminated}
+            self.event('unsupported_frame', detail, **raw_ref)
+            self.update(protocol_attention=True, **self.dated('unsupported_frame', detail, raw_ref))
             return
         try:
             text = data.decode('utf-8')
@@ -1255,15 +1318,15 @@ class NativeSession:
             if not isinstance(event, dict):
                 raise ValueError('frame must be object')
         except (UnicodeError, ValueError, RecursionError):
-            self.event('malformed_frame', {'unterminated': unterminated}, **raw_ref)
-            self.update(protocol_attention=True)
+            detail = {'unterminated': unterminated}
+            self.event('malformed_frame', detail, **raw_ref)
+            self.update(protocol_attention=True, **self.dated('malformed_frame', detail, raw_ref))
             return
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
-        cursor = self.event(kind, {key: event.get(key) for key in
-            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')},
-            _frame=data, _task_frame=event, **raw_ref)
-        self.update(last_native_cursor=cursor)
+        detail = {key: event.get(key) for key in ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}
+        cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
             self.update(protocol_attention=True)
@@ -2325,7 +2388,10 @@ class NativeSession:
                 rate_info = self.record.get('last_rate_limit_info')
                 if not usage_lockout(rate_info, self.host.supervisor.clock()):
                     rate_info = None
-                self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
+                # An input is the session's own activity (fix θ: its stdin_intent, journaled next, dates it in the
+                # journal) and supervision's clock sees it too.
+                self.seen_at = self.host.supervisor.clock()
+                self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.seen_at,
                             **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
                             last_input_uuid=mid, last_input_at=time.time(),
                             **({'pending_recovery': None} if superseded else {}))
@@ -2390,7 +2456,8 @@ class NativeSession:
         if settlement_readback:
             body['settlement_readback'] = True
         self.record['pending_control_requests'] = [*self.record.get('pending_control_requests', []), rid]
-        self.update(last_activity_at=self.host.supervisor.clock())
+        self.seen_at = self.host.supervisor.clock()  # fix θ: supervision's clock; a control is the host's own traffic
+        self.update()
         self.store.put('controls', self.sid, body, rid)
         body['intent_cursor'] = self.enqueue((json.dumps(payload) + '\n').encode(), 'control', {'request_id': rid})
         self.store.put('controls', self.sid, body, rid)
@@ -3444,7 +3511,7 @@ class Host:
     #   id=opc@Host.fork_base,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A Manager base only through its own self-fork: a worker fork, the binding of the Manager's live generation, its open turn admitted.,
+    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A self-fork (a self_binding) only of a Manager, or of a Conductor (oc_seat fork --self): a worker fork, the binding of the base's live generation, its open turn admitted, its transcript on disk; a worker, helper, base or fork with a binding is refused (a fork never forks), and a Manager base never without one.,
     # ]
     def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None):
         """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal.
@@ -3453,7 +3520,9 @@ class Host:
         generation (CC_CONTEXT_BINDING, which only its own process tree holds), so the call provably comes from
         inside that Manager; the fork's role is ``worker``, never a second Manager. Its open turn is the
         conversation being copied, so it is admitted, and its transcript on disk stands for a completed turn.
-        A self-fork of anything but a Manager is refused: a fork never forks. A tombstone
+        A Conductor forks itself on the same proof (``oc_seat fork --self``: its Conductor fork, role ``worker``,
+        never a second Conductor); without a binding a Conductor base keeps today's rule (a fork keeps its base's
+        role). A self-fork of anything else is refused: a fork never forks. A tombstone
         names its archive instead of probing the removed snapshot."""
         base_sid = native_id(fork_from)
         if base_sid == sid:
@@ -3465,29 +3534,32 @@ class Host:
         live = base_sid in self.sessions and self.sessions[base_sid].process.returncode is None
         base = self.sessions[base_sid].record if base_sid in self.sessions else stored
         manager = base.get('role') == 'Manager'
-        if manager or self_binding is not None:
+        self_call = manager or self_binding is not None
+        if self_call:
             from .context import binding_matches
-            if not manager:
-                raise ValueError(f"a self-fork (oc_seat quick --fork-self) is a Manager's only: cc-{base_sid} is a "
-                                 f"{base.get('role')} session, and a fork never forks")
+            if not manager and base.get('role') != 'conductor':
+                raise ValueError(f"a self-fork (oc_seat quick --fork-self) is a Manager's only, or a Conductor's "
+                                 f"(oc_seat fork --self): cc-{base_sid} is a {base.get('role')} session, and a fork "
+                                 'never forks')
+            who, door = ('Manager', 'oc_seat quick --fork-self') if manager else ('Conductor', 'oc_seat fork --self')
             if role != 'worker':
-                raise ValueError(f'a Manager is forked only into a worker (its quick fork worker), never a {role}')
+                raise ValueError(f'a {who} is forked only into a worker '
+                                 f"({'its quick fork worker' if manager else 'its Conductor fork'}), never a {role}")
             if not (live and binding_matches(base, self_binding)):
-                raise ValueError('a Manager conversation is forked only from inside its own running turn '
-                                 "(oc_seat quick --fork-self, proved by the context binding of the Manager's live "
-                                 'generation)')
+                raise ValueError(f'a {who} conversation is forked only from inside its own running turn '
+                                 f"({door}, proved by the context binding of the {who}'s live generation)")
         elif role != base.get('role'):
             raise ValueError(f"a fork keeps its base's role ({base.get('role')}), not {role}")
         if cwd != base.get('cwd'):
             raise ValueError(f"a fork runs in its base's cwd ({base.get('cwd')}): Claude Code finds the base's "
                              'transcript by cwd')
-        if manager:
+        if self_call:
             transcript = base.get('native_transcript_path_expected')
             if not transcript or not Path(transcript).is_file():
-                raise ValueError("the Manager's transcript is not on disk yet: there is no conversation to fork")
+                raise ValueError(f"the {who}'s transcript is not on disk yet: there is no conversation to fork")
         elif not base.get('last_result_cursor'):
             raise ValueError('the base has no completed turn yet: there is no conversation to fork')
-        blockers = fork_blockers(base, self_call=manager)
+        blockers = fork_blockers(base, self_call=self_call)
         if blockers:
             raise RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
                                ' (a fork copies its conversation as it stands; wait for its turn to end)')
@@ -3536,11 +3608,12 @@ class Host:
     #   id=opc@Host.admit_account,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Manager self-fork affinity and explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
+    #   comment=Capture the selected account and annual revision for the caller's quota check and exact launch UUID. Self-fork affinity (a Manager's, or a Conductor's: fork_base admits both on the base's live binding) keeps the base's current generation's login; explicit overrides still choose the account; only the expiry owner can pin a stored recovery route.,
     # ]
     def admit_account(self, *, execution_id, fork_from=None, fork_self_binding=None, model=None,
                       login=None, resume=False):
-        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection."""
+        """Capture once BEFORE quota admission; fork-only affinity never changes new-work selection. A self-fork's
+        source is the base's live record (fork_base), so the fork follows the login its base runs on now."""
         from .accounts import capture_selection, capture_fork_account
         sid = native_id(execution_id)
         source, decision = None, None
@@ -3670,15 +3743,16 @@ class Host:
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
         may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
-        (``oc_seat quick --fork-self``; fork_base checks it); the fork carries the Manager's stored agent
-        definitions and request environment (build_launch). Tombstones are refused before
+        (``oc_seat quick --fork-self``), or a Conductor doing the same (``oc_seat fork --self``; fork_base checks
+        both); the fork carries the base's stored agent definitions and request environment when its snapshot
+        recorded them (build_launch). Tombstones are refused before
         path probes and again after asynchronous auth, never resurrected by an in-flight resume.
         Each new process generation starts task-input coverage before its first stdout frame; old
         generations are never swept here. A pre-process failure preserves
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner.
         admission_id binds the client's quota check to this UUID/account/revision; otherwise
-        admit_account captures before the first await. Only a proven Manager self-fork and its
+        admit_account captures before the first await. Only a proven self-fork (a Manager's or a Conductor's) and its
         resumes get fork login affinity; login overrides are local to that fork, never inherited by new work.
         A fork's process, and only a fork's, gets the source-alive boundary (claude_headless/fork_notice.py): taken once
         just before a fresh fork's process exists, stored on the record, reused unchanged by every resume, and used only
@@ -4841,6 +4915,9 @@ class Host:
                     # launch accepts fork_self_binding: a Manager forks itself into a worker from inside its own
                     # turn (oc_seat quick --fork-self refuses on a host without it).
                     'manager_fork': 1,
+                    # fork_self_binding also admits a Conductor's own fork (a worker, on the same proof); oc_seat
+                    # fork --self refuses on a host without it (exit 8).
+                    'conductor_fork': 1,
                     # send/steer accept `stamp` (the sender's kind and identity, kept as receipt["stamp"]); scripts
                     # send one only to a host advertising this, since an older one refuses an unknown parameter.
                     'send_stamp': 1,

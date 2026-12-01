@@ -1353,6 +1353,13 @@ def host_main(root, sock):
                 os.kill(os.getpid(), signal.SIGKILL)  # decision committed, frame never reached the FIFO
             write(self, data)
         channels.Input.write = killed_before_write
+    if os.environ.get('FIXTURE_KILL_AFTER_WRITE'):
+        marker, write = os.environ['FIXTURE_KILL_AFTER_WRITE'].encode(), channels.Input.write
+        def killed_after_write(self, data):
+            write(self, data)
+            if marker in data:
+                os.kill(os.getpid(), signal.SIGKILL)  # the frame reached the FIFO; its stdin_written never committed
+        channels.Input.write = killed_after_write
     if binary := os.environ.get('FIXTURE_STDIO_BINARY'):
         # A new binary's real sealed probe can fail while this scratch host adopts its older CLI child.
         from claude_headless import launch, stdio_probe

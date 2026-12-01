@@ -104,7 +104,8 @@ def test_each_rule_matches_and_every_gate_holds_what_it_must(monkeypatch):
         "[ap:PINNED]": ("S4", "pin"),                # a pinned page is never frozen
         "[ap:LEDRES]": ("S3", "control record"),     # never inside a control record
         "[ap:LIVE01]": ("S3", "live socket"),        # a live session's socket
-    }                                                # [ap:CONT01] (titled as continuing) never matches
+        "[ap:CONT01]": ("S5", "window 3/5 work days"),  # titled as continuing: never S3; directly in Working notes,
+    }                                                # S5 (rev 5) takes it whatever its title, after five work days
     assert sorted(S.handle_of(m["row"]) for m in data["would_freeze"]) == \
         ["[ap:DECIDE]", "[ap:QANDA1]", "[ap:REPORT]", "[ap:SOCK01]", "[ap:UNIT01]"]
     assert data["applied"] == []
@@ -323,7 +324,7 @@ def swept_rules(rows, window=2):
 
 # --- C1: typed root records, settled audit Docks and the notes that close nothing (test_oc_archive_c1) -----------
 
-@pytest.mark.parametrize("artifact", ["Decision", "Verdict", "Result", "Consolidation", "Handoff"])
+@pytest.mark.parametrize("artifact", ["Decision", "Verdict", "Handoff"])
 def test_each_root_gate_record_kind_closes_without_title_or_written_cutoff(artifact):
     record = ev_row("record", name="[ap:RECORD] arbitrary words", note=gate(artifact=artifact), modified=200)
     human = ev_row("human", parent="record", modified=300)
@@ -332,6 +333,18 @@ def test_each_root_gate_record_kind_closes_without_title_or_written_cutoff(artif
     assert closures["record"]["close_at"] == 300
     assert closures["record"]["lineage"] == ["human", "record"]
     assert swept_rules([record, human]) == {"[ap:RECORD]": "S4"}
+
+
+@pytest.mark.parametrize("artifact", ["Result", "Consolidation"])
+def test_a_root_typed_result_or_consolidation_alone_is_no_s4_record(artifact):
+    """DECISION [ap:TZBKKU] item 1, at the root as below it: a typed Result is S3's to judge (its real ending and
+    title) and a Consolidation S1's (an accepted FINAL); the gate record alone closes nothing. These two kinds were
+    the former [Result] and [Consolidation] cases of the test above."""
+    record = ev_row("record", name="[ap:RECORD] arbitrary words", note=gate(artifact=artifact), modified=200)
+    human = ev_row("human", parent="record", modified=300)
+    closures, _finals = evidence([record, human])
+    assert "record" not in closures
+    assert swept_rules([record, human]) == {}
 
 
 @pytest.mark.parametrize("key", ["conductor_report", "program_seal"])
@@ -392,11 +405,13 @@ def test_untyped_dispatch_and_quoted_examples_close_nothing(note):
     assert S.matches([record], ROOT, window=2) == []
 
 
-def test_a_typed_record_below_the_root_level_is_not_swept_evidence():
+def test_a_typed_record_below_the_root_level_is_s4_evidence():
+    """Rev 5's S4 anywhere beneath the root (CF-13; Q&A [ap:57Q74R]) supersedes the former
+    test_a_typed_record_below_the_root_level_is_not_swept_evidence: the same nested Decision is now S4."""
     container = ev_row("container")
     record = ev_row("record", parent="container", note=gate(artifact="Decision"))
-    assert evidence([container, record])[0] == {}
-    assert S.matches([container, record], ROOT, window=2) == []
+    assert {i: c["kind"] for i, c in evidence([container, record])[0].items()} == {"record": "typed_gate_record"}
+    assert swept_rules([container, record]) == {"[ap:RECORD]": "S4"}
 
 
 def test_multitick_actual_yaml_record_is_not_a_markdown_example():
@@ -512,7 +527,8 @@ def test_steers_and_qas_close_by_their_tag_at_any_depth():
     assert {i: c["kind"] for i, c in closures.items()} == {
         "steer": "exchange_record", "rootsteer": "exchange_record", "qadeep": "exchange_record"}
     assert closures["steer"]["close_at"] == T0 and closures["steer"]["lineage"] == ["steer"]
-    assert swept_rules(rows) == {"[ap:STEER]": "S2", "[ap:ROOTSTEER]": "S2", "[ap:QADEEP]": "S2"}
+    # rev 5: the untagged "living page" directly in Working notes is S5 (five work days), never S2
+    assert swept_rules(rows) == {"[ap:STEER]": "S2", "[ap:ROOTSTEER]": "S2", "[ap:QADEEP]": "S2", "holder": "S5"}
 
 
 def test_title_only_and_near_miss_tags_do_not_close():
@@ -524,7 +540,8 @@ def test_title_only_and_near_miss_tags_do_not_close():
             ev_row("t4", parent="working", name="y #prog-steer-x"),
             ev_row("t5", parent="working", name="z", note="prog-steer in prose")]
     assert evidence(rows)[0] == {}
-    assert S.matches(rows, ROOT, window=2) == []
+    # no S2 from a title or a near-miss tag; each page sits directly in Working notes, so rev 5's S5 lists it
+    assert swept_rules(rows) == dict.fromkeys(["t1", "t2", "t3", "t4", "t5"], "S5")
 
 
 def test_declared_closed_tag_closes():
@@ -556,5 +573,6 @@ def test_finished_navigator_socket_closes_unfinished_prompt_only_and_untagged_do
     closures, _finals = evidence(rows)
     assert list(closures) == ["navdone"] and closures["navdone"]["kind"] == "navigator_account"
     assert closures["navdone"]["lineage"] == ["navchild", "navdone"]
-    assert swept_rules(rows) == {"[ap:NAVD1]": "S2"}
+    # the unfinished prompt and the untagged socket are never S2; directly in Working notes, rev 5's S5 lists them
+    assert swept_rules(rows) == {"[ap:NAVD1]": "S2", "[ap:NAVP1]": "S5", "[ap:NAVU1]": "S5"}
 

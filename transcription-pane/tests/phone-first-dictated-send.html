@@ -1,0 +1,129 @@
+<!doctype html><meta charset="utf-8"><title>Phone dictation after a Manager switch · actual modules and inert transport</title>
+<style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async(fn,name)=>{for(let i=0;i<400;i++){if(fn())return;await sleep(25);}throw Error(name+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const f=window.dictationSwitchFixture={errors:[],sends:[],chunks:0,refines:[],notices:[],requests:[]};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=['m.html','m.css','older-manager.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','conversation-reader.js','conversation-selection.js','m.js'];
+    const [html,css,olderCss,...scripts]=await Promise.all(files.map(read));
+    const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
+      return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+        scopes:[{label:'main',scopeRef:'main-'+n}],title,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};};
+    const older=manager('1','Manager-Session-342'),current=manager('2','Manager-Session-343');f.managers=[older];
+    const mock=`
+      const f=parent.dictationSwitchFixture;
+      addEventListener('error',event=>f.errors.push(event.message));
+      addEventListener('unhandledrejection',event=>f.errors.push(String(event.reason?.message||event.reason)));
+      const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
+        getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{f.copied=text}}});
+      const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
+      Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
+      class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
+        resume(){return Promise.resolve()}close(){this.state='closed';return Promise.resolve()}
+        createMediaStreamSource(){return {connect(){},disconnect(){}}}createGain(){return {gain:{value:1},connect(){},disconnect(){}}}}
+      class Worklet{constructor(){this.port={postMessage:message=>{if(message==='flush')queueMicrotask(()=>this.port.onmessage?.({data:'done'}))}};window.testAudio=this}
+        connect(){}disconnect(){}}
+      globalThis.AudioContext=Context;globalThis.AudioWorkletNode=Worklet;
+      Object.defineProperty(navigator,'wakeLock',{value:{request:async()=>({released:false,release:async()=>{}})}});
+      const env=value=>({schemaVersion:1,backend:'claude',...value}),json=value=>new Response(JSON.stringify(value));
+      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      const pin={leafRef:'leaf',fileEpoch:'epoch',contextIdentity:'context'};
+      window.fetch=async(url,options={})=>{
+        const u=new URL(url,parent.location.href),q=u.searchParams;
+        f.requests.push({path:u.pathname,method:options.method||'GET'});
+        if(String(url).startsWith('https://openrouter.ai/')){
+          const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');
+          f.refines.push({structure});await wait(80);
+          if(!structure&&f.failRefine){f.failRefine=false;return new Response(JSON.stringify({error:{message:'Injected Refine refusal'}}),{status:400});}
+          const passage=f.faultControl?'a complete dictated message for this manager um':'A complete dictated message for this Manager.';
+          const text=structure?JSON.stringify([{op:'heading',find:passage,replace:'## Dictated message\\n'+passage}]):'A complete dictated message for this Manager.';
+          return json({choices:[{finish_reason:'stop',message:{content:text}}]});
+        }
+        if(u.pathname==='/api/dictation'){f.chunks++;await wait(80);return json({text:'a complete dictated message for this manager um',seconds:1});}
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:f.managers,hasMore:false,status:'complete'}));
+        const row=f.managers.find(row=>row.executionId===q.get('executionId')||row.targetRef===q.get('targetRef')||row.sessionRef===q.get('sessionRef'))||f.managers[0];
+        if(u.pathname==='/api/claude/state')return json(env({...row,liveState:{native_session_state:'idle',primary_turn_open:false,
+          settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}));
+        if(u.pathname==='/api/claude/context')return json(env({...row,...pin,status:'stored',targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text:'[USER] Earlier context.',historyBoundaries:[]}));
+        if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
+          events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
+        if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({receipt:null,controlReceipt:null}));
+        if(u.pathname==='/api/claude/send'){
+          const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
+          return json(env({...recipient,receipt:{execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged'}}));
+        }
+        if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        throw Error('No live transport permitted: '+u.pathname);
+      };
+    `;
+    const frame=document.getElementById('phone'),app=scripts.pop();
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+olderCss+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts,app+'\nparent.dictationSwitchFixture.api=phoneManager;']
+        .map(source=>'<script>'+safe(source)+'<\/script>').join('')+'</body>');
+    await new Promise(resolve=>frame.onload=resolve);await until(()=>f.api,'phone boot');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=f.api,box=el('draft');
+    new w.MutationObserver(()=>f.notices.push(el('status').textContent)).observe(el('status'),{childList:true,subtree:true,characterData:true});
+    const choose=async row=>{
+      await until(()=>el('managers').querySelector('[data-execution-id="'+row.executionId+'"]'),'Manager chip');
+      el('managers').querySelector('[data-execution-id="'+row.executionId+'"]').click();
+      await until(()=>api.state.target?.executionId===row.executionId&&!api.state.sending,'Manager selected');await sleep(100);
+    };
+    const dictate=async(label,row)=>{
+      check(label+' starts with an empty box',box.value==='');
+      const count=f.sends.length,passes=f.refines.filter(call=>call.structure).length,id=api.drafts().activeId();
+      el('mic').click();await until(()=>el('mic').dataset.state==='recording',label+' recording');
+      const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
+      el('mic').click();await until(()=>el('mic').dataset.state==='paused',label+' paused');
+      check(label+' offers the automatic Send button',!el('mic-pause').hidden&&el('mic-pause').textContent==='📤');
+      el('mic-pause').click();
+      await until(()=>f.sends.length>count,label+' Send POST');
+      await until(()=>!api.state.sending&&box.value==='',label+' receipt clearing');
+      check(label+' sends exactly once to its selected Manager',f.sends.length===count+1&&f.sends.at(-1).executionId===row.executionId);
+      check(label+' sends the structured draft',f.sends.at(-1).submitted==='## Dictated message\\nA complete dictated message for this Manager.'.replace('\\n','\n'));
+      check(label+' runs one final pass',f.refines.filter(call=>call.structure).length===passes+1);
+      check(label+' journals the captured draft identity',[...api.state.journals.values()].some(operation=>operation.witness?.draftId===id));
+    };
+    await choose(older);await dictate('Before the switch',older);
+    f.managers=[current,older];await api.loadManagers();await sleep(100);
+    check('The empty-box older-Manager bar offers Go to',!el('older').hidden&&el('older-move').textContent==='Go to 343');
+    const sent=f.sends.length;el('older-move').click();
+    await until(()=>api.state.target?.executionId===current.executionId&&!api.state.managerMove,'bar switch');await sleep(100);
+    check('The bar switch sends nothing',f.sends.length===sent);
+    await dictate('First message after the bar switch',current);
+    await dictate('Second message on the new Manager',current);
+    await choose(older);await dictate('First message after a direct chip switch',older);
+    // A deliberately failed chunk Refine reproduces the visible ending, not Dan's unknown triggering cause.
+    f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length;
+    el('mic').click();await until(()=>el('mic').dataset.state==='recording','fault control recording');
+    const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
+    el('mic').click();await until(()=>el('mic').dataset.state==='paused','fault control pause');el('mic-pause').click();
+    await until(()=>f.refines.filter(row=>row.structure).length>passes&&box.value.includes('## Dictated message'),'fault control final pass');
+    check('Injected chunk Refine refusal ends idle with a structured draft and no Send POST',
+      f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
+    el('strip-log').click();el('strip-log').click();await until(()=>f.copied,'diagnostic copy');
+    const trace=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1]);
+    const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
+    check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
+      lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
+      !lastTurn.some(row=>row.phase==='automatic Send entered'));
+    check('The trace includes target and draft identity but no dictated words or provider key',
+      lastTurn.every(row=>row.draftId&&row.managerId===older.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
+    check('No page errors',f.errors.length===0);
+  } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,
+    checks,evidence:{sends:f.sends,chunks:f.chunks,refines:f.refines,notices:f.notices,errors:f.errors}},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(check=>check.passed));
+})();
+</script>

@@ -29,7 +29,7 @@
     tapped++;
   }
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
     const files=await Promise.all(['m.html','m.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','marks.js','seen-latest.js','vendor/highlight.min.js','diff-view.js',

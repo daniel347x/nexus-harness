@@ -26,8 +26,8 @@
     const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
-    const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation]=await Promise.all([...names,'conversation.js'].map(read));
-    const hjs=conversation+'\n'+sessionSource;
+    const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation,selectionSource]=await Promise.all([...names,'conversation.js','conversation-selection.js'].map(read));
+    const hjs=conversation+'\n'+selectionSource+'\n'+sessionSource;
     const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
     const A={sessionRef:'s1',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,title:'Rounds fixture',lifecycle:'live',
       capabilities:{history:true,nativeInput:false,controls:false,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};
@@ -138,7 +138,7 @@
     check('off on first load, no pane divider; one hidden pop-up list',button('rounds').getAttribute('aria-pressed')==='false'&&!shown(he('rounds-pane'))&&!shown(he('rounds-divider'))&&hd.querySelectorAll('#history-rounds-list').length===1);
     for(const p of ['tool','sidebar'])button(p).click();await frames();
     timings.outline_opens=[];
-    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s);await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
+    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s,null,null,{reload:true});await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
       timings.outline_opens.push({session:s.sessionRef,elapsed_ms:+(performance.now()-begin).toFixed(2),lean_pages:inert.requests.slice(before).filter(u=>u.includes('lean=1')).length});};
     await open();
     let list=he('history-rounds-list'),panel=he('history-rounds'),viewport=he('history-viewport'),pill=he('history-latest-badge');

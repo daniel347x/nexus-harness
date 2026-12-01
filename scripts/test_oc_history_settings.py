@@ -140,7 +140,7 @@ def test_mark_paths_and_locks(tmp_path):
         'bookmarks': 'program-bookmarks.json', 'session_notes': 'session-notes.json', 'names': 'session-names.json',
         'first_messages': 'first-messages.json', 'view_roots': 'view-roots.json',
         'cards': 'program-cards', 'seals': 'program-seals.jsonl', 'round_reads': 'round-reads',
-        'view_saved': 'view-saved.json', 'model_choices': 'model-choices.json',
+        'view_saved': 'view-saved.json', 'model_choices': 'model-choices.json', 'item_tags': 'item-tags.json',
     }
     assert settings.FOLDER_MARKS == {'cards', 'round_reads'}
     assert loaded.app_marks_dir == str(tmp_path / 'library/app-marks')

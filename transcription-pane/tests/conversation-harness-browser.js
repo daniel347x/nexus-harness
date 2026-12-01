@@ -251,7 +251,8 @@
           const row=HClone(selected.descriptor);
           if(device==='desktop'){
             const session=selected.source==='opencode'?api.openCodeSession(row):row;
-            await api.browse(session,null,null,{readOnly:true});
+            // This fixture action starts a fresh scripted page/epoch, like Reload; a product reselect now attaches.
+            await api.browse(session,null,null,{readOnly:true,reload:true});
           }else{
             const session={...row,label:row.role,id:row.id,key:selected.sessionKey};
             api.openSession({schemaVersion:1,type:'open-session',session},{readOnly:true});
@@ -2575,7 +2576,7 @@
         const nextRef='u24-later-page',deltaRef='u24-delta';
         reader24.plan({id:'u24-first-page',tab:a.id,lane:'read',source,match:r=>!r.query.lean&&!r.query.targetRef&&!r.query.cursor,
           reply:replyPage(view,initial,{hasMore:true,rowsAhead:true,nextCursor:nextRef,deltaCursor:deltaRef,change:'snapshot'})});
-        await api.browse(view.descriptor,null,null,{readOnly:true});api.setFollow(false,{byScroll:true});
+        await api.browse(view.descriptor,null,null,{readOnly:true,reload:true});api.setFollow(false,{byScroll:true});
         const anchor=api.state.rows.get(expanded.recordRef),viewport=a.d.getElementById('history-viewport');
         const range=a.d.createRange(),selection=a.w.getSelection();
         viewport.scrollTop=0;range.selectNodeContents(anchor.prose);selection.addRange(range);

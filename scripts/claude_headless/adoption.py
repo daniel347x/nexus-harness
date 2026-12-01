@@ -158,10 +158,61 @@ def workflowy_bearer(record):
         return None
 
 
+# @beacon[
+#   id=opc@adoption.resolve_unwritten,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Item 108: a generation's user inputs no writer journaled as written are resolved at adoption and never sent, each by its own record, never by their order (fix zeta leg 5): one queued (its stdin_intent journaled, whether or not its receipt kept the cursor: leg 6) may have reached the CLI and becomes uncertain unless its arrival already shows (an echo or lifecycle frame: never demoted); only one never queued (no intent ever journaled) becomes withheld, as the storage guard's own set is at its release. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
+# ]
+def resolve_unwritten(store, sid, generation, *, exiting=()):
+    """The inputs the previous host had queued, or begun to admit, and never journaled as written: a queued write is not
+    restored, and no acknowledged Send is left ``accepted`` (item 108, clarification 108 in [ap:BQKQDF]).
+
+    Each is resolved by what its own record proves, never by its place among the others (fix zeta leg 5). One whose
+    ``stdin_intent`` is journaled was queued for the writer (``NativeSession.enqueue`` journals the intent and queues the
+    input in one step), so it may have reached the CLI: a host kill, or a storage failure in its own evidence, can fall
+    between its write and its ``stdin_written``, and the writer's order proves nothing about the others once a storage
+    release or a late echo has re-labelled an earlier input (Audit 3 checks 9 and 10). It becomes ``uncertain``. The
+    receipt's ``intent_cursor`` is only its copy of that evidence: an inline admission's last receipt put can fail after
+    the intent was journaled and the input queued, so a receipt without the cursor is looked up in this generation's
+    journal (fix zeta leg 6, Audit 3 check 11). One whose intent was never journaled was never queued (an inline
+    admission killed or failed before its intent), so it provably never reached the CLI and becomes ``withheld``, as
+    ``NativeSession.clear_infrastructure_error`` marks the inputs its writer held back. Those are the only two ways
+    ``withheld`` is ever said.
+
+    One whose arrival already shows (an echo, or a lifecycle frame such as ``queued`` or ``started``) keeps its state:
+    it is never demoted. One completed, released, or already ``uncertain``, ``withheld`` or ``cancelled`` is left as
+    it is. ``exiting`` (a dead generation's pending set) names the inputs its exit path makes ``uncertain``, as it
+    always has; they are left to it, so on a dead generation only an input in no pending set is resolved here.
+
+    Nothing is sent or queued, and pending is unchanged (``release_input``). An echo, lifecycle frame or result still
+    advances any of them as usual."""
+    from .host import released_receipt
+    for (body,) in store.db.execute("SELECT body FROM receipts WHERE sid=? AND json_extract(body, '$.generation')=? "
+                                    "AND json_extract(body, '$.written') IS NOT 1", (sid, generation)):
+        receipt = json.loads(body)
+        if (receipt.get('status') != 'accepted' or released_receipt(receipt) or receipt.get('message_uuid') in exiting
+                or any(receipt.get(key) for key in ('acknowledged', 'delivered', 'queued', 'started', 'completed'))):
+            continue  # its arrival, the writer, the storage guard or the exit path already says what is known
+        queued = receipt.get('intent_cursor') is not None or store.db.execute(  # the journal, not the receipt's copy
+            "SELECT 1 FROM events WHERE sid=? AND generation=? AND kind='stdin_intent' "
+            "AND json_extract(detail, '$.message_uuid')=? LIMIT 1", (sid, generation, receipt['message_uuid'])).fetchone()
+        if queued:
+            receipt['status'] = 'uncertain'  # queued, so it may have reached the CLI: nothing proves it unwritten
+        else:
+            receipt.update(status='withheld', withheld=True)  # never queued: no intent of it was ever journaled
+        store.put('receipts', sid, receipt, receipt['message_uuid'])
+
+
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every in-memory field
     starts as the constructor sets it. Nothing here touches the native process. A reused PID names someone
-    else's process, so a dead generation is attached with none."""
+    else's process, so a dead generation is attached with none. A live generation's inputs its dead writer never
+    journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`). A dead one's pending
+    inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way.
+    A close stays only if its ``stdin_closed`` is journaled (on channels, written once its end_session was: H1); one
+    that is not is restored to the readiness its facts warrant, the release target of a storage failure that
+    interrupted it included, and never reissued."""
     from .host import NativeSession
     from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
@@ -187,12 +238,19 @@ def build(host, record, alive):
                 values['observation_transition'] = None
                 if not closing:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
+                    if record.get('state_before_infrastructure_error') == 'input_closing':
+                        # H1: a storage failure's release target is no close that never ended input either (147)
+                        values['state_before_infrastructure_error'] = restored_state(
+                            {**record, 'infrastructure_error': None}, False)
             if 'reconstruction_error' in record:
                 values['reconstruction_error'] = None
             host.sessions[sid] = session
             session.update(**values)
             if alive:
                 host.index_raw_gaps(record, reason='host stopped before indexing this input intent')
+                resolve_unwritten(store, sid, generation)  # item 108: never left accepted, never sent
+            else:  # its exit makes the pending ones uncertain; an input in no pending set is this rule's
+                resolve_unwritten(store, sid, generation, exiting=set(session.pending))
             for action in store.records('recoveries', sid):
                 if action['status'] == 'claimed':
                     host.settle_recovery(record, action)

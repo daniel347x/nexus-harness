@@ -3,7 +3,7 @@
 // prefix only. Two shapes, declared in SHAPES, share one ordered core (openKind): a sharded kind (round-reads) addresses
 // one conversation's document by any stamped item key in it (`of=`), so pages never build or parse a key (a read without
 // watching, peek, names the conversation by the session key the page already holds: `session=`); a single-document kind
-// (view-saved, and the marks that predate the layer: stars, showcase, bookmarks, session-notes, view-roots, model-choices)
+// (view-saved, item-tags, and the marks that predate the layer: stars, showcase, bookmarks, session-notes, view-roots, model-choices)
 // is one permanent document of valued entries, read whole. One refresh cadence for the page (every 10 s while the page,
 // and any frame it sits in, is shown, with `rev`; on becoming visible; and each own write's reply). A read asked during
 // a GET shares that turn's follow-up; a superseded GET stays outstanding and cannot repaint. A late reply cannot repaint over a newer one. A failed read keeps
@@ -73,6 +73,19 @@
         if (value.variant) next.variant = value.variant; else delete next.variant;
       }
       return next;
+    }},
+    // Shared item and saved-view tags (item-tags.js): partial commands project the same stored shape. An entity's
+    // add/remove lists apply to its tag list, tags sets it whole (Undo), and an emptied list leaves no entry; a tag's
+    // name or colour overlays its entry. Only the server stamps created.
+    'item-tags': {shape: 'document', prefix: ['item:', 'view:', 'tag:'], what: 'Tag', project(value, current) {
+      if (!value || typeof value !== 'object') return current || null;
+      if (Array.isArray(value.tags)) return value.tags.length ? {tags: [...value.tags]} : null;
+      if ('add' in value || 'remove' in value) {
+        const gone = new Set(value.remove || []), tags = (current?.tags || []).filter(id => !gone.has(id));
+        for (const id of value.add || []) if (!tags.includes(id)) tags.push(id);
+        return tags.length ? {tags} : null;
+      }
+      return {...(current || {}), ...value};
     }},
   });
   let timer = null;

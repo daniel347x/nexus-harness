@@ -78,6 +78,12 @@ def _private_archive_cut_ledger(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_export_settings(tmp_path, monkeypatch):
+    """No test may reach the live nexus-data: the export is not set up unless a test points this at its own file."""
+    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(tmp_path / "no-export" / "export.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_live_account_selection(monkeypatch):
     """No test may read the machine's live Claude account selection or credential file: every reading is the default
     login at epoch 0 unless the test passes `account=` explicitly (or patches this again). Otherwise a run made after

@@ -154,8 +154,9 @@ reselection, a caveat, a settings warning, an error) goes to the page-local **St
 progress notes are still marked quiet (`data-toast="quiet"`), which no longer changes what shows; the
 text box shows a Send's state. From the press until the Manager's acknowledgement (or a busy Manager's
 queued steer) light dashes march along the box's inner bottom edge; then the edge turns solid green for
-two seconds; then nothing (`sendCue`, following Send's own hold and its receipts, never a timer, on both
-backends; still dashes with reduced motion). It is a background layer inside the border, so the draft's
+two seconds; then nothing (the host's answer that the Send was not delivered, or may not have reached the
+Manager, stops them at once, with no green; `sendCue`, following Send's own hold and its receipts, never a
+timer, on both backends; still dashes with reduced motion). It is a background layer inside the border, so the draft's
 colour ring and its refining pulse are untouched and nothing moves. **An error turns Status red** (on the
 phone, the ⋯ that holds Status messages too): a refused, failed, uncertain, released or cancelled Send, a
 cancelled or failed Refine, every RA&S stop. The mark covers nothing and stays, whatever notes follow,
@@ -255,18 +256,22 @@ Following it stays at the end. A conversation chosen anew (a chip, ⤒ First, �
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
-and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
-finds the same conversation by its stable identity (host execution, a newer generation included; else the
-transcript; a subagent through its parent) or, with nothing selected, the newest Manager (a live one first),
-clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. If another conversation is opened while a Reconnect is still reading the list, that Reconnect stops: it never reopens the first one over the one chosen. The orange
+and clicking it reconnects. **⟳ Reconnect** (always available) re-acquires the selected conversation with no list walk:
+a Claude conversation by its exact binding (fresh handles, found by its stable identity — host execution, a newer
+generation included; else the transcript; a subagent through its parent), an OpenCode one by its `ses_` id and a History
+one by its archived key; only a host main-scope Manager's Send target asks the inventory once for its `targetRef` in the
+same pass. With nothing selected it reads the list once and takes the newest Manager (a live one first). It clears the
+fold's stale Inspect/history lines and reloads it at its newest turn, Following. It takes its press before the first
+read: if another conversation is chosen while a Reconnect is still opening, that Reconnect stops, and it never reopens
+the first one over the one chosen. The orange
 "Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
 pane server's memory: every pane-server restart re-issues them all; the sidebar keeps the selected row
 highlighted by identity.
 **Resync in place (FMPZO7).** When a read is refused because its handles no longer name anything (a
 pane-server restart, an evicted or rebuilt index, a newer generation: statuses `stale`, `stale-epoch`,
 `stale-generation`, `gap`, `reload-required`, `changed-index`), the view does not stop: the one model owner
-re-reads the conversation's exact identity through the binding route (no session list needed; the list is
-only a legacy fallback when that read fails), re-reads the rows on screen, and matches them by their stable
+re-reads the conversation's exact identity through the binding route (no session list at any point), re-reads the rows
+on screen, and matches them by their stable
 row identity. Each survivor takes the fresh handle in place, so a reply cut off mid-stream completes;
 nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
 *Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Survivors keep their place;
@@ -926,7 +931,12 @@ Their tooltips name the next action. There is no session auto toggle; leaves get
 On desktop **clicking a session row toggles its immediate children**, never its conversation;
 with no children, that click does nothing. There are no per-session chevrons. **▤**, always visible
 at the right, opens the conversation and selects that session (a Manager follows the existing Send-target
-validation). **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
+validation). Every open (▤, a Manager row, a family-menu choice, a phone chip) is the one selection owner's
+(`conversation-selection.js`): it takes the press before its first read and publishes only while that press is still
+the newest, so a slow lookup for one conversation never reopens it — or puts its rows under another's title — after a
+later choice, and a failed binding read keeps the conversation on screen and says so on the existing status line.
+Reselecting the conversation already shown attaches it where it is on the desktop (no reset, no drop to latest); on the
+phone a chip tap keeps its deliberate rebind at the newest. **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
 **A Manager entry alone is the reverse**, on either backend and wherever it is drawn (the top section, Running now,
 Manager Sessions, a role filter): a click anywhere on its row does what **▤** does (conversation, Send-target validation,
 the top section), and a small **▸ / ▾** beside **▤**, drawn only when it has children, opens and closes them. **▤** itself
@@ -1130,7 +1140,7 @@ items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`,
 owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
 under Cards below), and **☑ Select**. The same menus work on desktop
 and phone; phone targets are at least 44 px high.
-**☑ Selecting several programs** (live list, desktop and phone Programs alike): global **⋯ → ☑ Select programs**, or a
+**☑ Selecting several programs** (live list, desktop and phone Programs alike; also hosted by the shared Running list below): global **⋯ → ☑ Select programs**, or a
 program's **⋯ → ☑ Select** (it starts ticked). Each program head then draws a tick box, and each program section's
 heading (Favorite programs, 📌 Pinned, Running now, Full and Quick programs, a seal filter) offers **Select all N shown**
 for the program rows it draws, not its stubs. Ticks are program cores, so a repaint, a program moving section or a fold
@@ -1444,7 +1454,21 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
   **Item favorites** (`item-favorites`, over the one `ItemStars` store the `/api/item-stars` alias uses) are a kind on
   the same client: capture, restore-only Star again, unstar and the item note. A list read pairs the entries with the
-  revision under both store locks; a malformed index is 502, not an empty list. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
+  revision under both store locks; a malformed index is 502, not an empty list. **Item tags** (`item-tags`,
+  `marks.ItemTagsKind`: `app-marks/item-tags.json`, lock `item-tags.json.lock`) share one colour-tag vocabulary across
+  chat items and saved views. Three key forms in that same single document: `tag:<id>` → `{name, color, created}` (the id
+  opaque and permanent, `[a-z0-9]{4,24}`, so a rename or recolour is one entry; `name` at most 40 printable characters
+  on one line; `color` one of red, orange, amber, green, teal, cyan, blue, purple, pink, gray) and `item:<item key>` →
+  `{tags:[<id>…]}` (no tag-count cap), keyed by the reader's permanent item key; `view:<root key>` uses the marks layer's
+  existing view grammar for that same assignment shape. Neither is a copy of the entity. Commands
+  are partial and merge into the entry a fresh locked read yields, so two devices keep each other's changes: a tag takes
+  `{name}` and/or `{color}`; an item or view `{add:[ids]}` and/or `{remove:[ids]}`, or `{tags:[ids]}` to set its list whole
+  (an explicit whole-list restore). The tagging panel's bulk Undo uses inverse partial commands for the intended tag
+  on the operation's attempted keys, preserving unrelated device edits. An item left with no tag has no entry; `null` removes an entry, and
+  removing a tag takes its id off known item and view assignments in that same publication. An id no tag defines is ignored by readers, so
+  a stale page cannot fail on another device's delete. The kind never reads or writes the item index, a star, a note
+  saved copy or saved-view note/version. No migration of existing tag or item entries is needed, and an older chat-only
+  page's partial writes retain view assignments on the updated server. **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
   change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
   unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
   `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
@@ -1969,7 +1993,11 @@ with its reason. It keeps the current draft and exact original and does not hold
 Transport invocation is only a possibly-posted boundary, never proof that the host received it.
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain for that execution+generation, not permission to resend it. While it holds the next
+stays uncertain for that execution+generation, not permission to resend it. The host's own answer
+reads plainly, as an error, on both pages: **not delivered** when it withheld the Send (it wrote nothing
+to the Manager, after a host crash or a storage failure, and never sends it later) and **may not have
+reached the Manager** when it is uncertain (it cannot tell); the box's Send cue stops, nothing is resent,
+and the hold stays: check the conversation, release it, and send again. While it holds the next
 Send, **Release held Send…** is immediately clickable beside Send, without waiting for a timer or the
 outstanding request to finish. Its pop-up names the exact message/Manager, reason and consequence,
 then offers **I checked — release it**: your deliberate disposition after looking at the conversation,
@@ -2309,16 +2337,14 @@ Manager works exactly as before, with no confirmation and no extra tap.
   Conductors, workers, seats and helpers, or the legacy CodeNomad surface. With Programs on 📦 History the desktop has no live
   list: the warning stands on the last word, without the button.
 - **The one tap** (`moveToCurrentManager` in `app.js`, `phoneMoveToCurrent` in `m.js`) says what it will do, and adds no Send route,
-  journal or receipt. **Send to 247** with text in the box; **Send it to 247 too** with an empty box and a Send just delivered to
-  this Manager from this device (from the Send journals: its newest, under 30 minutes old, never carried across before, with
-  a line naming it); **Go to 247** with neither. It selects the current Manager by its row's own path (`openManagerRow`; the
-  phone's `selectManager`), then calls the ordinary Send. Just-sent text becomes a draft of its own first (`drafts.stage`, the
-  reply view's way), so a stopped Send keeps it on a chip; an unsent draft keeps its colour and clears on its own receipt.
+  journal or receipt. **Go to 247** with an empty box only selects the current Manager, even immediately after a delivered
+  Send: it never re-sends that message or stages a copy. **Send to 247** with an unsent draft selects the current Manager
+  by its row's own path (`openManagerRow`; the phone's `selectManager`), then calls the ordinary Send. The draft keeps its
+  colour and clears on its own receipt.
 - **Nothing is offered while a Send, Refine, control or selection is on its way:** a Send's text stays in its draft until
   its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and the desktop revokes
   the older target at the tap, so a stray Send cannot land there during the selection's moment. Any stop keeps the words and says
   so; text edited while moving is not sent.
-- **It undoes nothing:** the older Manager already has a just-sent message and may be acting on it; the line says it keeps it.
 - **Phone:** the bar sits in the composer, above the draft chips, so it shows under every view and above the maximized box.
   Its button acts on the touch's lift (`LIFT_CONTROLS`, with the action row) and keeps the keyboard up. **Desktop:** in the
   dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
@@ -2348,6 +2374,22 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
 - **★ / 📌**, beside an entry's activity status, show its current program or freestanding-session star and pin, in both
   lists. An existing session note has one yellow, ellipsized preview line below progress; no note means no extra line.
+- **⋯**, always visible on every Running and Recently finished entry, opens the same menu on the desktop and phone:
+  **Details**, **View session**, **Star / Unstar**, **Pin / Unpin**, **Show in Programs**, and **View note** for an existing
+  session note. Programs also offer their Programs pane's own **Seal**, **Seal and accept** where its record says finished,
+  **Seal again**, **Finish** or **Unseal**, as applicable. The same queue, availability rules and Unseal / restore-star
+  behavior apply; a freestanding worker has no seal. Queued, Cancel, Sealing and refusals use the program's original status
+  line under the entry. A choice, Escape or an outside press closes the menu; arrow keys move through it. The phone's
+  press-and-hold opens this same menu, not another one. It opens just below its own ⋯, right-aligned and kept inside the
+  pane and viewport (above the button when there is no room below). Its width is capped at 360 px or the available pane
+  width, whichever is smaller; a long title wraps. Items highlight on hover and keyboard focus.
+- **☑ Select** in a program's menu starts bulk selection with that program ticked. Tick other program entries in either
+  list (or tap their main area while selecting), then use **Actions ▾** above the list: **Star**, **Unstar**, **Pin**,
+  **Unpin**, **Seal** or **Seal and accept**, each counting just the programs it applies to. These are the Programs pane's
+  existing selection, checkboxes and action bar, hosted here, not another implementation: Unstar has its exact **Undo**,
+  and a seal batch has its queue progress and **Cancel**. **Select none** keeps the mode; **Done** clears it. Selection
+  survives repaints, folds and an entry moving between Running and Recently finished; a count names selected programs
+  not currently shown. Bulk selection is program-only; freestanding workers keep their individual Star and Pin actions.
 - **Token gauges (2026-11-26, Manager-Session-332):** at the left of every line, a tiny bar chart of that entry's tokens over
   one range: a bar per time bucket, stacked by seat role, **every running gauge on one vertical scale** (the largest bar of any running entry
   listed is the full height, so a bar a tenth as tall is a tenth of the tokens; tokens with cache reads, as the Tokens pane
@@ -2411,9 +2453,14 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the same show count: with All selected, five newer workers can occupy the default five ahead of an older program.
   Program progress lines are asked with the running programs'; workers need no new read, poll or server source, and the
   existing finished-gauge matching already handles their `ledger.sessions` trees.
-  **All / Programs**, immediately left of the count and window, toggles this finished list between everything and programs
-  only, remembered in this browser (`pane_running_recent_programs_only`). It filters before the show count, and stays
-  available when no program matches. Running itself always keeps every running entry.
+  One button immediately left of the count and window cycles **Programs → Pinned → Favorites → All → Programs**,
+  on desktop and phone. Programs keeps full and quick programs; Pinned reads the existing 📌 Pin mark and Favorites the
+  existing ★ star, including marked freestanding workers, not just programs. The choice is remembered on this device
+  in the same `pane_running_recent_programs_only` preference (old `true` stays Programs; old `false` or no choice stays All).
+  Marks are read before filtering, then the window and show count apply, so newer unmarked entries cannot hide older
+  matches. An empty filter keeps the section and button available, with a line saying what has no matches; its hover
+  and accessible label name the current filter and the next click. Mark changes and late-loading marks follow the
+  existing repaint. Cycling never clears bulk selections; hidden picks stay counted. Running itself is never filtered.
 
 Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`, `recentView`), `running-strip.css`,
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's
@@ -2425,7 +2472,11 @@ progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
-The finished gauges and activity spans use the existing routes unchanged: a page reload only, no new pane-server restart.
+The finished gauges, activity spans, entry menus and hosted bulk selection use the existing routes unchanged: a page
+reload only, no new pane-server restart. `node --test transcription-pane/tests/running-menu.test.cjs` checks the adapter's
+delegation, and browser `--suite running-menu` drives both device layouts against the real Programs and marks owners:
+single actions, shared selection, exact mark batches, Clear / Undo, the seal queue's progress / Cancel / refusals, and
+menus in the visible document while their source frame has no size.
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -3277,6 +3328,63 @@ program ★ and trimming: a starred item never keeps its program or conversation
   a reading stays yours, and the walk follows it (an entry that leaves the list leaves the walk, Next being the entry that
   took its place, while an entry you unstar here stays dimmed in the list and keeps its place). The saved copy, never the
   conversation, is what is spoken; a tool call and a partly saved copy are skipped.
+- **🏷 Tags.** Colour-coded tags group the list without deleting anything (`static/item-tags.js`, `opcItemTags`, loaded
+  by the sessions frame, `/m` and View; each list consults it where loaded and is exactly as it was without it). They
+  are the `item-tags` marks kind above: one Library document through the one marks client, shared by both devices on
+  the ten-second cadence, keyed by the list's own item keys or a saved view's existing `view:<root key>`; nothing about a tag is kept in the browser except the
+  positive and NOT filter chips. Picked entry keys are transient, never stored. A page asks the kind when either its rounds or ★ list mounts, or Tags is opened directly;
+  a device that has shown the tagged ★ list before (its chip choice is on record, lit or not) asks at load instead, so
+  the list's first paint already carries the chips and the filter in one pass. **The bar**, under the list's head: **🏷 Tags**, then **All**, **Untagged** and one chip per tag, each
+  with its count among the items the scope, the ★/📝 switches and the text filter admit. A lit chip shows only the
+  items carrying that tag, several lit chips any of them, **Untagged** the items with no tag yet. **NOT always wins:**
+  right-click a tag chip on desktop, or press and hold it on the phone, then choose **− NOT**. Its dashed red edge and
+  **− NOT** prefix say excluded, with its colour dot and count still visible. An item carrying any excluded tag is
+  hidden whatever positive tags it carries, even while its tag panel is open. Several NOT chips exclude any of them;
+  with no positive chips, everything except the excluded items shows. Untagged is another positive alternative and
+  the same exclusions apply. A normal click on a NOT chip makes it positive; choosing **Stop excluding** in its menu
+  makes it neutral. **All** puts both positive and NOT chips out; the count line then stops saying "N shown".
+  The choice is remembered per device in the existing `pane_stars_tags_v1` array (`!<id>` for NOT, older positive
+  arrays unchanged); a way in (`aimList`) clears both as it clears the text filter. Counts ignore both tag filters
+  and still describe the wider scope. The desktop's bar wraps; the phone's chip line slides sideways.
+  **☑ Select** reveals one checkbox per entry, on both devices. Pick entries individually, then **Tag picked**,
+  choose a tag and use **＋ Tag all N picked** or **− Untag the N picked** in the same management panel. Add changes only
+  picked entries missing the tag; remove changes only those carrying it, with the same exact **Undo** as shown-item
+  tagging and no confirmation. Other tags, stars, notes and saved copies stay. Picks survive filtering and repaints
+  within this list mount; the bar explicitly counts picks hidden by filters, and actions include them. With none picked,
+  no action falls back to all shown. **Clear** unpicks everything; **Done**, closing the list or a reload forgets the
+  selection. A pick patches its own checkbox in place, never repaints the list or writes a mark.
+  **A tagged entry** shows its chips, by name, under its heading and above its note; an untagged
+  entry gains no element, and the phone's one-line row is unchanged. **To tag an entry:** its ⋯ → **🏷 Tags** (the top
+  and the bottom ⋯; on the phone the press-and-hold menu), or a press on its chips. The panel lists every tag: a press
+  puts one on or takes it off at once (no Save, no question), and a name typed under them makes a new tag, with a colour
+  no other tag uses, already on that entry. Under a lit chip the entry stays listed while its panel is open and leaves
+  only when the panel closes, so several tags can go on (NOT still hides it at once). **Desktop hover:** dwell briefly
+  over an entry to open that same panel without a menu, its current tags checked. It disappears when you scroll or
+  leave it without using it; moving from the entry into the card keeps it open. A press or keyboard interaction inside
+  makes it persistent while you scroll, with **Close** and Escape. Toggling and New tag apply at once; there is no Save
+  or expiry timer. Explicit menu/chip entrances remain persistent. The phone keeps its entry-head hold menu unchanged.
+  **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
+  in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
+  **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
+  **Undo** that restores the intended tag's membership with inverse partial commands, preserving other tags even when another device added them meanwhile; in Select mode these same commands use picked keys) and **Delete tag** (asked once, naming how many entries it comes
+  off, counting chat items and saved views separately; entries, stars, notes and versions stay). Definitions are shared:
+  rename and recolour apply in all three surfaces. Each catalogue still counts only its own pool. Zero-count tags
+  stay visible and usable in the same alphabetical order, including lit and NOT choices; there is no hidden second
+  vocabulary. Read Aloud walks the ★ list as its chips leave it. Tags stay with an
+  item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
+  copy. **Rounds tagging:** every settled message or reply row with a stamped item key offers **⋯ → 🏷 Tags**, starred
+  or not, on desktop and phone. Its coloured chips reopen that same panel, and desktop dwell opens the same hover card.
+  The phone's row hold still reads the whole message; use its visible **⋯** for Tags. The card explains that tagging
+  does not star the turn or save a copy: ★ Starred can find it by tag once it is starred, or while it keeps a saved note.
+  Unstar, restar, trimming and archiving do not remove assignments, but a never-starred tagged turn does not acquire
+  its own saved body or a global backlog entry. Rounds keep their chronological rows, existing ★ filter and unread
+  coverage; the ★ pane's positive/NOT filters, chip bar and Select mode do not filter or select rounds. The rounds
+  card can manage the same definitions but never bulk-tags a hidden ★ selection. Chips update through the existing
+  keyed rounds painter; there is no per-row request or new poll. **Activation for rounds tagging and the removed
+  32-tag bound:** the Manager's guarded pane-server restart, then a reload of desktop and `/m`; no worker restart.
+  A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
+  multi-select and the hover card need only a reload of the desktop App and `/m`, no new server restart. The original
+  `item-tags` kind must already be served; an older server's 404 hides tags for that page until reloaded after its restart.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
   with ★ Starred beside it; the phone goes to Chat, and the ★ tab comes back to the list), without ever changing the Send
@@ -3284,7 +3392,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
   the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
   ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ or Manager row click in the list, another
-  conversation or Use as Send / Refine target. The key is located in the exact destination reader before its window
+  conversation or Use as Send / Refine target. Both devices carry the one turn grammar's optional `pressedAt`: a Show
+  whose press is older than the page's latest press is dropped before it opens, scrolls or flashes anything. The key is located in the exact destination reader before its window
   is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
@@ -3728,6 +3837,49 @@ and read by ElevenLabs in a pop-over player.
   running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
+- **Phone audio output:** **Loud speaker** beside the transport, and the same switch in **Refine setup → Read Aloud**
+  and the player's **⚙**, defaults to the loud speaker. The choice is kept only in this browser
+  (`pane_read_aloud_route_v1`), not shared with other devices or origins. Every body part, lead-in and countdown cue
+  requests the chosen Audio Session policy; returning to the foreground restores it too. Before speech, the recorder
+  releases every held microphone track and closes its AudioContext. If a recording is still active or paused, it
+  finishes without sending; the final chunk still reaches its captured draft and Refine normally. The next 🎙 tap
+  acquires a fresh stream in recording mode; ordinary dictations without intervening playback still reuse their stream.
+  **Earpiece requested** uses a genuine labelled receiver output when `enumerateDevices()` exposes one and the audio
+  element supports `setSinkId` (newer Safari), with `play-and-record`; it never acquires a microphone for this.
+  Otherwise it makes only a best-effort session request: iOS may keep the loud speaker. **Output details** below the
+  player's output/voice row (the ordinary caption in settings) distinguishes
+  an accepted receiver sink from a missing or refused one; none of these APIs detects where sound actually comes out.
+  **Loud speaker** clears any explicit receiver sink and requests `playback`; connected headphones or Bluetooth can take priority. A missing API or a refused request is
+  stated in those details, never disguised as confirmed physical routing and never a refusal to play. Both choices
+  remain available. Reload `/m` for these browser assets; no server restart is needed.
+- **Live voice audition:** the named account dropdown sits to the right of **Loud speaker / Earpiece requested** on
+  the phone, replacing its caption, and below the transport on desktop. Choose while listening to hear the same saved
+  words in that voice after synthesis, without closing, rewriting or seeking manually. It keeps the current block and
+  maps your fraction through that block onto the new voice's measured duration; old-voice durations are discarded.
+  The selected option and inline line distinguish the active reading voice, a pending switch, a failure and a separately
+  saved future preference. Rapid choices take effect immediately as requests; the newest wins late audio or errors.
+  A paused reading stays paused. Pause, Stop and close win a pending switch. A failed switch restores the previous
+  voice and place paused; choose again or press Play. A failed preference save is reported separately and does not
+  prevent the current audition. No confirmation or cost warning is added.
+  The choice saves through the same private voice preference as all Read Aloud settings and updates mounted settings
+  dropdowns. Only this direct player control re-voices current speech; the global and player's ⚙ settings remain
+  save-only. An explicit audition carries through internal sections, Read & next, Next unread, Auto-play and the ★ items
+  walk, including warmed audio. A fresh player opened on a saved reading still uses its captured voice until an explicit
+  switch. Text, captured voice/generation, other devices and unrelated readings are not replaced. Old-voice MP3s remain
+  available within the existing LRU cache. Reload the pages after the guarded pane-server restart for this update;
+  native iPhone timing and sound still require device acceptance.
+- **Block continuity after an interruption:** normal next blocks request playback on the same unlocked element without
+  waiting for a delayed metadata event; nonzero seeks still wait for their exact position. A queued old-source pause
+  cannot overwrite the state of a new block already playing. Returning to the foreground or restoring the page retries
+  an interrupted part at its current position, not from the beginning; it never restarts a deliberately paused, stopped
+  or closed reading. Native Media Session Play, Pause and Stop use those same intents. An interrupted optional lead-in
+  is skipped so it cannot hold the body; playlist completion and read marks still require a genuine played end.
+  There is no replay timer. If iOS refuses the recovery play, the status says so and ▶ retries.
+  A rewrite pass's existing time budget counts visible-page time, not a locked or backgrounded page's suspended time;
+  the same producer continues its next pass rather than regenerating earlier speech. Visible stalls still time out,
+  and Cancel/Regenerate still abort deliberately. This cannot recover a page iOS has evicted or a provider stream it
+  has actually destroyed; saved partial readings and their error remain available. Reload the phone or desktop page
+  to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
   the start and Close Contents (Esc closes Contents first). Each topic addresses the exact first tap block carrying
@@ -3754,8 +3906,8 @@ and read by ElevenLabs in a pop-over player.
   opted-in outer policy; explicit Read & next still works without proving every earlier section was heard.
 - **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
   default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel** and says
-  "Next unread in five seconds." (the pane server's ElevenLabs voice: an ordinary saved reading under one fixed key,
-  `read-aloud-cue` / `next-unread-v1`, saved and synthesized once for every device, its MP3 then kept in the page; played
+  "Next unread in five seconds." (the pane server's current ElevenLabs voice: cached by the exact text and synthesis
+  voice across devices, requested again for each cue so a changed voice is not shadowed by an old page clip; played
   in the same unlocked audio element; Cancel stops the cue and the countdown together), then goes on
   exactly as ✓ Read & next does (that reply marked read, the next unread by the same rule and notice; with none left it
   marks it read and says "All read" at once, and stops). Only a genuine end counts (`createPlayer` `view.ended`: the last
@@ -3849,14 +4001,16 @@ and read by ElevenLabs in a pop-over player.
   overrides, not Refine's. Then **↻ Regenerate**; a page reload alone does not update an overridden prompt or saved reading.
   The desktop Prompt editor can still restore/edit each part separately.
 - **Saved results:** on the pane server, `~/.local/state/opencode-companion/read-aloud/` (`items/<id>.json`: the text,
-  its parts, the voice and how it was made; `audio/<id>/<n>.mp3`), keyed by backend + conversation + message + part
+  its parts, the voice and how it was made; `audio/<id>/<n>.mp3`, with explicit voice variants at
+  `audio/<id>/v/<synthesis identity>/<n>.mp3`), keyed by backend + conversation + message + part
   (`text` or `thinking:N`). A long turn's reading is saved pass by pass (`POST` with `run`, `segment`, `done`: an
   incomplete item that grows; each pass gets its own parts, the first one short, and parts never move, so a replay reuses
   every MP3); one whose rewrite stopped part-way (a closed page, a failure, Cancel) is rewritten again on the next click,
   and a pass from a run that was replaced meanwhile (another tab) is refused. A second click replays at once; a message that changed since is flagged. Bounded: least
   recently used items lose their audio past `cache_max_mb` (default 2,048 MB), and at most 3,000 items are kept; delete the folder
   to clear it. One lazy in-memory item/audio-size index replaces the per-synthesis disk inventory. Use timestamps update
-  in memory on every read; use-only writes happen at most once a minute per item. Existing parts, voices and MP3s are not migrated.
+  in memory on every read; use-only writes happen at most once a minute per item. The index counts both original and
+  variant audio, including after restart, and item audio eviction removes both. Existing parts, voices and MP3s are not migrated.
 - **ElevenLabs is called by the server only** (`read_aloud.py`), with the widget's request: Multilingual v2,
   stability 0.5, similarity 0.75, speed 1.2. New parts never merge paragraphs; a long paragraph splits at sentence/word
   boundaries up to 600 characters (or `chunk_chars` if smaller), with its headings attached to its first piece. A short
@@ -3877,11 +4031,19 @@ and read by ElevenLabs in a pop-over player.
   medium, high, xhigh, max), chosen independently of the model and saved in the same file; each provider receives it
   exactly as Refine sends that level, and the rewrite's time limit scales with it. **ElevenLabs API key:** paste to set or replace it; it is written to
   `elevenlabs.json` (mode 600) and only its last four characters come back; **Test** makes one subscription read (no
-  characters billed) and says OK with the usage, or why not. **Voice:** your account's voices, read only on **↻ Load
-  voices** (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`).
+  characters billed) and says OK with the usage, or why not. **Voice:** a named account-backed dropdown. Opening this
+  section reads the saved choice and automatically loads an uncached account list; **↻ Load voices** refreshes it
+  (with the account's speech models; cached per key in the state folder's `elevenlabs-catalog.json`). A failed or
+  malformed list leaves the saved choice and last-good options intact and says so beside the dropdown. The private
+  `configPath` is shown there: voice id/name are real preferences in `~/.config/opencode-companion/elevenlabs.json`,
+  alongside the server-only key, not a second Engine Room settings system or a browser-only default.
   **Speech model:** the account's TTS models, else a fixed list; default `eleven_multilingual_v2`. A new voice or model
-  applies to readings made from then on (a saved reading keeps the voice it was made with; ↻ Regenerate re-reads it).
-  ElevenLabs is called only on Test, ↻ Load voices and playback.
+  applies to readings made from then on. Opening a saved reading keeps its captured voice; the direct player dropdown
+  can switch that reading live without Regenerate. Changing a settings dropdown never interrupts current speech,
+  deletes a reading or rewrites it automatically. Newly requested
+  lead-ins and countdown cues use the current choice through the server's text/voice cache; old legacy cue items stay
+  untouched, but no page-global clip can hold their old voice over a successful save. Account reads occur on Test or
+  catalogue load/refresh; synthesis occurs only for playback.
   **Spoken lead-ins** is separate and origin-local (`pane_read_aloud_lead_ins_v1`, `on`/`off`, default on even when
   storage is unavailable), alongside the existing local rate and default-off Auto-play opt-in. It speaks known raw
   reading date/time, transition, document last-change/name and section n/N/title facts, never a date guessed from
@@ -3912,14 +4074,19 @@ and read by ElevenLabs in a pop-over player.
   - **Cue clips:** POST `{schemaVersion: 1, text}` (nonempty, at most 240 characters) returns one MP3 with the audio route's
     `X-Read-Aloud-Cached` and `X-Read-Aloud-Seconds` headers. Exact text plus voice/model/settings/output format shares
     one synthesis across devices and restarts; a renamed voice or API-key change reuses it. Today's Auto-play cue and
-    its fixed key remain compatible; structured lead-ins use this route, shortening optional labels to fit, never body words.
+    its old fixed-key items remain untouched; all current cues use this route, shortening optional labels to fit, never body words.
   - **Captured audio:** `POST /api/read-aloud/audio` keeps `{schemaVersion: 1, id, chunk}` and accepts optional
     `generation: {createdAt, sourceHash}` (the saved item's finite numeric timestamp and 64 lowercase hex source hash).
     Player loads/refetches always send both captured fields; the store checks them before synthesis or a cached return
     and rejects replacement across synthesis too. A different timestamp is a different generation even with the same
     id/source hash: HTTP 409 `replaced`, not replacement MP3 bytes. Same-generation appends, ordinary refetch and MP3/cache/
     seconds headers are unchanged. Old unpinned callers, preparation's cache warm and both cue paths keep their existing
-    interfaces; no saved key, part, voice/audio format, index or cache owner changes.
+    interfaces. Optional `voiceId` explicitly re-voices one part with the captured model, voice settings and output format;
+    it does not update the saved voice or text generation. Each synthesis identity has its own cached MP3 and flight;
+    selecting the captured voice reuses its ordinary part. Response duration/cache headers describe the requested voice,
+    while item chunk metadata continues to describe the captured voice. The current player and its warm preparation
+    carry an explicit audition voice; ordinary callers omit it and replay the original. Another device's pinned reading
+    is not invalidated by a voice switch. Both cache paths retain the same LRU owner and genuine replacement checks.
 - **Document sectioner API and player admission:** `static/read-aloud-doc.js` exports `globalThis.opcReadAloudDoc`.
   The phone and desktop conversation pages load it before the existing player for native long-source admission. It owns
   no player, DOM or shell bridge; this does not add a live View opener/host. `section(text, {gatheredTags: false})` synchronously
@@ -4640,8 +4807,26 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
    the newest trail; equal text is a note no-op, not whole-write permission. An old, unreloaded deliberate Save again with
    those identical ambiguous bytes may therefore not recapture its trail, including on equality. Its successful reply
    does not prove that trail update: the server cannot infer intent. A missing entry still accepts whole creation/Undo.
-   Removing a saved view or Recent root, and combined item
-   unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
+  Removing a saved view or Recent root, and combined item
+  unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
+- **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor, partial bulk commands and hover card used by
+  ★ Starred and Rounds, not another metadata channel. Each saved card's new **⋯ → 🏷 Tags**, or its coloured chips,
+  tags that view immediately on desktop and phone; tagging never opens it or changes its frozen trail, note, versions
+  or ★. The bar's positive chips OR together; right-click a chip on desktop, or press and hold one on the phone,
+  then **− NOT** excludes any view carrying it, even while its editor is open. **Untagged** is another positive
+  alternative; **All** clears positive and NOT choices. Counts follow this saved list's text filter, before tag filtering.
+  Views and turns share definitions: create, rename, recolour and delete here affect the same vocabulary elsewhere,
+  and zero-count definitions remain visible in name order. The delete confirmation counts both kinds separately.
+  **☑ Select** picks saved cards for the existing shown/picked bulk path and inverse Undo; unrelated tags survive
+  concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. Desktop dwell
+  opens the same preview: leaving or scrolling dismisses it until used, after which Close or Escape closes it alone.
+  On the phone use ⋯ or chips; card holds gain no new behavior. View's positive / NOT choices are remembered in
+  `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
+  Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
+  `view-saved.json`, and survive Unstar, Undo, Save again and note/version edits. An unfiltered tag arrival patches
+  only matching chips; an unchanged saved-card projection keeps its existing nodes and notes. No per-row request,
+  new poll or saved-value migration. **Activation:** the Manager's guarded pane-server restart, then reload desktop
+  and `/m` (View is a frame in each); a reload alone cannot teach the old server the accepted `view:` form.
 - Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
   `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
   shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
@@ -4668,7 +4853,8 @@ never a multi-parcel estate, slice group, tags, symbols or lens selection. One r
 then a ⚓ Dock whose title begins with `Manager-Session-NNN` (optional `-x` sub-session suffix). Only a leading
 `[ap:…]` is a node's own AP-ID; AP or Manager tokens merely mentioned in a title never decide ownership.
 It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
-the Send target, drafts, View history, Recent roots and saved views alone. Several seats prefer the newest proved write
+the Send target, drafts, View history, Recent roots and saved views alone. It stamps its press before the writer
+read, so a conversation chosen while it waits is never covered by its slower answer. Several seats prefer the newest proved write
 to this AP, else the newest seat; several Conductors prefer the latest created by the AP's creation time, else the newest.
 An ambiguous match says so; no match or an unavailable reader says so on View's quiet line, including in Maximized, never
 a dialog. OpenCode can flash the exact successful writing tool call when its recorded target or created identity proves
@@ -5068,8 +5254,11 @@ tap it again (▴) to shrink it. Changes to the text never change the height of 
 entries, chart key and range, tinted fixed-width time spans, names and progress. The composer and setup are hidden only
 in this view, with their drafts and Manager selection kept. Tap an entry for the desktop hover's full Programs details:
 its uncropped name, status, progress, times and active sessions. **View session** there reads the same chosen session in Chat.
-Press and hold an entry for **Details · View session · Star / Unstar · Pin / Unpin · Show in Programs** and,
-when it has a session note, **View note** in the shared Edit Note window. Show in Programs reveals the same entry without
+Every entry has a visible **⋯** (press and hold opens that same menu) for **Details · View session · Star / Unstar ·
+Pin / Unpin · Show in Programs** and, when it has a session note, **View note** in the shared Edit Note window.
+Programs also have their existing Seal / Seal and accept / Unseal controls and **☑ Select** for the shared program
+bulk-selection bar, including Unstar's Undo and queued seal progress / Cancel, as described under *▾ Running*.
+Show in Programs reveals the same entry without
 opening its conversation. A scroll or lift before the hold cancels it; the hold's following tap does not replace the menu.
 Chart and color-key taps still open their own details. Close, a second tap, an outside press or Escape dismisses a pop-up.
 An existing freestanding session note adds one yellow, ellipsized line under its progress, in both Running and Recently
@@ -5179,11 +5368,13 @@ block, table, board or rule (never inside its scroll area). On the phone its tar
 tall, the lower 12 px lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
 switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
 other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
-first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
-phone, `managerConversation` on the desktop: the selected Manager, a viewed session opened as a Manager, or its 📦
-History copy): a Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
-nothing unread and keeps the pill grey (its amber and pulse unchanged), and so does any conversation whose role cannot
-be told; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
+first time the pane served it) count as read. **Only Manager conversations have read state**, and only from the
+conversation's recorded role facts on both devices (`managerChat` on the phone, `managerConversation` on the desktop
+read `roleFacts.isManager`): the server's recorded role decides — never a label, a title, the way it was opened or a
+Send capability — so a selected Manager, a viewed session and its 📦 History copy answer by what is recorded for them. A
+Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
+nothing unread and keeps the pill grey (its amber and pulse unchanged), and a conversation whose recorded role is
+unknown is not a Manager either; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
 then nothing is unread and no dot shows until its restart.
 **Each Manager conversation's row in Programs shows its unread rounds** (desktop sidebar and phone Programs, the same
 `sessions.js`; live Manager rows only, `isManagerRow`, never a worker's, Conductor's, seat's, helper's or subagent's): a
@@ -5461,7 +5652,9 @@ chips says so (*The text box under every view* below). The viewed sessions thems
 Refine or Re-check, by design (they take their instructions through their sockets, and the host refuses a Send
 to anything but a Manager). Your Manager stays selected underneath, its chip dashed, with its draft, Send receipts and Refine untouched;
 tapping that chip or ✕ brings it back as it was, and another Manager chip selects that Manager.
-Read › on a Manager simply selects it. A Claude session is read through `/api/claude/events` (checked by
+Read › on a Manager that is not the selected one opens it as a viewed session too — never a selection; its chip is
+the way to choose it. On the selected Manager it only closes an open viewer and comes back to that Manager as it was
+left. A Claude session is read through `/api/claude/events` (checked by
 its host execution, else by the transcript handle it was opened with) and its tools through
 `/api/claude/tool-record`. An OpenCode session is read through `/api/opencode/events` by its `ses_` id,
 and its tools through **`GET /api/opencode/tool-record?id=…&callRef=…&fileEpoch=…`**, which re-checks
@@ -5538,7 +5731,8 @@ routine Refine and Send notes, a Manager switch, a caveat, an error), with the c
 beneath it at xhigh or max, goes to **⋯ → Status messages** only, and the text box itself shows the
 Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
-is solid green for two seconds; then nothing. It follows the Send's real receipt (a lost reply keeps it
+is solid green for two seconds; then nothing (the host's answer that it was not delivered, or may not have
+reached the Manager, stops them at once, with no green). It follows the Send's real receipt (a lost reply keeps it
 on until the receipt is found), shows whichever draft is in the box (the chips' → and ✓ say which draft
 went), and works with the keyboard up or down and maximized, moving nothing and never touching the
 draft's colour ring or its refining pulse. An error (a refused, failed, uncertain or released Send, a
@@ -5601,7 +5795,17 @@ its cancel), its remaining chunks land and refine in its own draft by id (`phone
 pass runs and it sends exactly once; the pill a recording began on is never swept while its words are in flight
 (`drafts.hold`), ✕ Cancel send follows the pill on screen (tap back on a busy pill to cancel that turn), several turns
 may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
-(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`). **🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
+(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`).
+
+**Finish-and-send diagnostics:** the last 200 stage events are kept in this page's memory from load: recording and draft
+identity, selected Manager, chunk Refine outcomes, the finish choice, and whether the ordinary Send returned a stop or
+handed delivery to its receipt. No audio, dictated words or provider keys are recorded, and no dispatch behavior changes.
+After a missing automatic Send, before reloading, open **⋯ → Strip diagnostics** (the first tap starts strip recording),
+then **Copy strip diagnostics** and paste the copy for the Manager. It includes the earlier Finish-and-send trace even
+when strip recording was off. Keep the approximate time and **Status messages** too. A completed final structure pass
+alone does not prove Send ran: an unapplied chunk Refine deliberately takes a plain Finish, which still structures the draft.
+
+**🧱 The background structure pass** (Leg 5, 2026-11-24, `static/structure-pass.js`, `m.js`
 `phoneStructure`): about 9 s after a chunk lands, with no chunk, Refine or Send running on that draft (a recording is
 none of these: passes run while 🎙 keeps recording) and at least 250 new characters since the last pass (10 passes a
 draft at most, one at a time, never restarted; a draft cleared or replaced by hand counts afresh), one call reviews the
@@ -5957,6 +6161,31 @@ exercise angles, Wrap off at the right end, sideways containment and keyboard sc
 notes. It records fixture hashes, read and write receipts, exact-key presence in each scope, first usable list,
 note repaint and Show timings. These are isolated Chrome measurements, not a latency threshold, native iPhone
 evidence or a claim about cold start on real data.
+The ★ list's tags: `tests/test_item_tags.py` proves the `item-tags` kind on a scratch Library (declaration and paths,
+ the two key forms, partial merges from two devices, uncapped tag counts, the one-publication delete, a damaged document, the one
+marks route), and `--suite starred-tags` drives the actual list, tags module and marks client on a desktop and a phone
+host over an in-memory kind: the list without the module and on an older server, the bar and its counts, a row's
+  chips, positive/NOT filters and their device memory, desktop right-click and phone chip holds, individual entry
+  picking and the same partial bulk add/remove with exact Undo, the desktop hover card before and after interaction,
+  an entry's panel, the manage panel, tag-all-shown in chunks with partial Undo preserving concurrent unrelated tags,
+  U19's row identity, a way in and no write to the
+  item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of the tagged list on
+  both hosts (mount, one tag change, positive/NOT chips, one picked row and the text filter), observations only.
+`--suite rounds-tags` uses the real shared rounds painter, tags module, item menus and marks client on desktop and phone
+hosts with their actual styles: cold loading before any Starred mount, never-starred message and reply tagging, the
+saved-backlog explanation, chips, changed-key repaint and reading position, last-good / 404 behavior, desktop hover,
+phone layout and unchanged row hold, Escape, and one panel and kind serving both lists without rounds bulk actions.
+`--suite rounds-tags-scale` is opt-in evidence at 650 rounds / 1,300 visible rows with a 10,000-item tag document:
+without tags, cold delivery and settled painting, warm first paint, unchanged painting and one tag change. These are
+headless Chrome host observations, not latency thresholds or native iPhone / WebKit acceptance. The retained `rounds-list`
+suite uses real frames too, keeping its desktop half after the phone sequence rather than ending at a virtual-time horizon.
+`--suite view-tags` loads the actual View page as both device frames over inert marks transport: saved-key partial
+commands, shared definitions and zero-count chips, OR / NOT and phone holds, catalogue-local preferences across reloads,
+chips and menus that never open a view, picked bulk tagging and concurrent partial Undo, Unstar / Undo, unchanged
+card and note nodes, desktop hover, phone geometry, external definition deletion, last-good and 404 behavior.
+`--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
+with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
+preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and

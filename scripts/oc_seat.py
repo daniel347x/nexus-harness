@@ -1475,7 +1475,12 @@ def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
     A native unspecified level stays unspecified in metadata and announcements, never re-resolved from a cast file.
     The inherited actual model determines Dan's model ruling and Kimi admission before the fork.
+    `--self` is a Conductor forking itself (cmd_fork_self), never a base fork.
     """
+    if getattr(a, "fork_self", False):
+        return cmd_fork_self(a)
+    if getattr(a, "timeout", None) is None:
+        a.timeout = 540
     a.row = checked_row(getattr(a, "row", None))
     if oc_backend.is_claude_handle(a.base):
         return fork_claude(a)
@@ -2294,17 +2299,18 @@ starts where the Manager stands, against the worker's land-by; past it, a fresh 
 --allow-high-context forks anyway (check_fork_room)."""
 
 
-def check_fork_room(used: float | None, *, allow_high_context: bool, instead: str) -> None:
-    """--fork-self's one context gate on either runtime: past MANAGER_FORK_ROOM, refuse with `instead` (the runtime's
-    fresh-worker route) and the emergency flag; with --allow-high-context, one ⚠️ line naming the context, then on.
+def check_fork_room(used: float | None, *, allow_high_context: bool, instead: str, who: str = "Manager") -> None:
+    """--fork-self's one context gate on either runtime, and a Conductor's fork --self's (`who`): past
+    MANAGER_FORK_ROOM, refuse with `instead` (the runtime's fresh-worker route; a Conductor's handoff) and the
+    emergency flag; with --allow-high-context, one ⚠️ line naming the context, then on.
     An unknown reading is not a refusal: the caller warns and forks."""
     if not isinstance(used, (int, float)) or used <= MANAGER_FORK_ROOM:
         return
     if allow_high_context:
-        print(f"⚠️ forking at {used:.0%} of the Manager's window, past the {MANAGER_FORK_ROOM:.0%} limit "
+        print(f"⚠️ forking at {used:.0%} of the {who}'s window, past the {MANAGER_FORK_ROOM:.0%} limit "
               "(--allow-high-context)", flush=True)
         return
-    raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: "
+    raise SystemExit(f"❌ the {who} is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: "
                      f"{instead}, or, in an emergency, run the same call again with `--allow-high-context`. "
                      "Nothing started.")
 
@@ -2944,8 +2950,10 @@ def _entry_time(entry) -> float | None:
         return None
 
 
-def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True) -> tuple[list[tuple[dict, dict]], bool, bool]:
-    """Bash `--fork-self` calls in one transcript tail, oldest first → ([(entry, block)], any assistant tool_use,
+def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True,
+                      needle: str = "--fork-self") -> tuple[list[tuple[dict, dict]], bool, bool]:
+    """Bash calls whose command holds `needle` (`--fork-self`; a Conductor's door: `--self`) in one transcript tail,
+    oldest first → ([(entry, block)], any assistant tool_use,
     any Agent/Task tool_use). Only `assistant` entries count; main_chain skips isSidechain, while a subagent file's
     guard reads every assistant entry. Agent/Task prompts and request blobs never prove a call; TaskStop never trips
     the subagent-layout check. Widen until past `oldest` or the whole file. OSError propagates to P2's named refusal."""
@@ -2975,7 +2983,7 @@ def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True) -> 
                 seen = True
                 subagent |= block.get("name") in ("Agent", "Task")
                 command = block["input"].get("command") if isinstance(block.get("input"), dict) else None
-                if block.get("name") == "Bash" and isinstance(command, str) and "--fork-self" in command:
+                if block.get("name") == "Bash" and isinstance(command, str) and needle in command:
                     calls.append((entry, block))
         first = next((t for t in map(_entry_time, entries) if t is not None), None)
         if not start or (seen and first is not None and first < oldest):
@@ -2987,38 +2995,46 @@ def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True) -> 
 #   id=oc-seat@manager_fork_call,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one call's title-keyed proof: main-chain assistant Bash tool_use shell words hold --fork-self, exactly --title T (or --title=T), and --forklift iff requested → (entry uuid, tool_use id, run_in_background). CF-01 claim skip and 600 s age rule; poll every 0.25 s up to 120 s. An older/undated match settles up to 5 s inside that budget for the retry's entry. Before return, newer or incomparable matching subagent entries refuse; Agent/Task without the subagents folder trips a layout refusal (not TaskStop). Any transcript OSError refuses loudly with Nothing started and the fallback. No job text or task-file proof.,
+#   comment=The one call's proof, title-keyed for the Manager's door (or keyed by a ForkCallDoor: a Conductor's fork --self and its exact --return/--note words): main-chain assistant Bash tool_use shell words hold --fork-self, exactly --title T (or --title=T), and --forklift iff requested → (entry uuid, tool_use id, run_in_background). CF-01 claim skip and 600 s age rule; poll every 0.25 s up to 120 s. An older/undated match settles up to 5 s inside that budget for the retry's entry. Before return, newer or incomparable matching subagent entries refuse; Agent/Task without the subagents folder trips a layout refusal (not TaskStop). Any transcript OSError refuses loudly with Nothing started and the fallback. No job text or task-file proof.,
 # ]
 def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = False, budget: float = FORK_CALL_WAIT_S,
                       sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-                      claimed: Callable[[], set] | None = None, now: float | None = None) -> tuple[str, str, bool]:
+                      claimed: Callable[[], set] | None = None, now: float | None = None,
+                      door: "ForkCallDoor | None" = None) -> tuple[str, str, bool]:
     """The Manager's own call that started this process → (its entry's uuid, its tool_use id, whether it runs in the
     background). Match shell words for --fork-self, this exact title and kind; skip claimed calls (re-read claimed()
     for each unclaimed-looking match) and entries older than FORK_CALL_MAX_AGE_S before wall-time `now`. Old/undated
     matches settle up to FORK_CALL_SETTLE_S within the monotonic budget before the subagent guard. A newer or
     incomparable matching subagent call, a missing subagents folder after Agent/Task, or any OSError refuses loudly.
-    Polled until found or `budget`; raises SystemExit (Nothing started, the fallback chain)."""
-    def refuse(why: str) -> SystemExit:
-        return fork_call_refusal(why, forklift=forklift)
+    Polled until found or `budget`; raises SystemExit (Nothing started, the fallback chain). `door` proves another
+    door's call the same way (a Conductor's fork --self: conductor_fork_door), in its own words; None is the
+    Manager's, unchanged."""
+    if door is None:
+        def title_words(words: list[str]) -> bool:
+            return ("--fork-self" in words and ("--forklift" in words) == forklift and
+                    (f"--title={title}" in words or any(a == "--title" and b == title
+                                                       for a, b in zip(words, words[1:]))))
+        door = ForkCallDoor("Manager", "--fork-self", title_words, "`--fork-self` and exactly this title and kind",
+                            lambda why: fork_call_refusal(why, forklift=forklift),
+                            "a manager-quick or native subagent's call lives in its own transcript")
+    who, refuse = door.who, door.refuse
 
     def matches(block: dict) -> bool:
         words = _shell_words(block["input"]["command"])
-        return bool(words and "--fork-self" in words and ("--forklift" in words) == forklift and
-                    (f"--title={title}" in words or any(a == "--title" and b == title
-                                                       for a, b in zip(words, words[1:]))))
+        return bool(words and door.matches(words))
 
     try:
         path = Path(transcript) if transcript else None
         if path is None or not path.is_file():
-            raise refuse(f"the Manager's transcript is not on disk ({transcript or 'no path on its host record'})")
+            raise refuse(f"the {who}'s transcript is not on disk ({transcript or 'no path on its host record'})")
         now = time.time() if now is None else now
         oldest = now - FORK_CALL_MAX_AGE_S
         taken: set = set()
         t0, settle_until = clock(), None
         while True:
-            calls, seen, subagent = _fork_call_blocks(path, oldest)
+            calls, seen, subagent = _fork_call_blocks(path, oldest, needle=door.needle)
             if not seen:
-                raise refuse("the Manager's transcript is not in the form this script reads (its tail holds no "
+                raise refuse(f"the {who}'s transcript is not in the form this script reads (its tail holds no "
                              "main-chain assistant tool call)")
             found = [(entry, block) for entry, block in calls if block.get("id") and matches(block)
                      and ((stamp := _entry_time(entry)) is None or stamp >= oldest)]
@@ -3041,21 +3057,33 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
                             raise refuse("the subagent transcripts are not where this script reads them") from None
                         subpaths = []
                     for subpath in subpaths:
-                        for subentry, subblock in _fork_call_blocks(subpath, oldest, main_chain=False)[0]:
+                        for subentry, subblock in _fork_call_blocks(subpath, oldest, main_chain=False,
+                                                                    needle=door.needle)[0]:
                             if matches(subblock):
                                 substamp = _entry_time(subentry)
                                 if stamp is None or substamp is None or substamp > stamp:
-                                    raise refuse("a subagent of this Manager made this call (its own transcript holds "
-                                                 "it); a subagent's call never forks the Manager")
+                                    raise refuse(f"a subagent of this {who} made this call (its own transcript holds "
+                                                 f"it); a subagent's call never forks the {who}")
                     return str(entry.get("uuid") or ""), str(block["id"]), block["input"].get("run_in_background") is True
             if elapsed >= budget:
-                raise refuse(f"no Bash call holding `--fork-self` and exactly this title and kind is in the Manager's "
-                             f"own main chain after {budget:.0f}s (a manager-quick or native subagent's call lives in "
-                             "its own transcript; a call that already made a fork, or one from before this call, is "
-                             "not its proof)")
+                raise refuse(f"no Bash call holding {door.wanted} is in the {who}'s "
+                             f"own main chain after {budget:.0f}s ({door.subagents}; a call that already made a fork, "
+                             "or one from before this call, is not its proof)")
             sleep(min(FORK_CALL_POLL_S, max(0.0, budget - elapsed)))
     except OSError as e:
-        raise refuse(f"the Manager's transcript could not be read ({e})") from None
+        raise refuse(f"the {who}'s transcript could not be read ({e})") from None
+
+
+class ForkCallDoor(NamedTuple):
+    """What manager_fork_call proves for one door, in its words: `who` calls (Manager, Conductor), `needle` a command
+    must hold to be read at all, `matches` its shell words, `wanted` names that call in the not-found refusal, `refuse`
+    makes the refusal (Nothing started and the door's fallback), `subagents` says where a subagent's call lives."""
+    who: str
+    needle: str
+    matches: Callable[[list[str]], bool]
+    wanted: str
+    refuse: Callable[[str], SystemExit]
+    subagents: str
 
 
 def fork_rows(host) -> list[dict]:
@@ -3094,6 +3122,37 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
                                        and now - launched < oc_claude.UNSENT_GRACE):
             live.append(r)
     return live
+
+
+def fork_precheck(me: str, call: str, *, cap: int | None, beside: list | None = None) -> Callable:
+    """The self-fork's admission check, run by oc_claude.start inside the seat start lock (so no burst passes it
+    together): one read (fork_rows) for the base's live forks, at most `cap` of them (the Manager's door:
+    MAX_LIVE_MANAGER_FORKS; None for a Conductor's, whose one-at-a-time is doctrine, §14), and one fork per call (the
+    proved call's tool id as a fork_call label). `beside` (a Conductor's door) is filled from the same read with the
+    base's live Conductor forks, so two calls seconds apart cannot both miss each other; listing them never refuses.
+    Raises SystemExit, Nothing started."""
+    def precheck(h) -> None:
+        """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
+        rows = fork_rows(h)
+        if beside is not None:   # §6: the door only tells the base and the new fork
+            try:
+                beside[:] = [r for r in live_manager_forks(h, me, rows)
+                             if (r.get("labels") or {}).get("fork_source") == "conductor"]
+            except oc_backend.SeatError as e:
+                print(f"⚠️  this Conductor's live forks could not be listed ({str(e).splitlines()[0][:160]}); "
+                      "forking anyway", flush=True)
+        if cap is not None:
+            live = live_manager_forks(h, me, rows)
+            if len(live) >= cap:
+                lines = "\n".join(f"   {r.get('execution_id')} · {((r.get('labels') or {}).get('title') or '')[:80]}"
+                                  for r in live)
+                raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {cap}):\n"
+                                 f"{lines}\n   Wait for one, or use a fresh quick worker (--agent quick-…). Nothing started.")
+        made = [r for r in rows if isinstance(r, dict) and (r.get("labels") or {}).get("fork_call") == call]
+        if made:
+            raise SystemExit(f"❌ this call already made a fork: {made[0].get('execution_id')} (tool call {call}); one "
+                             "call makes one fork. Nothing started.")
+    return precheck
 
 
 def claimed_fork_calls(host) -> set:
@@ -3202,19 +3261,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         print(f"⚠️  the Manager's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
               flush=True)
 
-    def precheck(h) -> None:
-        """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
-        rows = fork_rows(h)
-        live = live_manager_forks(h, me, rows)
-        if len(live) >= MAX_LIVE_MANAGER_FORKS:
-            lines = "\n".join(f"   {r.get('execution_id')} · {((r.get('labels') or {}).get('title') or '')[:80]}"
-                              for r in live)
-            raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {MAX_LIVE_MANAGER_FORKS}):\n"
-                             f"{lines}\n   Wait for one, or use a fresh quick worker (--agent quick-…). Nothing started.")
-        made = [r for r in rows if isinstance(r, dict) and (r.get("labels") or {}).get("fork_call") == call]
-        if made:
-            raise SystemExit(f"❌ this call already made a fork: {made[0].get('execution_id')} (tool call {call}); one "
-                             "call makes one fork. Nothing started.")
+    precheck = fork_precheck(me, call, cap=MAX_LIVE_MANAGER_FORKS)
 
     from claude_headless.controls import compare_model
     if compare_model(choice["model"], now["model"]) != "match":
@@ -3300,6 +3347,450 @@ def settle_packet(fork: "ManagerFork", *, announce: bool = False) -> None:
         print(f"   saving {fork.eid}'s held-back reads before this call returns (up to "
               f"{oc_fork_packet.FORK_PACKET_WAIT_S + 5:.0f} s)", flush=True)
     saver.join(oc_fork_packet.FORK_PACKET_WAIT_S + 5)
+
+
+# ------------------------------------------------------------------------------------ a Conductor forks itself
+
+CONDUCTOR_FORK_OPENCODE_RELEASED = False
+"""Rulings R3 and R12 ([ap:Q5N5IY], [ap:H1MAS7]): while False, an OpenCode Conductor's `fork --self` is refused in plain
+words at start_conductor_fork's runtime split (exit 1, Nothing started) and calls nothing in oc_manager_fork; the
+build's Conductor sets it True in one small commit when it releases U2's door (contract [ap:CCKOJZ] §9.2, §13)."""
+
+CONDUCTOR_FORK_ROOM_INSTEAD = "hand off: your successor forks with a fresh window"
+"""What a Conductor past MANAGER_FORK_ROOM is told (§9.4), in check_fork_room's refusal."""
+
+_AP_HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]")
+
+
+def conductor_fork_refusal(why: str) -> SystemExit:
+    """A refusal of a Conductor's own fork --self before any fork (§9.10 item 5, §10): Nothing started, and the
+    fallback, which is today's: the Conductor handles the return itself."""
+    return SystemExit(f"❌ fork --self: {why}. Nothing started. Handle the return yourself, as before the Conductor "
+                      "fork, and say so in one line of the state page.")
+
+
+def _flag_values(words: list[str], flag: str) -> list[str]:
+    """Every value a shell word list gives `flag` (`--flag V` or `--flag=V`), in order."""
+    values = []
+    for i, word in enumerate(words):
+        if word == flag and i + 1 < len(words):
+            values.append(words[i + 1])
+        elif word.startswith(flag + "="):
+            values.append(word[len(flag) + 1:])
+    return values
+
+
+def conductor_fork_door(returns: list[str], note: str | None) -> ForkCallDoor:
+    """manager_fork_call's proof for a Conductor's call: shell words `fork` and `--self` with exactly these --return
+    words, in order, and exactly this --note (none when it has none); the refusal names a Conductor's fallback."""
+    def matches(words: list[str]) -> bool:
+        return ("fork" in words and "--self" in words and _flag_values(words, "--return") == list(returns)
+                and _flag_values(words, "--note") == ([] if note is None else [note]))
+    return ForkCallDoor("Conductor", "--self", matches, "`fork --self` and exactly these --return and --note words",
+                        conductor_fork_refusal, "a native subagent's call lives in its own transcript")
+
+
+def _fork_returns(row: dict) -> str:
+    """A Conductor fork's returns as its labels carry them (R9: one space-separated string), for a line: `[ap:X],
+    [ap:Y]`, or `a note` for a --note-only fork."""
+    handles = str((row.get("labels") or {}).get("returns") or "").split()
+    return ", ".join(handles) if handles else "a note"
+
+
+def _fork_since(row: dict) -> str:
+    at = row.get("first_launched_at")
+    return time.strftime("%H:%MZ", time.gmtime(at)) if isinstance(at, (int, float)) else "an unknown time"
+
+
+# @beacon[
+#   id=oc-seat@conductor_fork_prompt,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A Conductor fork's one first message, contract [ap:CCKOJZ] §9.6 as written (LOCK, ruling R7), sent alone (no packet, no result page, no quick-worker doctrine): who it is and whose, its returns and note, 📥 When a worker returns or (quick, by the root's policy.profile) ⚡ QUICK PROGRAM's For the Conductor step 5 and The next worker with quick_state for ConductorState, the three differences, the account's form, and the Beside you line while another fork of its base is live. One symbol for both runtimes (ruling R12).,
+# ]
+def conductor_fork_prompt(*, sid: str, base: str, n: int, program: str, returns: list[str], note: str | None,
+                          quick: bool, beside: list[str] = (), runtime: str = "claude") -> str:
+    """The text of §9.6 for fork `sid` of Conductor `base` (-`n` of `program`), its wrapped lines joined: a full
+    program's, or the quick variant (`quick`: the root's policy.profile now, never the base's immutable quick_program
+    label). `beside`: one `‹id› is handling ‹its returns› since HH:MMZ` per other live fork of this base. `runtime`
+    (claude | opencode) spells the text for that runtime's tools through _native; §9.6 names no runtime's tool, so
+    both read the same today."""
+    if runtime not in ("claude", "opencode"):
+        raise ValueError(f"runtime {runtime!r}: claude or opencode")
+    state = "`quick_state`" if quick else "ConductorState"
+    how = ("⚡ QUICK PROGRAM [ap:XUWU84] says (*For the Conductor* step 5 and *The next worker*)" if quick else
+           "📥 When a worker returns [ap:IFLO88] says")
+    text = (
+        f"You are a CONDUCTOR FORK (session {sid}) of {base}, Conductor -{n:03d} of {program}, copied just after the "
+        "call that started you. Everything above is that Conductor's conversation, and you hold it as your own: its "
+        "Toolkit reading, its program, its accounts of earlier returns and everything said to it. You are the "
+        "Conductor for one piece of work, and then you end.\n\n"
+        f"The work: handle what the call above named. Returns: {', '.join(returns) if returns else 'none'}. "
+        f"Note: {note if note else 'none'}. Do what {how}, all of it, exactly as you would in your own turn and with "
+        "the authority you hold: read what came back, rule and record what the DECISION block requires, persist "
+        "Ledger items, write the next socket (its dispatch, a prompt author's socket with its prompt_for, or the "
+        f"prompt itself), and update {state} and the card's progress line.\n\n"
+        "Three things differ from your own turn.\n"
+        f"1. Your copy of {state} is as old as the base's last read of it. Read the page as it stands before you "
+        "rely on it or edit it, and edit it by targeted edits, never by replacing the note. Read again, by need, any "
+        "page an account above says has changed since.\n"
+        "2. You start nothing that outlives you and wait on nothing but your own short legwork: no oc_seat.sh "
+        "dispatch, fork, quick or resume, no relay start or resume, no map refresh, no registry, no self-resume, no "
+        "steer, no question to the Manager. Write the in_flight row of every seat that must start (status: starting) "
+        "and a next_step that holds the commands; the base runs them. A helper or a quick check you need in order "
+        f"to decide is yours to start and collect in the foreground (--parent-seat {sid}).\n"
+        "3. You end with your account to the base, as your last message, and then you stop. The call above took "
+        "effect and you are its result: never run it, or any fork --self, again. Anything in the conversation after "
+        "that call is the base's, not yours.\n\n"
+        "Your account, written as you would end a turn: what came back and what it means · Decided (each ruling, "
+        "with its DECISION) · Wrote (every page you created or changed, by handle) · Still running, and what to "
+        "expect · For the Manager or Dan (a question with your recommendation, or none) · Doubts (or none) · Read "
+        "again and again (a Toolkit page later returns will need too, or none) · Run now: a fenced block, one exact "
+        "command per line, in order, each with what it starts and whose in_flight row takes its id; then \"Then:\" "
+        "what follows each return. It says nothing the pages do not hold.")
+    if beside:
+        text += f"\nBeside you: {'; '.join(beside)}. Read {state} again just before each edit."
+    return _native(text, runtime, tools=False)
+
+
+def root_is_quick(program: str) -> bool:
+    """Whether the program root's `policy:` block says `profile: quick` now (one read; oc_common.quick_policy): the
+    first message's variant. Never the base's `quick_program` label, which stays true after a promotion."""
+    async def read() -> str:
+        async with Workflowy() as wf:
+            return (await wf.read_note(program))[1]
+    return quick_policy(asyncio.run(read())) is not None
+
+
+class ConductorFork(NamedTuple):
+    """A Conductor fork the one call started: its id, the creating call's tool_use id, whether that call runs in the
+    Conductor's background (then the call itself is the fork's doorbell)."""
+    eid: str
+    tool_use_id: str
+    background: bool
+
+
+# @beacon[
+#   id=oc-seat@start_conductor_fork,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, which also reads the beside list there, oc_claude.start with fork_self_binding and the first message composed after the lock). An OpenCode Conductor's call is wired to oc_manager_fork.start_conductor and still dark: refused while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refused in plain words, Nothing started: no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
+# ]
+def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
+                         allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
+    """Fork the calling Conductor where it stands, printed as soon as the host has registered the fork. The Conductor
+    is found from this process's environment (CC_CONTEXT_EXECUTION_ID; CC_CONTEXT_BINDING proves the call comes from
+    inside it); it must be its program's live bound Conductor (oc_common.current_conductor). Its program and number
+    come from its own labels (program_core, registry_n), the first message's variant from the root's policy.profile.
+    No socket, no job text, no Workflowy write. Returns ConductorFork. Raises SystemExit, or oc_backend.SeatError (5
+    unknown launch outcome, 6 quota, 8 no usable host); the seat cap (7) never applies to a Conductor fork."""
+    env = os.environ if environ is None else environ
+    if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
+                                          oc_doorbell.nearest_runtime(env) == "opencode"):
+        if not CONDUCTOR_FORK_OPENCODE_RELEASED:    # R3: refused here, nothing in oc_manager_fork is called
+            raise SystemExit("❌ fork --self: the Conductor fork is not released on OpenCode yet; read the return "
+                             "yourself, as before. Nothing started.")
+        from oc_manager_fork import start_conductor     # U2's door: the Manager's native door, widened
+        return start_conductor(returns=returns, note=note, variant=variant, allow_high_context=allow_high_context,
+                               environ=env, seat=sys.modules[__name__])
+    me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
+    if not me or not binding:
+        raise SystemExit("❌ fork --self runs only inside a Claude Code Conductor's own turn (no native calling-session "
+                         "environment). Nothing started.")
+    try:
+        host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
+        if not (oc_claude.host_manager_forks(host) and oc_claude.host_conductor_forks(host)):
+            raise oc_backend.SeatError("❌ this Claude host predates Conductor forks (its health has no "
+                                       "`conductor_fork`): they activate at the next guarded host restart; read the "
+                                       "return yourself. Nothing started.", oc_backend.EXIT_NO_HOST)
+        record = host.call("state", execution_id=me)
+    except oc_backend.SeatError as e:
+        if "Nothing started" in str(e):
+            raise
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
+    role, own = record.get("role"), record.get("labels") or {}
+    if role != "conductor":
+        if role == "Manager":
+            why = (f"{me} is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title "
+                   "\"‹what›\"`")
+        elif own.get("kind") == "fork" or record.get("forked_from"):
+            why = (f"{me} is a fork, and a fork never forks: write the in_flight rows and the next_step; the base "
+                   "runs them")
+        else:
+            why = (f"{me} is a {role} session; a worker or lead seat starts helpers with `oc.sh seat quick … "
+                   "--parent-seat` and its own id")
+        raise SystemExit(f"❌ fork --self is a Conductor's own: {why}. Nothing started.")
+    core, n = own.get("program_core"), own.get("registry_n")
+    if not (isinstance(core, str) and core and type(n) is int and 1 <= n <= 999):
+        raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
+    program = f"[ap:{core}]"
+    try:
+        bound = asyncio.run(current_conductor(program))
+    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
+        raise conductor_fork_refusal(f"the registry of {program} could not be read "
+                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
+    if not bound or bound[0] != me:
+        raise conductor_fork_refusal(f"{me} is not the live Conductor {program}'s registry binds ("
+                                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else
+                                        "it has no live row") + ")")
+    now = oc_claude.current_settings(record)
+    try:
+        choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=variant or now["effort"])
+        entry, call, background = manager_fork_call(record.get("native_transcript_path_expected"), "",
+                                                    claimed=lambda: claimed_fork_calls(host),
+                                                    door=conductor_fork_door(returns, note))
+    except oc_backend.SeatError as e:
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
+    ctx = oc_claude.context_report(host, me, record)
+    used = ctx.get("fraction_used") if ctx.get("ok") else None
+    check_fork_room(used, allow_high_context=allow_high_context, instead=CONDUCTOR_FORK_ROOM_INSTEAD, who="Conductor")
+    if not isinstance(used, (int, float)):
+        print(f"⚠️  the Conductor's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
+              flush=True)
+    try:
+        quick = root_is_quick(program)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
+        raise conductor_fork_refusal(f"the root note of {program} could not be read for its policy.profile "
+                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
+    beside: list[dict] = []   # filled inside the start lock (fork_precheck), read by the first message and announce
+    target = record.get("context_target")
+    if not isinstance(target, (int, float)):   # R6: the base's Conductor target, 0.70 for Claude Opus
+        window = ctx.get("window_tokens") if ctx.get("ok") else None
+        target = profile_target(context_profile(choice["model"]),
+                                window if isinstance(window, int) and window > 0 else 1_000_000, role="conductor")
+    eid = oc_claude.new_execution_id()
+    labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
+              "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
+              "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
+              "returns": " ".join(returns), "variant": choice["effort"], "model_ref": choice["model_ref"]}
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                          default="CONDUCTOR.fork")))
+    def prompt() -> str:   # composed by oc_claude.start after its lock, from the in-lock beside list
+        return conductor_fork_prompt(sid=eid, base=me, n=n, program=program, returns=returns, note=note, quick=quick,
+                                     beside=[f"{r.get('execution_id')} is handling {_fork_returns(r)} since "
+                                             f"{_fork_since(r)}" for r in beside])
+    started = []
+
+    def announce(execution_id: str, _record: dict) -> None:
+        started.append(execution_id)
+        print(f"🍴 CONDUCTOR FORK {execution_id} · fork of {me} (Conductor -{n:03d} of {program}) · "
+              f"{choice['model_ref']} · returns: {', '.join(returns) if returns else 'none'}"
+              + (" · note" if note else ""), flush=True)
+        for r in beside:
+            print(f"⚠️ beside: {r.get('execution_id')} on {_fork_returns(r)}, since {_fork_since(r)}", flush=True)
+
+    try:
+        with claude_hints():
+            res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
+                                  role="worker", cwd=record["cwd"], socket=None, program=program,
+                                  context_target=target, labels=labels, execution_id=eid, on_id=announce,
+                                  fork_from=me, fork_self_binding=binding, host=host,
+                                  precheck=fork_precheck(me, call, cap=None, beside=beside),
+                                  stamp=send_stamp_for("launch", leg=1))
+    except (SystemExit, oc_backend.SeatError) as e:
+        if not started:
+            exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
+            if exit_code == oc_backend.EXIT_UNKNOWN:
+                print(f"   ⚠️ the launch outcome is unknown: check oc.sh seat info {eid} before calling again.",
+                      flush=True)
+            elif "Nothing started" not in str(e):
+                print("   Nothing started.", flush=True)
+        raise
+    print(f"   first message {res['message_uuid'][:8]} · "
+          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
+          flush=True)
+    if not background:
+        print("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
+              "background (Bash run_in_background: true, timeout: 3600000) so that its end wakes you", flush=True)
+    return ConductorFork(eid, call, background)
+
+
+def _fork_end_lines(fork: str) -> list[str]:
+    """The cache line (HIT or MISS, oc_claude.fork_cache) and the fork's final context, read once after it ended."""
+    try:
+        host = oc_claude.connect(require_seats=False, wait=False)
+        record = host.call("state", execution_id=fork, wait=False) or {}
+        cache = oc_claude.fork_cache(record)
+        ctx = oc_claude.context_report(host, fork, record, wait=False)
+    except Exception as e:  # noqa: BLE001 — the account is printed; these two lines are a courtesy
+        return [f"   (its cache and context could not be read: {(str(e) or type(e).__name__).splitlines()[0][:160]})"]
+    return ([f"   {cache['line']}"] if cache else []) + [f"   final {oc_claude._context_line(ctx)}"]
+
+
+# @beacon[
+#   id=oc-seat@conductor_fork_exit,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=R18 ([ap:S6HN3P]): the very last line of `oc_seat.sh fork --self` and of `oc_seat.sh wait --fork` on a Conductor fork is `🍴 fork exit N`, N the process's real exit code, on every path that ends the call (0, 2, 4, 5, the refusals 1, 6, 7, 8, a crash's 1), so a call piped through tail still shows the fork's outcome. A refusal's SystemExit text and a SeatError keep their stream and wording; the code is returned unchanged.,
+# ]
+def conductor_fork_exit(run: Callable[[], int]) -> int:
+    """Run a Conductor fork's door (`fork --self`) or its bell (`wait --fork` on a Conductor fork) and end the output
+    with one line, `🍴 fork exit N`, N the exit code this process returns ([ap:S6HN3P] R18: a base that pipes the call
+    through `tail` still sees the fork's outcome). A SystemExit's text goes to stderr and gives 1, as Python would; a
+    SeatError is printed by oc_backend.report and gives its own code (5, 6, 7, 8); an unexpected error prints its
+    traceback and gives 1. The code itself is returned unchanged (an Outcome stays an Outcome)."""
+    try:
+        code = run()
+    except oc_backend.SeatError as e:
+        code = oc_backend.report(e)
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            code = e.code or 0
+        else:
+            print(e.code, file=sys.stderr, flush=True)
+            code = 1
+    except Exception:  # noqa: BLE001 — a crash still ends on its exit line, with Python's own traceback and code
+        import traceback
+        traceback.print_exc()
+        sys.stderr.flush()
+        code = 1
+    print(f"🍴 fork exit {int(code)}", flush=True)
+    return code
+
+
+# @beacon[
+#   id=oc-seat@conductor_fork_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18).,
+# ]
+def conductor_fork_wait(fork: str, *, max_s: int) -> int:
+    """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
+    printed · 2 still running at `max_s` · 4 needs attention (no account: `oc.sh seat info`, then a fresh fork with the
+    same returns and a note) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows (on
+    OpenCode do_wait's prints are held for that, and printed at once if the wait raises)."""
+    rearm = f"--fork {fork} --max {FORK_WAIT_MAX}"
+    final: list[str] = []
+    lines: list[str] = []
+    claude = oc_backend.is_claude_handle(fork)
+    if claude:
+        with claude_hints():
+            code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
+    else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
+        import contextlib
+        import io
+        held = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(held):
+                code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
+        except BaseException:
+            print(held.getvalue(), end="", flush=True)
+            raise
+        lines = held.getvalue().splitlines()
+    report = final[-1].strip() if final else ""
+    if code == oc_backend.EXIT_DONE and report:
+        print("── account ──", flush=True)
+        print(report, flush=True)
+        # On OpenCode do_wait computes no HIT/MISS line for a fork (fork_cache_account is a seat's) and no final
+        # context: its idle summary and the first new turn's cache read/write stand in for them.
+        for line in _fork_end_lines(fork) if claude else [
+                f"   {line.strip()}" for line in lines if line.startswith(f"✅ {fork} idle")
+                or line.startswith("    turn  0:")]:
+            print(line, flush=True)
+        return oc_doorbell.Outcome(0, f"🍴 Conductor fork {fork} ended: its account is above")
+    for line in lines:
+        print(line, flush=True)
+    if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
+        print(f"⚠️ needs attention: Conductor fork {fork} ended without its account. Look (`oc.sh seat info {fork}`), "
+              "then fork again with the same --return and `--note \"fork "
+              f"{fork} died on this return\"`; a second failure: handle the return yourself.", flush=True)
+        return oc_backend.EXIT_ATTENTION
+    if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
+        return rang(fork, code, wait=rearm)
+    return code
+
+
+def conductor_fork_of(sid: str, claude: bool) -> bool:
+    """Whether session `sid` is a Conductor fork (its labels or metadata: oc_backend.conductor_fork), for `wait --fork`;
+    unreadable is False (the Manager fork's bell then answers as today)."""
+    try:
+        if claude:
+            record = oc_claude.connect(require_seats=False, wait=False).call(
+                "state", execution_id=oc_claude.exact_id(sid), wait=False) or {}
+            return oc_backend.conductor_fork(record.get("labels"))
+        return oc_backend.conductor_fork((oc_get(f"/api/session/{sid}", timeout=20) or {}).get("metadata"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# @beacon[
+#   id=oc-seat@cmd_fork_self,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note "…"] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2, name locked by R1): refuses every other flag, a non-AP --return and a call with neither --return nor --note, then start_conductor_fork and the call's own wait (conductor_fork_wait): the call is the base's doorbell. Exit 0 · 2 · 4 · 5 · 6 · 8 · 1 Nothing started; on the command line its last line is `🍴 fork exit N` (conductor_fork_exit, R18).,
+# ]
+def cmd_fork_self(a) -> int:
+    """A Conductor's one background call: its fork, then the fork's account when it ends (exit codes as §9.2's)."""
+    given = [flag for flag, value in (("--base", getattr(a, "base", None)), ("--socket", getattr(a, "socket", None)),
+                                      ("--parent-seat", getattr(a, "parent_seat", None)),
+                                      ("--title", getattr(a, "title", None)), ("--no-wait", getattr(a, "no_wait", False)),
+                                      ("--timeout", getattr(a, "timeout", None) is not None),
+                                      ("--force", getattr(a, "force", False)),
+                                      ("--target", getattr(a, "target", None) is not None),
+                                      ("--model", getattr(a, "model", None)), ("--row", getattr(a, "row", None)),
+                                      ("--allow-gpt62", getattr(a, "allow_gpt62", False))) if value]
+    if given:
+        raise SystemExit(f"❌ fork --self takes only --return, --note, --max, --variant and --allow-high-context: the "
+                         "fork is this Conductor's own conversation, model and level, and the call is its doorbell "
+                         f"({', '.join(given)} given). Nothing started.")
+    returns, note = list(getattr(a, "returns", None) or []), getattr(a, "note", None)
+    bad = [r for r in returns if not _AP_HANDLE.fullmatch(r)]
+    if bad:
+        raise SystemExit(f"❌ --return takes the handle of an output that returned, \"[ap:…]\" ({bad[0]!r} given). "
+                         "Nothing started.")
+    if not returns and not (note or "").strip():
+        raise SystemExit("❌ fork --self needs at least one --return \"[ap:‹output›]\" (an output that returned) or a "
+                         "--note \"‹words›\" (a message the fork must act on). Nothing started.")
+    maximum = getattr(a, "max", None)
+    fork = start_conductor_fork(returns=returns, note=note, variant=getattr(a, "variant", None),
+                                allow_high_context=getattr(a, "allow_high_context", False))
+    return conductor_fork_wait(fork.eid, max_s=FORK_WAIT_MAX if maximum is None else maximum)
+
+
+# @beacon[
+#   id=oc-seat@cmd_forks,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) among its Claude members at any age, asked not scanned (oc_claude_view.program_members), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions with that metadata (oc_manager_fork.program_forks): id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
+# ]
+def cmd_forks(a) -> int:
+    """List the Conductor forks of one program, oldest first (contract [ap:CCKOJZ] §9.2's companion read)."""
+    core = ap_core(a.root or "")
+    if not core:
+        raise SystemExit("❌ forks takes a program root, \"[ap:ROOT]\"")
+    from oc_claude_view import observer_call, program_members
+    try:
+        with claude_hints():
+            host = oc_claude.connect(require_seats=False, wait=False)
+            rows = [r for r in program_members(observer_call(host), core).values()
+                    if oc_backend.conductor_fork(r.get("labels"))]
+    except Exception as e:  # noqa: BLE001 — a host that does not answer lists nothing, loudly
+        raise SystemExit(f"❌ forks: the Claude host does not answer ({(str(e) or type(e).__name__).splitlines()[0][:160]}"
+                         f"): the Conductor forks of [ap:{core}] are unknown") from None
+    if CONDUCTOR_FORK_OPENCODE_RELEASED:   # U2's OpenCode leg, dark with its door: native forks, `live` by status
+        from oc_manager_fork import program_forks
+        try:
+            rows += program_forks(core)
+        except Exception as e:  # noqa: BLE001 — OpenCode that does not answer lists nothing, loudly
+            raise SystemExit(f"❌ forks: OpenCode does not answer ({(str(e) or type(e).__name__).splitlines()[0][:160]}"
+                             f"): the Conductor forks of [ap:{core}] are unknown") from None
+
+    def busy(r: dict) -> bool:
+        return r["live"] if "live" in r else oc_backend.seat_busy(r)
+    if getattr(a, "live", False):
+        rows = [r for r in rows if busy(r)]
+    if not rows:
+        print(f"no {'live ' if getattr(a, 'live', False) else ''}Conductor forks of [ap:{core}]", flush=True)
+        return 0
+    for r in sorted(rows, key=lambda r: r.get("first_launched_at") or 0):
+        labels = r.get("labels") or {}
+        n, at = labels.get("conductor_n"), r.get("first_launched_at")
+        started = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at)) if isinstance(at, (int, float)) else "?"
+        print(f"🍴 {r.get('execution_id')} · base {labels.get('conductor_id') or r.get('forked_from') or '?'}"
+              + (f" (Conductor -{n:03d})" if type(n) is int else "")
+              + f" · returns: {_fork_returns(r)} · started {started} · "
+              + ("live" if busy(r) else str(r.get("state") or "ended")), flush=True)
+    return 0
 
 
 def fork_before(messages: list[dict], before: str | None, source_busy: bool | None) -> str:
@@ -4682,7 +5173,7 @@ forklift_wait = fork_wait   # the older name
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Re-arm either runtime's SID socket or fork bell (--fork, alias --forklift) without forking; preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero.,
+#   comment=Re-arm either runtime's SID socket or fork bell (--fork, alias --forklift) without forking: a Conductor fork's own bell (conductor_fork_wait, its account) or a Manager fork's (fork_wait); preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
@@ -4708,8 +5199,16 @@ def cmd_wait(a) -> int:
 
 
 def _wait_target(a, sid, claude, caller, forklift) -> int:
-    """The existing cmd_wait target dispatch, inside the Manager-only notification boundary."""
+    """The existing cmd_wait target dispatch, inside the Manager-only notification boundary. `--fork` on a Conductor
+    fork (conductor_fork_of) re-arms its own bell (conductor_fork_wait), never a Manager fork's."""
     if forklift:
+        if conductor_fork_of(sid, claude):
+            def bell() -> int:
+                if getattr(a, "doorbell", None):
+                    raise SystemExit("❌ --doorbell belongs to a Manager fork's bell: a Conductor fork's bell rings "
+                                     "when it ends, with its account")
+                return conductor_fork_wait(oc_claude.exact_id(sid) if claude else sid, max_s=a.max)
+            return conductor_fork_exit(bell)   # R18: its last line is `🍴 fork exit N`
         return fork_wait(oc_claude.exact_id(sid) if claude else sid, doorbell=a.doorbell, max_s=a.max, caller=caller,
                          keep_others=a.keep_others, force=a.force)
     bell = None
@@ -5161,12 +5660,29 @@ def main() -> int:
                    "base (stamped on the base, part of its handle). Omit = the agent file's level. Name it explicitly "
                    "whenever the cast or Brief gives one")
     c.add_argument("--label"); c.set_defaults(fn=cmd_create)
-    f = sub.add_parser("fork")
-    f.add_argument("--base", required=True, help="sb-… snapshot, cc-… native seat, or completed marked ses_… lead pre-pass; "
-                   "copy its returned id and fork the base directly for each independent job")
-    f.add_argument("--socket", required=True, help="this job's own authoritative socket, not the pre-pass's socket")
+    f = sub.add_parser("fork", help="fork a seat base (--base), or a Conductor forks itself where it stands (--self)")
+    which = f.add_mutually_exclusive_group(required=True)
+    which.add_argument("--base", help="sb-… snapshot, cc-… native seat, or completed marked ses_… lead pre-pass; "
+                       "copy its returned id and fork the base directly for each independent job")
+    which.add_argument("--self", dest="fork_self", action="store_true", help="a Conductor forks itself where it "
+                       "stands, from inside its own turn (no id: found from its own environment): ONE background call "
+                       "(Bash run_in_background: true, timeout: 3600000) with --return \"[ap:‹output›]\" once per "
+                       "return and/or --note \"‹words›\". The fork handles them as the Conductor and ends with its "
+                       "account, which this call prints: the call is the doorbell. Exit 0 account printed · 2 still "
+                       "running (re-arm: wait --fork ‹id› --max 3000) · 4 needs attention · 5 UNKNOWN · 6 quota · 8 no "
+                       "usable host · 1 refused, Nothing started (contract [ap:CCKOJZ] §9.2)")
+    f.add_argument("--socket", help="this job's own authoritative socket, not the pre-pass's socket (required with "
+                   "--base)")
+    f.add_argument("--return", dest="returns", action="append", metavar="[ap:OUTPUT]", help="with --self: the handle of "
+                   "an output that returned (repeat once per return: one fork for everything waiting)")
+    f.add_argument("--note", help="with --self: words the fork must act on (a chat message, a dead fork's id)")
+    f.add_argument("--max", type=int, help=f"with --self: seconds the call waits for the fork's account (default "
+                   f"{FORK_WAIT_MAX}); then exit 2 and the exact re-arm, and the fork runs on")
+    f.add_argument("--allow-high-context", action="store_true", help="with --self, for emergencies: fork even past "
+                   f"the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the Conductor's context")
     f.add_argument("--parent-seat", help="a lead forking a helper: its own session id (places the helper under it)")
-    f.add_argument("--title"); f.add_argument("--no-wait", action="store_true"); f.add_argument("--timeout", type=int, default=540)
+    f.add_argument("--title"); f.add_argument("--no-wait", action="store_true")
+    f.add_argument("--timeout", type=int, help="with --base: how long to wait for the fork (default 540)")
     f.add_argument("--force", action="store_true", help="fork even though another seat on this socket is still busy "
                    "(normally refused: two seats on one socket race each other in the same worktree)")
     f.add_argument("--variant", choices=VARIANTS, help="override the base's thinking level for this seat (warns: may miss "
@@ -5179,6 +5695,10 @@ def main() -> int:
     f.add_argument("--row", help=ROW_HELP)
     f.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     f.set_defaults(fn=cmd_fork)
+    fo = sub.add_parser("forks", help="a program's Conductor forks (fork --self): id, base, returns, started, state")
+    fo.add_argument("root", help="the program root, \"[ap:ROOT]\"")
+    fo.add_argument("--live", action="store_true", help="only the forks still running")
+    fo.set_defaults(fn=cmd_forks)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's socket route [ap:XUWU84]); with "
@@ -5306,7 +5826,8 @@ def main() -> int:
     w.add_argument("--fork", "--forklift", dest="forklift", action="store_true", help="the sid is a Manager fork "
                    "(cc-… or ses_…; --forklift is the older spelling): wait on it and ring as its doorbell, deciding "
                    "by what it launched (default auto: none rings at its end; one quick program as its RING line "
-                   "says; two or more at its end with every launch line). Never forks: the re-arm of a fork's doorbell")
+                   "says; two or more at its end with every launch line). Never forks: the re-arm of a fork's doorbell. "
+                   "On a Conductor fork (fork --self) it rings when the fork ends and prints its account")
     w.add_argument("--doorbell", choices=FORK_DOORBELLS, help="with --fork: auto (default), launch, or program "
                    "for its one quick program's stop (a full program still rings at launch)")
     w.add_argument("--tail", type=int, default=None, help="Final-message characters (default 1500; a Manager's "
@@ -5351,6 +5872,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.cmd == "quick" and not a.socket and not a.fork_self:
         q.error("the following arguments are required: --socket")   # as when argparse required it
+    if a.cmd == "fork" and not a.fork_self and not a.socket:
+        f.error("the following arguments are required: --socket")   # --base's, as when argparse required it
     if a.session:
         global _SESSION_OVERRIDE
         from oc_common import normalize_session_id
@@ -5362,6 +5885,8 @@ def main() -> int:
         with claude_hints():
             if a.cmd == "quick" and a.fork_self:
                 return oc_doorbell.manager_notice(lambda: a.fn(a), manager=True, target=a.title or "the fork")
+            if a.cmd == "fork" and a.fork_self:   # a Conductor's door: raw exit codes, no Manager notice (§9.2),
+                return conductor_fork_exit(lambda: a.fn(a))   # and its last line `🍴 fork exit N` (R18)
             if a.cmd in ("quick", "fork", "dispatch", "resume") and not a.no_wait:
                 caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
                 if note:

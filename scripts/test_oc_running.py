@@ -64,6 +64,29 @@ class Ownership(unittest.TestCase):
         self.assertEqual(o.owner("program").problem, "")
         self.assertNotIn("[ap:JOB123]", o.candidates(["fresh", "fork"]))
 
+    def test_a_conductor_fork_is_neither_a_conductor_nor_a_manager_and_belongs_to_its_program(self):
+        """A Conductor's native fork keeps the agent `conductor` (contract [ap:CCKOJZ] §9.4, U2): session_role reads its
+        `kind: fork` label first; is_manager_session refuses it by its program/fork stamps whatever its agent; it is
+        owned by its program, and its `▸` title stays out of CONDUCTOR_RE."""
+        fork_md = {"kind": "fork", "fork_source": "conductor", "forked_from": "c", "conductor_sid": "c",
+                   "conductor_id": "c", "conductor_n": 7, "program": "[ap:PROG01]", "program_core": "PROG01"}
+        title = "[ap:PROG01]-007 ▸ 🍴 Conductor fork · [ap:RET001], [ap:RET002]"
+        base = session("c", "[ap:PROG01]-007 · Real name", agent="conductor",
+                       md={"kind": "conductor", "program": "[ap:PROG01]", "conductor_n": 7})
+        fork = session("f", title, agent="conductor", md=fork_md)
+        view = ViewEntries([base, fork])
+        self.assertEqual(R.session_role(view, "f", fork), "fork")
+        self.assertEqual(R.session_role(view, "c", base), "conductor")
+        self.assertFalse(R.is_manager_session(fork))
+        for agent in R.MANAGER_AGENTS:                                   # its stamps refuse it, not only its agent
+            self.assertFalse(R.is_manager_session({**fork, "agent": agent}))
+            self.assertFalse(R.is_manager_session({**fork, "agent": agent, "metadata": {"kind": "fork"}}))
+        self.assertIsNone(R.CONDUCTOR_RE.match(title))
+        owners = R.RunningOwners([base, fork])
+        owner = owners.owner("f")
+        self.assertEqual((owner.kind, owner.identity, owner.problem), ("program", "[ap:PROG01]", ""))
+        self.assertEqual(owners.program_names, {"[ap:PROG01]": "Real name"})
+
     def test_seat_helper_native_descendant_and_legacy_conductor_link(self):
         sessions = [session("c", "[ap:PROG01]-002 · Work", agent="conductor"),
                     session("seat", md={"program": "PROG01", "kind": "seat", "conductor_sid": "c"}),

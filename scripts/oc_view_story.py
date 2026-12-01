@@ -35,6 +35,7 @@ import time
 
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
 from oc_binding import row_binding
+from opencode_parts import has_parts, message_parts, with_parts
 from oc_common import registry_from_note
 from oc_registry import ARCHIVE_KEY, live_registry, read_registry, state_record
 from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
@@ -1992,7 +1993,7 @@ def _message(message, sid, number=None):
 
 
 def _native_messages(sid, *, since=None):
-    """Native hour time filter or complete paged history; never newest five/400."""
+    """Native hour or complete history, restoring split assistant parts through opencode_parts; no newest-N scan."""
     if sid.startswith("cc-"):
         from oc_claude_view import messages
         return messages(sid)
@@ -2004,17 +2005,22 @@ def _native_messages(sid, *, since=None):
             if since is not None:
                 where += " and time_created >= ?"
                 params.append(since * 1000)
-            rows = connection.execute("select type, time_created, data from session_message where " + where + " order by seq asc", params).fetchall()
-        return [_native_row(sid, kind, created, data) for kind, created, data in rows]
+            rows = connection.execute("select id, type, time_created, data from session_message where " + where + " order by seq asc", params).fetchall()
+            parts_table = has_parts(connection)
+            return [_native_row(sid, kind, created, data,
+                                message_parts(connection, mid) if parts_table and kind == "assistant" else None)
+                    for mid, kind, created, data in rows]
     except (OSError, sqlite3.Error):
         from oc_client import oc_messages
         return oc_messages(sid)
 
 
-def _native_row(sid, kind, created, data):
+def _native_row(sid, kind, created, data, parts=None):
+    """Keep the native row's metadata shape, merging any assistant parts through the shared adapter."""
     value = json.loads(data) if isinstance(data, str) else data
     if not isinstance(value, dict):
         raise ValueError(f"Unreadable native message in {sid}")
+    value = with_parts(kind, value, parts)
     return {**value, "type": kind, "time": {**(value.get('time') or {}), "created": created}}
 
 
@@ -2028,15 +2034,19 @@ def _starts_mid_round(native, since):
 
 def _round_lead_in(sid, since):
     """OpenCode's native rows before `since` back to the last prompt or steer before it, oldest first, at most
-    LEAD_ROWS: the start of a round the hour begins inside. (messages, complete)."""
+    LEAD_ROWS: the start of a round the hour begins inside, with split assistant parts restored by opencode_parts.
+    (messages, complete)."""
     from oc_view_now import _connect
     with _connect() as connection:
         start = connection.execute("select max(seq) from session_message where session_id = ? and type = 'user' "
                                    "and time_created < ?", (sid, since * 1000)).fetchone()[0]
-        rows = connection.execute("select type, time_created, data from session_message where session_id = ? "
+        rows = connection.execute("select id, type, time_created, data from session_message where session_id = ? "
                                   "and time_created < ? and seq >= ? order by seq desc limit ?",
                                   (sid, since * 1000, start if start is not None else 0, LEAD_ROWS + 1)).fetchall()
-    return [_native_row(sid, *row) for row in reversed(rows[:LEAD_ROWS])], len(rows) <= LEAD_ROWS
+        parts_table = has_parts(connection)
+        return [_native_row(sid, kind, created, data,
+                            message_parts(connection, mid) if parts_table and kind == "assistant" else None)
+                for mid, kind, created, data in reversed(rows[:LEAD_ROWS])], len(rows) <= LEAD_ROWS
 
 
 def _read_messages(reader, sid, since=None):

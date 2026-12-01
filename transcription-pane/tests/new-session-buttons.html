@@ -13,7 +13,7 @@
   let serial=0;
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
@@ -119,7 +119,7 @@
     record('nothing selected: the ribbon has its offer, and ＋ and ↳ are still there',!!offer&&/Click here to select/.test(offer.textContent)&&seen(plus)&&seen(arrow));
     await press(plus);await until(()=>opened(newForm),'the box with nothing selected');
     record('nothing selected: ＋ still opens the real box',opened(newForm));
-    await press(plus);await api.browse(kept);await frames();
+    await press(plus);await api.browse(kept,null,null,{reload:true});await frames();
     record('fixture: the conversation is back',state.session?.uuid===newest.uuid);
 
     // Opening moves nothing behind it.

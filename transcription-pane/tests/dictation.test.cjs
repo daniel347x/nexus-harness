@@ -27,7 +27,7 @@ function element(tag = 'BUTTON') {
       preventDefault() { this.defaultPrevented = true; }, ...event }; for (const fn of handlers[type] || []) fn(e); return e; } };
 }
 
-function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' } = {}) {
+function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', sendResult, sendError, targetError = false } = {}) {
   let clock = 1000;
   const timers = [], log = { notes: [], delivers: [], fetches: [], tracks: [], contexts: [], nodes: [], awake: 0, released: 0, sends: [], gum: 0, inFlight: 0, maxInFlight: 0,
     pending: [], finished: [] };
@@ -66,6 +66,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
   // A track as iOS gives it: live, muted when another app (Wispr's keyboard) takes the microphone, ended when stopped.
   const media = { getUserMedia: async () => {
     log.gum++;
+    log.policyAtCapture ||= [];
+    log.policyAtCapture.push(ctx.opcReadAloud?.policy || null);
     if (deny) throw Object.assign(new Error('denied'), { name: deny });
     if (r.refuseNext) { r.refuseNext = false; throw Object.assign(new Error('Could not start audio source'), { name: 'NotReadableError' }); }
     const handlers = {};
@@ -74,6 +76,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
       fire(type) { if (type === 'mute') this.muted = true; if (type === 'unmute') this.muted = false; if (type === 'ended') this.readyState = 'ended';
         for (const fn of handlers[type] || []) fn({ type }); } };
     log.tracks.push(track);
+    if (r.holdCapture) await new Promise(resolve => { r.releaseCapture = resolve; });
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
   const queue = [...replies];
@@ -88,7 +91,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
     notice: (text, error) => log.notes.push({ text, error }), draftId: () => r.draft,
     deliver: (text, id, doubted) => { log.delivers.push({ text, id, doubted, at: clock }); log.inFlight++; log.maxInFlight = Math.max(log.maxInFlight, log.inFlight);
       return new Promise(done => timerApi.setTimeout(() => { log.inFlight--; done(typeof outcome === 'function' ? outcome(text) : outcome); }, deliverMs)); },
-    send: id => { log.sends.push({ id, at: clock }); },
+    send: id => { log.sends.push({ id, at: clock }); if (sendError) throw new Error(sendError); return sendResult; },
+    targetId: () => { if (targetError) throw new Error('diagnostic target unavailable'); return 'manager-fixture'; },
     pending: (id, on) => log.pending.push([id, on]), finished: id => log.finished.push(id),
     awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
     busyDraft: id => !!(r.busy && r.busy(id)),
@@ -100,7 +104,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
         : Promise.resolve({ ok: reply.status < 400, status: reply.status, json: async () => reply.body });
       return reply.delay ? new Promise((res, rej) => timerApi.setTimeout(() => answer().then(res, rej), reply.delay)) : answer();
     } });
-  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
+  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, ctx, menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
     // The big button: start · ⏸ pause · ▶ resume (and ↻).
     tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
     hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
@@ -122,10 +126,130 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied' }
   return r;
 }
 
+test('Read Aloud releases the held microphone and context; the next dictation restores recording and acquires a working stream', async () => {
+  const r = rig(), policies = [];
+  r.ctx.opcReadAloud = { policy: 'playback', close() { policies.push('close player'); },
+    applyAudioRoute(recording) { this.policy = recording ? 'recording' : 'playback'; policies.push(this.policy); } };
+  await r.tap(); r.talk(16000); await r.stop(); await r.advance(500);
+  assert.equal(r.log.tracks[0].stopped, false, 'ordinary dictations still reuse the held stream');
+  assert.equal(r.log.contexts[0].state, 'running');
+  await r.ctx.opcDictation.preparePlayback();
+  assert.ok(r.log.tracks.every(t => t.stopped));
+  assert.ok(r.log.contexts.every(c => c.state === 'closed'));
+  assert.ok(r.log.sources.every(s => !s.connected));
+  await r.tap();
+  assert.equal(r.log.gum, 2);
+  assert.equal(r.recorder.state(), 'recording');
+  assert.equal(r.log.tracks[1].stopped, false);
+  assert.deepEqual(policies, ['close player', 'recording', 'close player', 'recording']);
+  assert.deepEqual(r.log.policyAtCapture, ['recording', 'recording'], 'the session switches BEFORE each getUserMedia');
+  r.talk(16000); await r.stop(); await r.advance(500);
+  assert.equal(r.log.delivers.length, 2);
+  await r.ctx.opcDictation.preparePlayback();
+  assert.ok(r.log.tracks.every(t => t.stopped), 'the second recording also yields all tracks');
+});
+
+test('Read Aloud during recording shares an in-flight flush and preserves the last chunk without an automatic Send', async () => {
+  const r = rig();
+  await r.tap(); r.talk(16000);
+  const cutting = r.recorder.cut();
+  const first = r.ctx.opcDictation.preparePlayback(), second = r.ctx.opcDictation.preparePlayback();
+  assert.equal(first, second, 'all speech paths await one handoff');
+  await cutting; await first; await r.advance(500);
+  assert.equal(r.log.fetches.length, 1);
+  assert.deepEqual(r.log.delivers.map(x => [x.id, x.text]), [['d1', 'words 1']]);
+  assert.equal(r.log.sends.length, 0);
+  assert.ok(r.log.tracks.every(t => t.stopped));
+  assert.equal(r.log.contexts[0].state, 'closed');
+  assert.equal(r.recorder.state(), 'idle');
+  assert.match(r.log.notes.find(n => /Read Aloud/.test(n.text)).text, /Recording finished/);
+});
+
+test('Read Aloud during a paused recording finishes it without losing its queued words', async () => {
+  const r = rig({ deliverMs: 1000 });
+  await r.tap(); r.talk(16000); await r.tap();
+  assert.equal(r.recorder.state(), 'paused');
+  await r.ctx.opcDictation.preparePlayback();
+  assert.equal(r.log.contexts[0].state, 'closed');
+  await r.advance(1500);
+  assert.deepEqual(r.log.finished, ['d1']);
+  assert.equal(r.log.sends.length, 0);
+  assert.equal(r.log.delivers.length, 1);
+});
+
+test('a microphone permission or reconnect answer arriving after Read Aloud cannot leave a live capture behind', async () => {
+  for (const reconnect of [false, true]) {
+    const r = rig();
+    if (reconnect) { await r.tap(); r.talk(16000); }
+    r.holdCapture = true;
+    if (reconnect) { r.log.tracks[0].fire('mute'); await settle(); } else await r.tap();
+    assert.ok(r.releaseCapture);
+    await r.ctx.opcDictation.preparePlayback();
+    assert.ok(r.log.contexts.every(c => c.state === 'closed'));
+    r.releaseCapture(); await settle();
+    assert.ok(r.log.tracks.every(t => t.stopped), 'late streams are stopped, including a replacement stream');
+    assert.ok(['idle', 'finishing'].includes(r.recorder.state()));
+    await r.advance(500);
+    r.holdCapture = false;
+    await r.tap();
+    assert.equal(r.recorder.state(), 'recording', 'the next deliberate microphone use still works');
+    assert.equal(r.log.tracks.at(-1).stopped, false);
+  }
+});
+
 function header(bytes) {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return { rate: v.getUint32(24, true), bits: v.getUint16(34, true), size: v.getUint32(40, true) };
 }
+
+test('Finish diagnostics distinguish an unapplied chunk from the later plain final pass without changing dispatch', async () => {
+  const r = rig({ outcome: 'discarded' });
+  await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+  assert.equal(r.log.sends.length,0);
+  assert.deepEqual(r.log.finished,['d1']);
+  const events=r.recorder.diagnostics();
+  assert.equal(events.find(row=>row.phase==='chunk Refine returned').outcome,'discarded');
+  assert.deepEqual([...events.find(row=>row.phase==='chunks drained').outcomes],['discarded']);
+  assert.equal(events.at(-1).phase,'plain Finish entered');
+  assert.equal(events.at(-1).sendStopped,true);
+  assert.ok(events.every(row=>row.draftId==='d1'&&row.managerId==='manager-fixture'&&typeof row.at==='string'));
+  assert.doesNotMatch(JSON.stringify(events),/words 1|audio\/wav|api_key/);
+});
+
+test('Finish diagnostics distinguish a returned Send stop from a receipt-owned return and a thrown adapter', async () => {
+  for (const config of [{sendResult:{reason:'Manager native input is not ready; draft kept'}},{sendResult:'cancelled'},{},{sendError:'fixture Send failure'}]) {
+    const r=rig(config);
+    await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+    assert.equal(r.log.sends.length,1);
+    assert.equal(r.log.finished.length,0,'a Send outcome never starts a second plain finish');
+    const events=r.recorder.diagnostics();
+    assert.ok(events.some(row=>row.phase==='automatic Send entered'));
+    const last=events.at(-1);
+    assert.equal(last.phase,config.sendError?'automatic Send threw':'automatic Send returned');
+    if (!config.sendError) assert.equal(last.outcome,config.sendResult==='cancelled'?'structure wait cancelled':config.sendResult?'Send stopped':'returned to receipt owner');
+    if (config.sendResult?.reason) {
+      assert.equal(last.reasonAvailable,true);
+      assert.ok(!JSON.stringify(events).includes(config.sendResult.reason),'the trace never copies arbitrary error or message text');
+    }
+  }
+});
+
+test('diagnostic identity read failures do not interrupt Finish and send', async () => {
+  const r=rig({targetError:true});
+  await r.tap();r.talk(16000);await r.stop();await r.advance(500);
+  assert.equal(r.log.sends.length,1);
+  assert.equal(r.recorder.state(),'idle');
+});
+
+test('Finish diagnostics are bounded snapshots rather than a growing transcript', async () => {
+  const r=rig();
+  for (let i=0;i<35;i++) { await r.tap();r.talk(16000);await r.stop();await r.advance(500); }
+  const events=r.recorder.diagnostics();
+  assert.equal(events.length,200);
+  assert.ok(events[0].turn>1);
+  events[0].phase='changed outside the recorder';
+  assert.notEqual(r.recorder.diagnostics()[0].phase,events[0].phase);
+});
 
 test('each tap on ⏎ beside the box while recording sends a chunk and keeps recording; the timer on ⏎ starts again; the microphone is opened once', async () => {
   const r = rig();

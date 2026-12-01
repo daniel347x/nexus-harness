@@ -212,7 +212,9 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     number, `result` its own 🍴 Result / 🚜 Forklift AP when its launch recorded one. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
     no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a Manager's label or
     relays Dan's. Conductor is the host's role `conductor` (Claude), or OpenCode metadata kind
-    `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is."""
+    `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is. A
+    Conductor fork (`fork_source: conductor`, oc_seat fork --self) is tested first on both runtimes: a `session` of its
+    program, never a Manager's fork, with no Manager stamp and no Manager steering rights (ruling R10)."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
            "stamp": None, "fork": False, "result": None, "label": None, "reply": None}
     cid = caller.get("conversation")
@@ -228,7 +230,9 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         if role == "Manager":
             return {**who, "kind": "manager", "manager": True}
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
-        if role == "conductor":
+        if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork
+            kind = "session"
+        elif role == "conductor":
             kind = "conductor"
         elif labels.get("kind") == "fork" or labels.get("fork_source") == "manager":
             kind, who["stamp"], who["fork"] = "session", norm(labels.get("manager_session")), True
@@ -249,8 +253,10 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         titled = m or SEAT_RE.match(title)
         program = md.get("program") or (titled.group(1) if titled else None)
         socket, n = md.get("socket"), md.get("conductor_n") or (m.group(2) if m else None)
-        if md.get("kind") == "conductor" or (rec.get("agent") == "conductor" and not rec.get("parentID")
-                                             and not md.get("kind") and not (md.get("seat_role") or md.get("role"))):
+        if md.get("fork_source") == "conductor":   # R10: before the agent test, since its agent stays `conductor`
+            kind = "session"
+        elif md.get("kind") == "conductor" or (rec.get("agent") == "conductor" and not rec.get("parentID")
+                                               and not md.get("kind") and not (md.get("seat_role") or md.get("role"))):
             kind = "conductor"
         elif md.get("kind") == "helper":
             kind, who["lead"] = "helper", md.get("parent_seat") or rec.get("parentID")

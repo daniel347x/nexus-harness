@@ -8,7 +8,7 @@
   const until=async(fn,label='fixture wait')=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error(label+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
-    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
     const [desktop, phone, controller, claudeController, conversationReader, phoneApp, defaults, core, settings, contextService]=await Promise.all(['index.html', 'm.html', 'chatgpt-accounts.js', 'account-switch.js', 'conversation-reader.js', 'm.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js'].map(read));
     const A='fixture-openai:family+one',B='fixture-openai:studio/two?x';
     const labels={[A]:'Family GPT · 雪',[B]:'Studio <literal label> & research · a longer saved native account'};

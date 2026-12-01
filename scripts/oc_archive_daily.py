@@ -15,13 +15,16 @@ A program is held only when its register, journal, live sessions or inventory ca
 when at least --min-mib would.
 
 The archive step runs once per run for the whole batch (§6.3, §4.8). A pending earlier-record Dock whose cut
-receipts name frozen roots is exported (`node.export` with `output_file` into the Manager Library's workflowy/
-folder, verified, with the node count the cut ledger expects), then comes the one `system.cache.refresh`, then
-`node.freeze.verify` of every frozen root in it, and only when every answer is equal `node.delete` naming its verified
-export (`verified_export`); a changed or unknown answer, or a daemon that does not know the verbs, deletes nothing. A
-Dock the old planner cut (no frozen root) keeps the old order and plain delete: the refresh, export, delete. Then one
-`system.archives.list` names each file's state (dormant until the daemon's next cache refresh has seen the Dock
-gone, then active).
+receipts name frozen roots is exported after a refresh of its own (the cut's moves leave each moved root's former
+sibling position in the daemon's cache until a full refresh, and the delete's fingerprint includes child order)
+(`node.export` with `output_file` into the Manager Library's workflowy/ folder, verified, with the node count the cut
+ledger expects), then comes the one `system.cache.refresh`, then `node.freeze.verify` of every frozen root in it, and
+only when every answer is equal `node.delete` naming its verified export (`verified_export`); a changed or unknown
+answer, or a daemon that does not know the verbs, deletes nothing. A piece whose earlier verified export was kept
+(its delete refused, or its checkpoint failed) is exported again under the next free `-retry-N` name; the kept file is
+never overwritten or removed. A Dock the old planner cut (no frozen root) keeps the old order and plain delete: the
+refresh, export, delete. Then one `system.archives.list` names each file's state (dormant until the daemon's next
+cache refresh has seen the Dock gone, then active).
 
 Receipts: the cut ledger (`~/.local/state/opencode-companion/archive/cuts.jsonl`, OC_ARCHIVE_LEDGER)
 and one report per run (`…/archive/daily/daily-‹UTC›.json`, with every program's captured output).
@@ -213,15 +216,34 @@ def expected_nodes(p):
     return p.get("dock_nodes") or 1 + p["nodes"] + (1 if p["working_lane"] else 0)
 
 
+def retry_file(file, taken):
+    """The file for a piece's fresh export when an earlier verified export of it is kept: ‹stem›-retry-N beside it,
+    N the first number whose name `taken` does not claim (no file is ever overwritten)."""
+    stem, dot, suffix = str(file).rpartition(".")
+    stem, suffix = (stem, suffix) if dot else (str(file), "json")
+    n = 1
+    while taken(f"{stem}-retry-{n}.{suffix}"):
+        n += 1
+    return f"{stem}-retry-{n}.{suffix}"
+
+
 # @beacon[
 #   id=oc-archive-daily@export_pending,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The archive step (§6.3, §4.8), once per batch: Docks whose cut receipts name frozen roots are exported from the cache first, then the one refresh, then freeze.verify of every frozen root in each (oc_freeze.check_frozen) and the delete naming its verified export (oc_freeze.archive_delete); a changed or unknown answer or a daemon without the verbs deletes nothing. A Dock the old planner cut keeps refresh, export, plain delete. The sealed heads' post-refresh pass and one archive listing follow.,
+#   comment=The archive step (§6.3, §4.8), once per batch: Docks whose cut receipts name frozen roots are exported after a refresh of their own (a move leaves the moved root's former priority in the daemon's cache, and the §4.8 fingerprint includes child order; a refresh that joined an earlier download holds them), then the one witness refresh, freeze.verify of every frozen root in each (oc_freeze.check_frozen) and the delete naming its verified export (oc_freeze.archive_delete); a changed or unknown answer or a daemon without the verbs deletes nothing. A kept verified export of a still-pending piece is never touched: the piece exports again as -retry-N. A Dock the old planner cut keeps refresh, export, plain delete. The sealed heads' post-refresh pass and one archive listing follow.,
 # ]
 async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
-    """Archive pending cuts and run an optional staged-head pass before the single archive listing."""
-    pending = pending_cuts(cut.ledger_read()) if include_cuts else []
+    """Archive pending cuts and run an optional staged-head pass before the single archive listing.
+
+    Docks holding frozen roots are exported from a freshly refreshed cache: the cut's own `node.move` calls leave each
+    moved root's former sibling position in the daemon's cache until a full refresh, so an export taken before one
+    records a child order Workflowy does not have, and the delete's fingerprint (§4.7, child order included) can
+    never match the live Dock (the refusal of November 30, [ap:OQUIUQ]). The refresh after the export stays the
+    witness (§6.3). An earlier verified export of a still-pending Dock that the ledger recorded is kept as it is; the
+    piece is exported again under the next free `-retry-N` name and its delete names that file."""
+    events = cut.ledger_read() if include_cuts else []
+    pending = pending_cuts(events)
     rows = []
     if not pending and after_refresh is None:
         return rows, {}
@@ -229,18 +251,27 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
         return [{"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                  "outcome": "pending", "bytes": p["bytes"]} for p in pending], {}
 
+    def local_path(file):
+        return Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(str(file).replace("\\", "/")).name
+
     def local_of(p):
-        return Path(cut.oc_history_settings.load().library_dir) / "workflowy" / Path(p["file"].replace("\\", "/")).name
+        return local_path(p["file"])
 
     async def export_one(p):
         """One Dock's verified export with the count its ledger expects → (row, True when it may go on)."""
         dock, row = p["dock"], {"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
                                 "bytes": p["bytes"]}
         rows.append(row)
+        kept = []
+        if local_of(p).exists():
+            kept = [f for f in dict.fromkeys(e["file"] for e in events if e.get("event") == "exported"
+                                             and e.get("dock") == dock and e.get("file")) if local_path(f).exists()]
+            if p["file"] not in kept:  # not this ledger's own verified export of this Dock: never touched
+                row.update(outcome="held", why=f"{local_of(p).name} already exists; never overwritten")
+                return row, False
+            p["file"] = retry_file(p["file"], lambda f: os.path.lexists(local_path(f)))
+            row.update(file=p["file"], retained=kept)
         expected, local = expected_nodes(p), local_of(p)
-        if local.exists():
-            row.update(outcome="held", why=f"{local.name} already exists; never overwritten")
-            return row, False
         try:
             ack = await cut.jcall(wf, "node", "export", {"node_handle": dock, "output_file": p["file"],
                                                           "archive_name": p["name"]})
@@ -266,7 +297,8 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
             row.update(outcome="held", why=why)
             return row, False
         cut.ledger_append({"event": "exported", "dock": dock, "file": p["file"], "nodes": count,
-                           "bytes_written": ack.get("bytes_written"), "nodes_sha256": ack.get("nodes_sha256")})
+                           "bytes_written": ack.get("bytes_written"), "nodes_sha256": ack.get("nodes_sha256"),
+                           **({"retained": kept} if kept else {})})
         row.update(nodes=count, bytes_written=ack.get("bytes_written"))
         return row, True
 
@@ -283,7 +315,20 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
         row["outcome"] = "archived"
 
     staged = []  # Docks holding frozen roots: exported before the refresh, verified and deleted after it (§4.7)
-    for p in [p for p in pending if p.get("frozen_roots")]:
+    frozen = [p for p in pending if p.get("frozen_roots")]
+    if frozen:  # Workflowy's own order for what the cuts moved, before their exports (see the docstring)
+        try:
+            before = await cut.jcall(wf, "system", "cache.refresh", {})
+        except (RuntimeError, ValueError) as error:
+            return [{"outcome": "refresh_failed", "error": str(error)[:300], "pending": len(pending)}, *rows], {}
+        if before.get("deduplicated"):
+            for p in frozen:
+                rows.append({"dock": p.get("dock_ap") or p["dock"], "program": p["program"], "file": p["file"],
+                             "bytes": p["bytes"], "outcome": "held",
+                             "why": "the cache refresh before the export joined an earlier download, so the cache "
+                                    "may not hold the order the cut's moves left; nothing exported, retried next run"})
+            frozen = []
+    for p in frozen:
         row, ok = await export_one(p)
         if ok:
             staged.append((p, row))
@@ -385,6 +430,8 @@ def export_line(row):
                         f"({row.get('state') or 'state unknown'})",
             "pending": f"pending export, {mib(row.get('bytes'))} → {Path(row['file'].replace(chr(92), '/')).name}"
             }.get(row["outcome"], f"{row['outcome']}: {row.get('why', '')}")
+    if row.get("retained"):  # an earlier verified export of this piece, kept as it was
+        text += " · kept " + ", ".join(Path(f.replace(chr(92), '/')).name for f in row["retained"])
     return f"🗄️ {row['dock']} ({row['program']}) · {text}"
 
 

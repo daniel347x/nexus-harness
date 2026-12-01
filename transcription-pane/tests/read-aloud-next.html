@@ -38,7 +38,7 @@
   // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
   const SYNTH_MS=4000;
   // leadRates: each spoken lead-in's playbackRate as its element starts it.
-  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[]};
+  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0,providerCalls:0,cuePosts:[],leadRates:[],routes:[],plays:[],voice:'v',catalog:false};
   window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
     const g=RA.growing;
@@ -80,30 +80,46 @@
       return {data:{found:true,config,item:{...item,since:0,chunkCount:1}}};
     }
     if(u.pathname==='/api/read-aloud/item')return itemGet(u.searchParams);
-    if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk;RA.audioPosts.push(b.id);
+    if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk+(b.voiceId?':'+b.voiceId:'');RA.audioPosts.push(b.id);(RA.voiceRequests||=[]).push(b);
+      if(RA.voiceFailure===b.voiceId&&b.voiceId)return {status:503,data:{error:'Inert voice synthesis failed.',status:'tts-unavailable'}};
       const synth=RA.synth;  // this scenario's: a late synthesis never lands in the next one's
-      if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:3};}
+      if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:RA.voiceDurations?.[b.voiceId]||3,measured:!!RA.voiceDurations};}
     // U59's structured lead-in cue route, inert here: recorded, never synthesized. The fixture's legacy schedules run with
     // pane_read_aloud_lead_ins_v1 off, so their fixed countdown cue keeps its old path and meaning.
     if(u.pathname==='/api/read-aloud/cue'&&init?.method==='POST'){const b=JSON.parse(init.body||'{}');(RA.cuePosts=RA.cuePosts||[]).push(b);
-      return {audio:1,lead:true,data:{schemaVersion:1,backend:'read-aloud',status:'cue'}};}
+      return {audio:1,lead:!/^Next (?:unread|starred item) in five seconds\.$/.test(b.text),data:{schemaVersion:1,backend:'read-aloud',status:'cue'}};}
     if(u.pathname==='/api/note-writer')return {data:{text:'not model titles; keep deterministic fallback'}};
-    if(u.pathname==='/api/read-aloud/settings')return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',
-      modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}};
+    if(u.pathname==='/api/read-aloud/settings'||u.pathname==='/api/read-aloud/settings/catalog'){
+      if(u.pathname.endsWith('/catalog')){if(RA.catalogFailure)return {status:503,data:{error:'Fixture account unavailable',status:'tts-unavailable'}};RA.catalog=true;}
+      if(u.pathname.endsWith('/settings')&&init?.method==='POST'){const b=JSON.parse(init.body||'{}');if(b.voiceId)RA.voice=b.voiceId;}
+      return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:RA.voice,voiceName:RA.voice==='v'?'Fixture voice':'Other voice',
+        configPath:'/private-fixture/elevenlabs.json',modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',
+        voices:RA.catalog?[{id:'v',name:'Fixture voice'},{id:'v-other',name:'Other voice'}]:null,models:[],rewrite:{provider:null,model:null,thinking:null}}};}
     return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
   };
   const AUDIO=`
-      const leadUrls=new Set(),createURL=URL.createObjectURL.bind(URL);
-      URL.createObjectURL=blob=>{const url=createURL(blob);if(blob.type==='audio/x-fixture-lead')leadUrls.add(url);return url;};
+      let sessionType='auto';
+      window.fixtureMediaActions={};
+      Object.defineProperty(navigator,'mediaSession',{configurable:true,value:{
+        setActionHandler(action,handler){window.fixtureMediaActions[action]=handler;}
+      }});
+      Object.defineProperty(navigator,'audioSession',{configurable:true,value:{
+        get type(){return sessionType;},
+        set type(value){sessionType=value;parent.RA.routes.push(value);}
+      }});
+      const leadUrls=new Set(),durations=new Map(),createURL=URL.createObjectURL.bind(URL);
+      URL.createObjectURL=blob=>{const url=createURL(blob);if(blob.type==='audio/x-fixture-lead')leadUrls.add(url);if(blob.fixtureSeconds)durations.set(url,blob.fixtureSeconds);return url;};
       class FixtureAudio {
         constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
           this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};parent.RA.audios.push(this);}
         get src(){return this._src;}
         set src(v){this._src=v;this.readyState=0;this.currentTime=0;if(!v)return;
-          setTimeout(()=>{if(this._src===v){this.readyState=1;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
+          setTimeout(()=>{if(this._src===v){this.readyState=1;this.duration=durations.get(v)||NaN;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
         addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
         removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
-        play(){this.paused=false;if(this.onplay)this.onplay();const src=this.src;
+        play(){parent.RA.plays.push({type:navigator.audioSession.type,src:this.src});
+          if(this.rejectNext){const name=this.rejectNext;this.rejectNext=null;return Promise.reject(new DOMException('fixture interruption',name));}
+          this.paused=false;this.ended=false;if(this.onplay)this.onplay();const src=this.src;
           if(leadUrls.has(src)){parent.RA.leadRates.push(this.playbackRate);setTimeout(()=>{if(this.src===src&&!this.paused){this.paused=true;this.onended?.();}},10);}
           return Promise.resolve();}
         pause(){this.paused=true;if(this.onpause)this.onpause();}
@@ -111,7 +127,8 @@
       }
       window.Audio=FixtureAudio;
       const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);if(r.audio){const blob=new Blob(['RA'],{type:r.lead?'audio/x-fixture-lead':'audio/mpeg'}),
-          response=new Response(blob,{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}});
+           response=new Response(blob,{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}});
+          if(r.measured)blob.fixtureSeconds=r.audio;
           response.blob=async()=>blob;return response;}
           return new Response(JSON.stringify(r.data),{status:r.status||200,headers:{'Content-Type':'application/json'}});};
   `;
@@ -139,7 +156,7 @@
   const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
     const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
   try {
-    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?row+await r.text()+
+    const base=new URL('../static/',location.href),read=async name=>{const row=name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'';const r=await fetch(new URL(name,base));return r.ok?((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+row+await r.text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):''):'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -267,7 +284,7 @@
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
       F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;RA.growing=null;
-      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];RA.leadRates=[];
+      RA.content=null;RA.missing=null;RA.providerCalls=0;RA.cuePosts=[];RA.leadRates=[];RA.voice='v';RA.catalog=false;RA.catalogFailure=false;RA.voiceRequests=[];RA.voiceDurations=null;RA.voiceFailure=null;
       // auto-play off and the configured speed (1.35) on both devices
       F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');localStorage.removeItem('pane_read_aloud_rate_v1');}catch(_){}
       // Policy-only schedules suppress optional speech; Contents clears the key to exercise the default-on setting.
@@ -292,6 +309,30 @@
       check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
         pl.shown()&&beforeButtons?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
         ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
+       if(dev==='phone'){
+         const d=P.w.document,route=d.querySelector('.ra-panel > .ra-route .ra-route-toggle');
+        check('phone: loud speaker is the default, visible beside transport with a 44 px target',
+           route?.textContent==='Loud speaker'&&route.getBoundingClientRect().height>=44&&route.closest('.ra-route').previousElementSibling?.classList.contains('ra-controls'));
+         const voice=d.querySelector('.ra-route .ra-voice'),help=d.querySelector('.ra-route-help');
+         check('phone: the voice picker replaces the caption to the right of output, with reachable Output details',
+           voice?.getBoundingClientRect().left>=route.getBoundingClientRect().right&&voice.getBoundingClientRect().height>=44&&
+           help?.querySelector('summary').textContent==='Output details'&&!!help.querySelector('.ra-route-note'));
+        const audio=RA.audios.at(-1),at=audio.currentTime;
+        route.click();
+        check('phone: the live earpiece request changes policy without replacing the media element or its position',
+          route.textContent==='Earpiece requested'&&P.w.navigator.audioSession.type==='play-and-record'&&RA.audios.at(-1)===audio&&audio.currentTime===at);
+        d.querySelector('.ra-gear').click();
+        const mirror=d.querySelector('.ra-settings-host .ra-route-toggle');
+        check('phone: player settings show the same choice and explicitly name the receiver limitation',
+          mirror?.textContent==='Earpiece requested'&&/cannot force or verify the earpiece/.test(mirror.parentNode.textContent));
+        mirror.click();
+        check('phone: switching either control restores playback and synchronizes both route switches',
+          route.textContent==='Loud speaker'&&mirror.textContent==='Loud speaker'&&P.w.navigator.audioSession.type==='playback'&&
+          F.phoneStore.get('pane_read_aloud_route_v1')==='speaker');
+        d.querySelector('.ra-gear').click();
+       }
+       else check('desktop: the shared player has a visible 44 px voice picker without a phone output switch',
+         P.w.document.querySelector('.ra-voice')?.getBoundingClientRect().height>=44&&!P.w.document.querySelector('.ra-route'));
       // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
       const posts=RR.posts.length;
       await tap(pl,'skip');await until(()=>playing('Bravo'),dev+' Next unread opens Bravo');await sleep(80);
@@ -318,6 +359,8 @@
       check(dev+': ✓ Read & next on the last unread marks it read, stays on it and says All read ['+pl.note()+']',
         playing('Delta')&&P.state('Delta')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&pl.skip().disabled);
       check(dev+': one audio element (the first tap unlocked it) plays every reading ['+RA.audios.length+'] · no page error ['+F.errors.join(' | ')+']',RA.audios.length===1&&F.errors.length===0);
+      check(dev+': every block and unlock play requests playback after the local speaker choice',
+        RA.plays.every(p=>p.type==='playback'));
     };
 
     // ================================================================ the walk, phone and desktop
@@ -641,7 +684,7 @@
     // The spoken cue at Auto-play's countdown: Early and Delta read beforehand, so Alpha and Bravo are the unread ones.
     const spoken=async(dev,open,C)=>{
       for(const word of ['Early','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:5};
-      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,CUE='item-next-unread-v1',cues=()=>RA.audioPosts.filter(id=>id===CUE).length;
+      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,cues=()=>RA.cuePosts.filter(c=>c.text==='Next unread in five seconds.').length;
       const toggle=()=>P.w.document.querySelector('.ra-auto'),again=async()=>{P.w.opcReadAloud.current.player.restart();await until(()=>sounding(P.w),dev+' playing again',600);await sleep(60);};
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
       await playOut(P.w,dev+' Alpha (off)');await sleep(400);
@@ -655,12 +698,12 @@
       P.w.document.querySelector('.ra-countdown-cancel').click();await sleep(200);
       check(dev+': Cancel stops the cue and the countdown together',audioOf(P.w).paused&&!countdown(P.w)&&playing('Alpha')&&P.state('Alpha')===false&&RR.posts.length===0);
       await again();await playOut(P.w,dev+' Alpha (on, again)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue again',400);
-      check(dev+': the cue is fetched once, then kept ['+cues()+']',cues()===1);
+      check(dev+': the next cue asks the server for its current voice instead of retaining a page-global clip ['+cues()+']',cues()===2);
       await until(()=>playing('Bravo')&&!audioOf(P.w).paused&&audioOf(P.w).src.startsWith('blob:'),dev+' Bravo after the cue',1600);await sleep(300);
       check(dev+': after the cue the next reading plays in the same element',audioOf(P.w)===element&&RA.audios.length===made&&P.state('Alpha')===true);
       await playOut(P.w,dev+' Bravo, the last unread');await until(()=>/All read/.test(pl.note()),dev+' All read',400);await sleep(300);
       check(dev+': at the last unread there is no countdown and no cue ['+pl.note()+'] · no page error ['+F.errors.join(' | ')+']',
-        !countdown(P.w)&&audioOf(P.w).paused&&cues()===1&&P.state('Bravo')===true&&F.errors.length===0);
+        !countdown(P.w)&&audioOf(P.w).paused&&cues()===2&&P.state('Bravo')===true&&F.errors.length===0);
     };
     await scenario('phone cue',async()=>{const C=build();await spoken('phone',phoneOpen,C);});
     await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
@@ -706,6 +749,132 @@
     };
     await scenario('phone speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('phone',phoneOpen,C);});
     await scenario('desktop speech switch during countdown',async()=>{const C=build('clear');await speechSwitch('desktop',deskOpen,C);});
+    const voiceSettingsChecks=async(dev,open,C)=>{
+      let P=await open();P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.player,dev+' voice player');
+      let d=P.w.document;d.querySelector('.ra-gear').click();
+      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.options.length===2,dev+' account voice list');
+      const select=d.querySelector('.ra-settings-host .ra-set-voice');
+      check(dev+': opening Read Aloud settings fills the named account dropdown automatically',select.value==='v'&&select.options[1].textContent==='Other voice');
+      check(dev+': the settings show the real configuration home',/private-fixture\/elevenlabs\.json/.test(d.querySelector('.ra-settings-host .ra-set-config-location').textContent));
+      select.value='v-other';select.dispatchEvent(new P.w.Event('change'));
+      await until(()=>RA.voice==='v-other'&&/saved/.test(d.querySelector('.ra-settings-host .ra-set-status').textContent),dev+' voice saved');
+      RA.catalogFailure=true;
+      [...d.querySelectorAll('.ra-settings-host button')].find(b=>b.textContent==='↻ Load voices').click();
+      await until(()=>/unavailable/.test(d.querySelector('.ra-settings-host .ra-set-voice-status').textContent),dev+' catalogue failure');
+      check(dev+': an unavailable account list keeps the selected voice and last-good options',select.value==='v-other'&&select.options.length===2);
+      RA.catalogFailure=false;
+      P=await open();P.speak('Alpha');await until(()=>P.w.opcReadAloud.current?.player,dev+' reloaded voice player');
+      d=P.w.document;d.querySelector('.ra-gear').click();
+      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other',dev+' restored saved voice');
+      check(dev+': a fresh page reads the saved voice selection',d.querySelector('.ra-settings-host .ra-set-voice').value==='v-other'&&F.errors.length===0);
+    };
+    await scenario('phone voice settings',async()=>{const C=build('off');await voiceSettingsChecks('phone',phoneOpen,C);});
+    await scenario('desktop voice settings',async()=>{const C=build('off');await voiceSettingsChecks('desktop',deskOpen,C);});
+
+    const liveVoiceChecks=async(dev,open,C)=>{
+      const P=await open();P.speak('Alpha');
+      await until(()=>P.w.opcReadAloud.current?.player?.playing,dev+' captured voice playing');
+      const d=P.w.document,api=P.w.opcReadAloud,first=api.current,audio=first.audio;
+      await until(()=>d.querySelector('.ra-voice')?.options.length===2,dev+' direct account voices');
+      const choose=id=>{const select=d.querySelector('.ra-voice');select.value=id;select.dispatchEvent(new P.w.Event('change'));};
+      const source=audio.src;audio.currentTime=1.5;RA.voiceDurations={'v':3,'v-other':6};
+      const posts=RA.itemPosts,providers=RA.providerCalls;
+      choose('v-other');
+      await until(()=>first.player.voice?.voiceId==='v-other'&&first.player.playing,dev+' live voice ready');
+      check(dev+': direct voice selection re-voices the same reading at half of its new duration, without rewriting or another element',
+        api.current===first&&audio===api.current.audio&&audio.src!==source&&Math.abs(audio.currentTime-3)<.01&&
+        first.player.voice.voiceId==='v-other'&&RA.itemPosts===posts&&RA.providerCalls===providers&&RA.audios.length===1);
+      check(dev+': the direct picker reports the active voice and sends an explicit voice with the captured text generation',
+        d.querySelector('.ra-voice').value==='v-other'&&/Playing: Other voice/.test(d.querySelector('.ra-voice-status').textContent)&&
+        RA.voiceRequests.some(b=>b.voiceId==='v-other'&&b.generation?.sourceHash==='0'.repeat(64)));
+      d.querySelector('.ra-gear').click();
+      await until(()=>d.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other',dev+' shared saved choice');
+      check(dev+': the player gear reads the same persisted voice choice',RA.voice==='v-other'&&d.querySelector('.ra-settings-host .ra-set-voice').value==='v-other');
+      d.querySelector('.ra-gear').click();
+      first.player.pause();choose('v');
+      await until(()=>first.player.voice?.voiceId==='v',dev+' paused audition ready');
+      check(dev+': switching while paused prepares the selected voice without speaking',audio.paused&&!first.player.playing&&d.querySelector('.ra-voice').value==='v');
+      first.player.resume();await until(()=>first.player.playing,dev+' resume audition');
+      choose('v-other');choose('v');
+      await until(()=>first.player.voice?.voiceId==='v'&&RA.voice==='v',dev+' newest audition wins');
+      await sleep(50);
+      check(dev+': two quick choices leave the newest audible voice and saved preference in force',first.player.voice.voiceId==='v'&&d.querySelector('.ra-voice').value==='v'&&RA.voice==='v');
+      RA.voiceFailure='v-other';choose('v-other');
+      await until(()=>/Could not switch/.test(d.querySelector('.ra-voice-status').textContent),dev+' failed audition visible');
+      check(dev+': failed synthesis keeps the previous voice and position available paused, with an inline error',
+        first.player.voice.voiceId==='v'&&audio.paused&&d.querySelector('.ra-voice').value==='v'&&/previous voice is paused/.test(d.querySelector('.ra-voice-status').textContent));
+      RA.voiceFailure=null;choose('v-other');
+      await until(()=>first.player.voice?.voiceId==='v-other',dev+' successful retry');
+      first.player.resume();await tap(player(P.w),'skip');
+      await until(()=>api.current!==first&&api.current?.player?.voice?.voiceId==='v-other',dev+' voice follows Next unread');
+      check(dev+': Next unread retains the explicit audition voice and unlocked element',api.current.audio===audio&&RA.voiceRequests.at(-1).voiceId==='v-other');
+      api.close();P.speak('Alpha');await until(()=>api.current?.player?.playing,dev+' fresh captured replay');
+      check(dev+': a fresh saved reading still opens in its captured voice, not the separately saved preference',
+        api.current.player.voice.voiceId==='v'&&d.querySelector('.ra-voice').value==='v'&&RA.itemPosts===posts&&F.errors.length===0);
+    };
+    await scenario('phone live voice switching',async()=>{const C=build('off');await liveVoiceChecks('phone',phoneOpen,C);});
+    await scenario('desktop live voice switching',async()=>{const C=build('off');await liveVoiceChecks('desktop',deskOpen,C);});
+    await scenario('voice preference across live frames',async()=>{
+      build('off');await blank();
+      const p=await phone();await p.ready();const q=await desktop();await q.open('s1','Delta answer');
+      const P=phoneP(p),Q=deskP(q);P.speak('Alpha');Q.speak('Alpha');
+      await until(()=>P.w.opcReadAloud.current?.player?.playing&&Q.w.opcReadAloud.current?.player?.playing,'both voice frames playing');
+      Q.w.document.querySelector('.ra-gear').click();
+      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v','already open second settings');
+      const original=Q.w.opcReadAloud.current.audio.src,select=P.w.document.querySelector('.ra-voice');
+      await until(()=>select.options.length===2,'first frame account list');
+      select.value='v-other';select.dispatchEvent(new P.w.Event('change'));
+      await until(()=>Q.w.document.querySelector('.ra-settings-host .ra-set-voice')?.value==='v-other','cross-frame saved preference');
+      check('voice: an already open settings panel in another real frame updates without re-voicing that frame',
+        Q.w.opcReadAloud.current.audio.src===original&&Q.w.opcReadAloud.current.player.voice.voiceId==='v'&&
+        Q.w.document.querySelector('.ra-voice').value==='v'&&/Saved for future readings: Other voice/.test(Q.w.document.querySelector('.ra-voice-status').textContent)&&F.errors.length===0);
+    });
+    const continuityChecks=async(dev,open,C)=>{
+      const P=await open(),w=P.w,d=w.document;
+      RA.content={[contentKey(C,'Alpha')]:Array.from({length:6},(_,i)=>'## Topic '+(i+1)+'\n\nExact words in block '+(i+1)+'.')};
+      let hidden=false;
+      Object.defineProperty(d,'hidden',{configurable:true,get:()=>hidden});
+      const visibility=value=>{hidden=value;d.dispatchEvent(new w.Event('visibilitychange'));};
+      P.speak('Alpha');
+      await until(()=>w.opcReadAloud.current?.player?.playing&&!w.opcReadAloud.current.audio.paused,dev+' continuity start');
+      const view=w.opcReadAloud.current,audio=view.audio;
+      for(let index=1;index<6;index++){
+        if(index===4){visibility(true);audio.rejectNext='NotAllowedError';}
+        audio.currentTime=3;audio.paused=true;audio.ended=true;audio.onended();
+        await until(()=>view.player.index===index,dev+' continuity block '+index);
+        if(index===4){
+          await until(()=>/Playback interrupted/.test(d.querySelector('.ra-state').textContent),dev+' interrupted next part');
+          check(dev+': a rejected internal part play stays on its intended block without marking or advancing a playlist',
+            audio.paused&&view.spec.message===reply(C,'Alpha').uuid&&RR.posts.length===0);
+          visibility(false);
+        }
+        await until(()=>view.player.index===index&&!audio.paused,dev+' continuity audible '+index);
+        if(index===1){
+          audio.onpause();
+          check(dev+': a queued old-source pause does not turn the new playing block into a paused player',view.player.playing);
+        }
+        if(index===2){
+          const source=audio.src;audio.currentTime=1.25;visibility(true);audio.pause();visibility(false);
+          w.dispatchEvent(new w.Event('pageshow'));
+          await until(()=>!audio.paused,dev+' foreground recovery');
+          check(dev+': app return keeps the same element source and position rather than repeating a block',
+            view.audio===audio&&audio.src===source&&audio.currentTime===1.25);
+        }
+        if(index===4){
+          w.fixtureMediaActions.pause();const source=audio.src;visibility(true);visibility(false);await sleep(30);
+          check(dev+': native Pause stays paused across an app return',audio.paused&&audio.src===source);
+          w.fixtureMediaActions.play();await until(()=>!audio.paused,dev+' native resume');
+        }
+      }
+      audio.currentTime=3;audio.paused=true;audio.ended=true;audio.onended();await sleep(50);
+      check(dev+': all six blocks finish in one element with no automatic read mark',
+        /Finished/.test(d.querySelector('.ra-state').textContent)&&RA.audios.length===1&&RR.posts.length===0&&F.errors.length===0);
+      w.fixtureMediaActions.stop();const played=RA.plays.length;visibility(false);await sleep(30);
+      check(dev+': native Stop closes the player and a later foreground event starts nothing',
+        w.opcReadAloud.current===null&&RA.plays.length===played);
+    };
+    await scenario('phone continuity',async()=>{const C=build('off');await continuityChecks('phone',phoneOpen,C);});
+    await scenario('desktop continuity',async()=>{const C=build('off');await continuityChecks('desktop',deskOpen,C);});
     // The U59 Contents presentation on the real /m page and the real desktop viewer: saved topics/subsection/repeated
     // titles and exact block jumps, growing append stability, and the new local spoken lead-ins switch in the real panel.
     await scenario('phone Contents',async()=>{const C=build('clear');await contentsChecks('phone',phoneOpen,C);});

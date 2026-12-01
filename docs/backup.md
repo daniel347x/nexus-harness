@@ -184,9 +184,11 @@ checkout on a surviving disk, set the same `second_root`, get the date from that
 (any process holding the file or its `-wal`/`-shm` open, or B's OpenCode on 4096, D's App on 9911, History's lock or
 capture timer, E's three usage timers) and names what to stop; it never stops anything. The copy is checked in
 staging, the current database and its `-wal`/`-shm` are moved aside as `….before-restore-STAMP` (never deleted,
-never onto an existing name), and the checked copy goes in with no old `-wal`/`-shm` beside it. Then start the
-owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by plan §6.1 (transcripts: only
-missing or shorter files; logins: keep mode 600, which the tar records, not `/mnt/e`).
+never onto an existing name), and the checked copy goes in with no old `-wal`/`-shm` beside it. Whenever
+`host.sqlite3` (F) is restored, delete any `rows.sqlite3` and its `-wal`/`-shm` beside it before the host starts:
+the host makes the rows file again from the store, and one left from before the restore can show rows the store no
+longer holds. Then start the owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by
+plan §6.1 (transcripts: only missing or shorter files; logins: keep mode 600, which the tar records, not `/mnt/e`).
 
 ## Install (once per machine)
 

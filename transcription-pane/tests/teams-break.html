@@ -11,7 +11,7 @@
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
     const contextService = await read('context-service.js');
-    const [html, conversationReader, app, defaults, refineCore, refineSettings, teams, mHtml, mCss, mJs, tbCss, marked, purify, markdown, reading, refineView, previews, records] = await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'teams-break.js', 'm.html', 'm.css', 'm.js', 'teams-break.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
+    const [html, conversationReader, conversationSelection, app, defaults, refineCore, refineSettings, teams, mHtml, mCss, mJs, tbCss, marked, purify, markdown, reading, refineView, previews, records] = await Promise.all(['index.html', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'teams-break.js', 'm.html', 'm.css', 'm.js', 'teams-break.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const seed = JSON.stringify([['teams_message_known_speakers', '["Dan","Pat"]'],
       ['teams_message_speakers', JSON.stringify(['Dan', 'Pat', '', '', '', '', '', '', '', ''])],
@@ -132,7 +132,7 @@
     const phone = document.getElementById('phone');
     phone.srcdoc = mHtml.replace(/<link[^>]+>/g, '').replace('</head>', () => '<style>' + mCss + '</style><style>' + tbCss + '</style></head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g, '')
-      .replace('</body>', () => [mock, marked, purify, markdown, records, previews, reading, defaults, refineCore, refineSettings + '\n' + contextService, refineView, conversationReader, mJs, teams]
+      .replace('</body>', () => [mock, marked, purify, markdown, records, previews, reading, defaults, refineCore, refineSettings + '\n' + contextService, refineView, conversationReader, conversationSelection, mJs, teams]
         .map(x => '<script>' + safe(x) + '<\/script>').join('') + '</body>');
     await new Promise(resolve => { phone.onload = resolve; });
     const pw = phone.contentWindow, pd = pw.document, pel = id => pd.getElementById(id), pbox = pel('m-draft');

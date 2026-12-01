@@ -239,7 +239,7 @@ function actualFactory({tracker = 'current', rows = 0, limits = {}} = {}) {
     Date, performance, queueMicrotask, setTimeout: clock.setTimeout, clearTimeout() {}, setInterval() {}};
   vm.createContext(ctx);
   if (fs.existsSync(path.join(root, 'conversation-presenter.js'))) ctx.document = dom.doc;
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'seen-latest.js', ...(fs.existsSync(path.join(root, 'conversation-rounds.js')) ? ['conversation-rounds.js'] : []), ...(fs.existsSync(path.join(root, 'conversation-presenter.js')) ? ['conversation-presenter.js'] : [])])
     vm.runInContext(source(name), ctx, {filename: name});
   const modelAPI = ctx.opcConversation, projection = ctx.opcConversationRow, seenAPI = ctx.opcSeenLatest;
   let model, realTracker, pulses = 0;
@@ -676,7 +676,7 @@ async function inertPresenterFixture({direct = false} = {}) {
     getComputedStyle: dom.win.getComputedStyle, localStorage: H.makeStorage()};
   ctx.window = ctx; ctx.parent = ctx;
   vm.createContext(ctx);
-  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'marks.js', 'item-stars.js'])
+  for (const name of ['conversation-row.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'marks.js', 'item-stars.js'])
     vm.runInContext(source(name), ctx, {filename: name});
   for (const name of ['tool-record-text.js', 'tool-preview-core.js'])
     vm.runInContext(fs.readFileSync(path.join(__dirname,
@@ -939,13 +939,20 @@ test('U25 P5.10L rebuilt fixture helpers append available presenter dependencies
       {cwd: path.join(__dirname, '../..'), encoding: 'utf8'});
     for (const name of ['conversation.js', 'sessions.css', 'sessions.js']) {
       const old = await run(baseline, name, false), absent = await run(text, name, false);
-      assert.equal(absent.bytes, old.bytes, file + ': absent dependencies add no byte');
+      // U23's required shell bootstrap is separate from the optional presenter dependencies.
+      // These three fixtures load selection explicitly outside their read helper.
+      const selectionPrelude = name === 'sessions.js' &&
+        !['rounds-pane.html', 'programs-bulk-select-fixture.js', 'desktop-item-stars.html'].includes(file) ?
+        'Exact fixture bytes: conversation-selection.js\n' : '';
+      const expected = selectionPrelude + old.bytes;
+      assert.equal(absent.bytes, expected, file + ': absent presenter dependencies add no byte');
       const present = await run(text, name, true);
       const dependency = name === 'conversation.js' ? 'conversation-presenter.js' :
         name === 'sessions.css' ? 'conversation-presenter.css' : null;
-      assert.equal(present.bytes, old.bytes + (dependency ? '\nExact fixture bytes: ' + dependency : ''),
+      assert.equal(present.bytes, expected + (dependency ? '\nExact fixture bytes: ' + dependency : ''),
         file + ': its own helper appends only the declared dependency');
       assert.equal(present.requests.filter(request => request === dependency).length, dependency ? 1 : 0);
+      assert.equal(present.requests.filter(request => request === 'conversation-selection.js').length, selectionPrelude ? 1 : 0);
     }
   }
 });

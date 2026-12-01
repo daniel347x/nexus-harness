@@ -12,6 +12,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const __u13Reader=fs.readFileSync(path.join(__dirname,'../static/conversation-reader.js'),'utf8');
+const __u23Selection=fs.readFileSync(path.join(__dirname,'../static/conversation-selection.js'),'utf8');
 const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
@@ -75,7 +76,7 @@ function fixture(transport,{sidebarOnly=true}={}) {
       }
       throw new Error('No live network: '+url);
     }};
-  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+__u23Selection+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   const flush=async(times=4)=>{for(let i=0;i<times;i++)await new Promise(r=>setImmediate(r));};
   // Runs every timer that is due by the fixture's clock, as a browser's event loop would once that time has come.

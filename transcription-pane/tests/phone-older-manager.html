@@ -4,7 +4,7 @@
 <script>
 // Dan twice dictated to an older Manager by mistake: an older conversation looks just like the current one. The selected
 // Manager is the composer's one Send target, so a bar above the box says so when that Manager is older than the strip's first,
-// with one tap to carry the words across through the ordinary Send. The actual m.html/m.css/m.js with drafts, the host and
+// with one tap to select the current Manager, sending only an unsent draft through the ordinary Send. The actual m.html/m.css/m.js with drafts, the host and
 // OpenCode inert. Run by Chrome's touch driver (trusted touches) and by Playwright WebKit (no driver: the same pointer events
 // and iOS's late click are dispatched in the page). The keyboard is simulated up with iOS WebKit's coordinates.
 (async()=>{
@@ -18,7 +18,7 @@
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','edit-records.js','drafts.js',
-      'note-editor.js','reply.js','conversation-reader.js','m.js'];
+      'note-editor.js','reply.js','conversation-reader.js','conversation-selection.js','m.js'];
     const [html,css,draftsCss,toastCss,olderCss,noteCss,replyCss,...scripts]=await Promise.all(files.map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),at=new Date().toISOString();
     const fx=window.omFixture={errors:[],requests:[],unknown:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,claudeRefuse:false,hold:false,
@@ -101,7 +101,7 @@
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nparent.omFixture.api=phoneManager;']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
-    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),bar=el('older'),move=el('older-move'),line=bar.querySelector('.older-line'),note=bar.querySelector('.older-note');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),bar=el('older'),move=el('older-move'),line=bar.querySelector('.older-line');
     const key=row=>row.executionId||row.id,chip=row=>el('managers').querySelector('[data-execution-id="'+key(row)+'"]');
     await until(()=>chip(CURRENT)&&chip(UNNAMED)&&chip(OC_OLDER),'the Manager chips');
     const select=async row=>{await until(()=>!api.state.sending&&!api.state.managerMove,'quiet');
@@ -122,7 +122,7 @@
       fire('pointerdown');await sleep(40);const late=d.elementFromPoint(x,y)||node;fire('pointerup');await sleep(30);
       if(late.isConnected)late.click();await sleep(120);
     };
-    record('actual /m markup, the older-manager module and its bar in the composer, at 390×844',w.innerWidth===390&&!!w.opcOlderManager&&bar.parentNode===el('composer-body')&&bar.nextElementSibling===el('chips-row'));
+    record('actual /m markup, the older-manager module and its bar before the microphone and pills block, at 390×844',w.innerWidth===390&&!!w.opcOlderManager&&bar.parentNode===el('composer-body')&&bar.nextElementSibling===el('pills-block')&&el('pills-block').contains(el('chips-row')));
 
     await section('who gets the banner',async()=>{
       const said={};
@@ -144,7 +144,7 @@
       record('the text box keeps its three lines ['+Math.round(boxTall)+' → '+Math.round(box.getBoundingClientRect().height)+']',Math.abs(box.getBoundingClientRect().height-boxTall)<1);
       record('with text in the box the tap says Send to the current Manager',move.textContent==='Send to 301'&&!move.hidden&&!move.disabled);
       await edit('');
-      record('with an empty box and nothing just sent it says Go to',move.textContent==='Go to 301'&&!note.textContent);
+      record('with an empty box it says Go to',move.textContent==='Go to 301');
       await edit('some unsent words');
       api.showView('context');await sleep(120);
       record('the same bar under Context: the box always talks to the selected Manager',shown()&&el('composer').contains(bar)&&line.textContent.includes('300'));
@@ -162,22 +162,23 @@
       record('while it awaits its acknowledgement the banner offers nothing: those words are on their way, still in the box',shown()&&move.hidden&&box.value==='meant for the older Manager');
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
       await api.pollReceipts();await until(()=>box.value==='','the delivered draft clearing');await sleep(60);
-      record('delivered: the draft cleared as ever, and now the banner offers those words ['+move.textContent+' · '+note.textContent+']',
-        move.textContent==='Send it to 301 too'&&note.textContent==='Just sent: “meant for the older Manager”. 300 keeps it.'&&/undoes nothing/.test(move.title));
+      record('delivered: the draft cleared as ever, and now the banner only offers Go to ['+move.textContent+']',
+        move.textContent==='Go to 301'&&/Nothing is sent/.test(move.title)&&!bar.querySelector('.older-note'));
       fx.claudeAck=true;await shot('sent');
     });
 
-    await section('just-sent text moved',async()=>{
-      const posts=fx.claudePosts.length,drafts=api.drafts().list().length;let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
-      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await settle();await sleep(120);
+    await section('going immediately after a delivered Send never resends it',async()=>{
+      const posts=fx.claudePosts.length,intents=fx.intentPosts.length,sends=fx.sendPosts.length,drafts=api.drafts().list().length,journals=api.state.journals.size;
+      let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
+      box.focus();w.__vv(494,350);await sleep(280);
+      await tap(move);await until(()=>api.rules.mid(api.state.target)===CURRENT.executionId,'the current Manager');await settle();await sleep(120);
       move.removeEventListener('click',count);
-      record('one tap: one more POST, to the current Manager, with the very text just sent ['+clicks+' click]',clicks===1&&fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).executionId===CURRENT.executionId&&
-        fx.claudePosts.at(-1).submitted==='meant for the older Manager'&&fx.claudePosts.at(-1).messageUuid!==fx.claudePosts.at(-2).messageUuid);
-      record('it landed by the ordinary path: the selected Manager is now the current one, its receipt journalled and cleared, the banner gone',api.rules.mid(api.state.target)===CURRENT.executionId&&!shown()&&
-        api.state.journals.size>=2&&box.value==='');
-      await until(()=>api.drafts().list().length===drafts,'the moved draft leaving its chip',200);
+      record('one tap after delivery switches only, with no POST to either backend ['+clicks+' click]',clicks===1&&fx.claudePosts.length===posts&&fx.intentPosts.length===intents&&fx.sendPosts.length===sends);
+      record('no draft or journal is created, the empty box keeps focus and the keyboard stays up',api.drafts().list().length===drafts&&api.state.journals.size===journals&&box.value===''&&d.activeElement===box&&w.visualViewport.height===494);
+      record('it landed by the ordinary path: the selected Manager is now the current one and the banner is gone',api.rules.mid(api.state.target)===CURRENT.executionId&&!shown());
+      box.blur();w.__vv(844,0);await sleep(250);
       await select(OLDER);await edit('');
-      record('back on the older Manager it is not offered again',shown()&&move.textContent==='Go to 301'&&!note.textContent&&/older_moved/.test([...Array(w.localStorage.length).keys()].map(i=>w.localStorage.key(i)).join(' ')));
+      record('back on the older Manager it still only offers Go to, without a carry storage key',shown()&&move.textContent==='Go to 301'&&![...Array(w.localStorage.length).keys()].some(i=>/older_moved/.test(w.localStorage.key(i))));
     });
 
     await section('unsent draft, keyboard up, one real tap',async()=>{
@@ -212,12 +213,6 @@
         /draft kept/.test(status())&&el('status').dataset.error==='true'&&el('more').dataset.error==='true'&&!el('status').getClientRects().length&&!d.querySelector('.pane-toast'));
       record('the failed Send made one attempt and resent nothing',fx.claudePosts.length===posts+1);
       fx.claudeRefuse=false;await edit('');
-      await select(OLDER);await edit('first delivered, then refused');el('send').click();await until(()=>box.value==='','the Send to the older Manager');await settle();await sleep(60);
-      const sent=fx.claudePosts.length;
-      fx.claudeRefuse=true;await tap(move);await until(()=>fx.claudePosts.length>sent,'the refused move');await settle();await sleep(120);fx.claudeRefuse=false;
-      const kept=api.drafts().list().filter(x=>x.text==='first delivered, then refused'&&x.mark==='failed');
-      record('just-sent text refused at the current Manager stays on a chip of its own, marked, the box as it was',kept.length===1&&box.value==='');
-      api.drafts().remove(kept[0].id);await edit('');
     });
 
     await section('going without words',async()=>{
@@ -240,7 +235,11 @@
         sent.intent.target.sessionId===OC_NEWEST.id&&fx.claudePosts.length===claude&&api.state.target?.sessionId===OC_NEWEST.id);
       await until(()=>box.value==='','the OpenCode draft clearing');
       await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');el('send').click();await until(()=>box.value==='','the OpenCode Send');await settle();await sleep(80);
-      record('just-sent text from the OpenCode journal is offered too ['+note.textContent+']',move.textContent==='Send it to 302 too'&&note.textContent.includes('delivered to the older OpenCode'));
+      record('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 302'&&/Nothing is sent/.test(move.title));
+      const counts=[fx.claudePosts.length,fx.intentPosts.length,fx.sendPosts.length],drafts=api.drafts().list().length;
+      await tap(move);await until(()=>api.state.target?.sessionId===OC_NEWEST.id,'the OpenCode current Manager');await settle();await sleep(80);
+      record('Go to after an OpenCode delivery switches without any POST or staged draft',
+        !shown()&&fx.claudePosts.length===counts[0]&&fx.intentPosts.length===counts[1]&&fx.sendPosts.length===counts[2]&&api.drafts().list().length===drafts);
     });
 
     await section('older Reply goes to the Programs top without moving the phone composer',async()=>{

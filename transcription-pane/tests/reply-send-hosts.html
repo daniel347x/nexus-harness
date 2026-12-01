@@ -17,7 +17,7 @@
     targetRef:'T'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),scopes:[{label:'main',scopeRef:'M'.repeat(32)}],
     title:'Manager-Session-301',createdAt:'2026-11-04T04:00:00Z',capabilities:{nativeInput:true,controls:true,reconnect:true}};
   try{
-    const [desktop,phone,reader,app,m,...libs]=await Promise.all(['index.html', 'm.html', 'conversation-reader.js', 'app.js', 'm.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'reply.js', 'manager-order.js'].map(read));
+    const [desktop,phone,reader,selection,app,m,...libs]=await Promise.all(['index.html', 'm.html', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'm.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'note-editor.js', 'reply.js', 'manager-order.js'].map(read));
     async function page(device,backend){
       document.getElementById('pane')?.remove();
       const fx=window.hostFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:new Map(),ops:new Map()},isPhone=device==='phone';
@@ -65,7 +65,7 @@
       const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(target)+';'}wire();window.page={state,drafts:()=>drafts,send};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-        .replace('</body>',()=>[mock,reader,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,reader,selection,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
       await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
       // Observe the real store's stage without changing its result, persistence, active draft or host Send callback.

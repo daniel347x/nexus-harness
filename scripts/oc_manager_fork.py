@@ -1,13 +1,16 @@
-"""OpenCode's side of the one-call Manager fork; oc_seat owns the prompt and doorbells.
+"""OpenCode's side of the one-call Manager fork, and of a Conductor's fork --self; oc_seat owns the prompts and bells.
 
 The native shell binds OPENCODE_SESSION_ID. Its public Shell.Info pid identifies this
 process tree, and the history tool's shellID proves the exact call, even for identical
 titles launched together. Native history forks copy only settled assistant messages:
 wait for the background shell's creating step to settle, then fork BEFORE its next
 message. That includes this turn's reading and the call, never the Manager's next step.
+A Conductor's door (start_conductor) shares every piece: the proof, the room, the start lock
+and its one-call receipt, the native fork and its launch PATCH.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 import json
 import os
@@ -78,12 +81,41 @@ def live_forks(manager, rows=None, *, status=None):
             md = s.get("metadata") or {}
             if (md.get("forked_from") or (s.get("fork") or {}).get("sessionID")) != manager:
                 continue
-            if s["id"] in status or pending_start(s) or oc_inbox(s["id"]):
+            if native_live(s, status):
                 found.append(s)
         return found
     except (OpenCodeError, OSError) as e:
         raise oc_backend.SeatError(f"❓ OpenCode live-fork inventory could not be read ({e}). Nothing started.",
                                    oc_backend.EXIT_UNKNOWN) from None
+
+
+def native_live(session, status) -> bool:
+    """A native fork still running: busy or queued in OpenCode's status, allocated and unsent (pending_start), or with
+    input waiting in its inbox. live_forks' rule, and oc_seat forks' for an OpenCode Conductor fork."""
+    return bool(session["id"] in status or pending_start(session) or oc_inbox(session["id"]))
+
+
+def as_row(session) -> dict:
+    """A native session in the Claude row shape oc_seat's Conductor-fork lines read (execution_id, forked_from, labels =
+    its metadata, first_launched_at in seconds), so the beside and forks lines keep one wording on both runtimes."""
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    created = (session.get("time") or {}).get("created")
+    return {"execution_id": session.get("id"), "forked_from": md.get("forked_from"), "labels": md,
+            "first_launched_at": created / 1000 if isinstance(created, (int, float)) else None}
+
+
+def program_forks(core, rows=None, *, status=None) -> list[dict]:
+    """A program's Conductor forks on OpenCode (metadata fork_source conductor, program_core `core`), each as_row with
+    `live` (native_live), for `oc_seat forks`. OpenCode errors propagate; an unreadable status is SeatError (5)."""
+    import oc_backend
+    rows = oc_sessions() if rows is None else rows
+    if status is None:
+        ok, status = oc_status()
+        if not ok:
+            raise oc_backend.SeatError("❓ OpenCode session status is unknown", oc_backend.EXIT_UNKNOWN)
+    return [{**as_row(s), "live": native_live(s, status)} for s in rows
+            if (s.get("metadata") or {}).get("fork_source") == "conductor"
+            and (s.get("metadata") or {}).get("program_core") == core]
 
 
 def own_shell(session, *, pid=None):
@@ -105,27 +137,37 @@ def own_shell(session, *, pid=None):
 #   id=oc-manager-fork@call_proof,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves the calling OpenCode shell by session-bound native pid and exact shellID in its assistant history; exact title/kind shell words; waits for the creating background step and its next message then returns that exclusive native fork boundary. No transcript reconstruction or source mutation.,
+#   comment=Proves the calling OpenCode shell by session-bound native pid and exact shellID in its assistant history; exact title/kind shell words, or a door's (oc_seat.ForkCallDoor: a Conductor's fork --self with exactly its --return/--note words) refused in that door's words; waits for the creating background step and its next message then returns that exclusive native fork boundary. No transcript reconstruction or source mutation.,
 # ]
-def call_proof(session, title, *, forklift=False, budget=120, clock=time.monotonic, sleep=time.sleep, seat=None):
+def call_proof(session, title, *, forklift=False, budget=120, clock=time.monotonic, sleep=time.sleep, seat=None,
+               door=None):
     """(creating message id, tool id, background, exclusive next-message boundary).
 
     OpenCode's background shell returns immediately; only the script continues to wait.
     A foreground shell cannot settle while it waits here, so it copies the completed
     current-turn history before its own step and explains that boundary in the prompt.
+    `door` (oc_seat.ForkCallDoor; a Conductor's: oc_seat.conductor_fork_door) proves another door's call by its own
+    shell words and refuses in its own words; None is the Manager's --fork-self title/kind rule, unchanged.
     """
     if seat is None:
         import oc_seat as seat
     oc_seat = seat
+    if door is None:
+        def refuse(why):
+            return oc_seat.fork_call_refusal(why, forklift=forklift)
+
+        def matches(words):
+            return ("--fork-self" in words and ("--forklift" in words) == forklift and
+                    (f"--title={title}" in words or any(a == "--title" and b == title for a, b in zip(words, words[1:]))))
+        wanted = "--fork-self and exactly this title and kind"
+    else:
+        refuse, matches, wanted = door.refuse, door.matches, door.wanted
     shell = own_shell(session)
     if not shell:
-        raise oc_seat.fork_call_refusal("the calling OpenCode shell is not in this session's native process tree",
-                                       forklift=forklift)
+        raise refuse("the calling OpenCode shell is not in this session's native process tree")
     words = oc_seat._shell_words(shell.get("command") or "")
-    if not (words and "--fork-self" in words and ("--forklift" in words) == forklift and
-            (f"--title={title}" in words or any(a == "--title" and b == title for a, b in zip(words, words[1:])))):
-        raise oc_seat.fork_call_refusal("the calling shell does not hold --fork-self and exactly this title and kind",
-                                       forklift=forklift)
+    if not (words and matches(words)):
+        raise refuse(f"the calling shell does not hold {wanted}")
     deadline = clock() + budget
     while True:
         # The shellID join is exact; history paging cannot confuse an older same-title call.
@@ -157,8 +199,7 @@ def call_proof(session, title, *, forklift=False, budget=120, clock=time.monoton
                 if (m.get("time") or {}).get("completed") and i + 1 < len(messages):
                     return m["id"], c["id"], True, messages[i + 1]["id"]
         if clock() >= deadline:
-            raise oc_seat.fork_call_refusal("OpenCode has not settled this background call and its next history boundary",
-                                           forklift=forklift)
+            raise refuse("OpenCode has not settled this background call and its next history boundary")
         sleep(0.05)
 
 
@@ -183,11 +224,65 @@ def context_reading(session):
     return (used / window if last else None), used, window
 
 
+# The native start transaction, one piece per step, shared by the Manager's door (start) and a Conductor's
+# (start_conductor), all inside start_lock(base): one call, one fork; the fork between two receipts; its first input;
+# its launch PATCH and the sent receipt.
+
+def one_call(base, call, claims, rows):
+    """One call makes one fork: this call's receipt (claims) or a fork on the server stamped with it (forked_from
+    `base`, fork_call `call`) refuses, naming that fork. Raises SystemExit, Nothing started."""
+    made = next((s["id"] for s in rows if (s.get("metadata") or {}).get("forked_from") == base and
+                 (s.get("metadata") or {}).get("fork_call") == call), None)
+    if call in claims or made:
+        known = made or claims[call].get("id") or "outcome unknown (inspect this source/server)"
+        raise SystemExit(f"❌ this call already made a fork: {known} (tool call {call}); one call makes one fork. Nothing started.")
+
+
+def allocate(base, call, entry, title, metadata, before, claims, save):
+    """The native fork between two receipts (starting, then allocated with its id): a lost reply keeps the call
+    claimed as starting and is never replayed. Returns the fork's id."""
+    from oc_pack import fork_session
+    claims[call] = {"state": "starting", "entry": entry}
+    save()
+    try:
+        sid = fork_session(base, title, metadata=metadata, before=before)
+    except BaseException:
+        print(f"⚠️ native fork outcome for {base}, tool call {call}, needs inspection before another attempt; "
+              "the call's receipt is retained, never replayed.", flush=True)
+        raise
+    claims[call] = {"state": "allocated", "id": sid, "entry": entry}
+    save()
+    return sid
+
+
+def send_first(sid, prompt, stamp):
+    """The fork's first input; an uncertain outcome names the fork to inspect, never a replay. Returns its msg id."""
+    from oc_pack import send
+    try:
+        return send(sid, prompt, stamp=stamp)
+    except BaseException:
+        print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
+              "never repeat the creating call.", flush=True)
+        raise
+
+
+def settle_start(sid, call, mid, metadata, claims, save, **extra):
+    """After the first input: one metadata PATCH clears fork_launch_pending and stamps fork_prompt (and `extra`); its
+    failure is one line, the fork being started. Then the call's receipt says sent."""
+    # Pending input remains live through the inbox even before OpenCode marks the fork active.
+    code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
+                                                                          "fork_prompt": mid, **extra}})
+    if code >= 400:
+        print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)
+    claims[call].update(state="sent", message=mid)
+    save()
+
+
 # @beacon[
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send. Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency.,
+#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send, through the transaction pieces a Conductor's door shares (one_call, allocate, send_first, settle_start). Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None, allow_gpt62=False):
@@ -199,7 +294,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     if seat is None:
         import oc_seat as seat
     oc_seat = seat  # CLI __main__ owns the --session override; never import a second copy of its state.
-    from oc_pack import fork_session, send, set_model
+    from oc_pack import set_model
     env = os.environ if environ is None else environ
     me = env.get("OPENCODE_SESSION_ID") or ""
     session = oc_get(f"/api/session/{me}", timeout=20)
@@ -232,11 +327,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     metadata = {**oc_seat.manager_fork_stamp(forklift=forklift, row=row), **metadata}
     with start_lock(me) as (claims, save):
         rows = oc_sessions()
-        made = next((s["id"] for s in rows if (s.get("metadata") or {}).get("forked_from") == me and
-                     (s.get("metadata") or {}).get("fork_call") == call), None)
-        if call in claims or made:
-            known = made or claims[call].get("id") or "outcome unknown (inspect this source/server)"
-            raise SystemExit(f"❌ this call already made a fork: {known} (tool call {call}); one call makes one fork. Nothing started.")
+        one_call(me, call, claims, rows)
         live = live_forks(me, rows)
         if len(live) >= oc_seat.MAX_LIVE_MANAGER_FORKS:
             raise SystemExit(f"❌ {len(live)} forks of this Manager are still live (at most {oc_seat.MAX_LIVE_MANAGER_FORKS}):\n" +
@@ -244,16 +335,8 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
                              "\n   Wait for one, or use a fresh quick worker. Nothing started.")
         import oc_kimi_seats
         with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
-            claims[call] = {"state": "starting", "entry": entry}
-            save()
-            try:
-                sid = fork_session(me, f"Manager-Session-{number} ▸ {kind} · {title}", metadata=metadata, before=before)
-            except BaseException:
-                print(f"⚠️ native fork outcome for {me}, tool call {call}, needs inspection before another attempt; "
-                      "the call's receipt is retained, never replayed.", flush=True)
-                raise
-            claims[call] = {"state": "allocated", "id": sid, "entry": entry}
-            save()
+            sid = allocate(me, call, entry, f"Manager-Session-{number} ▸ {kind} · {title}", metadata, before,
+                           claims, save)
             receipt = oc_seat.fork_receipt(title=title, sid=sid, forklift=forklift, session=number)  # the fork exists
             print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {sid} · fork of {me} "
                   f"(Manager-Session-{number}) · {model_ref_str(model)} · OpenCode · {title}"
@@ -272,20 +355,145 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
                 prompt += (" OpenCode copied the completed history of this current turn before the creating foreground "
                            "step (the still-running shell itself is omitted); the creating call is identified above.")
             prompt = oc_seat.fork_first_message(prompt, pkt, sid)
-            try:
-                mid = send(sid, prompt, stamp=oc_seat.send_stamp_for("launch", leg=1))
-            except BaseException:
-                print(f"⚠️ fork {sid} exists; its first-input outcome is uncertain. Inspect `oc.sh seat info {sid}`; "
-                      "never repeat the creating call.", flush=True)
-                raise
-            # Pending input remains live through the inbox even before OpenCode marks the fork active.
-            code, reply = oc_request("PATCH", f"/api/session/{sid}", {"metadata": {**metadata, "fork_launch_pending": False,
-                                                                                  "fork_prompt": mid,
-                                                                                  "fork_packet": pkt.label,
-                                                                                  **({"result": receipt} if receipt else {})}})
-            if code >= 400:
-                print(f"⚠️ fork {sid} is started; clearing its launch-pending stamp failed ({code}). Inspect this id.", flush=True)
-            claims[call].update(state="sent", message=mid)
-            save()
+            mid = send_first(sid, prompt, oc_seat.send_stamp_for("launch", leg=1))
+            settle_start(sid, call, mid, metadata, claims, save, fork_packet=pkt.label,
+                         **({"result": receipt} if receipt else {}))
     print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
     return oc_seat.ManagerFork(sid, call, background, saver)
+
+
+def _first_line(e) -> str:
+    return (str(e) or type(e).__name__).splitlines()[0][:160]
+
+
+# @beacon[
+#   id=oc-manager-fork@start_conductor,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=An OpenCode Conductor's fork --self (contract [ap:CCKOJZ] §9.2-§9.6), reached through oc_seat.start_conductor_fork only once CONDUCTOR_FORK_OPENCODE_RELEASED: admits only its program's live registry-bound Conductor (a Manager, fork, worker, helper or seat is refused, Nothing started), proves the call by shellID with conductor_fork_door's words, checks the room, then the Manager door's native transaction (start lock, one call one fork, no cap, Kimi gate, fork before the boundary, --variant by set_model, launch PATCH) with §9.4's metadata and title, its base's Conductor target (R6), the beside lines and §9.6's first message sent alone.,
+# ]
+def start_conductor(*, returns, note, variant=None, allow_high_context=False, environ=None, seat=None):
+    """Fork the calling OpenCode Conductor where it stands (oc_seat fork --self). The caller (OPENCODE_SESSION_ID) must
+    be a top-level session labelled `kind: conductor` (legacy: agent conductor, no kind), not a fork, carrying program
+    and conductor_n, and the live Conductor its program's registry binds (oc_seat.current_conductor). The fork keeps
+    its base's agent, model, level (--variant changes only the level), location and cache; its metadata is §9.4's
+    (fork_source conductor, conductor_sid/conductor_id/forked_from the base, R9's returns string, launcher
+    oc_seat.fork_self_conductor, row CONDUCTOR.fork) over the copied Conductor keys, with launched_by, quick_program and
+    manager_session cleared. No socket, cap, fork packet or result AP; no Workflowy write but the reads of the registry
+    and the root's policy. Returns oc_seat.ConductorFork. Raises SystemExit (Nothing started before the fork exists)."""
+    import oc_running
+    if seat is None:
+        import oc_seat as seat
+    oc_seat = seat  # CLI __main__ owns its module state; never import a second copy of it.
+    from oc_pack import set_model
+    refuse = oc_seat.conductor_fork_refusal
+    env = os.environ if environ is None else environ
+    me = env.get("OPENCODE_SESSION_ID") or ""
+    try:
+        session = oc_get(f"/api/session/{me}", timeout=20) if me else None
+    except (OpenCodeError, OSError) as e:
+        raise refuse(f"the calling OpenCode session {me} could not be read ({_first_line(e)})") from None
+    if not isinstance(session, dict):
+        raise refuse(f"the calling OpenCode session {me or '(no OPENCODE_SESSION_ID)'} could not be read")
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    # The label first: a Conductor fork keeps its base's agent `conductor`.
+    if md.get("kind") == "fork" or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
+        why = f"{me} is a fork, and a fork never forks: write the in_flight rows and the next_step; the base runs them"
+    elif oc_running.is_manager_session(session):
+        why = (f"{me} is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title "
+               "\"‹what›\"`")
+    elif session.get("parentID"):
+        why = f"{me} is a native sub-session of {session['parentID']}; a subagent's call never forks its Conductor"
+    elif not (md.get("kind") == "conductor" or (session.get("agent") == "conductor" and not md.get("kind"))):
+        why = (f"{me} is a {md.get('kind') or session.get('agent') or 'unlabelled'} session; a worker or lead seat "
+               "starts helpers with `oc.sh seat quick … --parent-seat` and its own id")
+    else:
+        why = None
+    if why:
+        raise SystemExit(f"❌ fork --self is a Conductor's own: {why}. Nothing started.")
+    core, n = oc_seat.ap_core(str(md.get("program") or "")), md.get("conductor_n")
+    if not (core and type(n) is int and 1 <= n <= 999):
+        raise refuse(f"{me}'s metadata carries no program and conductor_n")
+    program = f"[ap:{core}]"
+    try:
+        bound = asyncio.run(oc_seat.current_conductor(program))
+    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
+        raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
+    if not bound or bound[0] != me:
+        raise refuse(f"{me} is not the live Conductor {program}'s registry binds ("
+                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else "it has no live row") + ")")
+    try:
+        entry, call, background, before = call_proof(session, None, seat=oc_seat,
+                                                     door=oc_seat.conductor_fork_door(returns, note))
+        used, tokens, window = context_reading(session)
+    except (OpenCodeError, OSError) as e:
+        raise refuse(f"OpenCode could not be read for the call's proof or the context ({_first_line(e)})") from None
+    oc_seat.check_fork_room(used, allow_high_context=allow_high_context, instead=oc_seat.CONDUCTOR_FORK_ROOM_INSTEAD,
+                            who="Conductor")
+    if used is None:
+        print("⚠️ the Conductor's context reading is unknown (no measured model call); forking anyway", flush=True)
+    try:
+        quick = oc_seat.root_is_quick(program)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
+        raise refuse(f"the root note of {program} could not be read for its policy.profile ({_first_line(e)})") from None
+    model = dict(session.get("model") or {})
+    if variant:
+        model["variant"] = variant
+    import gpt62_launch_guard
+    try:
+        gpt62_launch_guard.check_launch(model, agent=session.get("agent"), environ=env)
+    except SystemExit as e:
+        raise refuse(str(e.code).removeprefix("❌ ").rstrip(".")) from None
+    from oc_common import context_profile, profile_target
+    target = md.get("context_target")
+    if not isinstance(target, (int, float)) or isinstance(target, bool):   # R6: the base's Conductor target
+        target = profile_target(context_profile(model.get("id") or ""), window, role="conductor")
+    metadata = {"kind": "fork", "fork_source": "conductor", "forked_from": me, "conductor_sid": me, "conductor_id": me,
+                "conductor_n": n, "program": program, "program_core": core, "returns": " ".join(returns),
+                "fork_point": "call", "fork_entry": entry, "fork_call": call,
+                "fork_mode": "background" if background else "foreground", "variant": model.get("variant") or "",
+                "model_ref": model_ref_str(model), "context_target": target, "fork_launch_pending": True,
+                # The base's own Conductor keys, copied by the native fork, would mislead here: cleared explicitly.
+                "launched_by": None, "quick_program": None, "manager_session": None}
+    # Every launch-stamp key explicitly (fork_session merges the Conductor's copied metadata and its CONDUCTOR stamp).
+    metadata = {**oc_seat.launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                           default="CONDUCTOR.fork"), **metadata}
+    title = f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}"
+    import oc_kimi_seats
+    with start_lock(me) as (claims, save):
+        try:
+            rows = oc_sessions()
+        except (OpenCodeError, OSError) as e:
+            raise refuse(f"OpenCode's sessions could not be read ({_first_line(e)})") from None
+        one_call(me, call, claims, rows)        # no live-fork cap: one fork at a time is doctrine (§6, §14)
+        try:
+            beside = [as_row(s) for s in live_forks(me, rows)
+                      if (s.get("metadata") or {}).get("fork_source") == "conductor"]
+        except Exception as e:  # noqa: BLE001 — the beside lines only tell; the fork goes on
+            beside = []
+            print(f"⚠️  this Conductor's live forks could not be listed "
+                  f"({_first_line(e).replace(' Nothing started.', '')}); forking anyway", flush=True)
+        try:
+            with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
+                sid = allocate(me, call, entry, title, metadata, before, claims, save)
+                print(f"🍴 CONDUCTOR FORK {sid} · fork of {me} (Conductor -{n:03d} of {program}) · "
+                      f"{model_ref_str(model)} · returns: {', '.join(returns) if returns else 'none'}"
+                      + (" · note" if note else ""), flush=True)
+                for r in beside:
+                    print(f"⚠️ beside: {r['execution_id']} on {oc_seat._fork_returns(r)}, since "
+                          f"{oc_seat._fork_since(r)}", flush=True)
+                if variant:
+                    set_model(sid, model)
+                prompt = oc_seat.conductor_fork_prompt(
+                    sid=sid, base=me, n=n, program=program, returns=list(returns), note=note, quick=quick,
+                    beside=[f"{r['execution_id']} is handling {oc_seat._fork_returns(r)} since {oc_seat._fork_since(r)}"
+                            for r in beside], runtime="opencode")
+                mid = send_first(sid, prompt, oc_seat.send_stamp_for("launch", leg=1))   # §9.6 alone: no packet
+                settle_start(sid, call, mid, metadata, claims, save)
+        except oc_kimi_seats.SeatLimit:
+            raise refuse("the Kimi Code plan has no open seat for the fork (above)") from None
+    print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
+    if not background:
+        print("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
+              "background (the `shell` tool's `background: true`) so that its end wakes you", flush=True)
+    return oc_seat.ConductorFork(sid, call, background)

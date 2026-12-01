@@ -7,18 +7,32 @@ not journal as ended is resolved as its revocation is, and as adoption would res
 nothing would finish. Every close that does not end input (revoked with storage working, revoked while storage has
 failed, or failed before its stdin_closed committed) returns the session to the readiness its facts warrant by
 adoption's rule (clarification 147; Audit 3 check 6, F1 and H4): a launch-blocked session stays blocked, and a ready
-one returns to ready with today's record update. The success path is unchanged. Both sync modes on channels with the R2
-stand-in, and the pipe lane with a fake process, where the auditor's reproduction ran; every budget is the fixture's
-own."""
+one returns to ready with today's record update. The success path is unchanged.
+
+H1 (fix ε's Proposal 1; Audit 3 check 6 §H1): on channels the EOF is the close's end_session control, so the close's
+evidence (stdin_closed, then a collected close's proof) is journaled once that control is written, never before. An
+end_session the storage guard withholds (found before its write, or at the group barrier's release) is a close not
+journaled as ended, resolved by the same rule; a failure after it is written finds input already ended, once; and a
+generation adopted after a host restart in either state is restored by the same rule. Both sync modes on channels with
+the R2 stand-in, the pipe lane with a fake process, where the auditor's reproduction ran, and real scratch hosts for
+adoption; every budget is the fixture's own."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import json
+from pathlib import Path
+import signal
 import sqlite3
+import sys
 import uuid
 
 import pytest
 
 from claude_headless import adoption, syncer
+from claude_headless.client import HostReplyLost
+from claude_headless.host import witness
+import test_claude_adoption
+from test_claude_adoption import (Scratch, caught_up, host_frames, host_store_record, rows_of, serving, users,
+                                  write_record)
 from test_claude_callback_rollback import writes_naming
 from test_claude_headless_host import until
 from test_claude_storage import _fed_session, _line, _read
@@ -26,8 +40,12 @@ from test_claude_syncer_group import hosted, launch, seen, send
 
 RELEASE = 'Fixture: storage works again.'
 STOOD = ('the collection proof record', 'process_collected')  # writes after stdin_closed: the close stands
-CLOSE_KINDS = ('input_close_authorized', 'stdin_intent', 'stdin_closed', 'stdin_written')
-BLOCKED = ('stdin_closed fails', 'revoked while storage failed', 'revocation write fails', 'revoked with storage working')
+# H1: a channel close's evidence follows the write of its end_session (before this fix stdin_closed preceded it).
+CLOSE_KINDS = ('input_close_authorized', 'stdin_intent', 'stdin_written', 'stdin_closed')
+EVIDENCE = (*CLOSE_KINDS, 'process_collected')
+BLOCKED = ('end_session withheld', 'revoked while storage failed', 'revocation write fails',
+           'revoked with storage working')
+AFTER = ('stdin_closed fails', *STOOD, 'the sync of stdin_closed')  # failures once the end_session is written
 REVOCATION = [('state', 'ready'), ('close_reason', None), ('collected_settled_age_seconds', None),
               ('collection_proof', None)]  # the ordinary revocation's record update on 95318504, in its order
 
@@ -37,6 +55,51 @@ def sync_mode(request):
     previous = syncer.start_override(request.param)
     yield request.param
     syncer.start_override(previous)
+
+
+@contextmanager
+def started_in(mode):
+    """Every Host built inside starts in this sync mode (for a test whose cases pick their own modes)."""
+    previous = syncer.start_override(mode)
+    try:
+        yield
+    finally:
+        syncer.start_override(previous)
+
+
+async def soon(predicate, seconds=5):
+    """A positive wait with a short fixture budget, so a fail-first red is quick rather than a 30-second timeout."""
+    await asyncio.wait_for(until(predicate), seconds)
+
+
+def withhold_end_session(session, monkeypatch, error=None):
+    """Once: storage fails just after the close queued its end_session and before the writer writes it (as a read's
+    failure while it is queued would): the storage guard withholds it, never written. A later close's is untouched."""
+    real, failed = session.process.on_end_input, []
+
+    def ending():
+        body = real()
+        if not failed:
+            failed.append(body['request_id'])
+            session.failed_storage(error or sqlite3.OperationalError('Fixture: storage fails before the end_session is written.'))
+        return body
+    monkeypatch.setattr(session.process, 'on_end_input', ending)
+    return failed
+
+
+def kinds_since(store, sid, mark, kinds=EVIDENCE):
+    """The session's events of these kinds after ``mark``, in order, as (kind, detail)."""
+    return [(kind, json.loads(detail)) for kind, detail in store.db.execute(
+        'SELECT kind, detail FROM events WHERE sid=? AND seq>? ORDER BY seq', (sid, mark)) if kind in kinds]
+
+
+def last_seq(store, sid):
+    return store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+
+
+def ended_at(row):
+    """The end_session controls a scratch host wrote to the adoption stand-in."""
+    return [frame for frame in host_frames(row) if frame.get('request', {}).get('subtype') == 'end_session']
 
 
 def count(store, sid, kind):
@@ -261,15 +324,15 @@ def test_an_uncertain_writes_evidence_error_keeps_the_writer(tmp_path, monkeypat
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('write', ['input_close_revoked', 'stdin_closed', 'the end_session intent'])
+@pytest.mark.parametrize('write', ['input_close_revoked', 'the end_session intent'])
 def test_a_channel_close_whose_write_fails_keeps_the_writer_and_a_later_close_ends_input_once(
         tmp_path, sync_mode, monkeypatch, write):
     """P1 on the live lane, in either sync mode, with the R2 stand-in: the revocation's journal write failing (storage
-    failed after the close's admission), the stdin_closed evidence failing after the end_session was journaled and
-    queued, or the end_session's own journaling failing. Each time the writer stays alive, no EOF reaches the CLI (an
-    end_session queued before the failure is withheld by the storage guard and never resent), the session is
-    storage-failed, and the release returns it to ready: a Send is answered, and a later close admitted the ordinary way
-    ends input with exactly one end_session (the failed close's end request is not left standing in its way)."""
+    failed after the close's admission), or the end_session's own journaling failing. Each time the writer stays alive,
+    no EOF reaches the CLI, the session is storage-failed, and the release returns it to ready: a Send is answered, and
+    a later close admitted the ordinary way ends input with exactly one end_session (the failed close's end request is
+    not left standing in its way). A failing stdin_closed is no longer such a case on channels: it now follows the
+    end_session's write (H1), so test_a_failure_after_the_end_session_is_written_ends_input_once covers it."""
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
@@ -297,58 +360,120 @@ def test_a_channel_close_whose_write_fails_keeps_the_writer_and_a_later_close_en
     asyncio.run(scenario())
 
 
-def test_a_stdin_closed_whose_commit_counts_but_its_sync_fails_stands_as_the_close(tmp_path, monkeypatch):
-    """Group sync, the one mode whose commits have a sync hook: stdin_closed commits, then that commit's own sync fails.
-    The close is journaled as ended, so it stands, as adoption keeps it (closing only if stdin_closed is journaled,
-    never reissued): not revoked and not re-attempted, the writer alive, the session storage-failed, and the release
-    returns it to input_closing. Its end_session, queued just before, is withheld by the storage guard, as every input
-    queued before a failure is (a channel-lane limit that predates fix ε and is reported with it), so no EOF is ever
-    sent twice."""
+@pytest.mark.parametrize('mode,way', [('inline', 'before its write'), ('group', 'before its write'),
+                                      ('group', 'at its barrier')])
+def test_a_close_whose_end_session_is_never_written_is_not_journaled_as_ended(tmp_path, monkeypatch, mode, way):
+    """H1, the defect: storage fails after a channel close queued its end_session (its EOF) and before the writer
+    writes it, found by the storage guard before the write or, under group sync, at the barrier's release while the
+    end_session waited (a read's failed_storage meanwhile: H1's third trigger). The end_session is withheld, never
+    written, so the close is not journaled as ended (no stdin_closed) and is resolved as a close that did not end input
+    (clarification 147): the release target is the readiness its facts warrant, its close fields are cleared, its end
+    request dropped, never re-attempted. After the release the session is ready, a Send is answered, and a later close
+    admitted the ordinary way ends input with exactly one end_session, journaled then. Before this fix stdin_closed was
+    already journaled, the release returned the session to input_closing with a live CLI, and nothing finished it."""
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
-            writer, hook, real, inside, fired = session.tasks[0], host.store.sync_hook, session.event, [], []
-
-            def event(kind, detail=None, **raw):
-                inside.append(kind)
-                try:
-                    return real(kind, detail, **raw)
-                finally:
-                    inside.pop()
-
-            def failing_hook(deferred):
-                hook(deferred)
-                if inside == ['stdin_closed'] and not fired:
-                    fired.append(host.store.commit_seq)
-                    raise OSError('Fixture: the sync of the stdin_closed commit fails.')
-            monkeypatch.setattr(session, 'event', event)
-            monkeypatch.setattr(host.store, 'sync_hook', failing_hook)
+            writer, sync = session.tasks[0], host.syncer
+            failure = sqlite3.OperationalError('Fixture: a read fails while the end_session waits.')
+            if way == 'at its barrier':
+                with sync.lock:
+                    sync.hold.set()
+                await until(lambda: not sync.in_cycle)
+            else:
+                withhold_end_session(session, monkeypatch, failure)
             session.close_input()
+            if way == 'at its barrier':
+                await until(lambda: any(waiter[4] is not None for waiter in sync.waiters))  # its end_session waits
+                session.failed_storage(failure)
+                sync.hold.clear()
             await idle(session, writer)
-            assert fired and not writer.done(), 'the writer task ended'
-            assert count(host.store, session.sid, 'stdin_closed') == 1
-            assert count(host.store, session.sid, 'input_close_revoked') == 0
-            assert session.infrastructure_error == 'OSError'
-            assert session.record['state_before_infrastructure_error'] == 'input_closing'
-            assert session.record['close_reason'] == 'manual'
+            await asyncio.sleep(.3)  # an end_session the writer had written would have reached the stand-in by now
+            assert not writer.done(), 'the writer task ended'
+            assert not end_sessions(session) and session.process.returncode is None
+            assert count(host.store, session.sid, 'stdin_closed') == 0  # never journaled as ended
+            assert session.infrastructure_error and session.record['state'] == 'infrastructure_error'
+            assert session.record['state_before_infrastructure_error'] == 'ready'
+            assert session.record['close_reason'] is None
             session.clear_infrastructure_error(RELEASE)
-            assert session.record['state'] == 'input_closing' and session.writes.empty()
-            await asyncio.sleep(.3)
-            assert not end_sessions(session)
-
-    previous = syncer.start_override('group')
-    try:
+            assert session.record['state'] == 'ready' and session.record['close_reason'] is None
+            await until(lambda: not session.control_tasks and not session.collection_in_progress
+                        and session.writes.empty() and not session.writer_busy)  # the release's one readback
+            await send(session, 'hello')
+            assert not end_sessions(session) and count(host.store, session.sid, 'stdin_closed') == 0
+            session.close_input()
+            await until(lambda: session.process.returncode is not None)
+            assert len(end_sessions(session)) == 1 and count(host.store, session.sid, 'stdin_closed') == 1
+            assert count(host.store, session.sid, 'input_close_authorized') == 2  # the failed one never re-attempted
+    with started_in(mode):
         asyncio.run(scenario())
-    finally:
-        syncer.start_override(previous)
 
 
-def test_an_ordinary_revocation_and_an_ordinary_close_journal_as_before(tmp_path, sync_mode, monkeypatch):
+@pytest.mark.parametrize('mode,write', [*[('inline', write) for write in AFTER[:3]], *[('group', write) for write in AFTER]])
+def test_a_failure_after_the_end_session_is_written_ends_input_once(tmp_path, monkeypatch, mode, write):
+    """H1's first two triggers, now after the EOF: a channel close's evidence follows its end_session's write, so a
+    storage failure in it finds input already ended: a collected close's proof record or process_collected failing
+    after stdin_closed (trigger i), or under group sync stdin_closed's commit counting and its own sync then failing
+    (trigger ii, which test_a_stdin_closed_whose_commit_counts_but_its_sync_fails_stands_as_the_close pinned as an
+    end_session withheld and a session left input_closing: this test replaces it). Each time exactly one end_session
+    reached the CLI, which exits on it; the writer stays alive; the session is storage-failed and its release finds the
+    process gone (exited); nothing is re-attempted. Once stdin_closed is counted the close stands, as adoption keeps
+    it (release target input_closing). A failing stdin_closed itself (before its commit) is resolved as a close not
+    journaled as ended, as on the pipe lane since fix ε, though the CLI got its EOF and exits on it."""
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            writer, collected, failed = session.tasks[0], write in STOOD, []
+            if write == 'the sync of stdin_closed':
+                hook, real, inside = host.store.sync_hook, session.event, []
+
+                def event(kind, detail=None, **raw):
+                    inside.append(kind)
+                    try:
+                        return real(kind, detail, **raw)
+                    finally:
+                        inside.pop()
+
+                def failing_hook(deferred):
+                    hook(deferred)
+                    if inside == ['stdin_closed'] and not failed:
+                        failed.append(host.store.commit_seq)
+                        raise OSError('Fixture: the sync of the stdin_closed commit fails.')
+                monkeypatch.setattr(session, 'event', event)
+                monkeypatch.setattr(host.store, 'sync_hook', failing_hook)
+            elif write == 'the collection proof record':
+                failed = fail_update_once(session, monkeypatch, lambda values: isinstance(values.get('collection_proof'), dict))
+            else:
+                failed = fail_once(session, monkeypatch, 'stdin_closed' if write == 'stdin_closed fails' else write)
+            if collected:
+                session.update(background_level_known=True)  # the facts a collectible session has
+            session.close_input(reason='collected' if collected else 'manual', settled_age=5.0 if collected else None)
+            await soon(lambda: end_sessions(session))  # the EOF reached the CLI before the failing evidence
+            await until(lambda: failed and session.infrastructure_error and not session.writer_busy)
+            assert not writer.done(), 'the writer task ended'
+            stood = write != 'stdin_closed fails'
+            assert count(host.store, session.sid, 'stdin_closed') == stood
+            assert session.record['state_before_infrastructure_error'] == ('input_closing' if stood else 'ready')
+            assert session.record['close_reason'] == (('collected' if collected else 'manual') if stood else None)
+            await until(lambda: session.process.returncode is not None)  # the CLI exits on its EOF
+            session.clear_infrastructure_error(RELEASE)
+            await until(lambda: session.record.get('owner') == 'gone')
+            assert session.record['state'] == 'exited' and len(end_sessions(session)) == 1
+            assert count(host.store, session.sid, 'input_close_authorized') == 1  # never re-attempted
+            assert await asyncio.wait_for(writer, 5) is None  # ended at the generation's end, not by the failure
+    with started_in(mode):
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reason', ['manual', 'collected'])
+def test_an_ordinary_revocation_and_an_ordinary_close_journal_as_before(tmp_path, sync_mode, monkeypatch, reason):
     """Item 3, green before fix ε and after it: with storage working, a close of a ready session revoked by native work
     after its admission journals input_close_revoked and returns the session to ready with no EOF, through the same
-    record update as on 95318504 (the same call, fields and order: clarification 147's ready case); the next close
-    journals its authorization, its end_session intent, stdin_closed and the end_session's write in that order, and
-    ends input once."""
+    record update as on 95318504 (the same call, fields and order: clarification 147's ready case). The next close
+    ends input once and journals its authorization, its end_session intent, the end_session's write and then its
+    evidence, stdin_closed (and a collected close's process_collected), with stdin_closed's commit witness just
+    before it: H1 moved that evidence from before the end_session's write (where it preceded the EOF it claimed) to
+    just after it; nothing else moved."""
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
@@ -365,13 +490,37 @@ def test_an_ordinary_revocation_and_an_ordinary_close_journal_as_before(tmp_path
             assert calls.count(REVOCATION) == 1  # the ready case's record update, byte for byte today's
             assert count(host.store, session.sid, 'input_close_revoked') == 1 and not end_sessions(session)
             await send(session, 'hello')
-            mark = host.store.db.execute('SELECT MAX(seq) FROM events WHERE sid=?', (session.sid,)).fetchone()[0]
-            session.close_input()
+            mark, collected = last_seq(host.store, session.sid), reason == 'collected'
+            if collected:
+                session.update(background_level_known=True)  # the facts a collectible session has
+            session.close_input(reason=reason, settled_age=5.0 if collected else None)
             await until(lambda: session.process.returncode is not None)
-            kinds = [kind for (kind,) in host.store.db.execute(
-                'SELECT kind FROM events WHERE sid=? AND seq>? ORDER BY seq', (session.sid, mark))]
-            assert [kind for kind in kinds if kind in CLOSE_KINDS] == list(CLOSE_KINDS)
+            evidence = kinds_since(host.store, session.sid, mark)
+            assert [kind for kind, _ in evidence] == [*CLOSE_KINDS, *(['process_collected'] if collected else [])]
+            end = session.process.end_request['request_id']
+            assert evidence[1][1]['request_id'] == evidence[2][1]['request_id'] == end  # its intent, then its write
             assert len(end_sessions(session)) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reason', ['manual', 'collected'])
+def test_an_ordinary_pipe_close_journals_its_evidence_after_its_eof_as_before(tmp_path, monkeypatch, reason):
+    """Item 3 on the pipe lane, green before this fix and after it: its EOF is the close itself (stdin.close, in the
+    writer's close branch), so its evidence stays where it was: the authorization, the EOF, then stdin_closed and a
+    collected close's process_collected, with no end_session and nothing else queued."""
+    async def scenario():
+        async with piped(tmp_path) as (host, session, process, writer):
+            ended = []
+            monkeypatch.setattr(process, 'end_input', lambda: ended.append(count(host.store, session.sid, 'stdin_closed')))
+            mark, collected = last_seq(host.store, session.sid), reason == 'collected'
+            session.close_input(reason=reason, settled_age=5.0 if collected else None)
+            await idle(session, writer)
+            assert not writer.done(), 'the writer task ended'
+            assert [kind for kind, _ in kinds_since(host.store, session.sid, mark)] == [
+                'input_close_authorized', 'stdin_closed', *(['process_collected'] if collected else [])]
+            assert ended == [0]  # input ended once, before its stdin_closed
+            assert session.record['state'] == 'input_closing' and session.writes.empty()
+            assert not [frame for frame in stdin_frames(process) if frame.get('request', {}).get('subtype') == 'end_session']
     asyncio.run(scenario())
 
 
@@ -380,18 +529,20 @@ def test_a_close_that_does_not_end_input_leaves_a_launch_blocked_session_blocked
     """F1 and H4 (Audit 3 check 6, [ap:H9KDJU] and its Report's H4; clarification 147): the auditor's readiness probe,
     ported and turned to the required outcome. An operator close is admitted from a settled launch_blocked session (its
     route unconfirmed: initialize_max_confirmed False, financial_route_attention True), and then does not end input: its
-    stdin_closed write fails, it is revoked while storage has failed (its journal working, or failing too), or it is
-    revoked by native work with storage working (H4, the ordinary path). The session returns to the readiness its facts
-    warrant by adoption's rule, launch_blocked, never ready: the writer stays alive, no close is replayed, and a Send
-    creates no accepted receipt, input intent or native user line."""
+    end_session is withheld by a storage failure before its write (H1: on channels such a close is not journaled as
+    ended; before H1 this case failed its stdin_closed write, which now follows the EOF), it is revoked while storage has
+    failed (its journal working, or failing too), or it is revoked by native work with storage working (H4, the
+    ordinary path). The session returns to the readiness its facts warrant by adoption's rule, launch_blocked, never
+    ready: the writer stays alive, no close is replayed, and a Send creates no accepted receipt, input intent or native
+    user line."""
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
             writer = session.tasks[0]
             session.update(state='launch_blocked', initialize_max_confirmed=False, financial_route_attention=True)
             await refused(host, session)  # blocked before the close, as the host keeps it
-            if case == 'stdin_closed fails':
-                fail_once(session, monkeypatch, 'stdin_closed')
+            if case == 'end_session withheld':
+                withhold_end_session(session, monkeypatch)
             elif case == 'revocation write fails':
                 fail_once(session, monkeypatch, 'input_close_revoked')
             session.close_input()  # an operator close: admitted from launch_blocked, as today
@@ -415,3 +566,145 @@ def test_a_close_that_does_not_end_input_leaves_a_launch_blocked_session_blocked
             await refused(host, session)
             assert not end_sessions(session) and session.process.returncode is None
     asyncio.run(scenario())
+
+
+def test_a_host_killed_before_its_end_session_is_written_is_adopted_with_input_not_ended(tmp_path, sync_mode,
+                                                                                        monkeypatch):
+    """Item 2, after a host restart: a real scratch host is killed between a committed channel close and its
+    end_session's write (just before those bytes reach the FIFO; under group sync after the barrier's wait), so the CLI
+    never got its EOF. The next host adopts the generation by the same rule: the close is not journaled as ended, so
+    the session gets the readiness its facts warrant (ready) with its close fields cleared, and its end_session is
+    abandoned as uncertain, never reissued; the CLI is alive and has seen no end_session; a later close admitted the
+    ordinary way ends input with exactly one. Before this fix stdin_closed was journaled before that write, and the
+    adopted session stayed input_closing with a live CLI that nothing would finish."""
+    monkeypatch.setenv('CLAUDE_HOST_SYNC', sync_mode)  # the scratch host process, as the override is this process's
+    with Scratch(tmp_path, kill_on='end_session') as scratch:
+        client = scratch.start()
+        row = scratch.launch()
+        try:
+            client.call('close_input', execution_id=row['execution_id'], generation=1)
+        except HostReplyLost:
+            pass  # the host may die before its reply leaves: the kill is the fixture's own
+        scratch.host.wait(timeout=20)  # killed between the committed close and its end_session's FIFO write
+        scratch.kill_on = None
+        sid = row['native_uuid']
+
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[sid]
+                await caught_up(host, session)
+                assert session.record['state'] == 'ready' and session.record['close_reason'] is None
+                assert not rows_of(host, sid, 'stdin_closed')
+                end, = [control for control in host.store.records('controls', sid) if control.get('subtype') == 'end_session']
+                assert end['state'] == 'uncertain' and end['request_id'] not in session.record['pending_control_requests']
+                assert not ended_at(row) and witness(row['pid']) == row['process_witness']
+                session.close_input()
+                await until(lambda: session.record.get('owner') == 'gone')
+                assert len(ended_at(row)) == 1 and len(rows_of(host, sid, 'stdin_closed')) == 1
+        asyncio.run(scenario())
+
+
+def test_a_storage_failed_close_never_journaled_as_ended_is_released_to_its_readiness_after_adoption(
+        tmp_path, sync_mode, monkeypatch):
+    """Item 2, after a host restart, for a storage failure: the record as a failed_storage incident write leaves it
+    when it persists the failure in the middle of a channel close whose end_session was never written (storage-failed,
+    its release target the input_closing of that moment, its close fields set, no stdin_closed). The next host adopts
+    it storage-failed and not closing, and its release returns it to the readiness its facts warrant (ready), by the
+    same rule as the live writer's, never to an input_closing that nothing would finish: a Send is answered and a later
+    close ends input with exactly one end_session."""
+    monkeypatch.setenv('CLAUDE_HOST_SYNC', sync_mode)
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        record = host_store_record(scratch, row)
+        record.update(state='infrastructure_error', infrastructure_error='OperationalError',
+                      state_before_infrastructure_error='input_closing', close_reason='manual')
+        write_record(scratch, record)
+        sid = row['native_uuid']
+
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[sid]
+                assert session.infrastructure_error == 'OperationalError' and session.record['close_reason'] is None
+                host.clear_infrastructure_error(row['execution_id'], RELEASE)
+                await caught_up(host, session)
+                assert session.record['state'] == 'ready' and not session.infrastructure_error
+                mid = str(uuid.uuid4())
+                await session.send(mid, 'hello', 'hello')
+                await until(lambda: (host.store.get('receipts', sid, mid) or {}).get('completed'))
+                assert not ended_at(row) and not rows_of(host, sid, 'stdin_closed')
+                session.close_input()
+                await until(lambda: session.record.get('owner') == 'gone')
+                assert len(ended_at(row)) == 1 and len(rows_of(host, sid, 'stdin_closed')) == 1
+        asyncio.run(scenario())
+
+
+CROSSING = 'Fixture: the crossing Send'  # the scratch host is killed at this Send's write, before it reaches the FIFO
+
+
+def test_a_close_never_journaled_as_ended_then_a_send_killed_before_its_write_adopt_by_both_rules(
+        tmp_path, sync_mode, monkeypatch):
+    """H1 and item 108 at one adoption (small release 5). A Send can never be queued behind a close's end_session (a
+    Send is admitted only while the session is ready, and a close only once no Send is pending), so the two meet in
+    sequence within one generation, on real scratch host processes. The first close's end_session is withheld by a
+    storage failure just after the close queued it (H1: not journaled as ended, resolved, released to ready, its end
+    control left pending: H2). A Send is then acknowledged, and the host is killed at its write (item 108). The next
+    host adopts the generation by both rules in its one batch: the session ready, with no stdin_closed and no close
+    fields; the Send uncertain (queued, never journaled as written) and never sent; the old end_session abandoned
+    as uncertain and never reissued. Once release_input dispositions the Send, a later close ends input with exactly
+    one end_session. On fix zeta's branch alone the withheld close is journaled as ended and its release returns
+    input_closing, which refuses the Send; on fix eta's alone the Send stays accepted."""
+    monkeypatch.setattr(test_claude_adoption, 'HERE', Path(__file__).resolve())  # the scratch host runs crossing_host
+    with Scratch(tmp_path, kill_on=CROSSING) as scratch:
+        client = scratch.start()
+        row = scratch.launch()
+        sid, ids = row['native_uuid'], {'execution_id': row['execution_id'], 'generation': 1}
+        client.call('close_input', **ids)
+        scratch.wait(lambda: scratch.state(row)['state'] == 'infrastructure_error')  # its end_session withheld
+        client.call('clear_infrastructure_error', execution_id=row['execution_id'], disposition=RELEASE)
+        scratch.wait(lambda: scratch.state(row)['state'] == 'ready')  # released to its readiness, not input_closing
+        assert scratch.state(row)['close_reason'] is None and not scratch.state(row).get('infrastructure_error')
+        mid = str(uuid.uuid4())
+        receipt = client.call('send', **ids, mid=mid, submitted=CROSSING, original=CROSSING)
+        assert (receipt['message_uuid'], receipt['status'], receipt['durable']) == (mid, 'accepted', True)
+        assert scratch.host.wait(timeout=20) == -signal.SIGKILL  # at the Send's write: nothing reached the FIFO
+        scratch.kill_on = None
+
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[sid]
+                assert host.store.get('receipts', sid, mid)['status'] == 'uncertain'  # item 108, in the same batch
+                assert session.record['state'] == 'ready' and session.record['close_reason'] is None  # H1: not closing
+                await caught_up(host, session)
+                end, = [control for control in host.store.records('controls', sid) if control.get('subtype') == 'end_session']
+                assert end['state'] == 'uncertain' and end['request_id'] not in session.record['pending_control_requests']
+                assert not ended_at(row) and not [frame for frame in users(row) if frame.get('uuid') == mid]
+                assert not rows_of(host, sid, 'stdin_closed') and mid in session.pending
+                host.supervisor.release_input(sid, RELEASE, message_uuids=[mid])
+                assert mid not in session.pending
+                session.close_input()
+                await until(lambda: session.record.get('owner') == 'gone')
+                assert len(ended_at(row)) == 1 and len(rows_of(host, sid, 'stdin_closed')) == 1
+                assert not [frame for frame in users(row) if frame.get('uuid') == mid]  # never sent
+        asyncio.run(scenario())
+
+
+def crossing_host(root, sock):
+    """The crossing test's scratch host process: test_claude_adoption's own, whose first end_session is withheld once,
+    by a storage failure just after the close queued it (as a read's failure would)."""
+    from claude_headless.host import NativeSession
+    real, done = NativeSession.control, []
+
+    def control(self, subtype, *args, **kwargs):
+        body = real(self, subtype, *args, **kwargs)
+        if subtype == 'end_session' and not done:
+            done.append(body['request_id'])
+            self.failed_storage(sqlite3.OperationalError('Fixture: storage fails before the end_session is written.'))
+        return body
+    NativeSession.control = control
+    test_claude_adoption.host_main(root, sock)
+
+
+if __name__ == '__main__' and sys.argv[1] == '--host':
+    crossing_host(Path(sys.argv[2]), Path(sys.argv[3]))  # as Scratch.start runs a host: --host ROOT SOCKET

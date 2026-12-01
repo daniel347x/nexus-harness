@@ -1825,7 +1825,7 @@ POLICY_KEYS = ("budget", "max_seats", "monthly_price", "model_families")   # wha
 # The usage database's seat roles (usage_db rates) → the solver's seat kinds (page 1 §4). Unmapped roles (Manager,
 # fork / forklift) count only in an agent's seatless rate (Manager not even there) and in the tail.
 SEAT_KINDS = {
-    "Conductor": "conductor",
+    "Conductor": "conductor", "Conductor fork": "conductor",   # a Conductor's fork of itself is Conductor demand
     "adjudicator": "deciding", "strictness pass": "deciding", "prompt author": "deciding", "planner": "deciding",
     "focused auditor": "deciding", "consolidation auditor": "deciding",
     "spec author": "exhaustive", "findings auditor": "exhaustive",

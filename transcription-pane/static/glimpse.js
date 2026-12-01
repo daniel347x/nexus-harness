@@ -1262,9 +1262,10 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseFindWriter,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's Find the conversation that wrote this: one read-only writer request for nodeHandle then the existing page opcShowTurn bridge with readOnly true. Newest click and unchanged shown document win; missing unavailable ambiguous and restart-needed answers use only View's quiet line including in Maximized. No history saved-view target or draft changes.,
+  //   comment=View's Find the conversation that wrote this: capture pressedAt before the writer request and pass it through the existing read-only opcShowTurn bridge, so a later page choice wins over a slow reply. Newest click and unchanged document still win within View; failures use only its quiet line. No history, saved-view, target or draft changes.,
   // ]
   async function findWriter() {
+    const pressedAt = Date.now();
     const handle = nodeHandle(), held = state.held, seq = ++writerSeq;
     if (!handle) return false;
     const say = text => note(String(text).replace(/\s+/g, ' ').trim(), false, true);
@@ -1278,7 +1279,7 @@ const glimpseView = (() => {
       if (!data.found || !data.turn) { say(data.message || 'No writing conversation found for ' + handle + '.'); return false; }
       const show = aroundFn('opcShowTurn');
       if (!show) { say('This page cannot open the writing conversation for ' + handle + '; open View in the Manager App.'); return false; }
-      const opened = await show({...data.turn, readOnly: true});
+      const opened = await show({...data.turn, readOnly: true, pressedAt});
       if (!current()) return false;
       say(opened ? data.message || 'Opened the writing conversation for ' + handle + '.' : 'Could not open the writing conversation for ' + handle + '.');
       return !!opened;

@@ -581,6 +581,18 @@ def fork_login_room(account, *, now=None):
     return True, f'weekly usage is {percent:g}%, reading {age / 60:.0f} min old'
 
 
+def conductor_fork_room(account, *, now=None):
+    """(keep the base's login, reason) for a Conductor's self-fork (contract [ap:CCKOJZ] §9.2, ruling R4 as
+    clarified, R15): the warm cache is the point, so unknown or stale weekly room alone keeps the base's usable
+    login; only a current, identity-matched reading at or above 90% moves it to the default (fork_login_room's
+    measured rule, never a refusal). Offline ledger reads only."""
+    now = time.time() if now is None else now
+    reading, unknown = _weekly_reading(account, now)
+    if reading is None:
+        return True, f"{unknown}: a Conductor fork keeps its base's login (only a current reading at or above 90% moves it)"
+    return fork_login_room(account, now=now)
+
+
 def _weekly_reading(account, now):
     """The current identity-matched weekly reading shared by fork affinity and expiry recovery."""
     try:
@@ -613,7 +625,7 @@ def _weekly_reading(account, now):
 #   id=opc@capture_fork_account,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture a Manager fork or its resume on its parent's login, matched by identity so a relabel keeps it, and on the parent's own credential route (monthly sign-in or annual token: the two render different request bytes, so the other route starts cold), for the same model with fresh weekly room and a monthly sign-in that still admits new work; otherwise use the captured default. Explicit overrides still use the enrolled resolver and never change selection.,
+#   comment=Capture a self-fork (a Manager's or a Conductor's) or a Manager fork's resume on its parent's live login, matched by identity so a relabel keeps it, and on the parent's own credential route (monthly sign-in or annual token: the two render different request bytes, so the other route starts cold), for the same model with a monthly sign-in that still admits new work. A Manager's needs fresh weekly room below 90% (fork_login_room); a Conductor base's login is kept unless a current reading is at or above 90%, unknown or stale room alone never moves it (conductor_fork_room, R15). Otherwise the captured default. Explicit overrides still use the enrolled resolver and never change selection.,
 # ]
 def capture_fork_account(record, model, *, login='parent', root=None, for_launch=False):
     """One fork-only account decision; explicit labels retain ordinary quota admission.
@@ -625,7 +637,9 @@ def capture_fork_account(record, model, *, login='parent', root=None, for_launch
     and its annual token as different request bytes, so a fork on the other route reads none of the
     parent's prompt cache. A parent without a recorded route keeps the label's usual route. A monthly
     sign-in the launch would refuse (inside its end window, or ended) is not kept: a cold fork on the
-    default beats a refused one."""
+    default beats a refused one. ``record`` is the base's live record for a self-fork (Host.fork_base): a
+    ``conductor`` one keeps its login on unknown or stale weekly room (conductor_fork_room), a Manager's
+    needs fresh room (fork_login_room); a resume's own record keeps the Manager rule."""
     from .controls import compare_model
     default = capture_selection(root=root, for_launch=for_launch)
     decision = {'requested': login, 'source': 'default', 'reason': 'explicit default'}
@@ -662,7 +676,8 @@ def capture_fork_account(record, model, *, login='parent', root=None, for_launch
                     decision['reason'] = ("the parent's monthly sign-in is ending or ended, so the fork cannot "
                                           'keep its route (another route starts cold)')
                 else:
-                    room, reason = fork_login_room(current)
+                    room, reason = (conductor_fork_room(current) if record.get('role') == 'conductor'
+                                    else fork_login_room(current))
                     decision['reason'] = reason
                     if room:
                         account = {**current, 'epoch': previous.get('epoch')}
