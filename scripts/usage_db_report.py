@@ -8,6 +8,7 @@ import math
 import statistics
 
 from usage_db_prices import FAST_MULTIPLIER, glm_cost
+from engine.meta.rules import program_of_row
 
 TOKENS = ("cache_read", "cache_write", "input_uncached", "output", "reasoning", "context_tokens", "total_tokens")
 AXES = ("program_root", "seat_role", "provider", "model", "thinking_level", "service_tier")
@@ -74,10 +75,34 @@ def account_terms(account):
     return [("billing_account", account)] if account else []
 
 
-def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None):
+# @beacon[
+#   id=usage-db-report@program_sessions,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The ledger sessions one program owns, by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the launch stamp's program first, then a real root), so --program counts what posture and the allocator count; the SQL only narrows to the sessions either key could name.,
+# ]
+def program_sessions(db, program) -> list[str]:
+    """The ids of the ledger sessions ``program`` owns (``rules.program_of_row``); [] when none."""
+    rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind FROM sessions s "
+                      "LEFT JOIN programs p ON p.id=s.program_root WHERE s.program_root=? OR s.stamp_program=?",
+                      (program, program)).fetchall()
+    return sorted(r[0] for r in rows if program_of_row(r[2], r[1], r[3]) == program)
+
+
+def _sessions_term(where, params, sessions):
+    """A program's sessions (``program_sessions``) as one bound JSON list, whatever their number."""
+    if sessions is not None:
+        where.append("session_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(list(sessions)))
+
+
+def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None,
+                 sessions=None):
+    """The report's filters. ``--program`` arrives as ``sessions`` (``program_sessions``, resolved once by
+    make_report): the ledger's program_root alone is never the rule."""
     where, params = ["timestamp>=?", "timestamp<?"], [since, until]
-    for key, value in (("program_root", program), ("seat_role", role), ("thinking_level", level), ("provider", provider),
-                       *account_terms(account)):
+    _sessions_term(where, params, sessions)
+    for key, value in (("seat_role", role), ("thinking_level", level), ("provider", provider), *account_terms(account)):
         if value:
             where.append(f"{key}=?")
             params.append(value)
@@ -204,7 +229,8 @@ _RANKED_CONDUCTOR = """
 
 def _loading_where(since, until, filters):
     clauses, params = ["timestamp>=?", "timestamp<?"], [since, until]
-    for column, value in (("program_root", filters.get("program")), ("seat_role", filters.get("role")),
+    _sessions_term(clauses, params, filters.get("sessions"))
+    for column, value in (("seat_role", filters.get("role")),
                           ("thinking_level", filters.get("level")), ("provider", filters.get("provider")),
                           *account_terms(filters.get("account"))):
         if value:
@@ -313,6 +339,9 @@ def conductor_loading(db, since, until, **filters):
 #   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
+    asked = dict(filters)          # what the report says it was filtered by: never the resolved session list
+    if filters.get("program"):   # --program: the program's sessions by Meta's one rule, resolved once for every query
+        filters = {**filters, "sessions": program_sessions(db, filters["program"])}
     where, params = where_clause(since, until, **filters)
     rows = [dict(r) for r in db.execute("SELECT * FROM call_details WHERE " + where + " ORDER BY timestamp,id", params)]
     for row in rows:
@@ -357,7 +386,7 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                     "weekly_budget_points": fit["weekly_budget_points"], "budget_period": fit["budget_period"],
                     "hours_per_seat": hours, "condition": fit["status"]})
     phased = phase_cut(rows)
-    return {"schema": "usage-db-report/2", "since": iso(since), "until": iso(until), "filters": filters,
+    return {"schema": "usage-db-report/2", "since": iso(since), "until": iso(until), "filters": asked,
             "by_phase": phased, "by_activity": activity_cut(rows),
             "refusals": refusals_cut(db, since, until, **filters),
             "conductor_loading": conductor_loading(db, since, until, **filters),
@@ -796,12 +825,16 @@ def activity_cut(rows):
 #   id=usage-db-report@refusals_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account, program, role and model filters through the refusal_details view.,
+#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account, program (its sessions by Meta's rule, program_sessions), role and model filters through the refusal_details view.,
 # ]
 def refusals_cut(db, since, until, **filters):
     """Which pool said no, when, and to whom: one row per refusal event, by pool, kind and hour."""
     where, params = ["timestamp>=?", "timestamp<?"], [since, until]
-    for column, value in (("provider", filters.get("provider")), ("program_root", filters.get("program")),
+    sessions = filters.get("sessions")
+    if sessions is None and filters.get("program"):
+        sessions = program_sessions(db, filters["program"])
+    _sessions_term(where, params, sessions)
+    for column, value in (("provider", filters.get("provider")),
                           ("seat_role", filters.get("role")),
                           *[("account" if key == "billing_account" else key, value)
                             for key, value in account_terms(filters.get("account"))]):
