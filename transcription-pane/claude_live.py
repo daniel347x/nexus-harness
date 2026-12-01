@@ -3562,11 +3562,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
+    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
-        """Freeze whole/budgeted context_prose on _event's facts after diagnostics and Read Aloud's cut."""
+        """Freeze context_prose after diagnostics and Read Aloud's cut, without reading unsettled bodies."""
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
             return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
@@ -3613,7 +3613,9 @@ class ClaudeFacade:
                 if row['prose_bytes'] > BODY_LIMIT:
                     exclusions.append({'uuid': row['uuid'], 'reason': 'body-limit'})
                     continue
-                prose = self._prose(row, cache)
+                # A streaming row has no settled context body. Keep its frames unread, as the
+                # batch hint does, and still let the shared rule see its original partial fact.
+                prose = '' if row['status'] == 'partial' else self._prose(row, cache)
                 if not prose and row['genuine'] and row['status'] == 'stored':
                     continue
                 if len(prose.encode()) > BODY_LIMIT:
