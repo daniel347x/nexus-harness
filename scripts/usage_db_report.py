@@ -1145,7 +1145,7 @@ def _speed_running(calls, until, references, stamps=None):
 #   id=usage-db-report@make_speed_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median.,
+#   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median, each seat labelled with its program by the report's one rule (row_program: Meta's program_of_row).,
 # ]
 def make_speed_report(db, since, until, *, by_hour=False, running=False):
     calls = _speed_calls(db, since, until)
