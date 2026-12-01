@@ -119,6 +119,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from stream_observation import ObservationStore, observation_header, process_start_ticks
 
+
+def _readable(sock: socket.socket, timeout_s: float) -> bool:
+    """Poll one socket without select()'s FD_SETSIZE limit; never consume bytes."""
+    poller = select.poll()
+    poller.register(sock, select.POLLIN)
+    return bool(poller.poll(timeout_s * 1000))
+
+
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "opencode-payload-proxy"
 LOG_PATH = STATE_DIR / "requests.jsonl"
 DUMP_DIR = STATE_DIR / "dumps"
@@ -704,10 +712,9 @@ class Relay(BaseHTTPRequestHandler):
     # -- helpers ------------------------------------------------------------------------------------------------
 
     def _client_gone(self) -> bool:
-        """True when OpenCode has hung up (aborted the call): a readable socket that yields EOF on a peek."""
+        """Poll even high descriptors; OpenCode has hung up when a readable socket peeks EOF."""
         try:
-            r, _, _ = select.select([self.connection], [], [], 0)
-            if not r:
+            if not _readable(self.connection, 0):
                 return False
             return self.connection.recv(1, socket.MSG_PEEK) == b""
         except Exception:  # noqa: BLE001
@@ -1014,7 +1021,7 @@ def listener_address(pid, port):
 #   id=opc-proxy@ListenerBroker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Local same-user FD transfer keeps one kernel listener and accept queue alive across proxy generations; no model socket is read closed replayed or timed out by this control thread.,
+#   comment=Local same-user FD transfer polls without a descriptor ceiling and keeps one kernel listener and accept queue alive across proxy generations; no model socket is read closed replayed or timed out by this control thread.,
 # ]
 class ListenerBroker:
     """One process-local AF_UNIX control endpoint; no HTTP/admin or model-work path."""
@@ -1033,7 +1040,7 @@ class ListenerBroker:
     def _run(self):
         while not self.stopped.is_set():
             try:
-                if not select.select([self.socket], [], [], .05)[0]:
+                if not _readable(self.socket, .05):
                     continue
                 connection, _ = self.socket.accept()
                 with connection:

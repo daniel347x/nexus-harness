@@ -33,6 +33,14 @@ from pathlib import Path
 
 from raw_argument_recorder import RawArgumentRecorder
 
+
+def _readable(sock: socket.socket, timeout_s: float) -> bool:
+    """Poll one socket without select()'s FD_SETSIZE limit; never consume bytes."""
+    poller = select.poll()
+    poller.register(sock, select.POLLIN)
+    return bool(poller.poll(timeout_s * 1000))
+
+
 SCHEMA = 2
 # A bound abstract client address declares request framing before either side
 # sends. Unnamed legacy readers need an immediate send-first response instead.
@@ -651,13 +659,13 @@ class ObservationStore:
     #   id=opc-stream@serve_live,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One independent endpoint serves passive legacy readers immediately and explicitly request-aware peers with revision reuse and fresh progress/failure scalars; it never joins relay parsing native scans or persistence.,
+    #   comment=One independent endpoint polls without a descriptor ceiling and serves passive legacy readers immediately and explicitly request-aware peers with revision reuse and fresh progress/failure scalars; it never joins relay parsing native scans or persistence.,
     # ]
     def _serve_live(self):
-        """Send first to legacy readers; named request peers use newline-framed JSON."""
+        """Poll even high descriptors; send first to legacy readers and frame named requests as JSON lines."""
         while not self.live_stopped.is_set():
             try:
-                if not select.select([self.live_socket], [], [], .05)[0]:
+                if not _readable(self.live_socket, .05):
                     continue
                 channel, reader = self.live_socket.accept()
                 with channel:
@@ -675,7 +683,7 @@ class ObservationStore:
                             if not chunk or b"\n" in chunk:
                                 break
                         request = json.loads(b"".join(chunks))
-                    elif select.select([channel], [], [], 0)[0]:
+                    elif _readable(channel, 0):
                         # Pre-declaration revision clients already send one small
                         # JSON request. Reuse it when present, but never wait for
                         # an unnamed passive reader to send anything.
