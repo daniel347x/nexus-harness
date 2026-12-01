@@ -94,6 +94,48 @@ check('U27 P4 M6 the offer survives running and expires after the last settled c
   assert.equal(f.offers.length, 1);
 });
 
+for (const ending of ['left', 'outline']) {
+  check(`U27 P4 M6 the ${ending} ending keeps Undo offered until submitted writes settle`,
+    {known: Array.from({length: 4001}, (_, index) => 'queued-' + index), realOffer: true}, async f => {
+      f.reader.plan({id: 'second-known', lane: 'ack', path: '/api/marks/round-reads', hold: true,
+        match: request => Object.hasOwn(request.body?.set || {}, key('queued-2000'))});
+      const op = operation(f);
+      let operationDone = false;
+      op.done.then(() => { operationDone = true; });
+      assert.deepEqual(f.calls.map(call => call.keys.length), [2000, 2000, 1]);
+      await settle();
+      assert.equal(op.marked, 2000);
+      assert.equal(setters(f).length, 2, 'The third submitted group is still in the client queue.');
+      const row = f.doc.row();
+      assert.ok(row, 'The first committed group has offered the real inline Undo.');
+      if (ending === 'left') await f.switchToB();
+      else await f.failOutline();
+      assert.equal(op.status, 'stopped');
+      assert.equal(op.reason, ending);
+      const undoMs = f.ctx.opcSeenLatest.UNDO_MS;
+      f.clock.tick(undoMs + 1);
+      const rowAtExpiry = f.doc.row();
+      assert.equal(operationDone, false, 'Operation completion still waits for the submitted writes.');
+      f.release('second-known');
+      await op.done;
+      assert.equal(setters(f).length, 3, 'The third submitted group commits after the held ACK.');
+      assert.equal(op.marked, 4001);
+      assert.deepEqual({
+        rowAtExpiry: !!rowAtExpiry,
+        rowAfterFinalReceipt: !!f.doc.row(),
+      }, {
+        rowAtExpiry: true,
+        rowAfterFinalReceipt: true,
+      }, 'M6 keeps Undo offered while writes can still land and after the final receipt.');
+      assert.equal(rowAtExpiry, row, 'Outstanding writes keep the same Undo row.');
+      assert.equal(f.doc.row(), row, 'The final receipt retains that same Undo row.');
+      f.clock.tick(undoMs - 1);
+      assert.equal(f.doc.row(), row, 'The final receipt starts the full settled Undo window.');
+      f.clock.tick(1);
+      assert.equal(f.doc.row(), null);
+    });
+}
+
 check('U27 P4 M7 outline failure reports its count and keeps complete Undo', {}, async f => {
   const op = operation(f); await settle(); await f.failOutline(); await op.done;
   assert.equal(lastText(f), 'Marked 1 read · older rounds could not be read; tap again later');
