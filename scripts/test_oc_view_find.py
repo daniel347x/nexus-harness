@@ -69,11 +69,12 @@ ROOTS = """# [adee3c89] 🛰️ MANAGER SESSIONS — the human side #mgr-session
 """
 
 
-def test_parse_roots_reads_titles_kind_archive_marker_and_manager_session():
+def test_parse_roots_reads_titles_archive_marker_and_manager_session_never_a_kind():
+    """A heading's words never say quick or full ([ap:72T3YU]): "🧰 PROGRAM" and "⚡ QUICK PROGRAM" read no kind."""
     roots = find.parse_roots(ROOTS)
     assert set(roots) == {"J98KD3", "OVI6X6"}
-    assert roots["J98KD3"] == {"title": "Manager-seat tooling — recent-N dock.peek", "kind": "full", "archived": True, "ms": "15"}
-    assert roots["OVI6X6"] == {"title": "Boom question fixes: fresh questions", "kind": "quick", "archived": False, "ms": "274"}
+    assert roots["J98KD3"] == {"title": "Manager-seat tooling — recent-N dock.peek", "archived": True, "ms": "15"}
+    assert roots["OVI6X6"] == {"title": "Boom question fixes: fresh questions", "archived": False, "ms": "274"}
 
 
 def card(core, title, *, purpose, result=None, state="done", kind="quick", at=None, owed=()):
@@ -109,6 +110,11 @@ def test_program_index_merges_sources_newest_first_undated_last():
     assert old["where"] == "conversations trimmed · root 📦 archived"
     assert (early["last"], early["ms"], early["where"]) == (None, "19", "root 📦 archived")
     assert "no root under Manager Sessions" in live["where"]
+    # quick or full: the card's recorded kind, else unknown: a cached root's kind (an old parse's title words) is never
+    # read, and the index line says UNKNOWN
+    assert (new["kind"], old["kind"], early["kind"]) == ("quick", None, None)
+    assert find.index_line(early).startswith("[ap:ROOTXX] · UNKNOWN · MS-19 · ")
+    assert "· kind UNKNOWN ·" in find.match_lines(1, {"core": "ROOTXX", "entry": early, "reason": "r"}, now=NOW)[0]
 
 
 def test_program_index_since_keeps_the_window():
@@ -373,7 +379,8 @@ def test_parse_answer_reads_match_and_none_lines():
 def test_match_lines_offer_ask_only_while_conversations_live():
     entries = {e["core"]: e for e in index_entries()}
     old = find.match_lines(1, {"core": "OLDOLD", "reason": "backed off 429s", "entry": entries["OLDOLD"]}, now=NOW)
-    assert old[0].startswith("1. ✓ [ap:OLDOLD] OpenCode proxy: back off 429s for 25 minutes · full · MS-57 · ")
+    # no card records its kind, and its root title's words never do ([ap:72T3YU])
+    assert old[0].startswith("1. ✓ [ap:OLDOLD] OpenCode proxy: back off 429s for 25 minutes · kind UNKNOWN · MS-57 · ")
     assert " ET (last active " in old[0]
     assert old[1] == "   why: backed off 429s"
     assert old[-1] == '   look closer: oc.sh view "[ap:OLDOLD]" -v · (no ask: its conversations were trimmed)'

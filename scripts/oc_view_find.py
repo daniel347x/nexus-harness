@@ -13,8 +13,9 @@ activity first:
   * the last seven days of live sessions (oc_view_now.window_inventory and program_rows): running and needs-you,
     and the programs History has not archived yet.
   * Workflowy's program roots: every `#prog-root` under the Manager Sessions Dock, live and archived (one render
-    with include_archives, kept six hours; --refresh renews it): the root title, quick or full, 📦 archived or live,
-    its Manager session.
+    with include_archives, kept six hours; --refresh renews it): the root title, 📦 archived or live, its Manager
+    session. Quick or full is the card's alone (the one authority's answer at its last write), else UNKNOWN: a root
+    title's words never decide it ([ap:72T3YU]).
   * the seal ledger and the program stars, for the same four-group rule the NOW list uses (program_cards.group).
   * the forks' result pages: one sift of the MANAGER SESSIONS lens by title, live and archived, notes included (kept
     six hours like the root titles): each page's Manager session, ROUTE, `Programs:` lines and its human child's
@@ -159,8 +160,9 @@ def read_history() -> tuple[dict, str | None]:
 
 
 def parse_roots(text: str) -> dict:
-    """core → {title, kind, archived, ms} for every `#prog-root` heading of a headings-only lens render, its
-    Manager session from the nearest `Manager-Session-NNN` ancestor heading. The renderer marks archived nodes 📦."""
+    """core → {title, archived, ms} for every `#prog-root` heading of a headings-only lens render, its Manager session
+    from the nearest `Manager-Session-NNN` ancestor heading. The renderer marks archived nodes 📦. A heading's words
+    never say quick or full ([ap:72T3YU]: the root note's policy decides, which this render does not read)."""
     from program_cards import program_title
     out, stack = {}, []
     for line in str(text or "").splitlines():
@@ -178,9 +180,7 @@ def parse_roots(text: str) -> dict:
         archived = rest.startswith("📦")
         rest = re.sub(r"^📦\s*", "", rest)
         ms = next((m.group(1) for m in (re.search(r"Manager-Session-(\d+)", t) for t in reversed(stack[:-1])) if m), None)
-        kind = "quick" if re.search(r"QUICK\s+PROGRAM", rest) else "full" if re.search(r"\bPROGRAM\b", rest) else None
-        out[ap.group(1).upper()] = {"title": program_title(rest), "kind": kind, "archived": archived,
-                                    "ms": manager_session(ms)}
+        out[ap.group(1).upper()] = {"title": program_title(rest), "archived": archived, "ms": manager_session(ms)}
     return out
 
 
@@ -441,7 +441,7 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind comes from the card or the root heading; seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
+#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind is the card's recorded kind, else unknown (shown UNKNOWN; never a title's words, never a fresh Meta read per program); seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
@@ -473,7 +473,7 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
         entries.append({
             "core": core, "handle": f"[ap:{core}]",
             "title": (w or {}).get("title") or card.get("title") or (l or {}).get("title") or (h or {}).get("title") or "(untitled)",
-            "kind": program_kind(c) or (w or {}).get("kind") or (l or {}).get("kind"),
+            "kind": program_kind(c) or (l or {}).get("kind"),   # the card's recorded kind, else unknown ([ap:72T3YU])
             "ms": (h or {}).get("ms") or (w or {}).get("ms"),
             "first": first, "last": last, "group": display, "sealed": sealed, "sealedAt": sealed_at,
             "reason": (l.get("reason") or "") if l else verdict[1],
@@ -496,7 +496,7 @@ def span(entry) -> str:
 def index_line(entry) -> str:
     """One grep-friendly line: handle · kind · MS · dates · state · where · title ‖ Purpose ‖ Result ‖ Owed; a fork
     result's row: handle · fork|forklift result · MS · dates · ROUTE · its page · title ‖ For the human ‖ Programs."""
-    head = [entry["handle"], entry.get("kind"), f"MS-{entry['ms']}" if entry.get("ms") else "MS-?",
+    head = [entry["handle"], entry.get("kind") or "UNKNOWN", f"MS-{entry['ms']}" if entry.get("ms") else "MS-?",
             span(entry), entry.get("state"), entry.get("where"), crop(entry["title"], CROP["title"])]
     line = " · ".join(part for part in head if part)
     if entry.get("type") == "result":
@@ -540,8 +540,9 @@ def index_text(entries, *, notes=(), since=None, now=None) -> tuple[str, int]:
         + (f" active in the last {since}" if since else "")
         + (f" · {day(min(dated))} → {day(max(dated))}" if dated else "") + " · newest activity first · built "
         + datetime.fromtimestamp(now, EASTERN).strftime("%Y-%m-%d %H:%M") + " EST",
-        "# One line per program: handle · quick|full · Manager session · first → last activity · state · its conversations "
-        "and Workflowy root · title ‖ Purpose ‖ Result ‖ Owed (its 📇 card, cropped; programs before 2026-10-28 have no card)."
+        "# One line per program: handle · quick|full (UNKNOWN: no 📇 card records it) · Manager session · first → last "
+        "activity · state · its conversations and Workflowy root · title ‖ Purpose ‖ Result ‖ Owed (its 📇 card, cropped; "
+        "programs before 2026-10-28 have no card)."
         + (" " + RESULT_LINE if results else ""),
         "# " + recent_phrase(recent, results) + "".join(f" Note: {note}." for note in notes),
     ]
@@ -566,7 +567,7 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, no_chine
          "Find the programs Dan means: zero, one or a few. Programs only, full and quick, each with its own [ap:CORE] "
          "root; never a quick worker, fork, helper or Manager job."),
         f"1. The index: {index_path}. {programs} programs" + (f" and {results} fork results" if results else "")
-        + ", one line each, newest activity first: handle · quick|full · "
+        + ", one line each, newest activity first: handle · quick|full (UNKNOWN: no card records it) · "
         "Manager session · first → last activity · state · its conversations and Workflowy root · title ‖ Purpose ‖ "
         "Result ‖ Owed (from its 📇 card, cropped; programs before 2026-10-28 have no card). "
         + (RESULT_LINE + " " if results else "") + recent_phrase(recent, results)
@@ -913,7 +914,7 @@ def match_lines(number, match, *, now=None) -> list[str]:
         return [f"{number}. ? {handle} (not in the index: the finder found it elsewhere)",
                 f"   why: {crop(match.get('reason'), CROP['reason'])}",
                 f"   look closer: oc.sh view \"{handle}\" -v"]
-    facts = [entry.get("kind") or None, f"MS-{entry['ms']}" if entry.get("ms") else None,
+    facts = [entry.get("kind") or "kind UNKNOWN", f"MS-{entry['ms']}" if entry.get("ms") else None,
              span(entry) + (f" (last active {_age(entry['last'], now)} ago)" if entry.get("last") else ""),
              entry.get("state"), entry.get("where")]
     result = entry.get("type") == "result"
