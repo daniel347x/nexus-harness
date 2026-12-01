@@ -9,8 +9,8 @@ in-memory adapter (tests and the budgets).
   the cursor, and the active set once; on a change only: the newest user messages and ``oc_seat.wait_phase``.
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
   ``file:offset`` cursor, across the month's file boundary.
-- **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note: the reads a
-  journal line (or a fresh question) triggers.
+- **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note, its 📇 card
+  (the Library's local file): the reads a journal line (or a fresh question) triggers.
 
 ``read_claude`` · ``read_opencode`` · ``read_journal`` hold the cursor rules; each returns a ``FeedRead``. A feed
 that raises is the caller's to mark ``silent`` (it decides nothing). Nothing here writes anywhere.
@@ -222,12 +222,22 @@ class MemoryJournal:
 
 
 class MemoryRecords:
-    """Program roots (name, note, registry rows, children) and sockets (title, note, created), by handle."""
+    """Program roots (name, note, registry rows, children), sockets (title, note, created) and 📇 cards (the Library's
+    card as ``ProgramCards.load`` returns it), by handle. ``reads`` counts Workflowy reads; a card is a local file."""
 
     def __init__(self):
         self.roots: dict[str, dict] = {}
         self.sockets: dict[str, dict] = {}
+        self.cards: dict[str, dict] = {}
         self.reads = 0
+        self.card_reads = 0
+
+    def card(self, handle: str) -> dict | None:
+        self.card_reads += 1
+        found = self.cards.get(_handle(handle))
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def root(self, handle: str) -> dict | None:
         self.reads += 1
@@ -382,7 +392,17 @@ class LibraryJournal:
 
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
-    headings-only child listing)."""
+    headings-only child listing), and its 📇 card from the Library's local file."""
+
+    _cards = None
+
+    def card(self, handle: str) -> dict | None:
+        """The program's 📇 card as every reader sees it (``program_cards.ProgramCards().load``: the Library's local
+        file, mtime-cached; it never touches Workflowy)."""
+        if self._cards is None:
+            from program_cards import ProgramCards
+            self._cards = ProgramCards()
+        return self._cards.load(handle)
 
     def _run(self, work):
         import asyncio

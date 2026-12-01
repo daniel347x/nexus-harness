@@ -110,7 +110,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); changed sessions get the ownership ladder, their new inputs (each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry, its children or one socket once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -335,7 +335,8 @@ class Meta:
         return out
 
     def _records(self, lines: list[dict], now: float, report: dict) -> "_Plan":
-        """Journal lines under a tracked root: its registry, its children or one socket re-read once this pass."""
+        """Journal lines under a tracked root: its registry and records, its children or one socket re-read once this
+        pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only."""
         out = _Plan()
         progs = {p["root_id"]: p for p in index.programs(self.store) if p.get("root_id")}
         legs = {}
@@ -343,15 +344,17 @@ class Meta:
             for leg in index.legs(self.store, p["handle"]):
                 if leg.get("node"):
                     legs[leg["node"]] = leg
-        registry, children, sockets = set(), set(), set()
+        registry, children, sockets, cards = set(), set(), set(), set()
         for line in lines:
             if line.get("outcome") not in (None, "accepted"):
                 continue
             target, parent = line.get("target"), line.get("parent")
             if target in progs:
                 registry.add(progs[target]["handle"])
-            if line.get("kind") == "create" and parent in progs:
-                children.add(progs[parent]["handle"])
+            if parent in progs:
+                cards.add(progs[parent]["handle"])
+                if line.get("kind") == "create":
+                    children.add(progs[parent]["handle"])
             for node in (target, parent):
                 if node in legs:
                     sockets.add(legs[node]["socket"])
@@ -360,6 +363,11 @@ class Meta:
                 self._read_registry(handle, out, now)
             except Exception as error:  # noqa: BLE001
                 report["errors"].append(f"registry {handle}: {type(error).__name__}")
+        for handle in sorted(cards - registry):   # a root re-read reads its card too
+            try:
+                self._read_card(handle, out, now)
+            except Exception as error:  # noqa: BLE001
+                report["errors"].append(f"card {handle}: {type(error).__name__}")
         for handle in sorted(children):
             try:
                 self._read_children(handle, out, now)
@@ -397,7 +405,8 @@ class Meta:
         row = {**old, "handle": handle, "core": _core(handle), "root_id": root.get("id") or old.get("root_id"),
                "name": _name(root.get("name")) or old.get("name"), "kind": rules.program_kind(note),
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
-               "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now}
+               "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
+               "records": {"quick": rules.quick_records(note), **self._card(handle), "read_at": now}}
         live = self._live_checker([rules.row_session_id(r) for r in rows])
         current = rules.newest_live_row(rows, live["by_id"], claude_live=live["claude"])
         row["conductor"] = rules.row_session_id(current) if current else None
@@ -419,6 +428,31 @@ class Meta:
         root = self.feeds["records"].root(handle)
         if root is not None:
             self._program_row(handle, root, out, now)
+
+    def _card(self, handle: str) -> dict:
+        """The 📇 card's Result part (``rules.card_records``) from its local file; an unread card is named in ``why``
+        (a ring decided on it says so), never guessed."""
+        try:
+            return {"card": rules.card_records(self.feeds["records"].card(handle)), "why": []}
+        except Exception as error:  # noqa: BLE001 — named: doubt, never a pick
+            return {"card": None, "why": [f"its card could not be read ({type(error).__name__}: "
+                                          f"{' '.join(str(error).split())[:100]})"]}
+
+    def _read_card(self, handle: str, out: "_Plan", now: float) -> None:
+        """A write under the root, not to it: only the card is read again; the row moves only when it changed. A row
+        whose records were never read (indexed before them) is read whole from its root once instead."""
+        row = out.programs.get(handle) or index.program(self.store, handle)
+        if not row:
+            return
+        records = row.get("records")
+        if not records:
+            self._read_registry(handle, out, now)
+            return
+        fresh = self._card(handle)
+        if all(records.get(k) == v for k, v in fresh.items()):
+            return
+        out.programs[handle] = {**row, "records": {**records, **fresh, "read_at": now}, "updated_at": now}
+        out.touched.add(handle)
 
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True) -> None:
         """A root's children by title: each ``#prog-result`` socket is a leg (its title's status, else dispatched);
@@ -442,24 +476,30 @@ class Meta:
             out.touched.add(handle)
 
     def _read_socket(self, socket: str, out: "_Plan", now: float) -> None:
+        """One socket re-read: its status, heading and landing marks (R7). The row moves when any of them changed (a
+        second landing on one socket moves its marker); ``leg.changed`` only when its status moved (one meaning)."""
         leg = index.leg(self.store, socket) or {}
         found = self.feeds["records"].socket(socket)
         if found is None:
             return
         on = index.sessions(self.store, socket=_core(socket))
         status, heading = rules.leg_status(found.get("note"), found.get("name"), started=bool(on))
-        if status == leg.get("status"):
+        marks = rules.socket_marks(found.get("note"))
+        if (status, marks["marker"], marks["human"]) == (leg.get("status"), leg.get("marker"), leg.get("human")):
             return
+        moved = status != leg.get("status")
+        landed = moved or marks["marker"] != leg.get("marker")
         row = {**leg, "socket": socket, "title": _name(found.get("name")) or leg.get("title"), "status": status,
-               "heading": heading, "read_at": now,
+               "heading": heading, "marker": marks["marker"], "human": marks["human"], "read_at": now,
                "started_at": leg.get("started_at") or (now if status != "dispatched" else None),
-               "landed_at": now if status not in OPEN_LEGS else None,
+               "landed_at": None if status in OPEN_LEGS else now if landed else leg.get("landed_at"),
                "worker": leg.get("worker") or (on[-1]["id"] if on else None)}
         out.legs[socket] = row
-        out.events.append(("leg.changed", now, {"program": row.get("program"), "subject": socket, "status": status,
-                                                "previous": leg.get("status"), "heading": heading,
-                                                "line": row.get("line"), "leg": row.get("leg"),
-                                                "session": row.get("worker")}))
+        if moved:
+            out.events.append(("leg.changed", now, {"program": row.get("program"), "subject": socket, "status": status,
+                                                    "previous": leg.get("status"), "heading": heading,
+                                                    "line": row.get("line"), "leg": row.get("leg"),
+                                                    "session": row.get("worker")}))
         if row.get("program"):
             out.touched.add(row["program"])
 
@@ -544,8 +584,9 @@ class Meta:
                 raise NoSuchSocket(f"no source has the socket {handle}")
             title = rules.parse_title((found or {}).get("name"))
             status, heading = rules.leg_status((found or {}).get("note"), (found or {}).get("name"), started=bool(on))
+            marks = rules.socket_marks((found or {}).get("note"))
             leg = {"socket": socket, "program": None, "line": title["line"], "leg": title["leg"], "status": status,
-                   "heading": heading}
+                   "heading": heading, "marker": marks["marker"], "human": marks["human"]}
             coverage = {**coverage, "index": "not indexed: read from its records now"}
         programs = {r.get("program") for r in on if r.get("program")}
         if leg.get("program"):
@@ -558,7 +599,7 @@ class Meta:
                           leg.get("line"), leg.get("leg"), leg.get("status") or UNKNOWN, leg.get("heading"),
                           leg.get("result"), leg.get("dispatched_at"), leg.get("started_at"), leg.get("landed_at"),
                           leg.get("worker") or (sessions[-1].id if sessions else None), sessions, tuple(problems),
-                          coverage)
+                          coverage, leg.get("marker"), leg.get("human"))
 
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False) -> ProgramView:
         p = rules.program_handle(handle) or str(handle)
@@ -669,7 +710,7 @@ class Meta:
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
-                           int(row.get("version") or 0))
+                           int(row.get("version") or 0), row.get("records"))
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 

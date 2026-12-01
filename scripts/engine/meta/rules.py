@@ -18,6 +18,8 @@ The authority table (§4), and the function that decides each row:
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket; the line from the socket's title through one parser | ``parse_title`` |
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
+| a socket's landing marks | its newest marker line and its landed section's ``For the human →`` pointer | ``socket_marks`` |
+| a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
 | a usage-ledger row's program | the stamp first, then a real root | ``program_of_row`` |
 
 Moved in (M0, the deletion test's first half; each old name stays a one-line re-export until its callers move, M1):
@@ -653,6 +655,76 @@ def program_kind(root_note: str | None) -> str:
     """quick · full, from the root note's ``policy.profile`` (``oc_common.quick_policy``, the one test kept)."""
     from oc_common import quick_policy
     return "quick" if quick_policy(root_note or "") else "full"
+
+
+# ------------------------------------------------------------------------------ a socket's marks, a root's records (R7)
+
+# The landed section's pointer for Dan (``For the human → [ap:…]``): one pattern, read here (a socket's ``human``) and
+# by the ring's notice (oc_inbox_agent.ring_facts, which strips it from a card's text).
+HUMAN_POINTER = re.compile(r"\bFor the human[ \t]+→[ \t]+(\[ap:[A-Za-z0-9]{4,}\])")
+
+
+def _ap_in(value) -> str | None:
+    """The ``[ap:CORE]`` a record's value names (a YAML list of one included), normalized; else None."""
+    m = re.search(r"\[?ap:([A-Za-z0-9]{4,})\]?", str(value or ""))
+    return f"[ap:{m.group(1).upper()}]" if m else None
+
+
+# @beacon[
+#   id=engine-meta@socket_marks,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A socket note's landing marks (R7 of [ap:2QSGA4], what unit 1's ring compared): landed (Result, PARTIAL or None, oc_socket_wait.landed's rule: a later Continuation cancels), marker (the newest marker line as ‹line›:‹heading›, so a second landing on one socket is told apart) and human (the landed Result section's own For the human → pointer, never a prompt example, an older Result or a fenced record).,
+# ]
+def socket_marks(note: str | None) -> dict:
+    from oc_socket_wait import landed
+    found = landed(note or "")
+    if not found:
+        return {"landed": None, "marker": None, "human": None}
+    kind, at = found
+    lines = (note or "").splitlines()
+    marker = f"{at}:{lines[at].strip()}" if 0 <= at < len(lines) else f"{at}:"
+    return {"landed": kind, "marker": marker, "human": _section_human(lines, at) if kind == "Result" else None}
+
+
+def _section_human(lines: list[str], at: int) -> str | None:
+    """The pointer inside the landed section only: up to the next heading of its level or higher, outside fences."""
+    heading = lines[at]
+    level = max(1, len(heading) - len(heading.lstrip("#")))
+    fenced = False
+    for line in lines[at + 1:]:
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            if re.match(rf"^#{{1,{level}}}[ \t]", line):
+                break
+            pointer = HUMAN_POINTER.fullmatch(line.strip())
+            if pointer:
+                return _ap_in(pointer[1])
+    return None
+
+
+def quick_records(root_note: str | None) -> dict | None:
+    """A quick program's ``quick_state`` as a ring reads it: ``{state, result, question}`` (``result`` the Result
+    socket's handle); None for a full program (``oc_common.quick_policy``, the one test)."""
+    from oc_common import quick_policy
+    found = quick_policy(root_note or "")
+    if not found:
+        return None
+    st = found[1] or {}
+    return {"state": st.get("state"), "result": _ap_in(st.get("result")), "question": st.get("question")}
+
+
+def card_records(card: dict | None) -> dict | None:
+    """The 📇 card's Result part as a ring reads it: ``{state, at, text, owed, resumed_at}`` (``owed`` its Owed items);
+    None when the card holds no Result. Whether it is stale (older than a resume or a watch) is the reader's question."""
+    result = card.get("result") if isinstance(card, dict) else None
+    if not isinstance(result, dict):
+        return None
+    owed = card.get("owed")
+    return {"state": result.get("state"), "at": result.get("at") or 0,
+            "text": " ".join(str(result.get("text") or "").split()),
+            "owed": (owed or {}).get("items") if isinstance(owed, dict) else None, "resumed_at": card.get("resumed_at")}
 
 
 def is_manager(session: dict) -> bool:

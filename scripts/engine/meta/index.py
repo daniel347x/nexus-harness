@@ -27,16 +27,21 @@ SCHEMA = (
      "CREATE INDEX meta_legs_program ON meta_legs(program)",
      "CREATE TABLE meta_tenures(program TEXT NOT NULL, number INTEGER NOT NULL, session TEXT, state TEXT, since REAL, "
      "until REAL, PRIMARY KEY (program, number))"),
+    # 2 · S0 (R7 of [ap:2QSGA4]): the root's records a ring reads (quick_state, the 📇 card's Result part) and a socket's
+    # landing marks (its newest marker line, its human pointer), filled where the step already re-reads a root or a socket
+    ("ALTER TABLE meta_programs ADD COLUMN records TEXT",
+     "ALTER TABLE meta_legs ADD COLUMN marker TEXT",
+     "ALTER TABLE meta_legs ADD COLUMN human TEXT"),
 )
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
-                   "conductor_n", "launched_by", "read_at", "version", "updated_at")
+                   "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
-               "started_at", "landed_at", "worker", "read_at", "node")
-_JSON = {"facts", "problems", "promoted", "registry"}
+               "started_at", "landed_at", "worker", "read_at", "node", "marker", "human")
+_JSON = {"facts", "problems", "promoted", "registry", "records"}
 
 
 def ensure(store) -> None:

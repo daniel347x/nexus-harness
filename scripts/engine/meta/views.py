@@ -64,6 +64,8 @@ class SocketView:
     sessions: tuple = ()          # SocketSession, newest first
     problems: tuple = ()
     coverage: dict = field(default_factory=dict)
+    marker: str | None = None     # its newest marker line as ‹line›:‹heading› (a second landing on one socket moves it)
+    human: str | None = None      # the landed Result section's own `For the human →` pointer, [ap:…]
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,10 @@ class ProgramView:
     problems: tuple = ()
     coverage: dict = field(default_factory=dict)
     version: int = 0
+    # the root's records a ring reads (R7 of [ap:2QSGA4]): {quick: {state, result, question} | None (a full program),
+    # card: {state, at, text, owed, resumed_at} | None (the 📇 card's Result part), why: [a record unread], read_at};
+    # None until the step has read the root
+    records: dict | None = None
 
 
 @dataclass(frozen=True)

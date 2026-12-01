@@ -178,6 +178,69 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
     assert meta.socket("[ap:SOCK01]").status == "done" and meta.program(P).conductor["session"] == C2
 
 
+QUICK_RESULT = ("```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n  result: '[ap:SOCK01]'\n```\n")
+
+
+def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_step_re_reads():
+    """R7 of [ap:2QSGA4]: ProgramView.records (quick_state's result and question, the 📇 card's state, time, text and
+    Owed) and SocketView.marker and .human, filled where the step already re-reads a root or a socket, never on a clock:
+    a second landing on one socket moves its marker (no second leg.changed: its status did not move); a write under the
+    root re-reads only the card's local file."""
+    children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
+    meta, f, _ = build(note=QUICK_RESULT, children=children)
+    f["records"].cards[P] = {"result": {"state": "running", "at": T0 - 60, "text": "Leg 1 is building."},
+                             "owed": {"items": ["the Manager's call on the backup"]}}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True))
+    meta.step(T0)                                                   # the program first seen: its root read once
+    records = meta.program(P).records
+    assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None}
+    assert records["card"] == {"state": "running", "at": T0 - 60, "text": "Leg 1 is building.",
+                               "owed": ["the Manager's call on the backup"], "resumed_at": None}
+    assert records["why"] == [] and meta.socket("[ap:SOCK01]").marker is None
+    start = meta.changes().cursor
+    f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "id": "sock-uuid", "note":
+                                           "## Task\nFor the human → [ap:EXAMPL]\n## Result\nok\nFor the human → "
+                                           "[ap:HUMAN1]\n"}
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": "root-uuid"})
+    meta.step(T0 + 5)
+    sock = meta.socket("[ap:SOCK01]")
+    assert (sock.status, sock.marker, sock.human) == ("done", "2:## Result", "[ap:HUMAN1]")
+    assert [(k, s) for k, _, s in kinds(meta, start)] == [("leg.changed", "[ap:SOCK01]")]
+    landed_at = sock.landed
+    f["records"].sockets["[ap:SOCK01]"]["note"] += "## Continuation\nnext leg\n## Result\nagain, no pointer\n"
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": "root-uuid"})
+    meta.step(T0 + 10)
+    sock = meta.socket("[ap:SOCK01]")
+    assert (sock.status, sock.marker, sock.human, sock.landed) == ("done", "7:## Result", None, T0 + 10)
+    assert landed_at == T0 + 5 and [k for k, _, _ in kinds(meta, start)] == ["leg.changed"]   # status did not move
+    reads, card_reads = f["records"].reads, f["records"].card_reads
+    f["records"].cards[P] = {"result": {"state": "done", "at": T0 + 12, "text": "Done. For the human → [ap:HUMAN1]"},
+                             "owed": {"items": []}, "resumed_at": T0 - 600}
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "card-uuid", "parent": "root-uuid"})
+    meta.step(T0 + 15)
+    assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 12, "text": "Done. For the human → "
+                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600}
+    assert f["records"].reads == reads and f["records"].card_reads == card_reads + 1   # the local file only
+    f["records"].roots[P]["note"] = QUICK_RESULT.replace("state: running", "state: halted\n  question: May I deploy?")
+    f["records"].cards[P] = OSError("the Library is not mounted")
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
+    meta.step(T0 + 20)
+    records = meta.program(P).records
+    assert records["quick"] == {"state": "halted", "result": "[ap:SOCK01]", "question": "May I deploy?"}
+    assert records["card"] is None and "its card could not be read (OSError" in records["why"][0]   # named, never a pick
+
+
+def test_a_socket_not_indexed_answers_its_marks_read_now():
+    meta, f, _ = build()
+    f["records"].sockets["[ap:LOOSE1]"] = {"name": socket_name("LOOSE1", "fix", 2), "note":
+                                           "```\n## Result\nFor the human → [ap:FENCED]\n```\n## PARTIAL\nhalf\n"}
+    sock = meta.socket("[ap:LOOSE1]")
+    assert (sock.status, sock.marker, sock.human) == ("partial", "4:## PARTIAL", None)
+    marks = rules.socket_marks("## Result\n### Detail\nFor the human → [ap:INSIDE]\n## Next\nFor the human → [ap:OUTSDE]")
+    assert marks == {"landed": "Result", "marker": "0:## Result", "human": "[ap:INSIDE]"}   # its own section only
+
+
 def test_a_turn_end_reads_the_phase_once_and_inputs_carry_their_cause():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True, last_input_uuid="u1"))

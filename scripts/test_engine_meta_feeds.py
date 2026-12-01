@@ -64,6 +64,24 @@ def test_the_write_journal_crosses_a_month_file_boundary(tmp_path):
     assert read_journal(port, later.cursor).items == []
 
 
+def test_the_production_card_reader_reads_the_librarys_local_file_and_never_workflowy():
+    """R7: the 📇 card is read through program_cards (the one reader, conftest's private Library), never Workflowy."""
+    from program_cards import ProgramCards
+
+    from engine.meta.feeds import WorkflowyRecords
+    from engine.meta.rules import card_records
+    records = WorkflowyRecords()
+    assert records.card(P) is None                                       # no card yet
+    folder = ProgramCards().folder
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "PROG01.json").write_text(json.dumps({"core": "PROG01", "result": {"state": "done", "at": T0, "text":
+                                        "Done.  For the human → [ap:HUMAN1]"}, "owed": {"items": ["x"]},
+                                        "resumed_at": None}), encoding="utf-8")
+    records._run = None                                                   # no Workflowy client is ever asked
+    assert card_records(records.card(P)) == {"state": "done", "at": T0, "text": "Done. For the human → [ap:HUMAN1]",
+                                             "owed": ["x"], "resumed_at": None}
+
+
 def world():
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
              "records": MemoryRecords()}
