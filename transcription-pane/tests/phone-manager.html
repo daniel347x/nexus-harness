@@ -1008,19 +1008,20 @@
     await sleep(900);[w.requestAnimationFrame,w.cancelAnimationFrame]=jRaf;
     check('a flick toward the bottom glides down through the history and comes to rest with the text box and its buttons at home, not past them; the glide the press interrupted is gone ['+jAt()+']',
       Math.abs(jConv.scrollTop-jEnd)<=1&&Math.abs(jView.scrollTop-jHome)<=1&&jAtHome());
-    // ⋯ → Strip diagnostics: off until tapped; the first tap records (the keyboard stays), the next copies the log for the Manager.
-    check('Strip diagnostics sits in the ⋯ menu, off by default',el('more-menu').contains(el('strip-log'))&&el('strip-log').textContent.startsWith('Strip diagnostics')&&el('strip-log-box').hidden);
+    // The first diagnostics tap opens a stable snapshot. Copy and the larger full log are explicit controls there.
+    check('Strip diagnostics sits in the ⋯ menu, closed by default',el('more-menu').contains(el('strip-log'))&&el('strip-log').textContent.startsWith('Strip diagnostics')&&!el('strip-log-box').open);
     el('strip-log').click();
-    check('the first tap starts recording and says how to use it; the editor keeps the keyboard',el('strip-log').textContent.startsWith('Copy strip diagnostics')&&
-      el('status').textContent.includes('recording')&&d.activeElement===box);
+    check('the first tap opens a visible selectable snapshot with Copy',el('strip-log-box').open&&el('strip-log-text').value&&el('strip-log-copy').getClientRects().length>0);
+    el('strip-log-close').click();await sleep(30);
     await jDrag(-40);
-    phoneFixture.clipboardWrites.length=0;el('strip-log').click();await until(()=>phoneFixture.clipboardWrites.length===1);
+    phoneFixture.clipboardWrites.length=0;el('strip-log').click();el('strip-log-full').click();el('strip-log-copy').click();await until(()=>phoneFixture.clipboardWrites.length===1);
     const jLog=phoneFixture.clipboardWrites[0];
     check('the next tap copies the log: the device, the columns, and each strip event with the scrollers, window, visual viewport and the shell and strip boxes; it is shown below the setup too ['+
-      jLog.split('\n').slice(3,6).join(' | ')+']',jLog.startsWith('Thumb strip diagnostics')&&jLog.includes('\ncolumns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight')&&
+      jLog.split('\n').slice(3,6).join(' | ')+']',jLog.includes('Thumb strip diagnostics')&&jLog.includes('\ncolumns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight')&&
       jLog.includes('draftTop draftMax caretStart caretEnd')&&/\n[\d.]+ down 900 /.test(jLog)&&/\n[\d.]+ move 860 /.test(jLog)&&
       /\n[\d.]+ up 860 .* shell [-\d.]+ [-\d.]+ \d+ \d+ \| /m.test(jLog)&&jLog.includes('format 2')&&jLog.includes('"shellState":')&&
-      el('strip-log-text').value===jLog&&!el('strip-log-box').hidden&&d.activeElement===box);
+      el('strip-log-text').value===jLog&&el('strip-log-box').open);
+    el('strip-log-close').click();await sleep(30);
     phoneFixture.clipboardWrites.length=0;jTall.remove();
     jPtr('pointerdown',500);jPtr('pointermove',503);jPtr('pointerup',503);
     check('a tap on the strip blurs the editor (hides the keyboard): the strip and the shell go, the page is a document again at its place, draft and range kept, the content widens back',

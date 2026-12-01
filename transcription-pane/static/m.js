@@ -6190,19 +6190,76 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function startStripLog() {
     if (stripLog) return;
     stripLog=phoneStripLog();
-    const item=$('strip-log'); item.firstChild.textContent='Copy strip diagnostics'; item.lastChild.textContent='Recording: interactions since start, geometry for the last 10 s';
+    const item=$('strip-log'); item.lastChild.textContent='Open a snapshot and copy it; strip recording is on';
   }
-  // ⋯ → Strip diagnostics: the first tap starts recording, each later tap copies the log for the Manager chat.
-  async function phoneStripDiagnostics() {
+  // @beacon[
+  //   id=opc-pane@phoneDiagnosticReport,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Builds a bounded diagnostic copy: losslessly dictionary-pack the complete retained Finish trace first then fit recent strip interaction summaries under 30 KiB with explicit trimming counts. The unabridged text is a separate Full log choice. No draft or clipboard writes.,
+  // ]
+  function phoneDiagnosticReport(trace, strip) {
+    const cap=30*1024, size=text=>new TextEncoder().encode(text).length;
+    const columns=[...new Set(trace.flatMap(row=>Object.keys(row)))], strings=[], indexes=new Map();
+    const intern=value=>{ if (!indexes.has(value)) { indexes.set(value,strings.length); strings.push(value); } return indexes.get(value); };
+    const stringColumns=columns.filter(key=>trace.some(row=>typeof row[key] === 'string'));
+    const arrayStringColumns=columns.filter(key=>trace.some(row=>Array.isArray(row[key])));
+    const rows=trace.map(row=>{
+      const cells=columns.map(key=>{
+        const value=row[key];
+        if (typeof value === 'string') return intern(value);
+        if (Array.isArray(value)) {
+          const items=value.map(intern), runs=[];
+          for (const item of items) { const last=runs.at(-1); if (last?.[0] === item) last[1]++; else runs.push([item,1]); }
+          return JSON.stringify({runs}).length<JSON.stringify(items).length ? {runs} : items;
+        }
+        return value ?? null;
+      });
+      while (cells.length && cells.at(-1) === null) cells.pop();
+      return [columns.reduce((mask,key,index)=>mask+(Object.hasOwn(row,key) ? 2**index : 0),0),...cells];
+    });
+    const marker='Finish and send diagnostics (this page; no audio or draft text):\n';
+    const packed={format:'Finish trace v1',presenceMaskFirst:true,columns,stringColumns,arrayStringColumns,strings,rows};
+    const lead=marker+JSON.stringify(packed);
+    const all=strip.split('\n').filter(line=>/^\d+(?:\.\d+)? /.test(line)), recent=all.slice(-64).map(line=>{
+      const [position,body]=line.split(' | '); let facts={};
+      try { const row=JSON.parse(body); for (const key of ['target','trusted','view','focus','draftLength','reason']) if (row[key] !== undefined) facts[key]=row[key]; } catch (_) {}
+      return position+' | '+JSON.stringify(facts);
+    });
+    const full=marker+JSON.stringify(trace,null,2)+'\n\nFull strip diagnostics:\n'+strip;
+    const tail=()=>'\n\nRecent strip interactions: '+recent.length+' of '+all.length+
+      '; '+(all.length-recent.length)+' older rows omitted. Detailed geometry omitted; use Full log for the unabridged snapshot.\n'+recent.join('\n');
+    if (size(lead)>cap-512) return {text:'The complete retained Finish trace exceeds the compact copy budget. Choose Full log to view and copy it explicitly; no trace was deleted.',full,cap};
+    while (recent.length && size(lead+tail())>cap) recent.shift();
+    return {text:lead+tail(),full,cap};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneStripDiagnostics,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One diagnostics tap opens a stable selectable snapshot in its own dialog on the first use. Copy starts the clipboard write synchronously in its own click and reports Copying then Copied size or an inline manual-copy fallback. Polling never refreshes the textarea; Full log is explicit and diagnostics never write to a message draft.,
+  // ]
+  function phoneStripDiagnostics() {
     setMoreMenu(false);
-    if (!stripLog) {
-      startStripLog();
-      return notice('Strip diagnostics are recording. Use the strip, then ⋯ → Copy strip diagnostics and paste it into the Manager chat.');
-    }
-    const text=stripLog.text()+'\n\nFinish and send diagnostics (this page; no audio or draft text):\n'+JSON.stringify(dictation?.diagnostics?.() || [],null,2);
-    $('strip-log-text').value=text; $('strip-log-box').hidden=false;
-    try { await navigator.clipboard.writeText(text); notice('Copied '+text.split('\n').length+' lines of strip diagnostics: paste them into the Manager chat.'); }
-    catch (e) { $('strip-log-box').open=true; notice('Copy failed ('+e.message+'): the log is under Strip diagnostics below the setup; select it there and copy.',true); }
+    startStripLog();
+    const report=phoneDiagnosticReport(dictation?.diagnostics?.() || [],stripLog.text());
+    const dialog=$('strip-log-box'), area=$('strip-log-text'), status=$('strip-log-status');
+    const kb=text=>(new TextEncoder().encode(text).length/1024).toFixed(1);
+    area.value=report.text; status.textContent='Snapshot: '+kb(area.value)+' KB. Tap Copy; nothing is sent or pasted into your draft.';
+    $('strip-log-copy').onclick=()=>{
+      status.textContent='Copying…';
+      const failed=()=>{status.textContent='Clipboard unavailable. Select the text below and copy it by hand.';};
+      try {
+        const text=area.value, writing=navigator.clipboard.writeText(text); // inside this click, before any await
+        Promise.resolve(writing).then(()=>{status.textContent='Copied '+kb(text)+' KB. Paste it where you choose; nothing was submitted.';},failed);
+      } catch (_) { failed(); }
+    };
+    $('strip-log-full').onclick=()=>{
+      area.value=report.full;
+      status.textContent='Full log: '+kb(area.value)+' KB, unabridged. Tap Copy only if you want this larger snapshot.';
+    };
+    $('strip-log-close').onclick=()=>dialog.close();
+    if (!dialog.open) dialog.showModal();
   }
   // @beacon[
   //   id=opc-pane@phoneMaximize,
@@ -6642,7 +6699,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,READERS}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

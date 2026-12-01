@@ -717,8 +717,14 @@ body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-kb
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-programs, #m-glimpse, #m-context, #m-starred) {
   flex: none; height: calc(var(--m-viewport-height, 100svh) - var(--m-composer-block, 0px)); }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-programs > .m-bar { display: none; }
-/* ⋯ → Strip diagnostics: the recorded log, below the setup. */
-#m-strip-log-text { font: 11px/1.35 var(--mono); white-space: pre; overflow-wrap: normal; }
+/* A deliberate diagnostics snapshot, outside the refreshing composer and its hidden setup panels. */
+#m-strip-log-box { width: min(94vw, 760px); max-height: 92dvh; box-sizing: border-box; padding: 12px; border: 1px solid #778196; border-radius: 10px; background: #151922; color: #eef1f6; }
+#m-strip-log-box::backdrop { background: #0009; }
+.m-strip-log-head, .m-strip-log-actions { display: flex; align-items: center; gap: 10px; }
+.m-strip-log-head h2 { margin: 0; flex: 1; font-size: 18px; }
+#m-strip-log-box button { min-height: 44px; padding: 6px 12px; }
+#m-strip-log-status { min-height: 2.6em; }
+#m-strip-log-text { box-sizing: border-box; width: 100%; height: 52dvh; min-height: 180px; font: 11px/1.35 var(--mono); white-space: pre; overflow-wrap: normal; -webkit-user-select: text; user-select: text; touch-action: auto; }
 
 /* What Refine sends (⋯ menu): the shared refine-view.js body as a full-screen sheet over every
    view; the chat history fills it, an empty draft side is one line, Close returns. */

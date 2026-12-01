@@ -174,14 +174,15 @@
       f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
     el('strip-log').click();el('strip-log-copy').click();await until(()=>f.copied.includes('plain Finish entered'),'diagnostic copy');
     const packed=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1].split('\n\nRecent strip')[0]);
-    const trace=packed.rows.map(values=>Object.fromEntries(packed.columns.map((key,index)=>{
+    const trace=packed.rows.map(([mask,...values])=>Object.fromEntries(packed.columns.flatMap((key,index)=>{
+      if (!(mask&2**index))return [];
       let value=values[index]??null;
       if(packed.stringColumns.includes(key)&&value!==null)value=packed.strings[value];
       if(packed.arrayStringColumns.includes(key)&&value!==null){
         if(value.runs)value=value.runs.flatMap(([item,count])=>Array(count).fill(item));
         value=value.map(item=>packed.strings[item]);
       }
-      return [key,value];
+      return [[key,value]];
     })));
     const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
     check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',

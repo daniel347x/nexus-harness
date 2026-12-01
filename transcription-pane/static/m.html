@@ -278,7 +278,7 @@
                 <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
                 <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
                 <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
-                <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
+                <button id="m-strip-log" type="button" role="menuitem" aria-haspopup="dialog" title="Open a selectable diagnostic snapshot, with Copy and visible confirmation">Strip diagnostics<small>Open a snapshot, then Copy; nothing is sent</small></button>
                 <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the ★ view at this conversation">★ Starred<small>This conversation's starred and noted items</small></button>
                 <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
               </div>
@@ -325,8 +325,6 @@
           <textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea>
         </div>
         <div id="m-unreadable"></div>
-        <!-- ⋯ → Strip diagnostics: the recorded log, also here to select and copy by hand. -->
-        <details id="m-strip-log-box" hidden><summary>Strip diagnostics</summary><textarea id="m-strip-log-text" rows="8" readonly spellcheck="false" aria-label="Thumb strip diagnostics"></textarea></details>
       </section>
     </div>
     <!-- The combined view's thumb strip while the text box has the keyboard, a fixed part of the keyboard shell: a tap hides
@@ -395,6 +393,13 @@
     <div class="tokens-sheet-head"><strong>📊 Tokens</strong><span class="tokens-sheet-note">where they go · read-only from the usage ledger · everything under this sheet stays as it is</span><button type="button" data-tokens-close>Close</button></div>
     <iframe id="tokens-frame" title="Tokens: where every subscription's tokens go"></iframe>
   </section>
+  <dialog id="m-strip-log-box" aria-labelledby="m-strip-log-title">
+    <div class="m-strip-log-head"><h2 id="m-strip-log-title">Phone diagnostics</h2><button id="m-strip-log-close" type="button">Close</button></div>
+    <p id="m-strip-log-status" role="status"></p>
+    <div class="m-strip-log-actions"><button id="m-strip-log-copy" type="button">Copy</button><button id="m-strip-log-full" type="button">Full log (larger)</button></div>
+    <p class="m-caption">This snapshot stays still. Close and reopen for newer events.</p>
+    <textarea id="m-strip-log-text" rows="18" readonly spellcheck="false" wrap="off" aria-label="Diagnostic snapshot"></textarea>
+  </dialog>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>
   <script src="/message-markdown.js"></script>
