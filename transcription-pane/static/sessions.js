@@ -1342,6 +1342,8 @@
     // The seal facts (the index's sealed and reopened programs) and the one server queue ride the ten-second cards answer
     // as `seals`; a press posts /api/program-seal and the server's queue runs the seal script. No poll of its own.
     const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
+    const KEEP_TITLE='Mark this starred program as Keep: an otherwise finished card stays in Needs you, and the daily archive will not automatically seal a done quick program. This does not pin Workflowy pages or block a manual Seal or Release.';
+    const UNKEEP_TITLE='Remove only the Keep mark, leaving its star and program records unchanged. Normal card grouping and automatic quick-program sealing rules apply again.';
     const RELEASE_TITLE="Let this program's finished, already-frozen pages leave Workflowy when the daily archive runs after a two-day grace. Unfinished and pinned pages stay. The program can work again; a later work write cancels the release.";
     const REVOKE_RELEASE_TITLE='Undo the last Release recorded here for pages that have not moved. Later work may already have cancelled it; this is an app receipt, not a fresh release status check.';
     const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
@@ -1364,13 +1366,12 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control for Programs and the shared Running strip: ⋯ offers Release beside an unsealed program's Seal and Revoke release as the retained successful queue receipt's Undo, never as a fresh release-status claim. Seal / Seal again / Finish / Seal and accept / Unseal, card buttons and status lines keep their existing owners. Progress and refusals share the queue; the optional via records the actual device including the phone's desktop-inventory frame. No release store, new poll or archive-rule change.,
+    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
-      // Presses need the live list and a running server queue; the marker shows either way.
+      // Seal and Release need the live list and a running queue; Keep below uses only the existing stars owner.
       const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;
       const archivedAt=state.archive?.units.find(u=>u.program===core)?.sealedAt; // 📦 History's own record of the seal (seconds)
-      if(!facts && !(place==='line' && archivedAt))return place==='line'?null:[];
       // The status scan's row (an unsealed program) or its hourly seal-note row (a sealed one).
       const row=seals.scanRows.get(core),note=facts?.sealed?seals.notes.get(core):null;
       // In ⋯ the button keeps only its glyph and data-menu-label its words: the menu's ::after prints those once (🔒 Seal).
@@ -1379,18 +1380,26 @@
         const button=cardButton(glyph,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
         if(place==='menu')button.dataset.menuLabel=words;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
       };
+      // Keep has the card's active-star semantics, not the seal queue's availability or lifecycle restrictions.
+      const keep=[],star=state.stars['program:'+core];
+      if(place==='menu' && !state.archive && marks && state.starsAvailable===true && star) {
+        const kept=star.mark==='keep',button=press(kept?'↩ Remove Keep':'✓ Keep','program-keep',
+          ()=>changeProgramCards('keep',[core]),kept?UNKEEP_TITLE:KEEP_TITLE);
+        button.disabled=state.cards.pending.has(core);button.setAttribute('aria-pressed',String(kept));keep.push(button);
+      }
+      if(!facts && !(place==='line' && archivedAt))return place==='line'?null:keep;
       const seal=(outcome,clear=false)=>()=>sealPost({action:'seal',via,items:[{core,outcome,clear_star:clear}]},[core]);
       if(place==='menu') {
-        if(!live || facts.active)return [];
+        if(!live || facts.active)return keep;
         if(facts.sealed) {
-          if(note?.state==='lost')return [press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
-          if(note?.state==='missing' || note?.note_archived)return []; // Ask a Manager, or it can't be unsealed: its line says which
+          if(note?.state==='lost')return [...keep,press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
+          if(note?.state==='missing' || note?.note_archived)return keep; // Ask a Manager, or it can't be unsealed: its line says which
           const star=sealClearedStar(core);
-          return [press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>sealUnseal(core,star,via),
+          return [...keep,press(star?'🔓 Unseal and restore ★':'🔓 Unseal','program-unseal',()=>sealUnseal(core,star,via),
             'Reopen this program: it can be resumed again, and its conversations no longer trim'+(star?'. The ★ its seal cleared comes back.':''))];
         }
-        if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
-        return [press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
+        if(row?.finish)return [...keep,press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
+        return [...keep,press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
           press('📤 Release','program-release',()=>sealPost({action:'release',via,items:[{core}]},[core]),RELEASE_TITLE),
           facts.release?press('↩ Revoke release','program-release-revoke',()=>sealPost({action:'release_revoke',via,items:[{core}]},[core]),REVOKE_RELEASE_TITLE):null,
           cardDone(program) || row?.finished?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its record says finished'):null].filter(Boolean);
@@ -1662,11 +1671,15 @@
     // marks; Seal for every program its ⋯ offers a seal (Finish for a seal missing its index line, Seal again for a
     // lost seal record), none already queued or sealing; Seal and accept only where its ⋯ offers it (cardDone, or the
     // status scan says finished). Release uses the same unsealed, not-queued set, excluding a half-written seal.
+    // Keep / Remove Keep use the card's existing active-star mark, independently of seal facts.
     function bulkPlan() {
       const seals=state.seals,live=!state.archive && !!seals.data?.queue;
-      const plan={total:state.select.cores.size,unstar:[],star:[],pin:[],unpin:[],seal:[],release:[],release_revoke:[],accept:[],busy:0};
+      const plan={total:state.select.cores.size,unstar:[],star:[],keep:[],unkeep:[],pin:[],unpin:[],seal:[],release:[],release_revoke:[],accept:[],busy:0};
       for(const core of state.select.cores) {
         if(state.starsAvailable===true)(Object.hasOwn(state.stars,'program:'+core)?plan.unstar:plan.star).push(core);
+        const star=state.stars['program:'+core];
+        if(!state.archive && marks && state.starsAvailable===true && star && !state.cards.pending.has(core))
+          (star.mark==='keep'?plan.unkeep:plan.keep).push(core);
         if(marks)(Object.hasOwn(state.showcase,'program:'+core)?plan.unpin:plan.pin).push(core);
         const facts=live?sealFacts(core):null;if(!facts)continue;
         if(facts.active){plan.busy++;continue;}
@@ -1683,7 +1696,7 @@
     //   id=opc-pane@bulkRun,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One bulk action owner for Programs and the shared Running strip. Unstar uses the cards' exact Clear / Undo; Star and Pin / Unpin use one existing marks batch each. Seal, Seal and accept, Release and Revoke release use the same SealQueue batch path, progress and Cancel with the host's actual device. Revoke uses retained successful release receipts, not a second store. No confirmation; ticks stay for another action.,
+    //   comment=One bulk action owner for Programs and the shared Running strip. Keep / Remove Keep call the existing card Keep toggle for each eligible active star, rechecking the intended mark before each call; Unstar uses the cards' exact Clear / Undo. Star and Pin / Unpin use existing marks batches. Seal, Seal and accept, Release and Revoke release keep the same queue, progress, Cancel and host device. No new Keep writer or store, no confirmation; ticks stay for another action.,
     // ]
     async function bulkRun(what) {
       const select=state.select,targets=bulkPlan()[what];
@@ -1693,6 +1706,12 @@
         if(what==='unstar') {
           const before=state.cards.undo.at(-1);await changeProgramCards('clear',targets);
           const top=state.cards.undo.at(-1);if(top!==before)select.undo=top;
+        } else if(what==='keep' || what==='unkeep') {
+          // The existing card owner toggles one star. Skip a target already changed (or unstarred) while we awaited it.
+          for(const core of targets) {
+            const star=state.stars['program:'+core];
+            if(star && (star.mark==='keep')!==(what==='keep'))await changeProgramCards('keep',[core]);
+          }
         } else if(what==='star') {
           const op=await starWrite(()=>marks.stars.setMany(Object.fromEntries(targets.map(core=>['program:'+core,{}]))));
           if(op?.ok){void list();void ocList();}
@@ -1717,7 +1736,7 @@
       const undo=select.undo && state.cards.undo.includes(select.undo)?select.undo:null,drawn=select.host?select.hostDrawn:select.drawn;
       const hidden=[...select.cores].filter(core=>!drawn.has(core)).length;
       const sourceNotice=$('sessions-notice'),problem=select.host && sourceNotice && !sourceNotice.hidden && sourceNotice.dataset.error==='true'?sourceNotice.textContent:'';
-      const kinds=['unstar','star','pin','unpin','seal','release','release_revoke','accept'];
+      const kinds=['unstar','star','keep','unkeep','pin','unpin','seal','release','release_revoke','accept'];
       const signature=JSON.stringify([plan.total,hidden,kinds.map(k=>plan[k].length),plan.busy,select.busy,entries.map(e=>e.state),undo?.length || 0,state.cards.undoBusy,state.seals.data?.queue?.paused,problem]);
       if(old && (old.dataset.signature===signature || state.actionMenu && old.contains(state.actionMenu.home)))return;
       const bar=element('div',undefined,'program-select-bar');bar.id='sessions-select-bar';bar.dataset.signature=signature;
@@ -1733,6 +1752,8 @@
       };
       item('unstar','☆','Unstar','Remove these programs from Favorite programs (★ off). Undo, here, puts every star back whole.');
       item('star','★','Star','Add these programs to Favorite programs (★ on)');
+      item('keep','✓','Keep',KEEP_TITLE);
+      item('unkeep','↩','Remove Keep',UNKEEP_TITLE);
       item('pin','📌','Pin','Pin these programs to 📌 Pinned · visual only; stars and cards stay unchanged');
       item('unpin','📌','Unpin','Unpin these programs from 📌 Pinned · visual only');
       item('seal','🔒','Seal','Seal each as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on. One at a time on the server; Undo is each row’s ⋯ → 🔓 Unseal.');

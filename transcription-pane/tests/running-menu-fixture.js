@@ -80,7 +80,9 @@
           }else if(['/api/pins','/api/showcase','/api/session-notes'].includes(u.pathname)){
             if(fixture.failPin && u.pathname==='/api/showcase' && method==='POST')return new Response(JSON.stringify({error:'Fixture pin write failed'}),{status:503});
             const name=u.pathname==='/api/pins'?'pins':u.pathname==='/api/showcase'?'showcase':'notes',entries=fixture[name];
-            if(args){if(args.pinned)entries[args.key]??={pinned_at:fixture.now/1000};else delete entries[args.key];}
+            if(args){if(u.pathname==='/api/pins'&&Object.hasOwn(args,'mark')){
+              if(entries[args.key]){if(args.mark)entries[args.key].mark=args.mark;else delete entries[args.key].mark;}
+            }else if(args.pinned)entries[args.key]??={pinned_at:fixture.now/1000};else delete entries[args.key];}
             data={schemaVersion:1,[name]:entries};
           }else return new Response('{}',{status:404});
           return new Response(JSON.stringify(data));
@@ -195,8 +197,17 @@
       check(label + ' arrow keys move through the one menu', d.activeElement === action('pin'));
       d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
       check(label + ' Escape closes only the menu and returns focus', menu().hidden && d.activeElement === row('FULLAA').querySelector('.rs-menu'));
+      const keepAt=fx.pins['program:FULLAA'].pinned_at,queueBeforeKeep=post('/api/program-seal').length;
+      show('FULLAA');
+      check(label + ' Running exposes the existing mark as Remove Keep', action('program-keep')?.textContent.includes('Remove Keep'));
+      click(action('program-keep'));await settle();
+      check(label + ' Running Remove Keep leaves the original star intact', !fx.pins['program:FULLAA'].mark&&fx.pins['program:FULLAA'].pinned_at===keepAt);
+      show('FULLAA');click(action('program-keep'));await settle();
+      check(label + ' Running Keep uses the same card mark, never the seal queue',
+        fx.pins['program:FULLAA'].mark==='keep'&&fx.pins['program:FULLAA'].pinned_at===keepAt&&post('/api/program-seal').length===queueBeforeKeep);
+      const beforeUnstar=marks('stars').length;
       show('FULLAA'); click(action('star')); await settle();
-      check(label + ' one Unstar uses the existing marks owner', !fx.pins['program:FULLAA'] && marks('stars').length === 1);
+      check(label + ' one Unstar uses the existing marks owner', !fx.pins['program:FULLAA'] && marks('stars').length === beforeUnstar+1);
       show('FULLAA'); click(action('star')); await settle();
       show('FULLAA'); click(action('pin')); await settle();
       check(label + ' Pin toggles through the existing showcase owner', !fx.showcase['program:FULLAA'] && marks('showcase').length === 1);
@@ -263,6 +274,13 @@
       click(bar().querySelector('.select-bar-undo-button')); await settle();
       const sortedEntries = entries => JSON.stringify(Object.entries(entries).sort(([a], [b]) => a.localeCompare(b)));
       check(label + ' Undo restores the original whole star entries', sortedEntries(fx.pins) === sortedEntries(original) && post('/api/program-cards/restore').length === 1);
+      const beforeKeepBatch=post('/api/program-seal').length,keepBatchAt=JSON.parse(JSON.stringify(fx.pins));
+      bulk('keep');await settle();
+      check(label + ' Running Actions Keep uses the shared card owner for every eligible selected star',
+        ['FULLAA','QUICKA','DONEAA'].every(core=>fx.pins['program:'+core].mark==='keep'&&fx.pins['program:'+core].pinned_at===keepBatchAt['program:'+core].pinned_at)&&api.state.select.cores.size===3);
+      bulk('unkeep');await settle();
+      check(label + ' Running Actions Remove Keep leaves all stars and the queue alone',
+        ['FULLAA','QUICKA','DONEAA'].every(core=>!fx.pins['program:'+core].mark)&&post('/api/program-seal').length===beforeKeepBatch);
       bulk('release'); await settle(); request = post('/api/program-seal').at(-1)[2];
       check(label + ' Running Actions Release uses one eligible batch and the host device',
         request.action === 'release' && request.batch === true && request.items.length === 3 &&

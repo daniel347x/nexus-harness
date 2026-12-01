@@ -6866,6 +6866,7 @@ window.opcHelpContent = {
                 '- The rest of the program stays in Workflowy, and can resume.',
               ]},
               {title: 'A seal', lines: [
+                'A starred program also has **✓ Keep** in its **⋯** menu in Programs and Running, or in the selection bar\'s **Actions ▾**; **Remove Keep** undoes that same card mark without removing its star. Keep puts an otherwise finished card in Needs you and prevents the daily archive from automatically sealing a done quick program; it does not pin Workflowy pages or block your manual Seal or Release.',
                 'Your word that the program is over. Its conversations are copied into History at once, and trimmed a week later ({{ab-sessions/ab-s-trim|Trimming}}), whatever the daily archive does. Its Workflowy record leaves whole at the next archive run: the daily one, or one run by hand on your word. So a timer that is off does not make a seal harmless.',
                 'And a seal is not a to-do list. It archives the record; it does not do what the program\'s card still asks of you under *Owed*.',
               ]},

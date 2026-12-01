@@ -28,6 +28,7 @@
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:i===5,background_tasks:{}},
         lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'326',title:'[ap:'+core+']-001 · ⚡ Bulk program '+i}});
     }
+    fx.pins['program:'+C(3)].mark='keep'; // a mixed Keep selection, independent of whether a local card exists
     fx.seals.sealed[C(12)]={sealed_at:Date.UTC(2026,10,20,12),seal:'[ap:SEAL12]',via:'app:desktop',outcome:'completed'};
     const T=Math.floor(now)-60,scanRow=(core,word,extra={})=>({core,root:'[ap:'+core+']',title:core,kind:'quick',status:word,word,finished:word==='Finished',finish:false,
       accepts:false,reopened:false,archived:false,pointer:null,owed:[],session_stars:0,error:null,as_of:T,...extra});
@@ -68,7 +69,10 @@
           else if(args.action==='dismiss'){q.entries=q.entries.filter(e=>!args.ids.includes(e.id));result={dismissed:true};}
           else result={};
           data={schemaVersion:1,...result,...fixture.sealBlock()};
-        }else if(u.pathname==='/api/pins'){if(args){if(args.pinned)fixture.pins[args.key]??={pinned_at:Date.now()/1000};else delete fixture.pins[args.key];}data={schemaVersion:1,pins:fixture.pins};}
+        }else if(u.pathname==='/api/pins'){
+          if(args){if(Object.hasOwn(args,'mark')){if(fixture.pins[args.key]){if(args.mark)fixture.pins[args.key].mark=args.mark;else delete fixture.pins[args.key].mark;}}
+            else if(args.pinned)fixture.pins[args.key]??={pinned_at:Date.now()/1000};else delete fixture.pins[args.key];}
+          data={schemaVersion:1,pins:fixture.pins};}
         else if(u.pathname==='/api/showcase'){if(args){if(args.pinned)fixture.showcase[args.key]??={pinned_at:Date.now()/1000};else delete fixture.showcase[args.key];}data={schemaVersion:1,showcase:fixture.showcase};}
         else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:fixture.rows,hasMore:false,status:'complete'};
         else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[],observedAt:Date.now()/1000};
@@ -136,8 +140,22 @@
     check('Pinned’s Select all adds its two',ticked(C(2))&&ticked(C(3))&&barText().includes('8 selected'));
     // ---- The Actions menu: one item per action that applies, each saying how many of the selection it changes.
     check('Actions ▾ offers each action with its count; a mixed pin selection offers Pin 6 of 8 and Unpin 2 of 8; Seal and accept only where ⋯ would ['+offered().join(' | ')+']',
-      JSON.stringify(offered())===JSON.stringify(['☆ Unstar 8','📌 Pin 6 of 8','📌 Unpin 2 of 8','🔒 Seal 8','📤 Release 8','✓ Seal and accept 7 of 8'])&&
+      JSON.stringify(offered())===JSON.stringify(['☆ Unstar 8','✓ Keep 7 of 8','↩ Remove Keep 1 of 8','📌 Pin 6 of 8','📌 Unpin 2 of 8','🔒 Seal 8','📤 Release 8','✓ Seal and accept 7 of 8'])&&
       bar().querySelector('.sidebar-menu-toggle').textContent==='Actions ▾');
+    const keepStars=JSON.parse(JSON.stringify(fx.pins)),markWrites=marksPosts('stars').length,
+      queueWrites=fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length;
+    press(bulk('keep'));await settled('bulk Keep');api.inventory(true);
+    const keepCalls=marksPosts('stars').slice(markWrites);
+    check('bulk Keep deepens the existing card action once per eligible star, leaving the already-kept one alone',
+      keepCalls.length===7&&keepCalls.every(([, ,body])=>Object.keys(body.set).length===1&&Object.values(body.set)[0].mark==='keep')&&
+      !keepCalls.some(([, ,body])=>Object.hasOwn(body.set,'program:'+C(3)))&&
+      [2,3,4,6,7,8,9,10].every(i=>fx.pins['program:'+C(i)].mark==='keep'&&fx.pins['program:'+C(i)].pinned_at===keepStars['program:'+C(i)].pinned_at)&&
+      !bulk('keep')&&offered().includes('↩ Remove Keep 8'));
+    press(bulk('unkeep'));await settled('bulk Remove Keep');api.inventory(true);
+    check('bulk Remove Keep removes only the mark, keeps ticks and leaves the seal queue untouched',
+      [2,3,4,6,7,8,9,10].every(i=>!fx.pins['program:'+C(i)].mark&&fx.pins['program:'+C(i)].pinned_at===keepStars['program:'+C(i)].pinned_at&&ticked(C(i)))&&
+      offered().includes('✓ Keep 8')&&!bulk('unkeep')&&
+      fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length===queueWrites);
     // ---- Pin / Unpin: one marks write each, of exactly the keys it names.
     let posts=marksPosts('showcase').length;press(bulk('pin'));await settled('bulk Pin');await until(()=>!d.querySelector('.program-head[data-anchor="p:'+C(4)+'"]')?.closest('[data-group="programs:favorite"]'),'pinned rows move');
     const pinBody=marksPosts('showcase').at(-1)?.[2];
@@ -205,6 +223,7 @@
       !bar().querySelector('.select-bar-undo-button'));
     // ---- Star (the symmetric item): one stars write of the unstarred selected program.
     press(box(C(11)));check('ticking an unstarred program offers Star 1 of 9 beside Unstar 8 of 9',offered().includes('★ Star 1 of 9')&&offered().includes('☆ Unstar 8 of 9'));
+    check('Keep counts only active stars, not the unstarred selected program',offered().includes('✓ Keep 8 of 9'));
     posts=marksPosts('stars').length;press(bulk('star'));await settled('bulk Star');await until(()=>!!fx.pins['program:'+C(11)],'Star');
     check('Star posts one stars write of that program alone',marksPosts('stars').length===posts+1&&JSON.stringify(marksPosts('stars').at(-1)[2].set)===JSON.stringify({['program:'+C(11)]:{}}));
     // ---- Select none, Done, and ⋯ → ☑ Select on one row.

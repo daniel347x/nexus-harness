@@ -673,6 +673,13 @@ close only if the sheet maximized it. **📇 Cards** in the global **⋯** opens
 away ones included: Needs you as whole cards, Running with purpose and progress, the other two groups as
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
+The same **✓ Keep / ↩ Remove Keep** is in a starred program's **⋯** menu in Programs and Running,
+desktop and phone, and in the selection bar's **Actions ▾** with eligible counts. This is the card's existing
+active-star mark: an otherwise finished card stays in Needs you, and the daily archive skips automatic sealing
+of a done quick program. It does not pin Workflowy pages or block a manual Seal or Release. Remove Keep leaves
+the star and its original fields alone. Unstarred programs offer Star first; History stays read-only. Keep does
+not depend on the seal queue: its existing `changeProgramCards('keep', [core])` owner writes the stars mark,
+also once per eligible core in bulk, with no new route or store.
 **Sealing from the Manager App.** Every card also has **Seal & clear** (sealed `completed` when its card says done
 with nothing owed, else `stopped`, then unstarred); a card with Owed lines offers **Accept it** (`completed`) or **Just
 stop it** (`stopped`) instead, and the *Finished and forgettable* group has **Seal & clear all N** beside *Clear all N

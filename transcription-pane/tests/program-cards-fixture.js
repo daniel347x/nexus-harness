@@ -154,9 +154,13 @@
     fx.releaseList();await olderRead;
     await until(()=>card('CARD05').dataset.group==='needs_you','Keep group');
     check('Keep uses pins mark and displays the server regroup',action('CARD05','keep').getAttribute('aria-pressed')==='true'&&fx.calls.some(([u,m,b])=>u==='/api/pins'&&m==='POST'&&b.mark==='keep'));
+    check('the existing card Keep also changes its program menu to Remove Keep',
+      head('CARD05').querySelector('.program-keep')?.dataset.menuLabel==='Remove Keep');
     check('a stale in-flight list cannot swallow the post-action local refresh',card('CARD05').dataset.group==='needs_you');
     press(action('CARD05','keep'));await until(()=>!fx.pins['program:CARD05'].mark&&!api.state.cards.pending.size,'unkeep ACK');await until(()=>card('CARD05').dataset.group==='forgettable','unkeep group');
     check('Keep again removes only the mark',fx.pins['program:CARD05'].pinned_at===now-995);
+    check('the card undo restores the ordinary menu Keep action',
+      head('CARD05').querySelector('.program-keep')?.dataset.menuLabel==='Keep');
     const originals=JSON.parse(JSON.stringify(fx.pins)),saw=fx.snapshot().groups.find(g=>g.key==='forgettable').programs.map(p=>p.core),clearAll=d.querySelector('.program-cards-clear-all');
     // Another favorite arrives and one shown recommendation changes AFTER the rendered N: clear exactly what was seen.
     fx.programs.push({...fx.programs[5],core:'EXTRA1',title:'Arrived after the view'});fx.pins['program:EXTRA1']={pinned_at:now};fx.programs[4].group='needs_you';
@@ -207,6 +211,24 @@
       if(state==='done'&&e.action==='seal'){fx.seals.sealed[e.core]={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:e.via,outcome:answer.outcome};fx.seals.reopened=fx.seals.reopened.filter(c=>c!==e.core);}
       if(state==='done'&&e.action==='reopen'){delete fx.seals.sealed[e.core];fx.seals.reopened.push(e.core);}};
     await refresh();
+    const keepBefore=JSON.stringify(fx.pins['program:CARD05']),keepPosts=fx.calls.filter(([u,m])=>u==='/api/pins'&&m==='POST').length,
+      sealPosts=fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length;
+    check('a program menu explains the existing Keep mark and its limits beside Seal and Release',
+      seen(menuItem('CARD05','program-keep'))==='✓ Keep'&&
+      /Needs you.*daily archive.*does not pin Workflowy pages.*manual Seal or Release/.test(menuItem('CARD05','program-keep').title));
+    press(menuItem('CARD05','program-keep'));await settled('menu Keep');await refresh();
+    check('menu Keep uses the card mark route, preserves the star and changes the server card group',
+      fx.pins['program:CARD05'].mark==='keep'&&fx.pins['program:CARD05'].pinned_at===JSON.parse(keepBefore).pinned_at&&
+      api.state.cards.byCore.get('CARD05').group==='needs_you'&&seen(menuItem('CARD05','program-keep'))==='↩ Remove Keep'&&
+      fx.calls.filter(([u,m])=>u==='/api/pins'&&m==='POST').length===keepPosts+1&&
+      fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length===sealPosts);
+    press(menuItem('CARD05','program-keep'));await settled('menu Remove Keep');await refresh();
+    check('Remove Keep restores the exact star entry and ordinary grouping without sealing or releasing',
+      JSON.stringify(fx.pins['program:CARD05'])===keepBefore&&api.state.cards.byCore.get('CARD05').group==='forgettable'&&
+      fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').length===sealPosts);
+    const keptStar=fx.pins['program:CARD05'];delete fx.pins['program:CARD05'];await api.loadStars();api.inventory(true);
+    check('an unstarred program has no ineffective Keep item',!menuItem('CARD05','program-keep'));
+    fx.pins['program:CARD05']=keptStar;await api.loadStars();await refresh();
     check('Release joins Seal in the same menu, says its words once and explains what stays and the grace',
       seen(menuItem('CARD02','program-release'))==='📤 Release'&&!!menuItem('CARD02','program-seal')&&
       /already-frozen.*two-day grace.*Unfinished and pinned.*work write cancels/.test(menuItem('CARD02','program-release').title)&&
@@ -240,6 +262,7 @@
     press(menuItem('CARD02','program-seal'));await settled('⋯ Seal');api.inventory(true);
     check('⋯ Seal posts exactly one stopped seal from this device',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'seal',via:VIA,items:[{core:'CARD02',outcome:'stopped',clear_star:false}]}));
     check('a queued press says Queued with Cancel on its row, and ⋯ offers no second Seal',rowLine('CARD02')?.textContent.includes('Queued')&&!!rowLine('CARD02').querySelector('.program-seal-cancel')&&!menuItem('CARD02','program-seal'));
+    check('a queued seal does not gate the independent existing Keep mark',!!menuItem('CARD02','program-keep')&&!menuItem('CARD02','program-keep').disabled);
     const cancelled=entryOf('CARD02').id;press(rowLine('CARD02').querySelector('.program-seal-cancel'));await settled('Cancel');api.inventory(true);
     check('Cancel posts that entry and the row clears',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'cancel',ids:[cancelled]})&&!rowLine('CARD02')&&!!menuItem('CARD02','program-seal'));
     press(menuItem('CARD06','program-seal-accept'));await settled('Seal and accept');
@@ -330,7 +353,9 @@
     fx.failWrite=true;press(menuItem('CARD02','program-seal'));await settled('a failed seal request');fx.failWrite=false;api.inventory(true);
     check('a failed seal request says so and leaves Seal available',d.getElementById('sessions-notice').textContent.startsWith('Seal request was not saved')&&!!menuItem('CARD02','program-seal'));
     const queue=fx.seals.queue;fx.seals.queue=null;fx.seals.sealed={CARD02:{sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:VIA,outcome:'stopped'}};await refresh();
-    check('with the server’s queue not running, the marker stays and no seal press is offered',!!rowLine('CARD02')?.querySelector('.program-seal-marker')&&!d.querySelector('[data-seal-action]'));
+    check('with the server’s queue not running, the marker and Keep stay but no queue action is offered',
+      !!rowLine('CARD02')?.querySelector('.program-seal-marker')&&!!menuItem('CARD02','program-keep')&&
+      !d.querySelector('[data-seal-action]:not(.program-keep)'));
     fx.seals.queue=queue;fx.seals.sealed={};await refresh();
     // ---- The Show menu's seal filters over the status scan, Seal all shown, and the seal-record rows.
     const T=Math.floor(Date.now()/1000)-60,sealedAs={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:'app:desktop',outcome:'stopped'};
