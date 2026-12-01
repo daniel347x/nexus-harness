@@ -336,7 +336,7 @@ def conductor_loading(db, since, until, **filters):
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; the per-program totals are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     asked = dict(filters)          # what the report says it was filtered by: never the resolved session list
@@ -344,13 +344,18 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
         filters = {**filters, "sessions": program_sessions(db, filters["program"])}
     where, params = where_clause(since, until, **filters)
     rows = [dict(r) for r in db.execute("SELECT * FROM call_details WHERE " + where + " ORDER BY timestamp,id", params)]
+    stamps = dict(db.execute("SELECT id, stamp_program FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+                             (json.dumps(sorted({r["session_id"] for r in rows})),)).fetchall()) if rows else {}
     for row in rows:
         row["total_tokens"] = ((row["context_tokens"] or 0) + (row["output"] or 0) + (row["reasoning"] or 0)
                                if row["usage_known"] else None)
+        # the row's program by Meta's one rule (as --program counts it); a row outside any program keeps its own root
+        row["program"] = program_of_row(stamps.get(row["session_id"]), row["program_root"],
+                                        row.get("program_kind")) or row["program_root"]
     window_hours = (until - since) / 3600
     matrix = aggregate(rows, window_hours=window_hours)
     role_rows = aggregate(rows, ("seat_role",), window_hours)
-    programs = aggregate(rows, ("program_root",), window_hours)
+    programs = aggregate(rows, ("program",), window_hours)
     by_pool = aggregate(rows, ("provider", "billing_account", "service_tier"), window_hours)
     recent = []
     sessions = defaultdict(list)
@@ -939,7 +944,7 @@ def render(report, detail=True):
              "Seat-hour rates include observed waits and idle gaps; they are budget baselines, not busy-only rates.", "",
              "## Totals by program", "", "| Program | Trips | Cache read M | Cache write M | Fresh M | Output M | Reasoning M | GLM credits |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["programs"]:
-        lines.append("| " + " | ".join([r["program_root"], str(r["round_trips"]), *[number((r["tokens"][k]["total"] or 0) / 1e6, 3) if r["tokens"][k]["total"] is not None else "unknown" for k in TOKENS[:5]], number(r["glm_credits"])]) + " |")
+        lines.append("| " + " | ".join([r["program"], str(r["round_trips"]), *[number((r["tokens"][k]["total"] or 0) / 1e6, 3) if r["tokens"][k]["total"] is not None else "unknown" for k in TOKENS[:5]], number(r["glm_credits"])]) + " |")
     lines += ["", "## By phase", "",
               "Phase is forward-only inside a job segment. Activity is what that call did. Unplaced means the phase could not be determined.",
               "Wall hours are the span of the phase's calls in each segment, including gaps. Context growth is last context minus first, in millions of tokens.",

@@ -191,7 +191,7 @@ class ProgramFilter(unittest.TestCase):
     the launch stamp first, then a real root), as posture and the allocator do (spec VXED27 §5 M12)."""
 
     def test_a_stamped_session_counts_under_its_stamp_whatever_its_root(self):
-        from usage_db_report import make_report, program_sessions, refusals_cut
+        from usage_db_report import make_report, program_sessions, refusals_cut, render
         with tempfile.TemporaryDirectory() as folder:
             db = connect(Path(folder) / "usage.sqlite")
             for pid in ("[ap:ROOT01]", "[ap:STAMP1]"):
@@ -209,6 +209,10 @@ class ProgramFilter(unittest.TestCase):
             self.assertEqual(report["filters"], {"program": "[ap:STAMP1]"})         # the asked filter, never the ids
             self.assertEqual(make_report(db, 0, 1000, program="[ap:ROOT01]")["total"]["round_trips"], 1)
             self.assertEqual(refusals_cut(db, 0, 1000, program="[ap:STAMP1]")["total"], 0)
+            whole = make_report(db, 0, 1000)                                       # the per-program totals: one rule
+            self.assertEqual({r["program"]: r["round_trips"] for r in whole["programs"]},
+                             {"[ap:STAMP1]": 2, "[ap:ROOT01]": 1, "job:x": 1})     # outside any program: its own root
+            self.assertIn("| [ap:STAMP1] | 2 |", render(whole))
             clause, params = where_clause(0, 1, sessions=["a", "b"])
             self.assertEqual((clause, params), ("timestamp>=? AND timestamp<? AND session_id IN (SELECT value FROM "
                                                 "json_each(?))", [0, 1, '["a", "b"]']))
