@@ -1603,6 +1603,27 @@ def render_journal(e: dict) -> str | None:
                 + (f" · {e['delivery']}" if e.get("delivery") else "") + f" · after {cause}")
     if ev in ("socket.landed", "seat.halted", "seat.gone", "seat.stalled", "seat.rested", "seat.waiting"):
         return f"{t} · {who} {ev}: logged, not rung · {' '.join(str(e.get('said') or '').split())[:140]}"
+    session = e.get("target") or "?"
+    if ev == "seat.started":   # Meta's observations (unit 2's spec [ap:VXED27] §7): one line per kind
+        return (f"{t} ⊕ {who} · {session} seen ({e.get('place') or '?'}"
+                + (f", {e['role']}" if e.get("role") else "") + ")" + (f" on {e['key']}" if e.get("key") else ""))
+    if ev == "seat.ended":
+        return f"{t} ⏹ {who} · {session} turn ended · {e.get('phase') or '?'}"
+    if ev == "leg.changed":
+        return (f"{t} ⚖️ {who} · {e.get('key') or '?'} {e.get('previous') or 'new'} → {e.get('status') or '?'}"
+                + (f" · {' '.join(str(e['heading']).split())[:80]}" if e.get("heading") else ""))
+    if ev == "conductor.seated":
+        return f"{t} 🎛️ {who} seated Conductor {e.get('key') or '?'} ({session})"
+    if ev == "conductor.gone":
+        return f"{t} ⚠️ {who} has no live Conductor ({session} · {e.get('cause') or '?'})"
+    if ev == "timer.fired":    # the Switchboard's decisions (§7)
+        return f"{t} ⏰ {who} · timer {e.get('rule') or e.get('key') or '?'} came due"
+    if ev == "commitment.changed":
+        return (f"{t} 📌 {who} · {e.get('key') or '?'} {e.get('state') or '?'}"
+                + (f" · {' '.join(str(e['reason']).split())[:100]}" if e.get("reason") else ""))
+    if ev == "action.done":
+        return (f"{t} ▶️ {who} · {e.get('action') or '?'} {e.get('outcome') or ''}".rstrip()
+                + (f" → {e['to']}" if e.get("to") else "") + (" (would have)" if e.get("would") else ""))
     return None
 
 

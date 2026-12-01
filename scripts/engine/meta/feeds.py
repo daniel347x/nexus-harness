@@ -85,12 +85,10 @@ def read_journal(port, cursor: str | None) -> FeedRead:
     return FeedRead([entry for _, entry in lines], after)
 
 
-def new_inputs(port, sid: str, seen: str | None, newest: str | None) -> tuple[list[dict], bool]:
-    """The inputs a session took since the one last seen, oldest first, each ``{id, stamp, read}``, and whether the
-    list is complete (False: an earlier input was taken that could not be read one by one: the doubt rule)."""
-    if not newest or newest == seen:
-        return [], True
-    return port.inputs(sid, seen, newest)
+def _after(message: dict, after: float | None) -> bool:
+    """A message created after ``after`` (epoch seconds); every message when there is no baseline."""
+    created = float(((message.get("time") or {}).get("created")) or 0) / 1000
+    return after is None or created > float(after)
 
 
 # ------------------------------------------------------------------ in-memory adapters (tests, budgets)
@@ -130,7 +128,7 @@ class MemoryClaude:
         return {"rows": [{k: v for k, v in r.items() if k != "_v"} for r in rows], "has_more": more,
                 "version": version, "store": self.store}
 
-    def inputs(self, sid: str, seen: str | None, newest: str) -> tuple[list[dict], bool]:
+    def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         order = self.inputs_seen.get(sid, [])
         start = order.index(seen) + 1 if seen in order else max(0, order.index(newest) if newest in order else 0)
         taken = order[start:order.index(newest) + 1] if newest in order else [newest]
@@ -186,8 +184,8 @@ class MemoryOpenCode:
     def active(self):
         return set(self.busy)
 
-    def inputs(self, sid: str, seen: str | None, newest: str) -> tuple[list[dict], bool]:
-        order = [m for m in self.messages.get(sid, [])]
+    def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
+        order = [m for m in self.messages.get(sid, []) if seen is not None or _after(m, after)]
         ids = [m["id"] for m in order]
         start = ids.index(seen) + 1 if seen in ids else 0
         end = ids.index(newest) + 1 if newest in ids else len(ids)
@@ -267,7 +265,7 @@ class HostClaude:
         from claude_headless.client import ask_changes
         return ask_changes(self._host(), since, fields="card", limit=limit)
 
-    def inputs(self, sid: str, seen: str | None, newest: str) -> tuple[list[dict], bool]:
+    def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         # The host keeps one receipt per input, read by its uuid; it lists no inputs between two uuids, so only the
         # newest is read. Whether an earlier one was taken unseen is S0's to confirm on the live host (§30.2).
         try:
@@ -328,10 +326,11 @@ class ServerOpenCode:
         from oc_client import oc_get
         return set((oc_get("/api/session/active", timeout=20) or {}).keys())
 
-    def inputs(self, sid: str, seen: str | None, newest: str) -> tuple[list[dict], bool]:
+    def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         from oc_client import oc_recent_messages
         for n in INPUT_WALK:
-            messages = list(reversed(oc_recent_messages(sid, n, type="user") or []))   # oldest first
+            messages = [m for m in reversed(oc_recent_messages(sid, n, type="user") or [])   # oldest first
+                        if seen is not None or _after(m, after)]
             ids = [m.get("id") for m in messages]
             if seen in ids or seen is None or len(messages) < n:
                 start = ids.index(seen) + 1 if seen in ids else 0

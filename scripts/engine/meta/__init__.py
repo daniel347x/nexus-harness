@@ -247,31 +247,40 @@ class Meta:
                                                           "role": row.get("role"), "session_kind": row.get("kind"),
                                                           "parent": row.get("parent"), "title": row.get("title"),
                                                           "launched_by": row.get("launched_by")}))
-            newest, seen = row.get("last_input"), (old or {}).get("last_input")
             took = False
-            previous = looked.get("claude" if row["backend"] == "claude" else "opencode")
+            backend = "claude" if row["backend"] == "claude" else "opencode"
+            previous = looked.get(backend)
             baseline = old is None and (previous is None or float(row.get("created") or 0) < float(previous))
-            if newest and newest != seen and not baseline:
-                port = self.feeds["claude" if row["backend"] == "claude" else "opencode"]
-                if row["backend"] == "opencode":
-                    input_reads += 1
-                if row["backend"] == "opencode" and input_reads > INPUT_READS_PER_PASS:
-                    row["last_input"] = seen          # read next pass
-                else:
-                    try:
-                        taken, complete = _feeds.new_inputs(port, sid, seen if old else None, newest)
-                    except Exception as error:  # noqa: BLE001 — unread: the cause is unknown (doubt)
-                        taken, complete = [{"id": newest, "stamp": None, "read": False}], True
-                        report["errors"].append(f"inputs {sid}: {type(error).__name__}")
-                    if not complete:
-                        plan.events.append(("steer.arrived", now, {**who, "cause": "unknown", "input": None,
-                                                                   "doubt": "an earlier input was taken that could "
-                                                                            "not be read one by one"}))
-                    for item in taken:
-                        why = rules.cause(item.get("stamp")) if item.get("read") else "unknown"
-                        plan.events.append(("steer.arrived", now, {**who, "cause": why, "input": item.get("id"),
-                                                                   **rules.stamp_who(item.get("stamp"))}))
-                    took = bool(taken) or not complete
+            seen = (old or {}).get("last_input")
+            after = None
+            if backend == "claude":                    # the card names its newest input
+                newest = row.get("last_input")
+                due = bool(newest and newest != seen) and not baseline
+            else:                                      # the list does not: a changed session's inputs are read
+                newest = None
+                row["last_input"], row["last_input_at"] = seen, (old or {}).get("last_input_at")
+                if baseline:
+                    row["last_input_at"] = row.get("recency")   # inputs before this are history, never news
+                after = None if seen else row.get("last_input_at")
+                due = not baseline and input_reads < INPUT_READS_PER_PASS
+                input_reads += 1 if due else 0
+            if due:
+                try:
+                    taken, complete = self.feeds[backend].inputs(sid, seen, newest, after=after)
+                except Exception as error:  # noqa: BLE001 — unread: the cause is unknown (doubt)
+                    taken, complete = ([{"id": newest, "stamp": None, "read": False}] if newest else []), True
+                    report["errors"].append(f"inputs {sid}: {type(error).__name__}")
+                if not complete:
+                    plan.events.append(("steer.arrived", now, {**who, "cause": "unknown", "input": None,
+                                                               "doubt": "an earlier input was taken that could "
+                                                                        "not be read one by one"}))
+                for item in taken:
+                    why = rules.cause(item.get("stamp")) if item.get("read") else "unknown"
+                    plan.events.append(("steer.arrived", now, {**who, "cause": why, "input": item.get("id"),
+                                                               **rules.stamp_who(item.get("stamp"))}))
+                if backend == "opencode" and taken:
+                    row["last_input"], row["last_input_at"] = taken[-1].get("id"), now
+                took = bool(taken) or not complete
             was_busy = bool((old or {}).get("busy"))
             ended = (was_busy or took) and not row.get("busy")
             if row.get("archived") and not (old or {}).get("archived"):
