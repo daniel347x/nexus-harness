@@ -5626,7 +5626,14 @@ def cmd_list(a) -> int:
     return 0
 
 
-def main() -> int:
+# @beacon[
+#   id=oc-seat@parser,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Build the existing seat CLI without executing an owner; bookkeeping preflight reuses these exact options and defaults.,
+# ]
+def parser() -> argparse.ArgumentParser:
+    """Construct the seat CLI without starting work or changing a registry."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--session", help="Manager session stamped on the seat (before the subcommand); default "
                                       "scripts/.oc_config.json. A sub-session passes NNN-x, e.g. 084-b")
@@ -5850,11 +5857,24 @@ def main() -> int:
     rs.add_argument("--clear-infrastructure", action="store_true",
                     help="clear a host durability failure once storage works again (the gap is journaled)")
     rs.set_defaults(fn=cmd_resolve)
-    a = ap.parse_args()
+    return ap
+
+
+# @beacon[
+#   id=oc-seat@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Parse the unchanged seat CLI through parser and retain the existing conditional socket errors session override backend routing and doorbell behavior.,
+# ]
+def main(argv=None) -> int:
+    """Run the existing seat command, using the reusable parser and the original owner paths."""
+    ap = parser()
+    a = ap.parse_args(argv)
+    commands = ap._subparsers._group_actions[0].choices
     if a.cmd == "quick" and not a.socket and not a.fork_self:
-        q.error("the following arguments are required: --socket")   # as when argparse required it
+        commands["quick"].error("the following arguments are required: --socket")   # as when argparse required it
     if a.cmd == "fork" and not a.fork_self and not a.socket:
-        f.error("the following arguments are required: --socket")   # --base's, as when argparse required it
+        commands["fork"].error("the following arguments are required: --socket")   # --base's, as when argparse required it
     if a.session:
         global _SESSION_OVERRIDE
         from oc_common import normalize_session_id

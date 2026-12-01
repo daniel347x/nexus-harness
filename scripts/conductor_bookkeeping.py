@@ -1,0 +1,1428 @@
+"""Conductor-authored bookkeeping: forms, read-only plans and resumable effects.
+
+The Conductor supplies the rulings, classifications and assignments. This module
+carries them; it never selects a worker, accepts work or interprets U2's rules.
+The runtime supplies Workflowy and native-owner boundaries, not another transport.
+U1's public command adapters are added at their respective implementation gates.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import inspect
+import io
+import json
+import re
+from collections import defaultdict
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+
+import yaml
+
+SCHEMA_VERSION = 1
+SECTIONS = ("What came back", "Decided", "For the next seat", "If it happens again", "For the human", "Run")
+CLASSES = ("threads", "rules", "owed")
+MEMORY_FIELDS = {"scope", "fact", "next", "source", "leaves"}
+FULL_FIELDS = {
+    "stage", "active_scopes", "last_decision", "pending_halt", "allocator", "last_human_ruling",
+    "next_step", "ledger_last", "context", "keep_writable", "cost_so_far",
+}
+QUICK_FIELDS = {"state", "result", "results", "question", "record", "allocator", "next_step",
+                "last_human_ruling", "pending_halt", "context", "keep_writable"}
+STATE_KEYS = FULL_FIELDS | QUICK_FIELDS | {
+    "version", "updated", "program", "stage_configuration", "in_flight", "memory", "log_head", "handoff",
+    "active_socket", "worker_sessions", "support", "history_summary",
+}
+RUN_KEYS = {"schema_version", "id", "program", "scope", "producer", "returned", "state",
+            "next", "start", "then", "on_return", "tidy", "card"}
+HANDOFF_KEYS = {
+    "schema_version", "id", "session_number", "occasion", "reason", "stopped_at", "next_step",
+    "next_reads", "waits", "unhandled_returns", "chat_only_notes", "tidy", "report",
+    "tethers", "development_artifacts", "card",
+}
+COMMANDS = {"seat.dispatch", "seat.quick", "seat.fork", "seat.resume", "relay.start", "relay.resume"}
+HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}))")
+FENCE = re.compile(r"^```(?:yaml|yml)?[ \t]*\r?\n(.*?)^```[ \t]*$", re.M | re.S)
+REMINDER = (
+    "Reminder: follow the Primary Worker Clause [ap:6EKDRI] — load what the dispatch above marks load: before "
+    "(worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
+    "load in_prose items where the text below says, and after items once you reach its end."
+)
+
+
+class BookkeepingError(Exception):
+    """A named malformed/preflight/effect outcome, never an inferred launch result."""
+    def __init__(self, message: str, *, code="malformed_input", step="check", outcome="failed"):
+        super().__init__(message)
+        self.code, self.step, self.outcome = code, step, outcome
+
+
+def _require(condition, message, *, code="malformed_input", step="check", outcome="failed"):
+    if not condition:
+        raise BookkeepingError(message, code=code, step=step, outcome=outcome)
+
+
+class _UniqueLoader(yaml.SafeLoader):
+    """YAML mappings have exactly one value for each key; merges cannot hide duplicates."""
+
+
+def _unique_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    result = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in result
+        except TypeError as error:
+            raise BookkeepingError("A YAML mapping key must be a scalar.") from error
+        _require(not duplicate, f"Duplicate YAML key: {key}.")
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
+def _yaml(text):
+    try:
+        return yaml.load(text, Loader=_UniqueLoader)
+    except yaml.YAMLError as error:
+        raise BookkeepingError(f"Malformed YAML: {error}") from error
+
+
+def _json(value):
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as error:
+        raise BookkeepingError(f"The form must contain JSON-compatible values: {error}") from error
+
+
+def _digest(value):
+    return sha256((value if isinstance(value, str) else _json(value)).encode("utf-8")).hexdigest()
+
+
+def _mapping(value, where, allowed=None, required=()):
+    _require(isinstance(value, dict), f"{where} must be a mapping.")
+    if allowed is not None:
+        _require(not (value.keys() - allowed), f"{where} has unknown fields: {sorted(value.keys() - allowed)}.")
+    _require(not (set(required) - value.keys()), f"{where} is missing fields: {sorted(set(required) - value.keys())}.")
+    return value
+
+
+def _text(value, where):
+    _require(isinstance(value, str) and bool(value.strip()), f"{where} must be non-empty text.")
+    return value
+
+
+def _list(value, where):
+    _require(isinstance(value, list), f"{where} must be an ordered list.")
+    return value
+
+
+def _handle(value, where, *, locator=False):
+    _text(value, where)
+    match = HANDLE.match(value)
+    _require(bool(match) and (locator or match.end() == len(value)), f"{where} must name a concrete handle.")
+    return match.group()
+
+
+def _strings(value, where):
+    for item in _list(value, where):
+        _text(item, where)
+    return value
+
+
+def _fenced(value):
+    return "```yaml\n" + yaml.safe_dump(value, allow_unicode=True, sort_keys=False) + "```\n"
+
+
+def _record(note, key, *, required=False):
+    """Read one typed mapping, fenced or bare, without reserializing its surroundings."""
+    found = []
+    spans = list(FENCE.finditer(note))
+    for match in spans:
+        if re.search(rf"^{re.escape(key)}\s*:", match[1], re.M):
+            value = _yaml(match[1])
+            if isinstance(value, dict) and key in value:
+                found.append(value[key])
+    if not found and re.search(rf"^{re.escape(key)}\s*:", note, re.M):
+        # Bare records are used by live ConductorState notes too.
+        value = _yaml(note)
+        if isinstance(value, dict) and key in value:
+            found.append(value[key])
+    _require(len(found) <= 1, f"There must be only one {key} block.")
+    if required:
+        _require(len(found) == 1 and isinstance(found[0], dict), f"The {key} block is absent or malformed.")
+    return found[0] if found else None
+
+
+def _visible_headings(note):
+    """Find Markdown headings outside fences; nested assignment headings stay intact."""
+    fenced, out, offset = None, [], 0
+    for line in note.splitlines(keepends=True):
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker:
+            if fenced is None:
+                fenced = marker[1][0]
+            elif marker[1][0] == fenced:
+                fenced = None
+        elif fenced is None:
+            match = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*\r?\n?$", line)
+            if match:
+                out.append((len(match[1]), match[2], offset, offset + len(line)))
+        offset += len(line)
+    return out
+
+
+def _memory(value, where="state.memory"):
+    _mapping(value, where, {"schema_version", *CLASSES})
+    if "schema_version" in value:
+        _require(value["schema_version"] == 1, f"{where}.schema_version must be 1.")
+    for cls in CLASSES:
+        for identifier, entry in _mapping(value.get(cls, {}), f"{where}.{cls}").items():
+            _text(identifier, f"{where}.{cls} id")
+            _mapping(entry, f"{where}.{cls}.{identifier}", MEMORY_FIELDS, MEMORY_FIELDS)
+            for key in MEMORY_FIELDS:
+                _text(entry[key], f"{where}.{cls}.{identifier}.{key}")
+            _handle(entry["scope"], f"{where}.{cls}.{identifier}.scope", locator=True)
+            _handle(entry["source"], f"{where}.{cls}.{identifier}.source", locator=True)
+
+
+def _tidy(value):
+    if value is None:
+        return
+    _mapping(value, "tidy", {"inventory", "keep", "retire"})
+    for identifier, digest in _mapping(value.get("inventory", {}), "tidy.inventory").items():
+        _text(identifier, "tidy.inventory id")
+        _require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest), "tidy.inventory needs SHA-256 digests.")
+    _strings(value.get("keep", []), "tidy.keep")
+    for entry in _list(value.get("retire", []), "tidy.retire"):
+        _mapping(entry, "tidy.retire entry", {"id", "reason", "source"}, {"id", "reason", "source"})
+        _text(entry["id"], "tidy.retire.id")
+        _text(entry["reason"], "tidy.retire.reason")
+        _handle(entry["source"], "tidy.retire.source", locator=True)
+    ids = list(value.get("keep", [])) + [r["id"] for r in value.get("retire", [])]
+    _require(len(ids) == len(set(ids)), "Each tidy id has only one keep or retire disposition.")
+    _require(not (set(ids) - value.get("inventory", {}).keys()), "A tidy selection must name an id in its inventory.")
+
+
+def _next(value):
+    _mapping(value, "next", {"key", "mode", "form", "parent", "title", "node_type", "tags", "dispatch", "carry"},
+             {"mode"})
+    _require(value["mode"] in ("self", "create", "none"), "next.mode must be self, create or none.")
+    if value["mode"] != "none":
+        _require(value.get("form") in ("full", "quick"), "next.form must be full or quick.")
+    if value["mode"] == "create":
+        _mapping(value, "next.create", required=("parent", "title", "node_type", "tags"))
+        _handle(value["parent"], "next.parent")
+        _text(value["title"], "next.title")
+        _require(not re.search(r"(?:^|\s)#[\w-]+(?:\s|$)|^\s*\[ap:", value["title"]),
+                 "next.title carries no AP-ID or tags; use the tags parameter.")
+        _require(value["node_type"] in ("ordinary", "dock"), "next.node_type must be ordinary or dock.")
+        _strings(value["tags"], "next.tags")
+        if value["form"] == "full":
+            _mapping(value.get("dispatch"), "next.dispatch")
+    carry = value.get("carry") or {}
+    _mapping(carry, "next.carry", set(CLASSES))
+    for cls, ids in carry.items():
+        _strings(ids, f"next.carry.{cls}")
+        _require(len(ids) == len(set(ids)), f"next.carry.{cls} has duplicate ids.")
+
+
+# @beacon[
+#   id=conductor-bookkeeping@parse_return_page,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Parse the one authored return page with strict YAML fixed sections explicit memory and opaque U2 slots; no effects or classification are performed.,
+# ]
+def parse_return_page(note: str, page: str) -> dict:
+    """Parse U1 v1, preserving the exact submitted note and the Conductor's words."""
+    _handle(page, "page")
+    headings = [h for h in _visible_headings(note) if h[0] == 2 and h[1] in SECTIONS]
+    _require([h[1] for h in headings] == list(SECTIONS), "The six return-page sections must occur once in their fixed order.")
+    sections = {h[1]: note[h[3]:headings[i + 1][2] if i + 1 < len(headings) else len(note)].strip()
+                for i, h in enumerate(headings)}
+    for name in SECTIONS[:-1]:
+        _text(sections[name], f"The {name} section")
+    blocks = list(FENCE.finditer(sections["Run"]))
+    _require(len(blocks) == 1 and not (sections["Run"][:blocks[0].start()] + sections["Run"][blocks[0].end():]).strip(),
+             "Run must contain exactly one fenced YAML block.")
+    envelope = _mapping(_yaml(blocks[0][1]), "Run", {"run"}, {"run"})
+    run = _mapping(envelope["run"], "run", RUN_KEYS,
+                   {"schema_version", "id", "program", "scope", "producer", "returned", "next", "start"})
+    _require(type(run["schema_version"]) is int and run["schema_version"] == 1, "run.schema_version must be 1.")
+    _text(run["id"], "run.id")
+    _handle(run["program"], "run.program")
+    _handle(run["scope"], "run.scope")
+    producer = _mapping(run["producer"], "run.producer", {"kind", "session", "conductor_number", "base_session"},
+                        {"kind", "session", "conductor_number"})
+    _require(producer["kind"] in ("conductor", "fork"), "producer.kind must be conductor or fork.")
+    _text(producer["session"], "producer.session")
+    _require(type(producer["conductor_number"]) is int and producer["conductor_number"] > 0,
+             "producer.conductor_number must be a positive integer.")
+    if producer["kind"] == "fork":
+        _text(producer.get("base_session"), "producer.base_session")
+    for returned in _list(run["returned"], "run.returned"):
+        _mapping(returned, "returned entry", {"socket", "version", "disposition", "observation"},
+                 {"socket", "version", "disposition"})
+        _handle(returned["socket"], "returned.socket")
+        _text(returned["version"], "returned.version")
+        _require(returned["disposition"] in ("resolved", "partial", "draft", "unchanged"), "Invalid returned disposition.")
+        if "observation" in returned:
+            _mapping(returned["observation"], "returned.observation")
+    sockets = [r["socket"] for r in run["returned"]]
+    _require(len(set(sockets)) == len(sockets), "A returned socket occurs only once.")
+    state = _mapping(run.get("state", {}), "run.state", {"set", "memory", "closes", "retires"})
+    _mapping(state.get("set", {}), "run.state.set", FULL_FIELDS | QUICK_FIELDS)
+    _memory(state.get("memory", {}))
+    for item in _list(state.get("closes", []), "state.closes"):
+        _mapping(item, "state.closes entry", {"id", "source"}, {"id", "source"})
+        _text(item["id"], "state.closes.id")
+        _handle(item["source"], "state.closes.source", locator=True)
+    for item in _list(state.get("retires", []), "state.retires"):
+        _mapping(item, "state.retires entry", {"class", "id", "reason", "source"}, {"class", "id", "reason", "source"})
+        _require(item["class"] in ("rules", "owed"), "state.retires.class must be rules or owed.")
+        _text(item["id"], "state.retires.id")
+        _text(item["reason"], "state.retires.reason")
+        _handle(item["source"], "state.retires.source", locator=True)
+    jobs = run["next"] if isinstance(run["next"], list) else [run["next"]]
+    keys = []
+    for job in jobs:
+        _next(job)
+        keys.append(job.get("key", "main"))
+    _require(len(set(keys)) == len(keys), "Fan-out jobs need unique keys.")
+    _require(sum(j["mode"] == "self" for j in jobs) <= 1, "A page can be only one self-mode instruction.")
+    if isinstance(run["next"], list):
+        _require(all(j.get("key") for j in jobs), "Every fan-out next descriptor needs its key.")
+    header = note[:headings[0][2]]
+    dispatch = _record(header, "dispatch")
+    if any(j["mode"] == "self" and j["form"] == "full" for j in jobs):
+        _mapping(dispatch, "The self-mode dispatch header")
+        _dispatch_check(dispatch, {})
+    for job in jobs:
+        if job["mode"] == "create" and job["form"] == "full":
+            _dispatch_check(job["dispatch"], {})
+    for key in ("then", "on_return"):
+        _require(run.get(key) is None or isinstance(run[key], dict), f"run.{key} must be null or an opaque mapping.")
+    _tidy(run.get("tidy"))
+    _mapping(run.get("card", {}), "run.card", {"progress"})
+    if "progress" in run.get("card", {}):
+        _text(run["card"]["progress"], "card.progress")
+    _json(run)
+    return {"page": page, "note": note, "header": header, "sections": sections, "run": run, "dispatch": dispatch}
+
+
+# @beacon[
+#   id=conductor-bookkeeping@parse_handoff_file,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Parse the small hand-over request without a root-note dump successor choice or inferred ruling; terminal card choices retain their existing report rule.,
+# ]
+def parse_handoff_file(text: str, program: str) -> dict:
+    """Read the v1 facts-only hand-over file; parsing has no domain effects."""
+    _handle(program, "program")
+    outer = _mapping(_yaml(text), "handoff file", {"handoff_request"}, {"handoff_request"})
+    request = _mapping(outer["handoff_request"], "handoff_request", HANDOFF_KEYS, {
+        "schema_version", "id", "session_number", "occasion", "reason", "stopped_at", "next_step",
+        "report", "tidy", "card"})
+    _require(type(request["schema_version"]) is int and request["schema_version"] == 1, "handoff_request.schema_version must be 1.")
+    _require(type(request["session_number"]) is int and request["session_number"] > 0, "session_number must be a positive integer.")
+    for key in ("id", "reason", "stopped_at", "next_step"):
+        _text(request[key], f"handoff_request.{key}")
+    _require(request["occasion"] in ("handoff", "halt", "work_complete", "seal"), "Invalid hand-over occasion.")
+    for handle in _list(request.get("next_reads", []), "next_reads"):
+        _handle(handle, "next_reads entry")
+    for wait in _list(request.get("waits", []), "waits"):
+        _mapping(wait, "waits entry", {"kind", "target", "socket", "expected"}, {"kind", "target", "expected"})
+        _require(wait["kind"] in ("seat", "relay"), "wait.kind must be seat or relay.")
+        _text(wait["target"], "wait.target")
+        _text(wait["expected"], "wait.expected")
+        if wait.get("socket"):
+            _handle(wait["socket"], "wait.socket")
+    for key in ("unhandled_returns", "chat_only_notes", "tethers", "development_artifacts"):
+        for item in _list(request.get(key, []), key):
+            _mapping(item, f"{key} entry")
+    _tidy(request["tidy"])
+    report = _mapping(request["report"], "report", {
+        "summary", "observed_state", "deliverables", "evidence", "direct_worker_steers", "allocator_lines", "human"},
+        {"summary", "observed_state", "human"})
+    for key in ("summary", "observed_state", "human"):
+        _text(report[key], f"report.{key}")
+    for key in ("deliverables", "evidence", "direct_worker_steers", "allocator_lines"):
+        _list(report.get(key, []), f"report.{key}")
+    card = _mapping(request["card"], "card", {"progress", "result", "owed", "report", "no_report"})
+    for key in ("progress", "result", "report", "no_report"):
+        if key in card:
+            _text(card[key], f"card.{key}")
+    if request["occasion"] != "handoff":
+        _require("result" in card and "owed" in card, "A terminal stop needs card.result and card.owed.")
+    if request["occasion"] in ("work_complete", "seal"):
+        _require(("report" in card) != ("no_report" in card), "A done card needs exactly one of report or no_report.")
+    _json(request)
+    return copy.deepcopy(request)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@compile_start,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Compile the six named starts through the seat or relay parser with whole-token references; no shell evaluation owner execution fallback or U2 rule is introduced.,
+# ]
+def compile_start(start: dict | None, refs: dict) -> dict | None:
+    """Compile the allowed argv with its real owner's parser, without executing it."""
+    if start is None:
+        return None
+    _mapping(start, "start", {"command", "argv", "job"}, {"command", "argv"})
+    _require(start["command"] in COMMANDS, "start.command must be one of the six U1 commands.")
+    argv = _strings(start["argv"], "start.argv")
+    replaced = []
+    for arg in argv:
+        if arg.startswith("$"):
+            _require(arg in ("$socket", "$program", "$page") and arg[1:] in refs,
+                     f"Unknown or unavailable whole-token reference: {arg}.")
+            arg = _text(refs[arg[1:]], arg)
+        replaced.append(arg)
+    owner, verb = start["command"].split(".")
+    # These are the short command grammar's exclusions, not new owner policy.
+    flags = {arg.split("=", 1)[0] for arg in replaced if arg.startswith("--")}
+    _require("--force" not in flags, "The U1 start grammar does not include --force.")
+    if owner == "seat":
+        import oc_seat
+        parser = oc_seat.parser()
+        _require("--no-wait" in flags, "Seat starts must use --no-wait; step owns the wait.")
+        _require(not flags.intersection({"--self", "--fork-self", "--forklift", "--doorbell", "--check-only"}),
+                 "A page names a worker start, not a Manager or Conductor self-fork or a check-only call.")
+    else:
+        import oc_relay
+        parser = oc_relay.parser()
+        _require("--foreground" not in flags, "The relay owner detaches; the U1 start grammar has no --foreground.")
+    errors = io.StringIO()
+    try:
+        with redirect_stderr(errors), redirect_stdout(errors):
+            args = parser.parse_args([verb, *replaced])
+    except SystemExit as error:
+        raise BookkeepingError(f"{start['command']} parser: {errors.getvalue().strip()}") from error
+    if owner == "seat":
+        _require(not any(getattr(args, key, False) for key in ("force", "fork_self", "forklift", "check_only")),
+                 "The parsed start is outside the U1 worker command grammar.")
+        _require(bool(getattr(args, "socket", None)), f"{start['command']} requires --socket.")
+        if verb == "quick":
+            _require(bool(args.agent or args.fork_from), "seat.quick requires the explicitly named --agent or worker --fork-from.")
+        if verb == "fork":
+            _require(bool(args.base), "seat.fork requires an explicitly named --base.")
+    else:
+        _require(not getattr(args, "foreground", False), "The relay start uses its existing detached owner.")
+    # Namespace functions are not serialized and never called by compilation.
+    parsed = {k: v for k, v in vars(args).items() if not callable(v)}
+    _json(parsed)
+    return {"command": start["command"], "owner": owner, "verb": verb,
+            "argv": replaced, "parsed": parsed, "job": start.get("job", "main")}
+
+
+class _Tree:
+    """One ordered normalized snapshot, with the existing handle resolver vocabulary."""
+    def __init__(self, tree):
+        from oc_archive_inventory import HandleIndex, inventory_row
+        self.tree = tree
+        raw = tree.get("nodes", tree.get("rows", []))
+        self.nodes = list(raw.values()) if isinstance(raw, dict) else list(raw)
+        self.nodes = [inventory_row({**n, "id": n.get("id") or n.get("uuid"),
+                                    "parent_id": n.get("parent_id", n.get("parent"))}, i)
+                      for i, n in enumerate(self.nodes)]
+        _require(all(n.get("id") and isinstance(n.get("note"), str) for n in self.nodes),
+                 "The normalized tree needs each exact id, parent, name and note.", code="history_unreadable")
+        _require(len({n["id"] for n in self.nodes}) == len(self.nodes), "The normalized tree has duplicate ids.",
+                 code="history_unreadable")
+        self.index = HandleIndex(self.nodes)
+        self.children = defaultdict(list)
+        for node in self.nodes:
+            self.children[node["parent_id"]].append(node)
+        root = tree.get("root")
+        self.root = self.resolve(root.get("id") if isinstance(root, dict) else root)
+
+    def resolve(self, handle):
+        if handle in self.index.rows:
+            return self.index.rows[handle]
+        found = self.index.candidates(_handle(str(handle), "tree handle", locator=True))
+        _require(len(found) == 1, f"History handle {handle} resolves to {len(found)} nodes.", code="history_unreadable")
+        return self.index.rows[found[0]]
+
+    def ref(self, node):
+        return node.get("ap_id") or node["id"]
+
+    def gate(self, node):
+        from oc_archive_inventory import decode_record
+        return decode_record(node["note"], "gate_record") or {}
+
+    def is_scope(self, node):
+        return node["id"] == self.root["id"] or bool(re.search(
+            r"(?:📁\s*)?(?:Chain|Unit|Wave|Session S\d|Waypoint)\b", node["title"]))
+
+    def below(self, node, ancestor):
+        seen = set()
+        while node:
+            if node["id"] == ancestor["id"]:
+                return True
+            _require(node["id"] not in seen, "The history tree has an ancestor cycle.", code="history_unreadable")
+            seen.add(node["id"])
+            node = self.index.rows.get(node["parent_id"])
+        return False
+
+    def path(self, scope):
+        node, path, seen = self.resolve(scope), [], set()
+        while node:
+            _require(node["id"] not in seen, "The history scope path has a cycle.", code="history_unreadable")
+            seen.add(node["id"])
+            if self.is_scope(node):
+                path.append(node)
+            if node["id"] == self.root["id"]:
+                return list(reversed(path))
+            node = self.index.rows.get(node["parent_id"])
+        raise BookkeepingError("The assignment scope is outside this program.", code="history_unreadable")
+
+    def administrative(self, node):
+        for key in ("conductor_report", "program_seal", "conductor_log", "conductor_run", "conductor_return"):
+            value = _record(node["note"], key)
+            if isinstance(value, dict) and value.get("program"):
+                try:
+                    if self.resolve(value["program"])["id"] == self.root["id"]:
+                        return True
+                except BookkeepingError:
+                    pass
+        return False
+
+    def rows(self, scope):
+        out = []
+        def visit(parent):
+            for node in self.children[parent["id"]]:
+                name = node["title"]
+                if re.search(r"📁\s*(?:Implementation|Series\b|Working history|Authoring history)", name):
+                    visit(node)
+                elif re.search(r"📁\s*Working notes|🧾\s*Running account", name) or self.administrative(node):
+                    continue
+                elif self.is_scope(node) or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)|📁\s*(?:Audit|Consensus)", name):
+                    out.append(node)
+                elif "⚖️" in name and "DECISION" in name and not re.search(
+                    r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I):
+                    out.append(node)
+        # A normalized inventory may retain linked earlier-record roots separately.
+        if scope["id"] == self.root["id"]:
+            for earlier in self.tree.get("earlier_records", []):
+                visit(self.resolve(earlier))
+        visit(scope)
+        return out
+
+    def consolidation(self, node):
+        gate = self.gate(node)
+        return gate if "CONSOLIDATION" in node["title"] or str(gate.get("artifact", "")).upper() == "CONSOLIDATION" else None
+
+    def accepted(self, node):
+        gate = self.consolidation(node)
+        return bool(gate and str(gate.get("status", "")).lower() == "accepted")
+
+    def lineage(self, node, consolidation):
+        gate = self.gate(node)
+        target = gate.get("on") or gate.get("target") or {}
+        target = target.get("ap") if isinstance(target, dict) else target
+        if not target:
+            target = (_record(node["note"], "dispatch") or {}).get("target", {})
+            target = target.get("ap") if isinstance(target, dict) else target
+        if not target:
+            return False
+        try:
+            return self.resolve(target)["id"] == consolidation["id"]
+        except BookkeepingError:
+            return False
+
+    def result(self, node):
+        return bool(re.search(r"⚖️.*RESULT", node["title"]))
+
+    def leaf(self, node):
+        details = node.get("report_details") or any(not re.search(r"PARTIAL|DISPATCHED|Working history", c["title"])
+                                                   for c in self.children[node["id"]])
+        value = {"ap": self.ref(node), "how": "subtree" if details else "note"}
+        gate = self.gate(node)
+        if gate.get("rev") is not None:
+            value["version"] = f"rev {gate['rev']}"
+        return value
+
+
+class _History:
+    """The §4 walk and §5 classifier; authored independence only changes delivery."""
+    def __init__(self, tree, assignment, policy):
+        self.t, self.assignment, self.policy = tree, assignment, policy
+        self.diagnostics, self.frontiers, self.barriers = [], [], []
+        self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
+
+    def invalid(self, scope, message):
+        self.diagnostics.append({"code": "history_invalid", "scope": self.t.ref(scope), "message": message})
+
+    def coverage(self, node, scope, stack=()):
+        if node["id"] in self.cover_cache:
+            return self.cover_cache[node["id"]]
+        if node["id"] in stack:
+            self.invalid(scope, "A consolidation absorption cycle exists.")
+            return set()
+        gate = self.t.consolidation(node) or {}
+        covers = gate.get("covers") or {}
+        covered = set()
+        try:
+            if self.t.resolve(covers.get("scope"))["id"] != scope["id"]:
+                self.invalid(scope, "The consolidation covers a different scope.")
+            for handle in covers.get("rows", []):
+                covered.add(self.t.resolve(handle)["id"])
+            for handle in covers.get("absorbs", []):
+                prior = self.t.resolve(handle)
+                prior_gate = self.t.consolidation(prior) or {}
+                if not self.t.accepted(prior) or prior_gate.get("kind") != "PREFIX":
+                    self.invalid(scope, "An absorption does not name an accepted PREFIX.")
+                covered.add(prior["id"])
+                covered |= self.coverage(prior, scope, (*stack, node["id"]))
+        except BookkeepingError as error:
+            self.invalid(scope, str(error))
+        self.cover_cache[node["id"]] = covered
+        return covered
+
+    def exit_witness(self, node, scope):
+        name, gate = node["title"], self.t.gate(node)
+        if re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)", name):
+            return True
+        return bool(re.search(r"\bChain\b", scope["title"]) and
+                    (gate.get("verdict") == "GO" or re.search(r"focused.*\bGO\b", name, re.I)))
+
+    def final(self, scope):
+        finals = [n for n in self.t.rows(scope) if self.t.accepted(n) and
+                  (self.t.consolidation(n) or {}).get("kind") == "FINAL"]
+        if len(finals) > 1:
+            self.invalid(scope, "Two accepted FINALs exist in one scope.")
+        return finals[-1] if finals else None
+
+    def reads(self, node, scope, stack=()):
+        gate = self.t.consolidation(node) or {}
+        if gate.get("form") != "SELECT":
+            return [self.t.leaf(node)]
+        if node["id"] in stack:
+            self.invalid(scope, "A SELECT names a SELECT or has a cycle.")
+            return []
+        reads = gate.get("reads") or []
+        if len(reads) > 2 or not reads:
+            self.invalid(scope, "A SELECT must transmit all of at most two leaves.")
+        out = []
+        for item in reads:
+            ref = {"ap": item, "how": "note"} if isinstance(item, str) else copy.deepcopy(item)
+            try:
+                leaf = self.t.resolve(ref.get("ap"))
+                other = self.t.consolidation(leaf)
+                if not (self.t.result(leaf) or self.t.accepted(leaf)) or other and other.get("form") == "SELECT":
+                    self.invalid(scope, "A SELECT names a non-leaf or another SELECT.")
+                if self.t.leaf(leaf)["how"] == "subtree" and ref.get("how", "note") != "subtree":
+                    self.invalid(scope, "A SELECT loses a leaf's report-detail subtree.")
+                out.append(ref)
+            except BookkeepingError as error:
+                self.invalid(scope, str(error))
+        if gate.get("grandfathered") and gate.get("kind") == "PREFIX":
+            for item in gate.get("sources", []):
+                out.append(copy.deepcopy(item) if isinstance(item, dict) else {"ap": item, "how": "note"})
+        return out
+
+    def validate_consolidation(self, node, scope, rows):
+        gate = self.t.consolidation(node) or {}
+        covered = self.coverage(node, scope)
+        all_consolidations = [n for n in rows if self.t.consolidation(n)]
+        activity = [n for n in rows if not self.t.consolidation(n) and
+                    not any(self.t.lineage(n, c) for c in all_consolidations)]
+        activity_ids = [n["id"] for n in activity]
+        named = [i for i, identifier in enumerate(activity_ids) if identifier in covered]
+        if named and not set(activity_ids[:max(named) + 1]).issubset(covered):
+            self.invalid(scope, "The covers span skips an activity row.")
+        if covered - set(activity_ids) - {c["id"] for c in all_consolidations}:
+            self.invalid(scope, "The covers span names a non-activity row or a row outside its scope.")
+        for child in activity:
+            if child["id"] in covered and self.t.is_scope(child) and not gate.get("grandfathered"):
+                self.scope(child)
+                if not self.final(child):
+                    self.invalid(scope, "The covers span contains a child without its accepted FINAL.")
+        if gate.get("kind") == "FINAL":
+            if not set(activity_ids).issubset(covered):
+                self.invalid(scope, "A FINAL does not cover the whole scope.")
+            evidence = []
+            for handle in gate.get("evidence", []):
+                try:
+                    evidence.append(self.t.resolve(handle))
+                except BookkeepingError:
+                    pass
+            if not any(self.exit_witness(e, scope) for e in evidence):
+                self.invalid(scope, "A FINAL has no exit witness for its scope.")
+            at = rows.index(node)
+            if any(n in activity for n in rows[at + 1:]):
+                self.invalid(scope, "An activity row follows the accepted FINAL.")
+        if gate.get("form") == "SYNTHESIZE":
+            decision = (gate.get("accepted") or {}).get("decision")
+            try:
+                accepted = self.t.resolve(decision)
+                if not self.t.lineage(accepted, node):
+                    self.invalid(scope, "The acceptance DECISION targets another consolidation.")
+                target = self.t.gate(accepted).get("target") or {}
+                actual = target.get("version") or self.t.gate(accepted).get("target_version")
+                if actual and str(actual) != f"rev {gate.get('rev')}":
+                    self.invalid(scope, "The acceptance DECISION cites a different rev.")
+            except BookkeepingError:
+                self.invalid(scope, "An accepted SYNTHESIZE has no acceptance DECISION.")
+        elif gate.get("form") == "SELECT":
+            self.reads(node, scope)
+            if not gate.get("grandfathered"):
+                expected = []
+                for row in activity:
+                    if row["id"] not in covered:
+                        continue
+                    if self.t.result(row):
+                        expected.append(self.t.ref(row))
+                    elif self.t.is_scope(row):
+                        final = self.final(row)
+                        expected += [i["ap"] for i in self.reads(final, row)] if final else []
+                for prior in gate.get("covers", {}).get("absorbs", []):
+                    expected.insert(0, self.t.ref(self.t.resolve(prior)))
+                actual = [i.get("ap") if isinstance(i, dict) else i for i in gate.get("reads", [])]
+                if actual != expected:
+                    self.invalid(scope, "A SELECT omits, chooses or reorders a normalized leaf.")
+                if any("DECISION" in n["title"] and re.search(r"\bexit\b", n["title"], re.I)
+                       for n in activity if n["id"] in covered):
+                    self.invalid(scope, "A scope closed by an exit DECISION cannot use SELECT.")
+
+    def scope(self, scope):
+        if scope["id"] in self.scope_cache:
+            return self.scope_cache[scope["id"]]
+        if scope["id"] in self.visiting:
+            self.invalid(scope, "A scope/consolidation cycle exists.")
+            return []
+        self.visiting.add(scope["id"])
+        rows = self.t.rows(scope)
+        consolidations = [n for n in rows if self.t.consolidation(n)]
+        accepted = [n for n in consolidations if self.t.accepted(n)]
+        for c in accepted:
+            self.validate_consolidation(c, scope, rows)
+        prefixes = [n for n in accepted if (self.t.consolidation(n) or {}).get("kind") == "PREFIX"]
+        # Successive frontiers are identified by transitive absorption, not node position.
+        maximal = [n for n in prefixes if not any(n["id"] in self.coverage(other, scope)
+                                                for other in prefixes if other != n)]
+        if len(maximal) > 1:
+            self.invalid(scope, "Accepted PREFIXes compete instead of absorbing their predecessor.")
+        prefix = maximal[-1] if maximal else None
+        covered = self.coverage(prefix, scope) if prefix else set()
+        leaves = self.reads(prefix, scope) if prefix else []
+        final = self.final(scope)
+        exits = [n for n in rows if self.exit_witness(n, scope)]
+        if exits and not final:
+            self.barriers.append(("owed", scope, None, False))
+        for c in consolidations:
+            if not self.t.accepted(c) and (self.t.consolidation(c) or {}).get("kind") == "PREFIX":
+                running = (self.t.consolidation(c) or {}).get("running_prefix") is True or self.policy.get("running_prefix") == "on"
+                self.barriers.append(("pending PREFIX", scope, c, running))
+                later = rows[rows.index(c) + 1:]
+                illegal = [n for n in later if not self.t.lineage(n, c) and (
+                    (not running and (self.t.result(n) or self.t.is_scope(n))) or
+                    (running and (self.t.consolidation(n) or {}).get("kind") in ("PREFIX", "FINAL")))]
+                if illegal:
+                    self.invalid(scope, "Execution advanced past a pending PREFIX.")
+        for row in rows:
+            if row["id"] in covered or self.t.consolidation(row) or any(self.t.lineage(row, c) for c in consolidations):
+                continue
+            if self.t.result(row):
+                leaves.append(self.t.leaf(row))
+            elif self.t.is_scope(row):
+                self.scope(row)
+                child_final = self.final(row)
+                if child_final:
+                    leaves += self.reads(child_final, row)
+                elif any(self.exit_witness(n, row) for n in self.t.rows(row)):
+                    later = rows[rows.index(row) + 1:]
+                    if any(self.t.result(n) or self.t.is_scope(n) and self.t.rows(n) or
+                           re.search(r"📁\s*Audit", n["title"]) for n in later):
+                        self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
+                # An open active child is read by placement, never exported as an invented handoff.
+        self.frontiers.append({"scope": self.t.ref(scope), "prefix": self.t.ref(prefix) if prefix else None,
+                               "covered": [self.t.ref(self.t.index.rows[i]) for i in self.t.index.rows if i in covered],
+                               "leaves": copy.deepcopy(leaves)})
+        self.scope_cache[scope["id"]] = leaves
+        self.visiting.remove(scope["id"])
+        return leaves
+
+
+def _input(value):
+    item = {"ap": value, "how": "note"} if isinstance(value, str) else copy.deepcopy(value)
+    _mapping(item, "input", {"ap", "how", "version", "rev", "sections", "depth"}, {"ap"})
+    _handle(item["ap"], "input.ap", locator=True)
+    item.setdefault("how", "note")
+    _require(item["how"] in ("note", "subtree", "consult"), "input.how must be note, subtree or consult.")
+    return item
+
+
+# @beacon[
+#   id=conductor-bookkeeping@derive_inputs,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; preserve owed pending running-PREFIX blindness and authored independence semantics.,
+# ]
+def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
+    """Return the tree-derived core and the existing four-state history classification."""
+    t = _Tree(tree)
+    _mapping(assignment, "assignment")
+    path = t.path(assignment.get("scope", t.ref(t.root)))
+    history = _History(t, {**assignment, "scope": t.ref(path[-1])}, policy)
+    history.scope(t.root)  # Independence must never conceal an invalid record.
+    inputs = [_input(v) for v in policy.get("standing_inputs", [])]
+    for scope in reversed(path):
+        for child in t.children[scope["id"]]:
+            if re.search(r"\bSkyView\b|\b(?:UnitSpec|WaveSpec|Instrument|MasterSpec)\b", child["title"]):
+                item = t.leaf(child)
+                match = re.search(r"\brev\s+(\d+)", child["title"])
+                if match:
+                    item["version"] = f"rev {match[1]}"
+                inputs.append(item)
+    independence = assignment.get("independence", policy.get("independence"))
+    relevant = None
+    if independence:
+        _mapping(independence, "independence", required=("source", "predecessors", "symbol_note"))
+        relevant = {t.resolve(v)["id"] for v in independence["predecessors"]}
+    for scope in reversed(path[:-1]):
+        for entry in history.scope_cache.get(scope["id"], []):
+            if relevant is None or any(t.below(t.resolve(entry["ap"]), t.index.rows[r]) for r in relevant):
+                inputs.append(_input(entry))
+    if independence:
+        inputs.append(_input(independence["symbol_note"]))
+    inputs += [_input(v) for v in assignment.get("step_inputs", [])]
+    forbidden = assignment.get("reads_forbidden", [])
+    forbidden_nodes = []
+    for value in forbidden:
+        # Only explicit concrete targets are mechanically decidable; prose stays judgment.
+        handle = HANDLE.match(value) if isinstance(value, str) else None
+        if handle:
+            forbidden_nodes.append(t.resolve(handle.group()))
+    cleaned, seen = [], set()
+    for item in inputs:
+        try:
+            node = t.resolve(item["ap"])
+        except BookkeepingError:
+            node = None  # Standing/step inputs can live outside this normalized program tree.
+        mixed = False
+        if node and t.consolidation(node):
+            covers_scope = (t.consolidation(node).get("covers") or {}).get("scope")
+            if covers_scope:
+                covered = history.coverage(node, t.resolve(covers_scope))
+                mixed = any(t.below(t.index.rows[c], f) for c in covered for f in forbidden_nodes)
+        if node and (mixed or any(t.below(node, f) or item["how"] == "subtree" and t.below(f, node) for f in forbidden_nodes)):
+            continue  # Blindness subtracts a mixed root; it never creates a sanitized substitute.
+        identity = node["id"] if node else item["ap"]
+        if identity not in seen:
+            seen.add(identity)
+            cleaned.append(item)
+    invalid = any(d["code"] == "history_invalid" for d in history.diagnostics)
+    status = "history_invalid" if invalid else "owed" if any(b[0] == "owed" for b in history.barriers) else (
+        "pending PREFIX" if history.barriers else "valid")
+    permitted = not invalid
+    role = assignment.get("role")
+    for kind, scope, checkpoint, running in history.barriers:
+        in_scope = t.below(path[-1], scope)
+        # A planned advance past an owed predecessor is blocked, not reclassified
+        # as already-invalid history until an actual dispatch exists past it.
+        for ancestor in path[:-1]:
+            rows = t.rows(ancestor)
+            if scope in rows:
+                active = next((r for r in rows if t.is_scope(r) and t.below(path[-1], r)), None)
+                in_scope |= bool(active and rows.index(scope) < rows.index(active))
+        if not in_scope:
+            continue
+        own_checkpoint = False
+        target = assignment.get("target") or {}
+        target = target.get("ap") if isinstance(target, dict) else target
+        if checkpoint and target:
+            try:
+                own_checkpoint = t.resolve(target)["id"] == checkpoint["id"]
+            except BookkeepingError:
+                pass
+        lineage = role in ("CONSOLIDATOR", "CONSOLIDATION_AUDITOR") and (
+            checkpoint is None or own_checkpoint or assignment.get("kind") not in ("PREFIX", "FINAL"))
+        if kind == "owed":
+            permitted &= lineage
+        elif running:
+            permitted &= assignment.get("kind") not in ("PREFIX", "FINAL") or lineage
+        else:
+            permitted &= lineage
+    return {"inputs": cleaned, "frontier": [f for f in history.frontiers if f["prefix"] or f["leaves"]],
+            "history_status": status, "diagnostics": history.diagnostics, "permitted": bool(permitted),
+            "placement": t.ref(path[-1])}
+
+
+def _document(note, key):
+    """The exact YAML source document and AST containing one owned root key."""
+    matches = []
+    candidates = [(m[1], m.start(1)) for m in FENCE.finditer(note)]
+    if not candidates:
+        candidates = [(note, 0)]
+    for body, offset in candidates:
+        if not re.search(rf"^{re.escape(key)}\s*:", body, re.M):
+            continue
+        _yaml(body)
+        root = yaml.compose(body)
+        if not isinstance(root, yaml.MappingNode):
+            continue
+        for key_node, value_node in root.value:
+            if key_node.value == key:
+                matches.append((body, offset, key_node, value_node))
+    _require(len(matches) == 1 and isinstance(matches[0][3], yaml.MappingNode),
+             f"The {key} source window is missing, ambiguous or not a mapping.", code="state_invalid")
+    return matches[0]
+
+
+def _source_fields(note, key):
+    body, offset, _, mapping = _document(note, key)
+    return {k.value: {"start": offset + k.start_mark.index, "end": offset + v.end_mark.index,
+                      "key": k, "value": v, "body_offset": offset}
+            for k, v in mapping.value}
+
+
+def _exact_edit(note, start, end, replacement):
+    """Grow unchanged context only until one exact search witness identifies the owned edit."""
+    left, right = start, end
+    while note.count(note[left:right]) != 1:
+        if left:
+            left = note.rfind("\n", 0, max(0, left - 1)) + 1
+        elif right < len(note):
+            following = note.find("\n", right + 1)
+            right = len(note) if following < 0 else following + 1
+        else:
+            raise BookkeepingError("The owned edit has no unique source witness.", code="state_conflict")
+    return {"search": note[left:right], "replace": note[left:start] + replacement + note[end:right]}
+
+
+def _field_edit(note, key, field, value, *, remove=False):
+    body, offset, root_key, mapping = _document(note, key)
+    found = [(k, v) for k, v in mapping.value if k.value == field]
+    if found:
+        k, v = found[0]
+        if remove:
+            if mapping.flow_style:
+                index = mapping.value.index((k, v))
+                start = k.start_mark.index if index == 0 else mapping.value[index - 1][1].end_mark.index
+                end = mapping.value[index + 1][0].start_mark.index if index == 0 and len(mapping.value) > 1 else v.end_mark.index
+                replacement = ""
+            else:
+                start = body.rfind("\n", 0, k.start_mark.index) + 1
+                end = v.end_mark.index
+                if isinstance(v, (yaml.MappingNode, yaml.SequenceNode)) and not v.flow_style:
+                    end -= v.end_mark.column
+                if end < len(body) and body[end] == "\n":
+                    end += 1
+                replacement = ""
+        else:
+            start, end = v.start_mark.index, v.end_mark.index
+            dumped = yaml.safe_dump(value, allow_unicode=True, sort_keys=False,
+                                    default_flow_style=bool(mapping.flow_style)).removesuffix("...\n").rstrip("\n")
+            old_block = isinstance(v, (yaml.MappingNode, yaml.SequenceNode)) and not v.flow_style
+            if old_block and v.end_mark.column <= k.start_mark.column:
+                end -= v.end_mark.column  # The next key's indentation is not part of the old value.
+            if not mapping.flow_style and (old_block or isinstance(value, (dict, list)) and value):
+                indent = k.start_mark.column + 2
+                if isinstance(value, (dict, list)) and value:
+                    dumped = "\n" + "\n".join(" " * indent + line for line in dumped.splitlines()) + "\n"
+                else:
+                    dumped = " " + dumped + "\n"
+                start = k.end_mark.index + 1  # Keep the key and colon, replacing its value's whitespace too.
+            replacement = dumped
+        return _exact_edit(note, offset + start, offset + end, replacement)
+    _require(not remove, f"The retired field {field} is absent.", code="state_conflict")
+    if mapping.flow_style:
+        at = mapping.end_mark.index - 1
+        text = yaml.safe_dump({field: value}, allow_unicode=True, sort_keys=False, default_flow_style=True).strip()[1:-1]
+        replacement = (", " if mapping.value else "") + text
+    else:
+        at = mapping.end_mark.index
+        indent = (mapping.value[0][0].start_mark.column if mapping.value else root_key.start_mark.column + 2)
+        text = yaml.safe_dump({field: value}, allow_unicode=True, sort_keys=False)
+        replacement = "".join(" " * indent + line + "\n" for line in text.rstrip("\n").splitlines())
+        if at and body[at - 1] != "\n":
+            replacement = "\n" + replacement
+    # An insertion uses surrounding owned bytes as its non-empty exact witness.
+    start = max(0, at - 1)
+    return _exact_edit(note, offset + start, offset + at, body[start:at] + replacement)
+
+
+def _apply_edit(note, edit):
+    _require(note.count(edit["search"]) == 1, "An exact state edit does not have one source match.", code="state_conflict")
+    return note.replace(edit["search"], edit["replace"], 1)
+
+
+def _state_edits(state, changes, removals=()):
+    note, edits = state["note"], []
+    for field in [*changes, *removals]:
+        if field in changes and state["value"].get(field) == changes[field] and field in state["value"]:
+            continue
+        edit = _field_edit(note, state["key"], field, changes.get(field), remove=field in removals)
+        edit.update(field=field, before_sha256=_digest(note))
+        note = _apply_edit(note, edit)
+        edit["after_sha256"] = _digest(note)
+        edits.append(edit)
+    _record(note, state["key"], required=True)
+    return edits, note
+
+
+def state_adapter(root, nodes):
+    """Select the existing state owner and retain its exact note/window for later edits."""
+    from oc_common import quick_policy
+    from oc_registry import state_record
+    quick = quick_policy(root["note"])
+    if quick:
+        key, node, value, kind = "quick_state", root, quick[1], "quick"
+        _record(root["note"], key, required=True)
+    else:
+        record = state_record(root, nodes)
+        _require(not record["error"] and record["node"] is not None,
+                 record["error"] or "No canonical ConductorState was found.", code="state_invalid")
+        key, node, value, kind = "conductor_state", record["node"], record["state"], "full"
+        _record(node["note"], key, required=True)
+    body, offset, key_node, value_node = _document(node["note"], key)
+    start = offset + body.rfind("\n", 0, key_node.start_mark.index) + 1
+    end = offset + value_node.end_mark.index
+    window = node["note"][start:end]
+    return {"kind": kind, "key": key, "handle": node.get("ap_id") or node["id"], "id": node["id"],
+            "name": node["name"], "note": node["note"], "value": copy.deepcopy(value),
+            "window": window, "window_start": start, "window_end": end,
+            "bytes": len((window if quick else node["note"]).encode("utf-8")),
+            "basis": "quick_state source window UTF-8" if quick else "ConductorState note UTF-8"}
+
+
+def tidy_inventory(state):
+    """Inventory every classified entry and exact unclassified legacy field, without pruning."""
+    value, items = state["value"], {}
+    memory = value.get("memory") or {}
+    for cls in CLASSES:
+        for identifier, entry in memory.get(cls, {}).items():
+            content = yaml.safe_dump(entry, allow_unicode=True, sort_keys=False)
+            # Retain the exact original node slice when this entry has a live YAML home.
+            _, offset, _, root_map = _document(state["note"], state["key"])
+            for key, child in root_map.value:
+                if key.value == "memory" and isinstance(child, yaml.MappingNode):
+                    for class_key, class_map in child.value:
+                        if class_key.value == cls and isinstance(class_map, yaml.MappingNode):
+                            for item_key, item_value in class_map.value:
+                                if item_key.value == identifier:
+                                    content = state["note"][offset + item_key.start_mark.index:offset + item_value.end_mark.index]
+            items[f"{cls}:{identifier}"] = {"class": cls, "id": identifier, "content": content,
+                                          "source": entry.get("source"), "leaves": entry.get("leaves"),
+                                          "sha256": _digest(content)}
+    fields = _source_fields(state["note"], state["key"])
+    for key in value.keys() - STATE_KEYS:
+        # Current script-read legacy fields remain live, even when explicitly selected.
+        part = fields[key]
+        content = state["note"][part["start"]:part["end"]]
+        items[f"legacy:{key}"] = {"class": "legacy", "id": key, "content": content,
+                                 "source": state["handle"], "leaves": "Unclassified; the Conductor decides.",
+                                 "sha256": _digest(content)}
+    return {"inventory": {identifier: item["sha256"] for identifier, item in items.items()},
+            "items": items, "lines": [
+                f"{identifier} · {item['source']} · {item['leaves']}" +
+                (f" · unclassified: {item['content']}" if item["class"] == "legacy" else "")
+                for identifier, item in items.items()]}
+
+
+def project_state(state, change=None, *, returned=(), tidy=None, now=None):
+    """Plan explicit changes, retaining prior replaced/retired content for copy-before-remove."""
+    change = change or {}
+    before, after = state["value"], copy.deepcopy(state["value"])
+    allowed = QUICK_FIELDS if state["kind"] == "quick" else FULL_FIELDS
+    supplied = change.get("set", {})
+    _require(not (supplied.keys() - allowed), "state.set names fields outside this state's owned schema.")
+    _require("cost_so_far" not in supplied or "cost_so_far" in before, "Only an existing cost_so_far may be changed.")
+    after.update(copy.deepcopy(supplied))
+    inventory = tidy_inventory(state)
+    retired, unreviewed = [], []
+    memory = copy.deepcopy(before.get("memory") or {"schema_version": 1, **{c: {} for c in CLASSES}})
+    memory.setdefault("schema_version", 1)
+    _memory(memory, "live memory")
+    additions = copy.deepcopy(memory)
+    for cls in CLASSES:
+        memory.setdefault(cls, {})
+        additions.setdefault(cls, {})
+        for identifier, entry in change.get("memory", {}).get(cls, {}).items():
+            if identifier in memory[cls] and memory[cls][identifier] != entry:
+                retired.append({**inventory["items"][f"{cls}:{identifier}"], "reason": "Explicit memory replacement.",
+                                "retirement_source": entry["source"]})
+            else:
+                additions[cls][identifier] = copy.deepcopy(entry)
+            memory[cls][identifier] = copy.deepcopy(entry)
+    retirements = [{"class": "threads", "id": c["id"], "source": c["source"], "reason": "The Conductor closed this thread."}
+                   for c in change.get("closes", [])] + change.get("retires", [])
+    for item in retirements:
+        cls, identifier = item["class"], item["id"]
+        _require(identifier in memory[cls], f"The retired {cls} id {identifier} is not live.")
+        stable = f"{cls}:{identifier}"
+        old = inventory["items"].get(stable)
+        _require(old is not None, "A new memory entry cannot be both created and retired in the same request.")
+        retired.append({**old, "reason": item["reason"], "retirement_source": item["source"]})
+        del memory[cls][identifier]
+    removals = []
+    reviewed = (tidy or {}).get("inventory", {})
+    selection = set((tidy or {}).get("keep", [])) | {i["id"] for i in (tidy or {}).get("retire", [])}
+    for stable, item in inventory["items"].items():
+        if stable not in reviewed or reviewed[stable] != item["sha256"]:
+            unreviewed.append(stable)
+    for item in (tidy or {}).get("retire", []):
+        stable = item["id"]
+        old = inventory["items"].get(stable)
+        if old is None or reviewed[stable] != old["sha256"]:
+            continue  # An old selection never strikes a changed item or a new arrival.
+        if old["class"] == "legacy":
+            key = old["id"]
+            active = sorted((k for k in before if re.fullmatch(r"active_scopes_\d+", k)),
+                            key=lambda k: int(k.rsplit("_", 1)[1]))
+            _require(not active or key != active[-1], "The highest-suffix live active scope field must remain.")
+            removals.append(key)
+            after.pop(key, None)
+        else:
+            memory[old["class"]].pop(old["id"], None)
+        retired.append({**old, "reason": item["reason"], "retirement_source": item["source"]})
+    if before.get("memory") is not None or change.get("memory") or retirements:
+        after["memory"] = memory
+    if state["kind"] == "full" and returned:
+        rows = copy.deepcopy(before.get("in_flight", []))
+        for item in returned:
+            matches = [r for r in rows if r.get("socket") == item["socket"]]
+            _require(len(matches) <= 1, f"The in_flight socket {item['socket']} is ambiguous.")
+            if not matches or item["disposition"] == "unchanged":
+                continue
+            row = matches[0]
+            if item["disposition"] == "resolved":
+                retired.append({"class": "assignment", "id": item["socket"], "source": state["handle"],
+                                "content": yaml.safe_dump(row, allow_unicode=True, sort_keys=False),
+                                "reason": "The Conductor resolved the assignment.", "retirement_source": item["socket"]})
+                rows.remove(row)
+            else:
+                row["status"] = item["disposition"]
+        after["in_flight"] = rows
+    after["version"] = int(before.get("version", 0)) + 1
+    after["updated"] = now or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    changes = {k: v for k, v in after.items() if k not in before or before[k] != v}
+    edits, note_after = _state_edits(state, changes, removals)
+    before_start = copy.deepcopy(after)
+    if "memory" in after:
+        before_start["memory"] = additions
+    for item in retired:
+        if item["class"] == "legacy":
+            before_start[item["id"]] = copy.deepcopy(before[item["id"]])
+    if state["kind"] == "full":
+        before_start["in_flight"] = copy.deepcopy(before.get("in_flight", []))
+        for item in returned:
+            if item["disposition"] in ("partial", "draft"):
+                for row in before_start["in_flight"]:
+                    if row.get("socket") == item["socket"]:
+                        row["status"] = item["disposition"]
+    return {"before": copy.deepcopy(before), "before_start": before_start, "after": after, "edits": edits,
+            "note_after": note_after, "retired": retired, "inventory": inventory, "unreviewed_arrivals": unreviewed,
+            "selection_complete": set(reviewed) == selection}
+
+
+async def _await(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+def _clock(runtime):
+    clock = getattr(runtime, "now", None)
+    return clock() if clock else datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+async def _context(program, runtime):
+    """Read current root/state and complete registry using their existing owners."""
+    from oc_registry import read_registry
+    wf = runtime.wf
+    root_name, root_note = await wf.read_note(program)
+    tree = await _await(runtime.inventory(program))
+    t = _Tree(tree)
+    root = {**t.root, "name": root_name, "note": root_note}
+    t.index.rows[root["id"]].update(root)
+    try:
+        interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
+    except Exception as error:
+        raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
+    state = state_adapter(root, t.nodes)
+    if state["kind"] == "full":
+        name, note = await wf.read_note(state["handle"])
+        target = t.index.rows[state["id"]]
+        target.update(name=name, note=note)
+        state = state_adapter(root, t.nodes)
+    from oc_common import quick_policy
+    quick = quick_policy(root_note)
+    policy = quick[0] if quick else _record(root_note, "policy")
+    if not policy:
+        handle = state["value"].get("stage_configuration")
+        _require(handle, "The current StageConfiguration is not named.", code="state_invalid")
+        _, policy_note = await wf.read_note(handle)
+        policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+    _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
+    return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
+            "interface": interface, "registry": registry}
+
+
+def _dispatch_check(dispatch, policy, *, note=None):
+    """Mechanical DISPATCH SCHEMA checks; no prose authority or required-clause judgment."""
+    def check(number, condition, detail):
+        _require(condition, f"DISPATCH SCHEMA check {number}: {detail}", code="dispatch_invalid")
+    _mapping(dispatch, "dispatch")
+    check(1, bool(dispatch.get("agent")) and dispatch["agent"] not in ("general", "explore"), "Name the cast agent.")
+    role = dispatch.get("role")
+    check(2, role and ("role_manual" in dispatch or role == "RECON") and
+          ("recipe" in dispatch or role in ("RECON", "NAVIGATOR", "COMPARATOR", "PROMPT_AUTHOR",
+                                          "TEST_ANALYST", "SPINE_PLANNER", "SUPPORT_PLANNER")),
+          "The role manual and recipe must be stated where the role has them.")
+    target = dispatch.get("target") or {}
+    check(3, target.get("ap") and target.get("version") and dispatch.get("contract") and dispatch.get("placement"),
+          "Pin the target and name the contract and output placement.")
+    check(4, isinstance(dispatch.get("inputs"), list), "Supply the ordered input core.")
+    directory = dispatch.get("working_directory")
+    check(5, "working_directory" in dispatch and (role != "IMPLEMENTER" or bool(directory)),
+          "Repository work needs its absolute working directory.")
+    if directory:
+        check(5, isinstance(directory, str) and (directory.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", directory))),
+              "The working directory must be absolute.")
+        check(7, bool(dispatch.get("baseline_version") or re.fullmatch(r"[0-9a-f]{7,40}", str(target.get("version", "")))),
+              "Repository verification needs its repository pin.")
+    if "AUDITOR" in str(role) or "REVIEWER" in str(role):
+        check(6, all(dispatch.get(k) is not None for k in ("phase", "dial", "context", "blindness")),
+              "An audit needs phase, dial, context and blindness.")
+    check(8, bool(dispatch.get("authority")), "State the dispatch authority.")
+    check(10, bool(dispatch.get("writes")), "Name the permitted write destinations.")
+    for entry in dispatch.get("writes", []):
+        check(10, isinstance(entry, dict) and entry.get("where") and entry.get("how"),
+              "Each write needs where and how.")
+    for field in ("tabs", "estates", "worker_clauses", "attachments"):
+        for entry in dispatch.get(field, []):
+            check(15, isinstance(entry, dict) and entry.get("load") in ("before", "after", "in_prose"),
+                  f"Every {field} entry needs its load timing.")
+            if field == "tabs":
+                check(4, entry.get("alias") and entry.get("mode") in ("modal", "live"), "A tab needs alias and mode.")
+    prompt_for = dispatch.get("prompt_for")
+    if prompt_for:
+        _dispatch_check(prompt_for, policy)
+    cast = policy.get("cast") or {}
+    if cast:
+        choices = [v for v in cast.values() if isinstance(v, dict) and v.get("agent") == dispatch["agent"]]
+        choices += [v for v in cast.values() if v == dispatch["agent"]]
+        check(1, bool(choices), "The named agent is not in this program's cast.")
+    if note is not None:
+        check(15, REMINDER in note, "The dispatch is followed by the unchanged reminder.")
+
+
+async def _resolve_reference(runtime, handle, tree=None):
+    atom = _handle(handle, "reference", locator=True)
+    if tree:
+        try:
+            return _Tree(tree).resolve(atom)
+        except BookkeepingError:
+            pass
+    reply = await runtime.wf.call("node", "resolve", {"node_handle": atom})
+    value = json.loads(reply) if isinstance(reply, str) else reply
+    _require(isinstance(value, dict) and value.get("success") is not False and not value.get("error"),
+             f"The required destination {atom} did not resolve.", code="unresolved_destination")
+    return value
+
+
+async def _recipe_type(runtime, dispatch):
+    recipe = dispatch.get("recipe")
+    if recipe in (None, "none"):
+        return "ordinary"
+    name, _ = await runtime.wf.read_note(recipe)
+    # This is the existing block's socket identity, not a new recipe or role policy.
+    return "dock" if re.search(r"\bBlock\b.*\b(?:AUDIT|CONSENSUS)\b", name, re.I) else "ordinary"
+
+
+def _home_check(parsed, page_name, jobs, tree):
+    if "DECISION" in page_name:
+        return
+    needs_home = all(j["mode"] == "none" for j in jobs) or any(j.get("blinded") for j in jobs)
+    if not needs_home:
+        return
+    run, t = parsed["run"], _Tree(tree)
+    typed = _record(parsed["header"], "conductor_return", required=True)
+    _require(typed.get("schema_version") == 1 and typed.get("operation") == run["id"] and
+             t.resolve(typed.get("program"))["id"] == t.root["id"],
+             "§6.1: the routine page's conductor_return identity must match its run.")
+    _require(bool(run["returned"]), "§6.1: HOME is beside the first returned socket.")
+    first, page = t.resolve(run["returned"][0]["socket"]), t.resolve(parsed["page"])
+    parent = first["parent_id"]
+    for job in jobs:
+        if job.get("blinded") and job["mode"] == "create":
+            container = t.resolve(job["parent"])
+            if t.below(first, container):
+                parent = container["parent_id"]
+                break
+    _require(page["parent_id"] == parent, "§6.1: the routine page must be at HOME, outside a blinded reader's container.")
+
+
+def _blinded(dispatch):
+    return bool(dispatch and (dispatch.get("context") == "clean-room" or dispatch.get("blindness") not in (None, "", "none", "None.")
+                              or dispatch.get("reads_forbidden")))
+
+
+def _carry(job, state):
+    lines = []
+    for cls in CLASSES:
+        for identifier in (job.get("carry") or {}).get(cls, []):
+            entry = (state.get("memory") or {}).get(cls, {}).get(identifier)
+            _require(entry is not None, f"next.carry names a non-live {cls} id: {identifier}.")
+            lines.append(" · ".join((identifier, entry["fact"], entry["next"], entry["source"], entry["leaves"])))
+    return lines
+
+
+def _wait_bound(compiled, max_s):
+    _require(max_s is None or type(max_s) is int, "--max is an integer number of seconds.")
+    return max_s if max_s is not None else 6900 if compiled["owner"] == "relay" else 3000
+
+
+def _card_preflight(card, *, kind, occasion=None):
+    from program_cards import replace_parts
+    if not card:
+        return
+    # The real pure owner validates text and the terminal report choice. Its previous
+    # Purpose is a placeholder only for validating this projection, never a write.
+    parts = {"purpose": {"text": "Existing program purpose.", "rev": 1}}
+    kwargs = {k: v for k, v in card.items() if k in ("progress", "result", "owed", "report", "no_report")}
+    if "result" in kwargs:
+        kwargs["state"] = "halted" if occasion == "halt" else "done"
+    try:
+        replace_parts(parts, by="Conductor bookkeeping", at=0, warn=lambda text: None, **kwargs)
+    except ValueError as error:
+        raise BookkeepingError(f"Card preflight: {error}") from error
+
+
+# @beacon[
+#   id=conductor-bookkeeping@plan_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Plan one authored return against live full or quick state and complete registry; validate all commands destinations memory and required history before any domain effect.,
+# ]
+async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
+    """Read-only preflight. The result is a plan, not a receipt that work happened."""
+    name, note = await runtime.wf.read_note(page)
+    parsed = parse_return_page(note, page)
+    run = parsed["run"]
+    context = await _context(run["program"], runtime)
+    tree, state, policy = context["tree"], context["state"], context["policy"]
+    t = _Tree(tree)
+    for returned in run["returned"]:
+        await _resolve_reference(runtime, returned["socket"], tree)
+    await _resolve_reference(runtime, run["scope"], tree)
+    change = run.get("state", {})
+    for cls in CLASSES:
+        for entry in change.get("memory", {}).get(cls, {}).values():
+            for field in ("scope", "source"):
+                await _resolve_reference(runtime, entry[field], tree)
+    for item in [*change.get("closes", []), *change.get("retires", [])]:
+        await _resolve_reference(runtime, item["source"], tree)
+    state_plan = project_state(state, run.get("state"), returned=run["returned"], tidy=run.get("tidy"), now=_clock(runtime))
+    jobs, waits = [], []
+    descriptors = run["next"] if isinstance(run["next"], list) else [run["next"]]
+    starts = run["start"] if isinstance(run["start"], list) else [run["start"]] if run["start"] else []
+    start_by_job = {}
+    for start in starts:
+        key = start.get("job", "main")
+        _require(key not in start_by_job, "A job has only one supplied start.")
+        start_by_job[key] = start
+    for descriptor in descriptors:
+        job = copy.deepcopy(descriptor)
+        key = job.setdefault("key", "main")
+        dispatch = job.get("dispatch") if job["mode"] == "create" else parsed.get("dispatch")
+        blinded = _blinded(dispatch)
+        _require(not (job["mode"] == "self" and blinded),
+                 "§6.1: a blinded next reader needs create mode from the separate routine page at HOME.")
+        if job["mode"] == "none":
+            _require(key not in start_by_job, "next.mode none has no worker start.")
+            jobs.append(job)
+            continue
+        carry = _carry(job, state_plan["after"])
+        if job["mode"] == "create":
+            await _resolve_reference(runtime, job["parent"], tree)
+        if job["form"] == "full":
+            _dispatch_check(dispatch, policy, note=note if job["mode"] == "self" else None)
+            for handle in (dispatch.get("role_manual"), dispatch.get("recipe")):
+                if handle and handle != "none":
+                    await _resolve_reference(runtime, handle, tree)
+            if job["mode"] == "create":
+                _require(job["node_type"] == await _recipe_type(runtime, dispatch),
+                         "DISPATCH SCHEMA check 3: next.node_type differs from the existing recipe's socket.")
+            derived = derive_inputs(tree, {**dispatch, "scope": run["scope"],
+                                          "step_inputs": dispatch.get("step_inputs", [])}, policy)
+            _require(derived["history_status"] != "history_invalid" and derived["permitted"],
+                     f"DISPATCH SCHEMA check 4: {derived['history_status']}: {derived['diagnostics']}",
+                     code=derived["history_status"])
+            supplied = [_input(v) for v in dispatch["inputs"]]
+            expected = derived["inputs"]
+            _require(supplied[:len(expected)] == expected, "DISPATCH SCHEMA check 4: the supplied inputs do not preserve the derived ordered core.")
+        else:
+            headings = {h[1] for h in _visible_headings(parsed["sections"]["For the next seat"])}
+            _require({"Task", "Purpose", "Materials", "Known", "Readings", "May change", "Bring back"}.issubset(headings),
+                     "The quick assignment needs its complete Task/Purpose/Materials/Known/Readings/May change/Bring back prompt.")
+            derived = {"inputs": [], "history_status": "valid", "frontier": [], "diagnostics": [], "permitted": True}
+        socket = page if job["mode"] == "self" else "$created:" + key
+        compiled = compile_start(start_by_job.pop(key, None), {"socket": socket, "program": run["program"], "page": page})
+        if compiled:
+            if compiled["owner"] == "seat":
+                _require(compiled["parsed"].get("socket") == socket, "The supplied start does not target its job socket.")
+                if compiled["parsed"].get("program"):
+                    _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
+                             "The start names another program.")
+            bound = _wait_bound(compiled, max_s)
+            waits.append({"job": key, "kind": compiled["owner"], "max_s": bound})
+        job.update(carry_lines=carry, dispatch=dispatch, derived=derived, compiled_start=compiled, blinded=blinded)
+        jobs.append(job)
+    _require(not start_by_job, "A supplied start names no next job.")
+    _home_check(parsed, name, jobs, tree)
+    # A no-job return is administrative, not a defective worker dispatch.
+    _card_preflight(run.get("card", {}), kind=state["kind"])
+    hook = getattr(runtime, "preflight", None)
+    if hook:
+        await _await(hook(context, parsed, jobs))
+    return {"kind": "step", "program": run["program"], "page": page, "page_name": name,
+            "input": parsed, "context": context, "state": state, "state_plan": state_plan,
+            "jobs": jobs, "waits": waits, "max_s": max_s, "then": run.get("then"), "on_return": run.get("on_return"),
+            "steps": ["check", "socket", "state before start", "record and human", "start", "card and parse", "wait"]}
+
+
+# @beacon[
+#   id=conductor-bookkeeping@plan_handoff,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Plan the facts-only hand-over against current full or quick state with complete tidy inventory exact candidate edits report and measuring-only sizes; no writes or successor starts occur.,
+# ]
+async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
+    """Read-only hand-over projection; later execution retains the existing launch owner."""
+    request = parse_handoff_file(yaml.safe_dump({"handoff_request": request}, sort_keys=False), program)
+    context = await _context(program, runtime)
+    for handle in request.get("next_reads", []):
+        await _resolve_reference(runtime, handle, context["tree"])
+    state, now = context["state"], _clock(runtime)
+    state_plan = project_state(state, {"set": {"next_step": request["next_step"]}}, tidy=request.get("tidy"), now=now)
+    handoff = {
+        "reason": request["reason"], "stopped_at": request["stopped_at"],
+        "in_flight_note": copy.deepcopy(request.get("waits", [])),
+        "pending_halt": copy.deepcopy(state["value"].get("pending_halt")),
+        "chat_only_notes": copy.deepcopy(request.get("chat_only_notes", [])),
+        "next_step": request["next_step"], "next_reads": copy.deepcopy(request.get("next_reads", [])),
+        "resume_sentence": f"You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from {program}.",
+        "successor": None,
+    }
+    state_plan["after"]["handoff"] = handoff
+    changes = {k: v for k, v in state_plan["after"].items()
+               if k not in state["value"] or state["value"][k] != v}
+    removals = set(state["value"]) - state_plan["after"].keys()
+    state_plan["edits"], state_plan["note_after"] = _state_edits(state, changes, removals)
+    after_state = state_adapter({**context["root"], "note": state_plan["note_after"]}, context["tree"]["nodes"]) if state["kind"] == "quick" else {
+        "bytes": len(state_plan["note_after"].encode("utf-8"))}
+    _card_preflight(request["card"], kind=state["kind"], occasion=request["occasion"])
+    return {"kind": "handoff", "program": program, "input": request, "context": context, "state": state,
+            "state_plan": state_plan, "handoff": handoff, "report": copy.deepcopy(request["report"]),
+            "sizes": {"state": {"handle": state["handle"], "basis": state["basis"],
+                                "bytes_before_tidy": state["bytes"], "bytes_after_tidy": after_state["bytes"],
+                                "after_basis": "projected"}, "open_unit_prefixes": []},
+            "steps": ["export", "log and tidy", "write the baton", "check records", "file the account",
+                      "link HTML", "freeze", "seat the successor", "record successor", "card"]}
