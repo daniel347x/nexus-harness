@@ -78,7 +78,7 @@
       await ready;
       const w=frame.contentWindow,d=frame.contentDocument;d.body.classList.add('claude-mode');
       if(phone){d.body.dataset.view='running';d.getElementById('m-running').hidden=false;}
-      const source=d.getElementById(phone?'running-source':'claude-sessions-frame');
+      const source=d.getElementById(phone?'m-running-source':'claude-sessions-frame');
       source.style.cssText='position:absolute;width:0;height:0;border:0;visibility:hidden';
       for(let ancestor=source;ancestor;ancestor=ancestor.parentElement)ancestor.hidden=false;
       const sourceReady=new Promise(resolve=>source.onload=resolve);source.srcdoc=sourcePage(assets['sessions.html']);await sourceReady;
@@ -105,8 +105,9 @@
         check(label+' '+core+' reports open in the visible document, not the zero-sized source',popup()?.matches(':popover-open')&&!source.contentDocument.getElementById('program-reports-popup'));
         check(label+' report popup is separate from the Running details card',root.querySelector('.rs-card').hidden&&!root.querySelector('.rs-card .program-reports-list'));
         check(label+' list preserves every item and literal hand-edited text',popup().querySelectorAll('li').length===4&&popup().textContent.includes('<b>literal markup</b>')&&!popup().querySelector('b'));
-        check(label+' unfinished report is gray, includes its time and has no name button',
-          popup().querySelector('.program-report-writing').textContent.includes('being written since 05:45')&&!popup().querySelector('.program-report-writing button.program-report-name'));
+        check(label+' unfinished report is gray, includes its time and still opens its record',
+          popup().querySelector('.program-report-writing').textContent.includes('being written since 05:45')&&
+          w.getComputedStyle(popup().querySelector('.program-report-writing button.program-report-name')).color===w.getComputedStyle(popup().querySelector('.program-report-writing')).color);
         check(label+' earlier reports remain a text line',popup().querySelectorAll('li')[2].textContent==='+3 earlier, tagged #prog-html under this program');
         const r=popup().getBoundingClientRect();check(label+' popup fits its visible host',r.left>=0&&r.right<=w.innerWidth+1&&r.top>=0&&r.bottom<=w.innerHeight+1);
         const id=popup().querySelector('.program-report-id'),openedBefore=fx.opens.length;
@@ -116,6 +117,8 @@
         popup().querySelector('button.program-report-name').click();await sleep(20);
         check(label+' report opens through the visible host View bridge, not the hidden inventory View',
           fx.opens.at(-1)==='[ap:RPT001]'&&fx.sourceOpens.length===0);
+        button.click();popup().querySelector('.program-report-writing button.program-report-name').click();await sleep(20);
+        check(label+' a report still being written opens its ordinary Anchor Point',fx.opens.at(-1)==='[ap:RPT002]');
       }
       check(label+' icons and list rendering make no extra API reads',fx.calls.length===before);
       if(!phone) {

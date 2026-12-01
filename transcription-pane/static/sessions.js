@@ -1156,7 +1156,7 @@
         // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
         if(cards.popup?.core) {
           const core=cards.popup.core,one=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
-            if(revision===state.starRevision && one.program?.core===core){cards.byCore.set(core,one.program);cards.reports.set(core,one.program.reports?.items || null);}
+          if(revision===state.starRevision && one.program?.core===core){cards.byCore.set(core,one.program);cards.reports.set(core,one.program.reports?.items || null);}
         }
         paintProgramCards();inventory();
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
@@ -1200,17 +1200,16 @@
       for(const item of reports || []) {
         const row=host.createElement('li');
         if(item.id) {
-          const name=host.createElement(item.address?'button':'span');name.className='program-report-name';name.textContent=item.name;
-          if(item.address) {
-            name.type='button';name.onclick=event=>{
-              event.stopPropagation();
-              const popup=list.closest('.program-reports-popup');popup?.hidePopover();
-              if(list.closest('.program-cards-overlay'))closeProgramCards();
-              const handle='[ap:'+item.id+']';
-              if(typeof win?.opcOpenInView==='function')win.opcOpenInView(handle);
-              else openInView(handle);
-            };
-          } else {
+          const name=host.createElement('button');name.className='program-report-name';name.textContent=item.name;
+          name.type='button';name.onclick=event=>{
+            event.stopPropagation();
+            const popup=list.closest('.program-reports-popup');popup?.hidePopover();
+            if(list.closest('.program-cards-overlay'))closeProgramCards();
+            const handle='[ap:'+item.id+']';
+            if(typeof win?.opcOpenInView==='function')win.opcOpenInView(handle);
+            else openInView(handle);
+          };
+          if(!item.address) {
             row.className='program-report-writing';
             name.append(host.createTextNode(' · being written since '+item.since));
           }
@@ -4687,7 +4686,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-    //   comment=One desktop and phone program row with its stored age-toned title activity facts meters shared folds bookmark and a Reports icon when its local card has report items. The icon opens the one report list and never folds the row. Existing seal selection and menu owners remain; History keeps read-only cards and reports with its seal marker while hiding live-only writes.,
+      //   comment=One desktop and phone program row with its stored age-toned title activity facts meters shared folds bookmark and a Reports icon when its local card has report items. The icon opens the one report list and never folds the row. Existing seal selection and menu owners remain; History keeps read-only cards and reports with its seal marker while hiding live-only writes.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
