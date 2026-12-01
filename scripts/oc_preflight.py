@@ -101,9 +101,7 @@ from pathlib import Path
 from oc_common import (
     Workflowy,
     ap_core,
-    claude_live_checker,
     find_yaml_key,
-    newest_live_row,
     row_backend,
     row_session_id,
     note_json,
@@ -1157,6 +1155,67 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
 
 
 # @beacon[
+#   id=oc-preflight@prior_session,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The preflight's prior-session checks: the prior Conductor is Meta's one answer read now (oc_meta.program_now through rules.acting_row: the newest registry row whose session is live; UNKNOWN past a newer row whose backend cannot be read, a failure), asked idle on its own backend; then the one-active rule over every other bound row of both backends (other_busy_conductors). OpenCode down: an OpenCode row not marked stopped counts against the server.,
+# ]
+async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
+                        sessions: list[dict], status_ok: bool, status: dict) -> None:
+    """The prior Conductor session and the one-active rule, into ``r``: Meta names the prior Conductor (never a rule
+    of the preflight's own); its idle state and every other row's are read from their backends."""
+    if not rows:
+        r.ok("prior conductor session", "none registered — a fresh -001")
+    else:
+        bound = sorted((x for x in rows if row_binding(x)), key=lambda x: int(x.get("number") or 0))
+        if not oc_up:
+            # Without OpenCode an OpenCode-bound row that is not marked stopped cannot be told idle: the
+            # server problems above then count as failures (the one-active rule needs OpenCode).
+            r.opencode += [f"registry -{int(x.get('number') or 0):03d} (OpenCode)" for x in bound
+                           if row_backend(x) == "opencode" and str(x.get("state") or "").strip() != "stopped"]
+        if not model and bound and row_backend(bound[-1]) == "claude":
+            r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
+                            "(a successor presumably too: pass --model to say otherwise)")
+        # the prior Conductor is Meta's one answer, read now: the newest registry row whose session is live,
+        # UNKNOWN past a newer row whose backend cannot be read (rules.acting_row over oc_meta.program_now)
+        import oc_meta
+        from engine.meta import NoSuchProgram
+        from engine.meta.rules import acting_row
+        try:
+            live_row, why = acting_row(await oc_meta.program_now(program), rows)
+        except NoSuchProgram as e:
+            live_row, why = None, f"UNKNOWN: {e}"
+        if live_row is None and why.startswith(("UNKNOWN", "Meta names")):
+            r.bad("prior conductor session", why[:200])
+        elif not live_row:
+            r.ok("prior conductor session idle", "no registry row has a live session on the server")
+        elif row_backend(live_row) == "claude":
+            # A Claude Code Conductor is asked on the Claude host (busy, recovering or unknown = not idle).
+            cid = row_session_id(live_row)
+            label = f"prior conductor -{int(live_row.get('number') or 0):03d} {cid} (Claude Code)"
+            try:
+                cst = oc_claude.status(cid)
+                (r.bad if cst["busy"] else r.ok)(f"{label} {cst['phase']}",
+                                                 "; ".join(cst["reasons"])[:160] or "idle")
+            except Exception as e:  # noqa: BLE001
+                r.bad(f"{label} status", f"the Claude host cannot say: {str(e).splitlines()[0][:160]}")
+        else:
+            sid = row_session_id(live_row)
+            st = status.get(sid, "idle") if status_ok else "unknown"
+            label = f"prior conductor -{int(live_row.get('number') or 0):03d} {sid}"
+            if st == "idle":
+                r.ok(f"{label} idle", (by_id.get(sid, {}).get("title") or "")[:70])
+            elif st == "unknown":
+                r.bad(f"{label} status", "/api/session/active unavailable — cannot tell idle from busy")
+            else:
+                kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
+                r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
+        # one active Conductor across BOTH backends: an older row of either kind may still be running
+        for label, why in other_busy_conductors(rows, live_row, by_id, status_ok, status):
+            r.bad(f"older conductor {label} still running", f"{why[:160]} — no second active Conductor")
+
+
+# @beacon[
 #   id=auto-beacon@run-gg6s,
 #   role=run,
 #   slice_labels=opc-basic,
@@ -1485,46 +1544,8 @@ async def run(args: argparse.Namespace) -> int:
             elif not briefs:
                 r.note("no brief/authority handles given or on the registry", "pass --brief / --authority to check them")
 
-            # prior session
-            if not rows:
-                r.ok("prior conductor session", "none registered — a fresh -001")
-            else:
-                bound = sorted((x for x in rows if row_binding(x)), key=lambda x: int(x.get("number") or 0))
-                if not oc_up:
-                    # Without OpenCode an OpenCode-bound row that is not marked stopped cannot be told idle: the
-                    # server problems above then count as failures (the one-active rule needs OpenCode).
-                    r.opencode += [f"registry -{int(x.get('number') or 0):03d} (OpenCode)" for x in bound
-                                   if row_backend(x) == "opencode" and str(x.get("state") or "").strip() != "stopped"]
-                if not args.model and bound and row_backend(bound[-1]) == "claude":
-                    r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
-                                    "(a successor presumably too: pass --model to say otherwise)")
-                live_row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
-                if not live_row:
-                    r.ok("prior conductor session idle", "no registry row has a live session on the server")
-                elif row_backend(live_row) == "claude":
-                    # A Claude Code Conductor is asked on the Claude host (busy, recovering or unknown = not idle).
-                    cid = row_session_id(live_row)
-                    label = f"prior conductor -{int(live_row.get('number') or 0):03d} {cid} (Claude Code)"
-                    try:
-                        cst = oc_claude.status(cid)
-                        (r.bad if cst["busy"] else r.ok)(f"{label} {cst['phase']}",
-                                                         "; ".join(cst["reasons"])[:160] or "idle")
-                    except Exception as e:  # noqa: BLE001
-                        r.bad(f"{label} status", f"the Claude host cannot say: {str(e).splitlines()[0][:160]}")
-                else:
-                    sid = row_session_id(live_row)
-                    st = status.get(sid, "idle") if status_ok else "unknown"
-                    label = f"prior conductor -{int(live_row.get('number') or 0):03d} {sid}"
-                    if st == "idle":
-                        r.ok(f"{label} idle", (by_id[sid].get("title") or "")[:70])
-                    elif st == "unknown":
-                        r.bad(f"{label} status", "/api/session/active unavailable — cannot tell idle from busy")
-                    else:
-                        kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
-                        r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
-                # one active Conductor across BOTH backends: an older row of either kind may still be running
-                for label, why in other_busy_conductors(rows, live_row, by_id, status_ok, status):
-                    r.bad(f"older conductor {label} still running", f"{why[:160]} — no second active Conductor")
+            await prior_session(r, program, rows, model=args.model, oc_up=oc_up, by_id=by_id, sessions=sessions,
+                                status_ok=status_ok, status=status)
     except Exception as e:  # noqa: BLE001
         r.bad("Workflowy daemon", str(e)[:200])
 

@@ -18,6 +18,7 @@ import oc_binding
 import oc_claude
 import oc_common
 import oc_managers
+import oc_meta
 import oc_preflight
 import oc_seal
 import oc_steer
@@ -754,6 +755,32 @@ def run_report(fn, *a, **k) -> tuple[oc_preflight.Report, str]:
     with redirect_stdout(out):
         fn(r, *a, **k)
     return r, out.getvalue()
+
+
+def prior(env, sessions=(), *, status_ok=True, status=None) -> tuple[oc_preflight.Report, str]:
+    rows = oc_common.registry_rows(env.wf.note)
+    r, out = oc_preflight.Report(), io.StringIO()
+    with redirect_stdout(out):
+        asyncio.run(oc_preflight.prior_session(r, PROG, rows, model=None, oc_up=True, by_id={s["id"]: s for s in sessions},
+                                               sessions=list(sessions), status_ok=status_ok, status=status or {}))
+    return r, out.getvalue()
+
+
+def test_the_preflights_prior_conductor_is_metas_answer_and_unknown_past_an_unreadable_newer_row(steer_env, monkeypatch):
+    """C5: the prior Conductor is Meta's acting Conductor (the real Meta over the env, on a thread), asked idle on the
+    host; with OpenCode silent and an OpenCode row newer than the Claude one, it is UNKNOWN, a failure, never the
+    older Claude row."""
+    eid, _ = conductor(steer_env)
+    old = {"id": "ses_old1", "title": f"{PROG}-001 · x", "metadata": {"program": PROG}}
+    steer_env.sessions = [old]
+    r, out = prior(steer_env, [old])
+    assert r.fail == 0, out
+    assert f"prior conductor -002 {eid} (Claude Code)" in out
+    steer_env.wf.note = steer_env.wf.note.replace("    - number: 2", "    - number: 0")   # the OpenCode row is newest
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(steer_env, silent=("opencode",)))
+    r, out = prior(steer_env, [old])
+    assert r.fail >= 1 and "prior conductor session" in out and "UNKNOWN: row -001 (ses_old1)" in out, out
+    assert f"prior conductor -000 {eid}" not in out
 
 
 def test_a_claude_cast_row_must_name_its_level_and_be_admitted(monkeypatch):
