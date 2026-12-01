@@ -166,7 +166,7 @@ Tap a message's text, or its **Copy** button, to copy that full message; **Copyi
 manual-selection fallback appears beside it. Entries stay mounted through polling, and a new message
 does not move the log while you are selecting text or reading above the end. Copy never writes into the draft.
 **No confirmation toast anywhere (Dan, 2026-11-21):** star/unstar on messages and in the ★ list, Copy for a
-Manager and every other ordinary success are silent — the ☆/★, the note's presence and the clipboard are the
+Manager and every other ordinary success show no toast — the ☆/★, the note's presence and the clipboard are the
 feedback, and a failure goes to the same Status messages (the red mark) or the owning surface's line, never a floating
 pop-up. The Undo actions that remain live inline in the surface that owns them: Mark all read's beside its button in
 the rounds sheet/panel (left open for it, about 10 s), Cards' clear in the 📍 Cards overlay's own top; the Edit Note
