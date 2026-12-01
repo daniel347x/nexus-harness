@@ -26,7 +26,7 @@
       const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
       // The two quarantined shapes Dan's label can name: broken JSON and a complete-looking record with an invalid witness.
       f.badKeys=['pane_m_v1:send:99999999-9999-4999-8999-999999999999','pane_m_v1:send:88888888-8888-4888-8888-888888888888'];
-      store.set(f.badKeys[0],'{broken');
+       store.set(f.badKeys[0],'{broken\n'+'A complete raw record line for copying.\n'.repeat(60));
       store.set(f.badKeys[1],JSON.stringify({schemaVersion:1,target:f.managers[0],messageUuid:f.badKeys[1].slice('pane_m_v1:send:'.length),
         original:'An old malformed record.',submitted:'An old malformed record.',createdAt:Date.now(),state:'accepted',
         witness:{page:'old page',executionId:f.managers[0].executionId,draftRevision:0}}));
@@ -36,7 +36,7 @@
       Object.defineProperty(navigator,'clipboard',{value:{writeText:text=>{
         f.copyCalls=(f.copyCalls||[]).concat({duringPress:!!f.pressing,bytes:new TextEncoder().encode(text).length});
         if(f.denyCopy)return Promise.reject(new DOMException('Fixture clipboard denied','NotAllowedError'));
-        f.copied=text;return Promise.resolve();
+         f.copied=text;return f.holdCopy?new Promise(resolve=>f.finishCopy=resolve):Promise.resolve();
       }}});
       const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
       Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
@@ -126,9 +126,58 @@
     check('Clipboard refusal keeps the full selectable snapshot and explains the fallback',
       /Select.*copy/i.test(el('strip-log-status').textContent)&&el('strip-log-text').value===snapshot&&el('strip-log-box').open);
     f.denyCopy=false;el('strip-log-close').click();
-    check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
-      el('unreadable').querySelectorAll('details').length===2&&!el('send').disabled);
-    await dictate('Before the switch with unreadable records present',older);
+     check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
+       el('unreadable').querySelectorAll('details').length===2&&!el('send').disabled);
+     const record=el('unreadable').querySelector('details'),rawArea=record.querySelector('textarea'),rawText=rawArea.value,
+       untouchedDraft=box.value,untouchedTarget=api.state.selected,untouchedRevision=api.state.selectionRevision;
+     record.open=true;rawArea.focus();rawArea.setSelectionRange(2,19);rawArea.scrollTop=80;
+     const innerScroll=rawArea.scrollTop,polls=f.requests.filter(row=>row.path==='/api/claude/state').length;
+     await api.pollReceipts();await api.loadManagers();await sleep(5250);
+     check('An unreadable Send record keeps the same open element, raw textarea, selection and scroll through repaint and periodic polling',
+       el('unreadable').querySelector('details')===record&&record.open&&record.querySelector('textarea')===rawArea&&
+       rawArea.selectionStart===2&&rawArea.selectionEnd===19&&rawArea.scrollTop===innerScroll&&
+       f.requests.filter(row=>row.path==='/api/claude/state').length>polls);
+     check('The raw record box is taller and readable',rawArea.rows>=12&&rawArea.clientHeight>=180);
+     const copy=record.querySelector('.pane-copy-button'),feedback=record.querySelector('.pane-copy-feedback');
+     f.holdCopy=true;f.pressing=true;copy.click();f.pressing=false;
+     check('Raw record Copy invokes the clipboard synchronously inside its click and shows Copying without toggling the disclosure',
+       f.copyCalls.at(-1).duringPress&&f.copied===rawText&&feedback.textContent==='Copying…'&&record.open);
+     f.finishCopy();f.holdCopy=false;await sleep(20);
+     check('Raw record Copy shows Copied and retains the selected range',feedback.textContent==='Copied'&&rawArea.selectionStart===2&&rawArea.selectionEnd===19);
+     f.denyCopy=true;copy.click();await sleep(20);
+     check('Raw record clipboard failure is visible and leaves the complete raw text available for manual selection',
+       /Clipboard unavailable.*select/i.test(feedback.textContent)&&rawArea.value===rawText&&record.open);
+     f.denyCopy=false;
+     const second=el('unreadable').querySelectorAll('details')[1],temp='pane_m_v1:manager:opencode:broken-fixture';
+     f.storage.set(temp,'{broken OpenCode record');await api.loadManagers();
+     check('Adding an unreadable OpenCode record leaves existing disclosures and selections untouched',
+       el('unreadable').querySelectorAll('details').length===3&&el('unreadable').querySelector('details')===record&&record.open&&rawArea.selectionEnd===19);
+     const ocRecord=[...el('unreadable').querySelectorAll('details')].find(node=>node.textContent.includes(temp));
+     f.pressing=true;ocRecord.querySelector('.pane-copy-button').click();f.pressing=false;await sleep(20);
+     check('The OpenCode unreadable-record Copy uses its own complete raw text',f.copied==='{broken OpenCode record'&&f.copyCalls.at(-1).duringPress);
+     f.storage.delete(temp);await api.loadManagers();
+     check('Removing a record only removes that record',el('unreadable').querySelectorAll('details').length===2&&
+       el('unreadable').querySelectorAll('details')[1]===second&&record.open&&rawArea.selectionEnd===19);
+     rawArea.blur();
+     const setup=el('setup-status');setup.textContent='A setup message to hand to the Manager.';
+     await sleep(20);f.pressing=true;setup.click();f.pressing=false;await sleep(20);
+     check('A setup message copies by tapping its text and confirms inline',f.copied===setup.textContent&&
+       setup.parentNode.querySelector('.pane-copy-feedback')?.textContent==='Copied'&&f.copyCalls.at(-1).duringPress);
+     el('more').click();el('status-history').click();await sleep(20);
+     const log=d.querySelector('.pane-status-log'),message=log.querySelector('.pane-status-message'),
+       logText=message.textContent,logEntry=message.closest('.pane-status-entry');
+     f.pressing=true;message.click();f.pressing=false;await sleep(20);
+     check('A Status message tap copies its full text and shows inline confirmation',f.copied===logText&&f.copyCalls.at(-1).duringPress&&
+       logEntry.querySelector('.pane-copy-feedback').textContent==='Copied');
+     const range=d.createRange();range.selectNodeContents(message);w.getSelection().removeAllRanges();w.getSelection().addRange(range);
+     const selected=w.getSelection().toString(),logScroll=d.querySelector('.pane-status-entries');logScroll.scrollTop=0;
+     const logAt=logScroll.scrollTop;
+     await api.loadManagers();await api.pollReceipts();await sleep(5250);
+     check('A selected Status message and its reading position survive polling',w.getSelection().toString()===selected&&message.isConnected&&logScroll.scrollTop===logAt);
+     w.getSelection().removeAllRanges();log.querySelector('header button').click();
+     check('Copying display messages does not change the draft, selected Manager or selection revision',
+       box.value===untouchedDraft&&api.state.selected===untouchedTarget&&api.state.selectionRevision===untouchedRevision);
+     await dictate('Before the switch with unreadable records present',older);
     f.managers=[current,older];await api.loadManagers();await sleep(100);
     check('The empty-box older-Manager bar offers Go to',!el('older').hidden&&el('older-move').textContent==='Go to 343');
     const sent=f.sends.length;el('older-move').click();
