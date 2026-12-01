@@ -22,6 +22,7 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
   (--audit "[ap:AUDIT]" --finder-agent finder --adjudicator-agent adjudicator \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
   [--piece-check-ruling "[ap:DECISION]" --piece-check-agent checker-one,checker-two] \
+  [--records legacy|compact] \
   [--worktree PATH] [--scratch PATH] [--then "The next action"] \
   [--stall-minutes 20] [--unknown-minutes 30]
 
@@ -69,6 +70,15 @@ Conductor with the checks' exact lines. Each plain action is recorded in a
 applications, repairs, attempts and unresolved causes appear in the series
 report and the pre-screen. Without the two flags, every held stop keeps its
 Conductor stop unchanged.
+
+`--records legacy|compact` (omitted: `legacy`) chooses the series' record
+format, only at `start`. The choice is pinned in the series state
+(`record_format`: 2 for an explicit compact arming, otherwise 1; a state
+without the field is legacy) and `resume` never changes it: an armed series,
+an old stopped series and a deferred audit finish in the format they were
+armed with. Omission or `--records legacy` keeps the old shape. Compact is an
+explicit adoption choice for a program's next series; a lumped close may
+combine formats without upgrading either.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
@@ -195,11 +205,34 @@ The full authoring forms are on the operating pages above.
   `receipts`, `sessions`, `totals`, `tests`, `last_errors`, `claims`, `attempts`,
   `refreshed_at` and `checks`. BACK gets another evaluation, not another leg.
   Missing-by-construction input is `n/a`; a failed read is `unknown` and FLAGs.
+  In a compact series the leg receives only a short `facts:` summary: leg and
+  evaluation identity, the evidence handle, base/head/tree, a one-line diff
+  stat, session and token totals, one-line check rows with their locators,
+  done-when counts, and every red or unknown item with its exact command,
+  expected value, counts and closing excerpt. The complete payload — raw
+  stdout/stderr, claims, git, receipts, ledger — is one immutable evidence
+  item in the series' one `🧾 Evidence · S‹n›` LOCAL dock, found by its
+  `relay_evidence` identity, never a title match. C8's run list and C10's
+  integrity are canonical there (`facts.claims`, `facts.git.value.integrity`);
+  published checks refer to them instead of repeating them. Evidence is never
+  a child of a leg, either pre-screen summary or the report, so no ordinary
+  delivery of those pages carries it.
 - **Pre-screen:** its note opens with the fixed block below, then the done-when
   trace, base tests, test integrity and acceptance baseline recordings, what
   ran after edits, departures, and process and effort evidence. The cap's held
   causes go to the audit in the pre-screen. Review items are left to the
-  auditor. Commands have no relay-added timeout.
+  auditor. Commands have no relay-added timeout. In a compact series the
+  pre-screen is two sibling notes. The blind summary (where the
+  `‹relay:prescreen›` token lands) opens with the `paths:` block, then the
+  complete done-when trace, the base tests, compact test integrity (findings,
+  counts, names added or removed, ruled corrections with their digests, the
+  exact method) and worktree availability; its note names the open companion,
+  labeled Phase 2, after the blind-test commit. The open companion holds the
+  gate at the cap with every held cause, what ran, the final departures — one
+  row per leg, from its final own addendum — and process and effort, with
+  pointers. Their complete blind and open evidence is in the evidence dock;
+  neither summary holds bulk children, and reading the blind note whole
+  delivers no open material.
 
 ```yaml
 paths:
@@ -213,10 +246,16 @@ head. The blind tree restores changed test files to base bytes and removes
 added tests; a local, never-pushed commit gives the finder a clean Phase 1
 start. `source.diff` excludes test paths. The standalone command reads a state
 snapshot, writes no state and starts no seat, including beside a live owner.
-It prints the pre-screen handle and paths for the close-short route.
+It prints both summary handles (blind and open in a compact series) and the
+paths. For a close short — a stopped series that will not resume — pass the
+branch's current head explicitly: `relay prescreen --series "[ap:SERIES]"
+--head ‹commit›`; then record the close-short decision and run the audit on
+what exists, never resuming discarded legs to make the record.
 
 The owner fills only `‹relay:base›`, `‹relay:head›` and `‹relay:prescreen›` in
-both prepared audit sockets. The finder must finish with `## Findings` and
+both prepared audit sockets. In a compact series `‹relay:prescreen›` receives
+the blind summary's handle; that note names its open companion. There is no
+fourth token. The finder must finish with `## Findings` and
 `## Coverage` and no later PARTIAL marker before the adjudicator starts.
 The relay reads the audit dock's child titles for `⚖️ GO|AMEND … conf: …`,
 never judges a finding. It mechanically counts WorkOrder child items, numbered
@@ -233,16 +272,43 @@ and the ruling. Combined rows retain their source series. A `next → done`
 conversion records `series_result: missing` when no series result was left.
 Clean means no STOP, no FLAG, no low confidence and every pre-screen test and
 check item green; `n/a` is not a FLAG, and `unknown` is not clean.
+In a compact series the report is decision first: `exit`, `audit`, `clean`,
+`then`, `series_result`, held checks and their causes, the pieces and
+judgment, series/cast metadata and the pre-screen blind/open pointers, then
+one logical row per leg — socket, seat/session, landing/credit, head,
+confidence/flag, measured totals, reached-check statuses — with locators to
+every evaluation's evidence. The complete backing detail (attempts, switches,
+helpers, report-level git totals, pre-evaluation checks) is a canonical
+report evidence item keyed by the retained payload's digest; identical
+payloads adopt the same item after a lost acknowledgement, different payloads
+stay distinct. The Conductor reads the compact report whole on its one wake
+and consults evidence by item.
 
 ## Writes and lifetime
 
-The relay creates leg sockets, pre-screens and reports only in the series dock.
-It appends facts and BACK instructions to leg sockets, replaces only the three
-audit tokens, and appends only the one `Superseded by [ap:REPORT]` line to its
-own deferred report. The paired completion update touches only the first
-series' state and lock. It never edits a standing prompt, addendum or leg code.
+The relay creates leg sockets, pre-screens and reports only in the series dock
+(a compact series: the evidence dock and its items, and the two pre-screen
+summaries). It appends the compact `facts:` summary (legacy: the full facts
+block) and BACK instructions to leg sockets, replaces only the three audit
+tokens, and appends only the one `Superseded by [ap:REPORT]` line to its own
+deferred report. The paired completion update touches only the first series'
+state and lock. It never edits a standing prompt, addendum or leg code.
 
-On disk it writes state, the lock and pre-screen evidence under `--scratch`
-(default `/tmp/opencode/PROGRAM_CORE`). Keep every pre-screen directory and both
-worktrees until the verdict is recorded; the Conductor lists them in
-Development artifacts and removes them then. The relay never deletes them.
+Publication is append-only and recovers by identity: evidence publishes before
+the summary that points at it; after a lost capture acknowledgement the same
+key and exact staged body is adopted, never duplicated or overwritten (a
+same-key different body is a reported publication error). An owner close
+journals one pending pre-screen run id and stages the run's complete command
+results before publication, so a recovery reuses them instead of re-executing
+the trace.
+
+State, its lock and its journal live under the relay state root
+(`~/.local/state/opencode-companion/relay/`), not under `--scratch`. Under
+`--scratch` (default `/tmp/opencode/PROGRAM_CORE`) the relay writes the pinned
+pre-screen worktrees and their staged runs. The Workflowy evidence dock is
+durable record, never scratch: it leaves only by the program's archive
+procedure. Keep every pre-screen directory and both worktrees until the
+applicable verdict is recorded (a lumped pair's included), and a continuing
+publication recovery keeps its staged manifest until its publication
+completes; their owner then removes them under DEVELOPMENT ARTIFACTS. The
+relay never deletes them.
