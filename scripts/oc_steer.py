@@ -58,9 +58,10 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
   6. confirms by the prompt's own msg_ id: in the history (delivered) or in the session's inbox (accepted, pending)
   --record  also captures the steer as an AP in the program's `📁 Working notes` (the root's first child whose title
             starts so; else the root): `📨 Steer · ‹program› · for -NNN · ‹date›`, tagged #prog-steer--expand, so the
-            ruling is not chat-only. A steer carrying Dan's own words (`Dan rules:` / `Dan writes:`, dans_words) into
-            a program's Conductor or worker is always recorded, with or without the flag ([ap:F7LAUA]): the report
-            door gathers those records for a report's writer (oc_html.gather_words)
+            ruling is not chat-only. Into a program's Conductor or worker, Dan's own words (`Dan rules:` /
+            `Dan writes:`, dans_words) and a Manager's steers (primary, sub-session or its fork/forklift) are recorded
+            with or without the flag. This includes the Manager's own words, delegated rulings and adds below Dan's
+            words. The report door still gathers only Dan's words for its writer (oc_html.gather_words).
   --dry-run prints everything (resolved sid, status, the exact message, where a record would land) and sends/writes
             nothing
 
@@ -249,16 +250,33 @@ def dans_words(message: str) -> bool:
     return bool(m and m.group("dan"))
 
 
-def _record_by_default(args: argparse.Namespace, message: str, manager: dict | None) -> str:
-    """Dan's words steered into a program (its Conductor or a worker, either backend) are always recorded, as --record
-    records them ([ap:F7LAUA] item 3); a Manager target, a standing agent's page and every other sender's words keep
-    the flag as given. Sets args.record → the `kind:` line's tail."""
+def manager_sent(message: str, who: dict | None) -> bool:
+    """A Manager's own composed head, or its fork/forklift's session head from the known sender identity.
+    Never infer a Manager from body text, and never treat an automated label as its calling Manager."""
+    m = LABEL_HEAD.match(message or "")
+    sender = m.group("sender") if m else None
+    if not sender:
+        return False
+    if sender.startswith("Manager-Session-"):
+        return True
+    return bool(oc_managers.kind_of(who) == "session" and (who or {}).get("fork")
+                and sender == who.get("label"))
+
+
+def _record_by_default(args: argparse.Namespace, message: str, manager: dict | None,
+                       who: dict | None = None) -> str:
+    """Dan's words and Manager steers into a program (Conductor or worker, either backend) are recorded by default.
+    A Manager target, a standing agent's page and every other sender keep the flag as given.
+    Sets args.record → the `kind:` line's tail; Dan's words remain a separate report-gather test."""
     if args.record:
         return " · --record"
-    if manager or getattr(args, "standing_page", False) or not dans_words(message):
+    if manager or getattr(args, "standing_page", False):
+        return ""
+    dan = dans_words(message)
+    if not dan and not manager_sent(message, who):
         return ""
     args.record = True
-    return " · recorded (Dan's words always are)"
+    return " · recorded (Dan's words always are)" if dan else " · recorded (Manager steers always are)"
 
 
 def manager_session_number(args: argparse.Namespace) -> str:
@@ -943,7 +961,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases; recorded rules show the queue entry. Dan's words into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases; recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -951,7 +969,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     Apply queue words and witnessed resume events after delivery, never by interpreting prose.
     A Conductor relay that says it was routed here gains the close line when the text omits it.
     Confirmed Conductor deliveries carry queue words and formal follow-up or halted-card resumes.
-    Dan's words into a program are recorded by default (_record_by_default)."""
+    Dan's words and Manager steers into a program are recorded by default (_record_by_default)."""
     host, eid, record = target["host"], target["id"], target["record"]
     live_recipient_only = getattr(args, "live_recipient_only", False)
     if live_recipient_only and record.get("owner") != "host":
@@ -970,7 +988,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
                                                          reminder=v["reminder"], via=v.get("via"),
                                                          adds=getattr(args, "adds", None))
-    recorded = _record_by_default(args, message, manager)
+    recorded = _record_by_default(args, message, manager, who)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
@@ -1746,13 +1764,13 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One exact OpenCode delivery with its true label and optional automated message identity. Delivered Conductor steers stamp halted cards and apply explicit queue words or resume releases; recorded rules show the queue entry. Dan's words into a program are recorded with or without --record. Standing-page steers still wake only their registered seat.,
+#   comment=One exact OpenCode delivery with its true label and optional automated message identity. Delivered Conductor steers stamp halted cards and apply explicit queue words or resume releases; recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Standing-page steers still wake only their registered seat.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
     """Steer one OpenCode session and confirm it by its exact message ID, optionally pinned before send.
     A Conductor relay that says it was routed here gains the close line when the text omits it.
-    Dan's words into a program are recorded by default (_record_by_default)."""
+    Dan's words and Manager steers into a program are recorded by default (_record_by_default)."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
@@ -1766,7 +1784,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
                                                          sender=v["sender"], under=v["under"], reply=v["reply"],
                                                          reminder=v["reminder"], via=v.get("via"),
                                                          adds=getattr(args, "adds", None))
-    recorded = _record_by_default(args, message, manager)
+    recorded = _record_by_default(args, message, manager, who)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
         target_parent=md.get("parent_seat") or session.get("parentID"), under=getattr(args, "under", None))
@@ -1914,7 +1932,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
     ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root). Dan's own words (Dan rules: / Dan writes:) into a program are always recorded, with or without it")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root). Dan's own words (Dan rules: / Dan writes:) and Manager steers (primary, sub-session or its fork/forklift; own words, delegated rulings and adds below Dan's words) into a program are recorded with or without it; the report door still gathers only Dan's words")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")

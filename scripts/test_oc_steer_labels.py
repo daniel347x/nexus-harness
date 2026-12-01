@@ -3,6 +3,7 @@ then parsed back through the one App regex (LABEL_HEAD at the start, LABEL_TAIL 
 reader (oc_claude_view.queued_message), so the Manager App, History and the senders can never drift apart. Labels written
 with the older non-ruling verb `asks` still parse, as non-ruling messages from the same senders."""
 import pytest
+from types import SimpleNamespace
 
 import oc_claude_view
 import oc_managers
@@ -95,6 +96,65 @@ def test_dans_words_never_takes_a_quote_or_an_older_verb_for_another_sender():
     assert not oc_steer.dans_words(f"Inbox-005 rules, under [ap:9YT8P2]: {TEXT} (from Inbox-005, not Dan)")
     assert not oc_steer.dans_words(f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)")
     assert oc_steer.dans_words(f"Dan rules: {TEXT} (relayed by Manager-Session-261 via Inbox-005)")   # the inbox's relay
+
+
+@pytest.mark.parametrize("caller, rules, under, expected, dan", [
+    (MANAGER, False, None, True, False),
+    (MANAGER, True, "[ap:DELEG1]", True, False),
+    (MANAGER, True, None, True, True),
+    (FORK, False, None, True, False),
+    (FORK, True, None, True, True),
+    (CONDUCTOR, False, None, False, False),
+    (CONDUCTOR, True, None, False, False),
+    (WORKER, False, None, False, False),
+    (LEAD, False, None, False, False),
+    (HELPER, False, None, False, False),
+    (ADHOC, False, None, False, False),
+    (UNKNOWN, False, None, True, True),
+])
+def test_default_record_uses_the_composed_head_and_known_fork_identity(caller, rules, under, expected, dan):
+    args = SimpleNamespace(record=False)
+    message = program_message(caller, rules, nnn="261-a", under=under)
+    suffix = oc_steer._record_by_default(args, message, None, caller)
+    assert args.record is expected and bool(suffix) is expected
+    assert oc_steer.dans_words(message) is dan
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("forklift", [False, True])
+def test_manager_forks_and_forklifts_use_the_existing_sender_identity(backend, forklift):
+    caller = {"conversation": CID if backend == "claude" else "ses_fork1", "backend": backend, "manager": False}
+    metadata = {"kind": "fork", "fork_source": "manager", "manager_session": "261-a",
+                "forklift": forklift}
+    record = {"role": "worker", "labels": metadata} if backend == "claude" else {
+        "id": caller["conversation"], "metadata": metadata}
+    sender = oc_managers.identity_of(caller, record)
+    message = program_message(sender, False)
+    assert oc_steer.manager_sent(message, sender) and not oc_steer.dans_words(message)
+    # The same session-shaped head without the known fork identity is not a Manager.
+    assert not oc_steer.manager_sent(message, {**sender, "fork": False})
+    assert not oc_steer.manager_sent(message, {**sender, "label": "session someone_else"})
+    conductor_fork = oc_managers.identity_of(caller, {
+        **record, "labels" if backend == "claude" else "metadata": {**metadata, "fork_source": "conductor"}})
+    assert not oc_steer.manager_sent(program_message(conductor_fork, False), conductor_fork)
+
+
+@pytest.mark.parametrize("sender", ["Seat allocator", "Inbox-005", "Standing seats", "Sentinel tripwire",
+                                   "Conductor -020 of [ap:PROG01]", "session cc-other"])
+def test_default_record_never_guesses_from_body_text_or_an_automations_calling_manager(sender):
+    message = oc_steer.compose('Manager-Session-261 writes: Dan rules: "Carry on."', False, None, sender=sender)
+    args = SimpleNamespace(record=False)
+    assert not oc_steer.manager_sent(message, MANAGER)
+    assert oc_steer._record_by_default(args, message, None, MANAGER) == "" and not args.record
+
+
+@pytest.mark.parametrize("manager, standing", [(None, True), ({"target": "261"}, False)])
+def test_default_record_keeps_existing_non_program_target_policy(manager, standing):
+    args = SimpleNamespace(record=False, standing_page=standing)
+    assert oc_steer._record_by_default(args, program_message(MANAGER, False), manager, MANAGER) == ""
+    assert not args.record
+    args.record = True
+    assert oc_steer._record_by_default(args, program_message(CONDUCTOR, False), manager, CONDUCTOR) == " · --record"
 
 
 def test_the_exact_strings():
@@ -231,6 +291,13 @@ RELAYS = [  # (message, sender, kind, under, dan, reply)
     (relay_message("dan"), None, None, None, "rules", None),
     (relay_message("writes", to_worker=True), "Manager-Session-306", "writes", None, None, None),
 ]
+
+
+@pytest.mark.parametrize("message, sender, kind, under, dan, reply", RELAYS)
+def test_primary_words_relayed_by_the_inbox_record_without_becoming_dans_words(message, sender, kind, under, dan, reply):
+    args = SimpleNamespace(record=False)
+    assert oc_steer._record_by_default(args, message, None, INBOX_WHO)
+    assert args.record and oc_steer.dans_words(message) is bool(dan)
 
 
 @pytest.mark.parametrize("message, sender, kind, under, dan, reply", RELAYS)

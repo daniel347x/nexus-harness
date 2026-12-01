@@ -97,9 +97,8 @@ def test_confirmed_resume_line_carries_queue_words_and_record_prints_entry(steer
     assert steer_env.resumed[-1][1] == {"halted_only": False}
 
 
-def test_dans_words_into_a_program_are_recorded_without_the_flag_and_no_one_elses(steer_env, monkeypatch):
-    """[ap:F7LAUA] item 3: a relay of Dan's words into a program always leaves a node; every other sender's steer
-    keeps --record as given."""
+def test_dans_words_record_by_default_but_a_conductors_words_still_need_the_flag(steer_env, monkeypatch):
+    """Dan's words still leave a record; a Conductor's own words keep --record as given."""
     import oc_allocator_queue
     async def event(program, args=None, **kw):
         pass
@@ -109,11 +108,28 @@ def test_dans_words_into_a_program_are_recorded_without_the_flag_and_no_one_else
     assert code == 0, out
     assert "kind: Dan rules · relayed by Manager-Session-183 · recorded (Dan's words always are)" in out
     assert len(steer_env.recorded) == 1 and steer_env.recorded[0][0][4] == MESSAGE and "📨 recorded under" in out
+    assert oc_steer.dans_words(steer_env.recorded[0][0][4])
     who = {"kind": "conductor", "conversation": "cc-caller", "label": "Conductor -003 of [ap:PROG01]", "program": PROG}
     monkeypatch.setattr(oc_steer, "identify", lambda: who)
     code, out = steer(steer_env, rules=False, asks=True, session=None)   # the Conductor's own words
     assert code == 0, out
     assert len(steer_env.recorded) == 1 and "Dan's words always are" not in out and "📨 recorded under" not in out
+
+
+@pytest.mark.parametrize("fork, under", [(False, None), (True, None), (False, "[ap:DELEG1]")])
+@pytest.mark.parametrize("session", ["183", "183-a"])
+def test_manager_words_record_by_default_on_claude_without_counting_as_dans(steer_env, monkeypatch, fork, session, under):
+    conductor(steer_env)
+    sender = {"kind": "session" if fork else "manager", "conversation": "cc-caller", "fork": fork,
+              "stamp": session, "label": "session cc-caller"}
+    monkeypatch.setattr(oc_steer, "identify", lambda: sender)
+    code, out = steer(steer_env, rules=bool(under), asks=not under, session=session, under=under)
+    assert code == 0, out
+    assert "· recorded (Manager steers always are)" in out and len(steer_env.recorded) == 1
+    message = steer_env.recorded[0][0][4]
+    assert message.startswith("session cc-caller writes:" if fork else
+                              f"Manager-Session-{session} " + ("rules, under [ap:DELEG1]:" if under else "writes:"))
+    assert not oc_steer.dans_words(message)
 
 
 def test_keep_hold_follow_up_keeps_the_hold_and_redates_it_after_the_card_stamp(steer_env, monkeypatch):

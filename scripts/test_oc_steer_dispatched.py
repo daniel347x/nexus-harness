@@ -132,18 +132,41 @@ def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_under_its
     assert "its session metadata" in out
 
 
-def test_dans_words_into_a_worker_are_recorded_under_its_socket_without_the_flag(env, monkeypatch):
-    """[ap:F7LAUA] item 3 on OpenCode: Dan's words steered into a program's worker always leave a node under its socket;
-    the Manager's own words keep --record as given."""
+def test_dans_and_manager_words_record_under_the_workers_socket_without_the_flag(env, monkeypatch):
+    """Dan's words and the Manager's own words leave records under the OpenCode worker's socket, separately labelled."""
     s = dispatched()
     env.sessions, env.status = [s], {s["id"]: "busy"}
     code, out = steer(env, sid=s["id"])                                       # Dan's ruling relayed, no --record
     assert code == 0, out
     assert env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
     assert "record: under socket [ap:SOCK01]" in out and "· recorded (Dan's words always are)" in out
+    assert oc_steer.dans_words(env.recorded[0][0][4])
     monkeypatch.setattr(oc_steer, "identify", lambda: dict(MANAGER))
     code, out = steer(env, sid=s["id"], rules=False, asks=True)               # the Manager's own words
-    assert code == 0 and len(env.recorded) == 1 and "Dan's words always are" not in out, out
+    assert code == 0 and len(env.recorded) == 2 and "· recorded (Manager steers always are)" in out, out
+    assert env.recorded[1][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
+    assert not oc_steer.dans_words(env.recorded[1][0][4])
+    caller = {"kind": "conductor", "conversation": "ses_caller", "label": "Conductor -003 of [ap:PROG01]",
+              "program": PROG}
+    monkeypatch.setattr(oc_steer, "identify", lambda: caller)
+    code, out = steer(env, sid=s["id"], rules=False, asks=True, session=None)
+    assert code == 0 and len(env.recorded) == 2 and "📨 recorded under" not in out, out
+
+
+@pytest.mark.parametrize("fork", [False, True])
+@pytest.mark.parametrize("session", ["183", "183-a"])
+def test_manager_and_fork_words_record_by_default_into_an_opencode_conductor(env, monkeypatch, fork, session):
+    c = {"id": "ses_cond1", "metadata": {"kind": "conductor"}}
+    env.sessions = [c]
+    sender = {"kind": "session" if fork else "manager", "conversation": "ses_caller", "fork": fork,
+              "stamp": session, "label": "session ses_caller"}
+    monkeypatch.setattr(oc_steer, "identify", lambda: sender)
+    code, out = steer(env, sid=c["id"], session=session, rules=False, asks=True)
+    assert code == 0 and "· recorded (Manager steers always are)" in out, out
+    assert len(env.recorded) == 1 and env.recorded[0][1]["parent"] == PROG
+    message = env.recorded[0][0][4]
+    assert message.startswith("session ses_caller writes:" if fork else f"Manager-Session-{session} writes:")
+    assert not oc_steer.dans_words(message)
 
 
 def test_socket_flag_beats_the_metadata_and_no_reminder_is_honoured(env):
