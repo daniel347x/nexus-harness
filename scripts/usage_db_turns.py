@@ -723,11 +723,14 @@ def opencode_session(sid, info):
 
 
 def is_manager(backend, record_or_info):
+    """Whether a ledger session is a Manager conversation (spec [ap:VXED27] §5 "is it a Manager"): an OpenCode session
+    by the one test, ``oc_running.is_manager_session`` (a root Manager agent with no ownership stamp); a Claude record by
+    the host's own role, the authority for a Claude session (its record carries no OpenCode agent or metadata)."""
     value = record_or_info if isinstance(record_or_info, dict) else {}
     if backend == "claude":
         return value.get("role") == "Manager"
-    md = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
-    return value.get("agent") in ("manager", "manager-gpt") and not md.get("quick")
+    from oc_running import is_manager_session
+    return is_manager_session(value)
 
 
 def claude_facts(lines, sid, record=None, receipts=None, *, subagent=False):

@@ -174,7 +174,7 @@ def related_claude(call, records, bells, registry=(), now=None):
 def manager_scopes(records, names, read_label=lambda path: None):
     scopes = {}
     for r in records:
-        if r.get("role") != "Manager":
+        if r.get("role") != "Manager":   # not a second Manager rule: the host's role is a Claude session's authority
             continue
         eid = r["execution_id"]
         labels = r.get("labels") or {}
@@ -229,6 +229,7 @@ def calling_runtime(env, runtime=None):
 #   comment=The one selector for both Manager kinds: --all / --session NNN / --manager on a Claude cc- id or an OpenCode ses_ id, or the calling conversation named by its OWN runtime (nearest ancestor decides, so an inherited variable from the other runtime cannot pick the wrong Manager). A handle that is not a Manager is named, never guessed. Returns (keys, numbers).,
 # ]
 def select_managers(args, host, records, scopes, env, opencode=None, runtime=None):
+    # not a Manager test: it chooses among Managers already decided (is_manager_session, the host's role) (§5)
     opencode = opencode or {}
     every = {**scopes, **opencode}
     if args.all:

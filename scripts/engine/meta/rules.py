@@ -166,6 +166,7 @@ class RunningOwners:
                 manager = MANAGER_RE.match(str(s.get("title") or ""))
                 # A Manager title on a quick fork is just a label; its explicit source
                 # is considered below. Native Manager sessions are keyed by their SID.
+                # Not a second Manager test: this keys display ownership; place reads is_manager (the one test).
                 if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or manager):
                     result = Owner("manager", sid, "parent")
                 elif hint:

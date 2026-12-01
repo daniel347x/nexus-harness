@@ -230,7 +230,7 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         return {**who, "kind": "session", "manager": False, "unread": True, "label": f"session {short_id(cid)}"}
     if caller.get("backend") == "claude":
         role, labels = rec.get("role"), rec.get("labels") or {}
-        if role == "Manager":
+        if role == "Manager":   # not a second Manager rule: the host's role is a Claude session's authority (§5)
             return {**who, "kind": "manager", "manager": True}
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
         if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork

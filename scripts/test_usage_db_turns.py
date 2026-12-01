@@ -620,5 +620,19 @@ class Stamps(unittest.TestCase):
         self.assertEqual(rows[SID], (1, "IMPL.primary", "role", "oc_seat.dispatch", "[ap:PROG01]", "[ap:SOCK01]"))
 
 
+
+class ManagerTest(unittest.TestCase):
+    def test_an_opencode_session_is_a_manager_by_the_one_test(self):
+        """Spec [ap:VXED27] §5 "is it a Manager", ruled in [ap:XIQ2GU]: the ledger's OpenCode half is
+        oc_running.is_manager_session (a root Manager agent with no ownership stamp), no longer "a Manager agent not
+        quick"; a Claude record stays the host's role, a Claude session's authority."""
+        root = {"id": "ses_m", "agent": "manager", "metadata": None}
+        self.assertTrue(T.is_manager("opencode", root))
+        self.assertFalse(T.is_manager("opencode", {**root, "parentID": "ses_m0"}))         # a Manager's subagent
+        self.assertFalse(T.is_manager("opencode", {**root, "metadata": {"program": "[ap:PROG01]"}}))   # a seat
+        self.assertFalse(T.is_manager("opencode", {**root, "metadata": {"quick": True}}))
+        self.assertTrue(T.is_manager("claude", {"role": "Manager"}))
+        self.assertFalse(T.is_manager("claude", {"role": "worker", "agent": "manager"}))
+
 if __name__ == "__main__":
     unittest.main()
