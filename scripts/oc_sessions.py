@@ -113,7 +113,6 @@ from oc_common import (  # noqa: E402
     oc_sessions,
     program_short_name,
     registry_from_note,
-    row_session_id,
     split_session_turns,
 )
 
