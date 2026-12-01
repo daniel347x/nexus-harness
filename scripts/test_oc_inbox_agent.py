@@ -1342,9 +1342,11 @@ _EARLIER_STORE: list = []
 def test_the_inbox_seats_a_test_opens_are_on_its_own_store(tmp_path):
     """(1 of 2) The inbox keeps its Seats one per store path for the life of a process (seats()); conftest gives each
     test its own store, so the Seats on it are the test's own too, and the next test finds them closed."""
+    from engine.store import default_path
     from test_engine_store import _open_under
     s = inbox.seats()
-    assert s is inbox.seats() and s.store.path == (tmp_path / "engine" / "engine.sqlite3").resolve()
+    assert default_path().parent == tmp_path / "engine"   # conftest's OC_ENGINE_DIR: this test's own
+    assert s is inbox.seats() and s.store.path == default_path().resolve()
     assert _open_under(tmp_path.resolve())
     _EARLIER_STORE.append(tmp_path.resolve())
 
