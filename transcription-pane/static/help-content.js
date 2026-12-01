@@ -6854,7 +6854,7 @@ window.opcHelpContent = {
           },
           {
             id: 'ab-y-release', cat: 'ab-yours', name: 'A release, a seal, or waiting', toc: 'Release, seal or wait', cmd: 'oc.sh release "[ap:PROG]" --by Dan --reason "…"',
-            in: 'For a program that is not running, you choose one of three. **Wait:** everything stays. **Release:** its frozen pages may leave. **Seal:** the whole program leaves.',
+            in: 'For a full program that is not running, you choose one of three. **Wait:** everything stays. **Release:** its frozen pages may leave. **Seal:** the whole program leaves. A quick program is never cut: Release does nothing for it; Keep is what stops its automatic seal.',
             lives: 'A [[release]] records your word for one program. Two calendar days later, each page frozen before it may be cut, if it is still frozen, unchanged, uncontested, unpinned and free of live work. A release moves nothing by itself: a cut still has to run.',
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
             brief: [
@@ -7462,7 +7462,7 @@ window.opcHelpContent = {
         {term: 'Frozen page', also: ['frozen pages', 'frozen state'], text: 'A page marked `#frozen`: finished, with everything under it. It stays in place and readable, and the Workflowy daemon refuses every agent write to it. One command unfreezes it. Not the tripwire\'s freeze, which stops processes.'},
         {term: 'Pinned page', also: ['pinned pages'], text: 'A page marked `#pinned`: it will still be written, so it cannot be frozen, and neither can anything that holds it. Not the 📌 pin on a program in the App.'},
         {term: 'Work day', also: ['work days'], text: 'A calendar day, New York time, on which a program wrote real work: not its Conductor\'s own bookkeeping, not an answer to a question, not a freeze. A frozen page waits two complete work days before it may be cut.'},
-        {term: 'Release', also: ['releases', 'released'], text: 'Your recorded word that a stopped program\'s frozen pages may leave: `oc.sh release`. They become eligible two calendar days later, and a cut still has to run. Work in the program ends it. Not a seal.'},
+        {term: 'Release', also: ['releases', 'released'], text: 'Your recorded word that a stopped full program\'s frozen pages may leave: `oc.sh release`. They become eligible two calendar days later, and a cut still has to run. Work in the program ends it. Not a seal. A quick program is never cut: Release does nothing for it; Keep is what stops its automatic seal.'},
         {term: 'Contested', text: 'A frozen page that something tried to write, or that changed outside the daemon. The cut never moves it until it is settled: unfrozen, or its freeze reaffirmed.'},
         {term: 'Freeze sweep', text: 'The script that freezes what a program\'s own records already show finished, and a page left untouched in its Working notes for five work days: `oc.sh freeze_sweep`. It only reports unless it is told to apply, as the daily archive\'s own run tells it, and it can only freeze.'},
         {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: a fact it cannot read (the freeze register, the journal, who is live, a quick program\'s records), or a daemon that does not know the freeze verbs yet. The Manager fixes what can be fixed under your standing ruling. Not the allocator\'s hold.'},
