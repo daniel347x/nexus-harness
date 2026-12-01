@@ -296,8 +296,8 @@ def claude_answer(receipt: dict, read_messages, mid: str | None = None) -> tuple
     if not receipt.get("completed"):
         return None
     error = oc_claude.turn_error(receipt)        # the question's own turn: the receipt's result, never a wake-up's
-    if error:
-        return "attention", error
+    if error:                                    # failed or interrupted alike: no answer came
+        return "attention", error[1]
     text = str((oc_claude.last_result(receipt) or {}).get("result") or "").strip()
     answer = turn_answer(read_messages, mid or receipt.get("message_uuid"), text)
     return ("answered", answer) if answer else ("attention", "its turn ended with no text in chat")

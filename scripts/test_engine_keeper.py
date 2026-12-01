@@ -466,29 +466,38 @@ ESCALATED = ("1 pending escalation(s) awaiting a disposition (a follow-up is sti
              "receipt)")   # oc_claude.seat_phase's own line for an error the host escalated
 
 
-def transcript(start: float, error: dict | None = None) -> list[dict]:
+INTERRUPTED = {"subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming",
+               "result": "", "category": "interrupted", "handler": "record_only",
+               "terminal_error": True}   # an authorized interrupt, as the host classified it
+ABORTED = {"type": "aborted", "message": "The turn was interrupted."}   # OpenCode's error type is free text: never read
+
+
+def transcript(start: float, error: dict | None = None, outcome: str | None = None) -> list[dict]:
     """OpenCode's messages as wait_phase reads them at the turn end: the launch, a message from inside the program, the
-    turn's newest assistant message (a provider's refusal on it, when ``error``) and the server's idle marker."""
+    turn's newest assistant message (a provider's refusal on it, when ``error``) and the server's idle marker (its
+    ``outcome``: failed on an error, else succeeded, unless given)."""
     def message(mid, kind, at, **fields):
         return {"id": mid, "type": kind, "time": {"created": at * 1000}, **fields}
     return [message("m1", "user", start - 10), message("a1", "assistant", start - 5, finish="tool-calls"),
             message("m2", "user", start + 30),
             message("a2", "assistant", start + 31, **({"finish": "error", "error": dict(error)} if error else
                                                       {"finish": "stop"})),
-            message("i1", "idle", start + 59, outcome="failed" if error else "succeeded",
+            message("i1", "idle", start + 59, outcome=outcome or ("failed" if error else "succeeded"),
                     **({"error": dict(error)} if error else {}))]
 
 
-def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends):
+def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends, waited_on: bool = False):
     """A keeper process on a memory store with a real Switchboard (each pass: Meta.step, then Switchboard.step): one
     watched Conductor of a quick program, started on its launch, takes a message from inside its program (cause peer,
     as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it, read by its backend's production
     phase reader: OpenCode's ServerOpenCode.phase over oc_seat.wait_phase, the server's API faked at its edge (``ends``:
     the messages); Claude's HostClaude.phase over the host's record and receipts (``ends``: {record, receipts}). Every
-    ring through the inbox's real ring, with the shipped table. → (seats, rings)."""
+    ring through the inbox's real ring, with the shipped table; ``waited_on``: the Manager's mark that Dan waits on
+    the program stands. → (seats, rings)."""
     import oc_inbox_agent as ia
     import oc_seat
     from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
+    from engine.seats import policy
     from engine.switchboard import watches as W
     from test_engine_watches import CLAUDE, QUICK, card, row, session, user
     claude = target.startswith("cc-")
@@ -496,6 +505,8 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
     monkeypatch.setattr(ia, "seats", lambda: s)
     s.hand_over("inbox", to=A, now=start - 3600)
     s.hand_over("primary", to=P, title="Manager-Session-348", ending="adopted", tell=False, now=start - 3600)
+    if waited_on:
+        policy.wait_on(s.store, PROG, by="Manager-Session-348", now=start - 3600)
     feeds = memory_feeds()
     if claude:
         feeds["claude"] = scripted_host(ends["record"], ends["receipts"])
@@ -569,18 +580,18 @@ def told(s) -> tuple[list, list]:
                  [ESCALATED, "its turn ended on an error (context): Prompt is too long"],
                  id="claude: the host escalated it (attention already): the error is named after its own line"),
 ])
-def test_a_turn_that_ended_on_an_error_is_attention_and_rings_through_a_real_keeper(monkeypatch, target, ends, reasons):
+def test_a_turn_that_ended_on_an_error_is_failed_and_rings_through_a_real_keeper(monkeypatch, target, ends, reasons):
     """[ap:SWMJNK] through the real path ([ap:RVDI86]): a Conductor took a message from inside its program (cause
     peer) and its turn ended on an error, so every later input fails the same way: a stop without a next step. Meta's
-    turn end is attention with the error as its reason, never done; the watch rings it as attention (seat.stalled,
-    batch), never seat.rested. The live event ([ap:FEJ9TL]-004, 10:07:59 UTC) replayed: it was done, then rested, log
-    only, and nothing rang for 45 minutes."""
+    turn end is failed with the error as its reason, never done; the watch rings it as needing attention (seat.failed;
+    the batch, for a program nobody waits on), never seat.rested. The live event ([ap:FEJ9TL]-004, 10:07:59 UTC)
+    replayed: it was done, then rested, log only, and nothing rang for 45 minutes."""
     import oc_inbox_agent as ia
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
     ended, verdicts = told(s)
-    assert ended == [("attention", reasons)] and verdicts == [("seat.stalled", "peer", "batch")]
+    assert ended == [("failed", reasons)] and verdicts == [("seat.failed", "peer", "batch")]
     (ring,) = rings
-    assert (ring["kind"], ring["event"], ring["class"], ring["cause"]) == ("attention", "seat.stalled", "batch", "peer")
+    assert (ring["kind"], ring["event"], ring["class"], ring["cause"]) == ("failed", "seat.failed", "batch", "peer")
     item = ia.load()["items"]["1"]
     short = target[:11] if target.startswith("cc-") else target
     assert item["summary"].startswith(f"{PROG}'s Conductor {short} needs attention: {reasons[0][:120]}")
@@ -603,6 +614,34 @@ def test_a_clean_turn_after_a_peers_message_rests_and_an_unread_receipt_decides_
     ended, verdicts = told(s)
     assert ended == [("done", [])] and verdicts == [("seat.rested", "peer", "log only")]
     assert rings == [] and ia.load()["items"] == {}
+
+
+@pytest.mark.parametrize("target, ends, waited_on, phase, verdict", [
+    pytest.param(OC, transcript(T0, INPUT_TOO_LARGE), True, "failed", ("seat.failed", "peer", "at once"),
+                 id="opencode: the live error, Dan waits on its program: at once"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}}, True, "failed",
+                 ("seat.failed", "peer", "at once"), id="claude: Prompt is too long, waited on: at once"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(INTERRUPTED)}}, True, "attention",
+                 ("seat.stalled", "peer", "batch"), id="claude: an authorized interrupt, waited on: the batch"),
+    pytest.param(OC, transcript(T0, ABORTED, outcome="interrupted"), True, "attention",
+                 ("seat.stalled", "peer", "batch"), id="opencode: a turn OpenCode says was interrupted: the batch"),
+    pytest.param(OC, transcript(T0, INPUT_TOO_LARGE), False, "failed", ("seat.failed", "peer", "batch"),
+                 id="opencode: the live error of a program nobody waits on: the batch"),
+])
+def test_an_error_stop_of_a_program_dan_waits_on_rings_at_once_and_an_interrupt_does_not(
+        monkeypatch, target, ends, waited_on, phase, verdict):
+    """[ap:Q6S2S2], Dan: "That error should ring at once." Through the real classify path (the keeper's watches,
+    policy.classify over the shipped table, the inbox's real ring): a turn that ended on an error its backend recorded
+    (seat.failed) of a program Dan waits on goes to the primary at once, as its death would; a deliberate interrupt
+    (the host's own category, OpenCode's own idle outcome) stays attention in the batch, as does the error stop of a
+    program he does not wait on. Only a finish ends his wait: the mark stays."""
+    from engine.seats import policy
+    s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends, waited_on=waited_on)
+    ended, verdicts = told(s)
+    assert [p for p, _ in ended] == [phase] and verdicts == [verdict]
+    (ring,) = rings
+    assert (ring["kind"], ring["event"], ring["class"]) == (phase, verdict[0], verdict[2])
+    assert policy.waited_on(s.store, PROG) is waited_on
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):

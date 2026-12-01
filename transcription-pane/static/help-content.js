@@ -3354,7 +3354,7 @@ window.opcHelpContent = {
       why: [
         '**One wake answers many messages.** Every message that wakes the primary makes it read its whole conversation again, hundreds of thousands of tokens. One batch about every 15 minutes, answered in one reply with no tool call, turns many wakes into one. {{ib-batch|The batch}}',
         '**The inbox decides only what its halt bar clearly answers.** It settles bookkeeping and, best effort, rules on a halt its [[halt bar]] clearly answers, under your standing permission and labelled so. Everything in doubt goes to the primary: holding is the default. {{ib-sorts|What it settles}}',
-        '**Urgent things skip the wait:** a finish, HALT, question or death of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
+        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
         '**When it is not covering, messages go straight to the primary.** `oc.sh standing health` says whether it covers. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
       ],
     },
@@ -3558,10 +3558,10 @@ window.opcHelpContent = {
           {
             id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text "…"',
             in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
-            lives: 'A finish, HALT, question or death of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire.',
+            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire.',
             back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',
             fields: [
-              ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question or death goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
+              ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question, death or error stop goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
             ],
             fine: [
               '- Those and nothing else: everything else waits for the batch, even when it sounds important, and a message no row names goes in the batch.',
@@ -3876,7 +3876,7 @@ window.opcHelpContent = {
               ['`oc.sh standing stop inbox`', 'A stand-down, no successor (it ends no process); `oc.sh inbox_agent stop --session ID` is its shim.', 'The Manager'],
               ['`oc.sh standing health` · `holder inbox`', 'Every standing role\'s reading (covering · starting · overdue · stopped · unknown) · who holds the inbox now.', 'You; the Manager'],
               ['`oc.sh inbox_agent status`', 'covering · starting · overdue · stopped (exit 0 · 3 · 4 · 5); `--json`.', 'You; the Manager'],
-              ['`oc.sh standing delivery` · `wait-on "[ap:PROG]"`', 'The delivery table in words · the mark that you are waiting on a program, so its finish, HALT, question or death goes at once (`--clear` ends it).', 'Anyone · the Manager'],
+              ['`oc.sh standing delivery` · `wait-on "[ap:PROG]"`', 'The delivery table in words · the mark that you are waiting on a program, so its finish, HALT, question, death or error stop goes at once (`--clear` ends it).', 'Anyone · the Manager'],
               ['`oc.sh managers`', 'Its `Inbox:` line; `Programs ask:` naming it while it covers.', 'You; the Manager'],
               ['`oc.sh inbox_agent log` · `queue`', 'Its history · what the next batch carries.', 'Anyone'],
               ['`oc.sh inbox_agent watches` · `watch`', 'The engine\'s keeper and the programs it watches · one registered by hand.', 'You; the Manager'],
@@ -7372,7 +7372,7 @@ window.opcHelpContent = {
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
-        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question or death of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire. No other exceptions.'},
+        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire. No other exceptions.'},
       ]},
       {title: 'Program shapes', terms: [
         {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},

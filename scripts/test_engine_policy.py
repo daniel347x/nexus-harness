@@ -107,14 +107,14 @@ def test_the_shipped_table_holds_dans_ruling_and_says_it_in_words():
     assert table.window == 15 * 60 and table.path == policy.TABLE_PATH
     words = policy.render(table)
     assert words.splitlines()[0] == "**At once**, straight to the primary:"
-    for line in ("- a finish, HALT, question or death of a program Dan is waiting on (`oc.sh standing wait-on`), or of "
-                 "a critical one",
+    for line in ("- a finish, HALT, question, death or turn that ended on an error of a program Dan is waiting on "
+                 "(`oc.sh standing wait-on`), or of a critical one",
                  "- a message addressed to Dan (opening MESSAGE FOR DAN or For Dan), and an RTM question · halt",
                  "- the allocator's money warnings (paid overage possible, a banked click needed, spend near a limit "
                  "Dan set) and its runaway spike",
                  "- the tripwire",
                  "**In the batch**, within 15 minutes (the window, always):",
-                 "- every other finish, HALT, question, death or stall",
+                 "- every other finish, HALT, question, death, turn that ended on an error, or stall",
                  "- the allocator's other notices, and every other script's notice",
                  "- the hourly check-in's findings",
                  "**Log only**, never sent (`oc.sh inbox_agent log` shows it):"):
@@ -150,10 +150,11 @@ def test_an_unreadable_table_still_lets_everything_reach_the_manager(tmp_path, m
 # ---------------------------------------------------------------------------------------------- every row, by kind
 
 @pytest.mark.parametrize("kinds_, sender, program_class, expected", [
-    # at once: a finish, HALT, question or death of a program Dan waits on, or a critical one
+    # at once: a finish, HALT, question, death or error stop of a program Dan waits on, or a critical one
     ("socket.landed", None, "waited on", "at once"), ("socket.landed", None, "critical", "at once"),
     ("seat.halted", None, "waited on", "at once"), ("seat.halted", None, "critical", "at once"),
     ("seat.gone", None, "waited on", "at once"), ("seat.gone", None, "critical", "at once"),
+    ("seat.failed", None, "waited on", "at once"), ("seat.failed", None, "critical", "at once"),
     # at once: a message addressed to Dan, an RTM halt; the allocator's money warnings and runaway; the tripwire
     ("for-dan", "Conductor -002 of [ap:58NKE4]", None, "at once"), ("rtm-halt", "Conductor -001 of [ap:P]", None,
                                                                     "at once"),
@@ -161,8 +162,9 @@ def test_an_unreadable_table_still_lets_everything_reach_the_manager(tmp_path, m
     ("notice", "Sentinel tripwire", None, "at once"), ("notice", "Engine check", None, "at once"),
     # at once: the inbox's own: a held message of a program Dan waits on or a critical one; hold --urgent
     ("hold", None, "waited on", "at once"), ("hold", None, "critical", "at once"), ("urgent", None, None, "at once"),
-    # batch: every other finish, HALT, question, death or stall (a stall even of a program Dan waits on)
+    # batch: every other finish, HALT, question, death, error stop or stall (a stall even of a program Dan waits on)
     ("socket.landed", None, None, "batch"), ("seat.halted", None, None, "batch"), ("seat.gone", None, None, "batch"),
+    ("seat.failed", None, None, "batch"),
     ("seat.stalled", None, None, "batch"), ("seat.stalled", None, "waited on", "batch"), ("hold", None, None, "batch"),
     # batch: the allocator's other notices and every other script's notice; the check-in's findings
     ("wall", "Seat allocator", None, "batch"), ("spike", "Seat allocator", None, "batch"),
@@ -499,7 +501,7 @@ def test_symptom_3_a_finish_dan_waits_on_reaches_the_primary_at_once_and_ends_hi
     assert policy.waits(s.store) == []
     log = ia.render_log(ia.read_log(journal=False))
     assert "⏳ [ap:EU5RD2]: Dan's wait on it ends: its finish went at once (📥1)" in log
-    assert "⏳ [ap:EU5RD2]: Dan is waiting on it: its finish, HALT, question or death goes at once" in log
+    assert "⏳ [ap:EU5RD2]: Dan is waiting on it: its finish, HALT, question, death or error stop goes at once" in log
 
 
 def test_symptom_3_a_finish_nobody_waits_on_reaches_the_primary_within_fifteen_minutes_whatever_claude_reads(
@@ -704,5 +706,5 @@ def test_the_managers_listing_shows_the_mark_in_one_line(engine):
     state = inbox_state()
     state["standing"] = {"roles": {}, "keeper": None, "coverage": None, "waits": policy.waits(s.store)}
     lines = [line for line in oc_managers.render(state).splitlines() if line.startswith("Dan waits on:")]
-    assert lines == ["Dan waits on: [ap:EU5RD2] (since 2026-11-30 07:30 UTC) — each one's finish, HALT, question or "
-                     "death reaches the primary at once"]
+    assert lines == ["Dan waits on: [ap:EU5RD2] (since 2026-11-30 07:30 UTC) — each one's finish, HALT, question, "
+                     "death or error stop reaches the primary at once"]

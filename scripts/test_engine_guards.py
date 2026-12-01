@@ -208,8 +208,8 @@ def test_the_switchboard_imports_only_what_section_9_allows(planted, line):
 META_BANNED = ("engine.switchboard", "engine.door", "engine.keeper", "engine.seats", "oc_steer", "oc_launch",
                "oc_quick", "oc_relay", "oc_ask", "oc_seal", "oc_standing", "oc_inbox_agent", "oc_allocator_agent",
                "oc_timer", "oc_manager_fork", "oc_doorbell", "oc_send", "oc_pack")
-# oc_seat: its reads only (last_api_error reads the messages wait_phase returned), never a start path
-META_READS = {"oc_seat": {"wait_phase", "last_api_error", "socket_rows", "title_role"}}
+# oc_seat: its reads only (last_api_error and outcome_of read the messages wait_phase returned), never a start path
+META_READS = {"oc_seat": {"wait_phase", "last_api_error", "outcome_of", "socket_rows", "title_role"}}
 WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
                "uncomplete", "freeze", "unfreeze", "prompt", "send", "steer", "launch", "follow_up", "close",
                "interrupt", "resume", "fork", "start", "stop", "archive", "forget", "tag.batch", "add", "remove"}

@@ -369,22 +369,22 @@
     const ibTable=await (await fetch(new URL('../../config/delivery.toml',location.href))).text();
     const ibList=(row,key)=>JSON.parse((row.match(new RegExp('^'+key+' = (\\[.*\\])$','m'))||[,'[]'])[1]);
     const ibAtOnce=ibTable.split(/^\[\[row\]\]$/m).slice(1).filter(r=>/^class = "at once"$/m.test(r)).map(r=>[ibList(r,'kinds'),ibList(r,'senders'),ibList(r,'programs')].map(l=>l.join('+')).join('/')).join(' | ');
-    check('inbox: the delivery table read now has the 15-minute window and exactly the at-once rows the Help names (a program waited on or critical: its finish, HALT, question or death, and a message the inbox holds from it; a message for Dan or an RTM halt; the allocator\'s money and runaway notices; the tripwire; hold --urgent) ('+ibAtOnce+')',
+    check('inbox: the delivery table read now has the 15-minute window and exactly the at-once rows the Help names (a program waited on or critical: its finish, HALT, question, death or error stop, and a message the inbox holds from it; a message for Dan or an RTM halt; the allocator\'s money and runaway notices; the tripwire; hold --urgent) ('+ibAtOnce+')',
       /^window = "15m"/m.test(ibTable)&&
-      ibAtOnce==='socket.landed+seat.halted+seat.gone//waited on+critical | for-dan+rtm-halt// | money+runaway/Seat allocator/ | notice/Sentinel tripwire/ | hold//waited on+critical | urgent//');
-    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question or death; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire), each by its route, nothing else; unsure means hold; what it never does',
+      ibAtOnce==='socket.landed+seat.halted+seat.gone+seat.failed//waited on+critical | for-dan+rtm-halt// | money+runaway/Seat allocator/ | notice/Sentinel tripwire/ | hold//waited on+critical | urgent//');
+    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question, death or error stop; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire), each by its route, nothing else; unsure means hold; what it never does',
       has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/decides only what its \[\[halt bar\]\] clearly answers/,/holds everything in doubt for the primary/,/Holding is the default/)&&
       entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
       icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
       icmd('ib-s-halt')==='oc.sh inbox_agent rule N --text "…"'&&
       icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text "…" --recommends "…"'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text "…"'&&
-      has(ient('ib-s-urgent'),/A finish, HALT, question or death of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
+      has(ient('ib-s-urgent'),/A finish, HALT, question, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
         /addressed to you \(it opens `MESSAGE FOR DAN` or `For Dan`\)/,/`RTM question · halt`/,/money warnings \(paid overage possible, a banked click needed, spend near a limit you set\)/,
         /runaway spike/,/the tripwire/,/straight to the primary from their sender, whoever is on duty/,/goes at once by `hold` itself, `--urgent` or not/,
         /Those and nothing else/,/a message no row names goes in the batch/,/`oc\.sh standing delivery`/)&&!/wall|Those three/.test(ient('ib-s-urgent'))&&
-      has(inbox.glance.why[2],/Urgent things skip the wait/,/a finish, HALT, question or death of a program you are waiting on or of a critical one/,/a message for you or an RTM halt/,
+      has(inbox.glance.why[2],/Urgent things skip the wait/,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/a message for you or an RTM halt/,
         /the allocator's money warnings and runaway spike/,/the tripwire/,/Nothing else/)&&
-      has(terms.get('urgent').text,/a finish, HALT, question or death of a program you are waiting on or of a critical one/,/`RTM question · halt`/,/money warnings and runaway spike/,
+      has(terms.get('urgent').text,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/`RTM question · halt`/,/money warnings and runaway spike/,
         /the tripwire/,/`config\/delivery\.toml`/,/No other exceptions/)&&
       /Its money warnings and its runaway spike go straight to the primary/.test(ient('ib-r-allocator'))&&
       has(itable('ib-how').rows.map(r=>r.join(' ')).join('\n'),/Whether a message goes at once \*\*Code\*\*: the delivery table `config\/delivery\.toml`/,/goes straight to the primary\./)&&

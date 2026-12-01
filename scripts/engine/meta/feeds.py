@@ -322,11 +322,12 @@ class HostClaude:
     #   id=engine-meta@HostClaude.phase,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Claude's turn end as Meta reads it (spec VXED27 §6): the host's state record through oc_claude.seat_phase (gone when unknown to the host or archived; idle on its own background tasks is waiting); a turn end it reads done or attention whose newest turn ended on an error (oc_claude.turn_error: the newest input's receipt, read once at that turn end, or a wake-up's result on the record) is attention with the error among its reasons, the reason itself when the host said done ([ap:SWMJNK]). A receipt that cannot be read decides nothing.,
+    #   comment=Claude's turn end as Meta reads it (spec VXED27 §6): the host's state record through oc_claude.seat_phase (gone when unknown to the host or archived; idle on its own background tasks is waiting); a turn end it reads done or attention whose newest turn ended on an error (oc_claude.turn_error: the newest input's receipt, read once at that turn end, or a wake-up's result on the record) is failed, or attention when the host classified it an authorized interrupt, with the error among its reasons, the reason itself when the host said done ([ap:SWMJNK], [ap:Q6S2S2]). A receipt that cannot be read decides nothing.,
     # ]
     def phase(self, sid: str) -> tuple[str, list[str]]:
         """A turn end's phase and reasons. ``done`` and ``attention`` cost one more read, the newest input's receipt,
-        for how the turn ended: an error the host recorded is a stop without a next step, never ``done``."""
+        for how the turn ended: an error the host recorded is a stop without a next step, never ``done``: ``failed``,
+        or ``attention`` for an authorized interrupt (a deliberate stop)."""
         import oc_claude
         try:
             record = self._host()("state", execution_id=sid)
@@ -346,7 +347,8 @@ class HostClaude:
         if phase in ("done", "attention"):
             error = oc_claude.turn_error(self._receipt(sid, record), record)
             if error:   # the host's own attention reading (a halt, an escalation) stays first
-                return "attention", [*reasons, error]
+                how, line = error
+                return ("attention" if how == "interrupted" else "failed"), [*reasons, line]
         return phase, list(reasons)
 
     def _receipt(self, sid: str, record: dict) -> dict | None:
@@ -465,19 +467,21 @@ class ServerOpenCode:
     #   id=engine-meta@ServerOpenCode.phase,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=OpenCode's turn end as Meta reads it (spec VXED27 §6): oc_seat.wait_phase (gone on a 404, unknown when the server cannot be read; idle owning a running shell of its own is waiting); a done turn whose newest assistant message ended on an error (oc_seat.last_api_error, the one reader cmd_wait and info use, over the messages wait_phase already read: no second read) is attention, the error its reason ([ap:SWMJNK]).,
+    #   comment=OpenCode's turn end as Meta reads it (spec VXED27 §6): oc_seat.wait_phase (gone on a 404, unknown when the server cannot be read; idle owning a running shell of its own is waiting); a done turn whose newest assistant message ended on an error (oc_seat.last_api_error, the one reader cmd_wait and info use, over the messages wait_phase already read: no second read) is failed, or attention when the server's idle marker says the turn was interrupted (oc_seat.outcome_of: a deliberate stop), the error its reason ([ap:SWMJNK], [ap:Q6S2S2]).,
     # ]
     def phase(self, sid: str) -> tuple[str, list[str]]:
         """A turn end's phase and reasons, from one ``wait_phase`` read: a done turn that ended on an error (a
-        provider's refusal, a context overflow) is a stop without a next step, never ``done``."""
-        from oc_seat import last_api_error, wait_phase
+        provider's refusal, a context overflow) is a stop without a next step, never ``done``: ``failed``, or
+        ``attention`` when OpenCode itself says the turn was interrupted (a deliberate stop)."""
+        from oc_seat import last_api_error, outcome_of, wait_phase
         phase, messages, reason = wait_phase(sid)
         if phase == "running" and reason:
             return "waiting", [reason]
         reasons = [reason] if reason else []
         error = last_api_error(messages) if phase == "done" else None
         if error:
-            return "attention", [f"its turn ended on an error: {' '.join(error.split())}", *reasons]
+            how = "attention" if outcome_of(messages) == "interrupted" else "failed"
+            return how, [f"its turn ended on an error: {' '.join(error.split())}", *reasons]
         return phase, reasons
 
     def session(self, sid: str) -> dict | None:
