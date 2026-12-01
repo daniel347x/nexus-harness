@@ -5017,7 +5017,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Manager fork's one bell (the call's own and `wait --fork`, alias --forklift), on either runtime, deciding after the fork ends by launched_conductors. Launched nothing: rings now with its final message, a clean outcome on any ROUTE (STEERED pending files one inbox item as before); no final Result, or a failed wait, needs attention. One full program rings at its launch; one quick program by the doorbell (auto reads its RING line: NOW rings now, AT END waits through the inbox's own watch (inbox_claim_wait, claim_identity) or rings now when none covers; program also waits on the Conductor without an inbox); a refused claim takes that no-inbox path (headline and the Conductor's re-arm) when nothing watches the program any more; two or more ring once with every launch line. Raw codes, exact re-arms, remaining budget and handover checks kept; a failed launch lookup rings now with a warning line. Manager CLI notification normalization is outside this owner.,
+#   comment=Every Manager fork's one bell (the call's own and `wait --fork`, alias --forklift), on either runtime, deciding after the fork ends by launched_conductors. Launched nothing: rings now with its final message, a clean outcome on any ROUTE (STEERED pending files one inbox item as before); no final Result, or a failed wait, needs attention. One full program rings at its launch; one quick program by the doorbell (auto reads its RING line: NOW rings now, AT END waits through the inbox's own watch (inbox_claim_wait, claim_identity) or rings now when none covers; program also waits on the Conductor without an inbox); a refused claim takes that no-inbox path (headline and the Conductor's re-arm) when nothing watches the program any more; two or more ring once with every launch line. Raw codes, exact re-arms, remaining budget and handover checks kept; a failed launch lookup rings now with a warning line. Manager CLI notification normalization is outside this owner. Stage 1's mirrored row on the fork (engine.switchboard.waiting) is open while it waits, best-effort and quiet.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -5036,11 +5036,13 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     takes that no-inbox path when nothing watches its program any more (the engine silent, its watch closed: auto rings
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
     FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
+    from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     t0 = clock()
     doorbell = doorbell or DEFAULT_FORK_DOORBELL
     rearm = f"--fork {fork}{fork_flag(doorbell)} --max {max_s}"
     fork_form = f"{oc_doorbell.WAIT_ENDED}; a fork's doorbell is this form, not the plain wait above"
     bell = None
+    mirror = waiting(fork)
     try:
         if caller:
             bell = _ring_on(fork, caller, keep_others=keep_others, force=force)
@@ -5175,6 +5177,7 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             quick_result(cid, conductor["root"] if conductor["root"] != "?" else None)
         return rang(cid, code, wait=f"{cid} --max {max_s} --tail {FORK_RESULT_TAIL}")
     finally:
+        mirror.close()
         if bell:
             bell.disarm()
 
@@ -5186,7 +5189,7 @@ forklift_wait = fork_wait   # the older name
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Re-arm either runtime's SID socket or fork bell (--fork, alias --forklift) without forking: a Conductor fork's own bell (conductor_fork_wait, its account) or a Manager fork's (fork_wait); preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero.,
+#   comment=Re-arm either runtime's SID socket or fork bell (--fork, alias --forklift) without forking: a Conductor fork's own bell (conductor_fork_wait, its account) or a Manager fork's (fork_wait); preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero. A session wait keeps stage 1's mirrored row (engine.switchboard.waiting) open while it waits, best-effort and quiet; the socket and fork waits keep their own.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
@@ -5242,11 +5245,13 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
             return rang(f"the job on {label}", socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None),
                         wait=f'--socket "{label}" --max {oc_doorbell.WAKE_MAX}{flags}')
         rearm = f"{sid} --max {oc_doorbell.WAKE_MAX}" + (f" --tail {tail}" if tail != 1500 else "") + flags
-        if claude:
-            with claude_hints():
-                code = oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
-        else:
-            code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail)
+        from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
+        with waiting(sid):
+            if claude:
+                with claude_hints():
+                    code = oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
+            else:
+                code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail)
         if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
             quick_result(sid)
         return rang(sid, code, wait=rearm)
@@ -5311,15 +5316,16 @@ def _socket_quota() -> str | None:
 #   id=oc-seat@socket_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Recognizes a typed boom run before native-session routing, then keeps the existing session/subagent/note owners under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm, never completion.,
+#   comment=Recognizes a typed boom run before native-session routing, then keeps the existing session/subagent/note owners under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm, never completion. Stage 1's mirrored row on the socket (engine.switchboard.waiting) is open while it waits, best-effort and quiet.,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
     """Typed boom publication first, then the established socket cases under one absolute observer recovery budget."""
     from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, current_observation_budget,
                                       observer_recovery_budget)
+    from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     budget = current_observation_budget() or ObservationBudget(time.monotonic() + max_s, clock=time.monotonic)
     label = socket = oc_socket_wait.canonical(socket)        # `ap:JOB`, `[ap:job]` … all match the sessions' `[ap:JOB]`
-    with observer_recovery_budget(budget):
+    with waiting(socket), observer_recovery_budget(budget):
         typed = oc_socket_wait.boom_wait(socket, budget.remaining(), superseded=superseded, hint=SEAT_HINT)
         if typed is not None:
             return typed

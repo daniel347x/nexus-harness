@@ -564,7 +564,7 @@ class Meta:
     # ================================================================== the five questions (read-only)
 
     def session(self, id: str | None = None) -> SessionView:  # noqa: A002 — §3's name
-        sid = id or os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID")
+        sid = id or calling_session()
         if not sid:
             raise NoSuchSession("no session id given, and this process names none (CC_CONTEXT_EXECUTION_ID, "
                                 "OPENCODE_SESSION_ID)")
@@ -939,6 +939,12 @@ def _num(text):
         return float(text) if text not in (None, "") else None
     except ValueError:
         return None
+
+
+def calling_session() -> str | None:
+    """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID): the
+    one reading of "the caller" (``session(None)``, the Switchboard's waits)."""
+    return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID") or None
 
 
 def _core(value) -> str | None:

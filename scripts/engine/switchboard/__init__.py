@@ -3,7 +3,8 @@
 What a caller learns (the same from Python and from ``oc.sh switchboard``, ``scripts/oc_switchboard.py``):
 
     sb = Switchboard(store, seats, meta)          # Switchboard.open() on the live store
-    sb.watch(target, owner=None, program=None, group=None, by=None)   # a row that outlives its waiter
+    sb.watch(target, owner=None, program=None, group=None, by=None, mirror=False)   # a row that outlives its waiter
+    with waiting(target, by=None): …              # one oc_seat.sh wait's own mirrored row (§18), best-effort, quiet
     sb.commit(program, after=, start=, agent=, command="quick", by=)  # a commitment armed on the watch of `after`
     sb.confirm(id, by=) · sb.cancel(id, by=, why=) · sb.resume(id, ruling=, by=)
     sb.status(program=None, since=None, mirror=False)
@@ -29,7 +30,7 @@ from . import rules as _rules
 from . import watches
 from .watches import cause
 
-__all__ = ["Switchboard", "cause", "SwitchboardError"]
+__all__ = ["Switchboard", "cause", "SwitchboardError", "waiting"]
 
 CURSOR_SCHEMA = ("sb.cursor", (("CREATE TABLE sb_cursor(name TEXT PRIMARY KEY, value TEXT, at REAL NOT NULL)",),))
 SWITCH_SCHEMA = ("sb.switch", (("CREATE TABLE sb_switch(scope TEXT PRIMARY KEY, off INTEGER NOT NULL DEFAULT 0, "
@@ -95,13 +96,14 @@ class Switchboard:
     # ================================================================== the verbs
 
     def watch(self, target: str, *, owner: str | None = None, program: str | None = None, group: str | None = None,
-              by: str | None = None, now: float | None = None) -> dict:
+              by: str | None = None, mirror: bool = False, now: float | None = None) -> dict:
         """'Wake my seat when this ends': a row that outlives its waiter. Stage 1 (a program not opted in) mirrors it:
-        the pass records what it would have done and wakes nobody."""
+        the pass records what it would have done and wakes nobody. ``mirror``: a waiter's own row (``oc_seat.sh
+        wait``, §18; ``target`` a session or a socket ``[ap:S]``), mirrored in every stage: its waiter wakes itself."""
         ensure(self.store)
         owner = owner or self.owner_of(by)
-        program = program or self._program_of(target)
-        mode = "deliver" if self.opted_in(program) else "mirror"
+        program = program or self._program_of(target, by)
+        mode = "mirror" if mirror or not self.opted_in(program) else "deliver"
         return watches.open_row(self.store, target=target, program=program, owner=owner, mode=mode, group=group,
                                 by=by, now=now)
 
@@ -269,7 +271,7 @@ class Switchboard:
         rule = self.rules.rules.get("doorbell")
         said = []
         for w in watches.live(self.store):
-            if w.get("owner") == watches.MANAGER or w.get("target") != e.get("session") or rule is None:
+            if watches.on_duty(w) or rule is None or not _waits_on(w, e):
                 continue
             why = ("mirrored (stage 1)" if w.get("mode") == "mirror" else
                    "switched off" if self.switch(w.get("program"))["off"] else "delivery is stage 2's (S1)")
@@ -416,7 +418,7 @@ class Switchboard:
         said = []
         for w in watches.live(self.store):
             target = w.get("target")
-            if not target or w.get("owner") != watches.MANAGER or (w.get("mark") or {}).get("hang_rang"):
+            if not target or not watches.on_duty(w) or (w.get("mark") or {}).get("hang_rang"):
                 continue
             if now - self.hang_checked.get(target, 0) < death.HANG_EVERY:
                 continue
@@ -461,9 +463,15 @@ class Switchboard:
                        (scope, off, by, time.time() if now is None else now, why))
         return self.switch(program)
 
-    def _program_of(self, target: str) -> str | None:
+    def _program_of(self, target: str, by: str | None = None) -> str | None:
+        """A watch's program: its target session's; for a socket ``[ap:S]`` its waiter's (Meta's index, never a note
+        read for a row)."""
         try:
-            return self.meta.session(target).program if self.meta is not None else None
+            if self.meta is None:
+                return None
+            if _core(target):
+                return self.meta.session(by).program if by else None
+            return self.meta.session(target).program
         except Exception:  # noqa: BLE001
             return None
 
@@ -496,3 +504,56 @@ class Switchboard:
         return {"waits": len(rows), "would_have_woken": sum(1 for w in rows if w["id"] in woke), "matched": matched,
                 "rows": [{"id": w["id"], "target": w.get("target"), "owner": w.get("owner"), "opened": w["opened_at"],
                           "closed": w.get("closed_at"), "would_wake_at": woke.get(w["id"])} for w in rows]}
+
+
+def _waits_on(w: dict, e: dict) -> bool:
+    """A watch waits on this event's session: its target is the session, or (a socket wait's row) ``[ap:S]`` is the
+    socket that session is on (Meta's ``subject``, a bare core)."""
+    core = _core(w.get("target"))
+    return w.get("target") == e.get("session") or bool(core and core == str(e.get("subject") or "").upper())
+
+
+class Waiting:
+    """One wait's mirrored row (``waiting``): ``row`` (None when the engine kept none) and ``close()``, which closes it
+    once, quietly, on a store opened for that moment (the wait holds no store open while it waits). Usable as a
+    context manager."""
+
+    def __init__(self, row: dict | None = None):
+        self.row = row
+
+    def close(self) -> None:
+        row, self.row = self.row, None
+        if row is None:
+            return
+        try:
+            with Store.open() as store:
+                watches.close_row(store, row["id"])
+        except Exception:  # noqa: BLE001 — never a reason a wait returns differently: housekeeping closes it later
+            pass
+
+    def __enter__(self) -> "Waiting":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+# @beacon[
+#   id=engine-sb@waiting,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Stage 1's row for one oc_seat.sh wait (spec VXED27 §18): a mirrored watch on the wait's target (a session, or a socket [ap:S]), owner the caller's address (by, else the calling session, through Meta), opened as the wait starts and closed by the returned Waiting when it returns, whatever it returns; the pass records the wake it would have made and wakes nobody. Best-effort and quiet: no engine store (never created by a wait), or one that cannot be read or written, leaves the wait exactly as it was.,
+# ]
+def waiting(target: str | None, *, by: str | None = None) -> Waiting:
+    """Open ``target``'s mirrored row for one wait (§18) → a ``Waiting`` to close when the wait returns. Nothing is
+    printed or raised: a wait without the engine is exactly the wait it was."""
+    try:
+        from ..meta import Meta, calling_session
+        from ..store import default_path
+        if not target or not default_path().exists():
+            return Waiting()
+        with Store.open() as store:
+            return Waiting(Switchboard(store, None, Meta(store)).watch(target, by=by or calling_session(),
+                                                                         mirror=True))
+    except Exception:  # noqa: BLE001 — the row is stage 1's record of the wait, never a condition of it
+        return Waiting()

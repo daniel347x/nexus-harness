@@ -157,7 +157,8 @@ def _view(doc: dict, s) -> dict:
     write raises TypeError or AttributeError): a watch is written through this module's watch verbs or
     engine.switchboard.watches.update, never through the queue's transaction."""
     from engine.switchboard import watches
-    return {**{k: doc[k] for k in QUEUE_KEYS}, "watches": _frozen({w["key"]: w for w in watches.live(s.store)})}
+    return {**{k: doc[k] for k in QUEUE_KEYS}, "watches": _frozen({w["key"]: w for w in watches.live(s.store)
+                                                                    if watches.on_duty(w)})}
 
 
 def load(state_dir=None) -> dict:
@@ -943,6 +944,8 @@ def watch_report() -> dict:
     running, why = keeper_alive()
     rows = []
     for w in _watches().live(seats().store):
+        if not _watches().on_duty(w):   # a wait's mirrored row is the Switchboard's (oc.sh switchboard status)
+            continue
         rows.append({**{k: w.get(k) for k in ("key", "program", "target", "state", "rings", "rang_at", "last_item",
                                               "added_at", "by", "conductor", "kind", "owner")},
                      "waiting": w.get("state") == "open" and running,

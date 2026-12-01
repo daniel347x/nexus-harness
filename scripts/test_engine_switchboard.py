@@ -338,6 +338,29 @@ def test_a_mirrored_wait_records_what_it_would_have_done_and_wakes_nobody():
     assert [k for k in kinds(store) if k[1] == "wake"] == [("action.done", "wake", "would", True)]
 
 
+def test_a_waits_own_row_is_mirrored_in_every_stage_and_never_taken_for_the_manager_on_dutys():
+    """§18 beside unit 1's rows: a wait's own row (oc_seat.sh wait, through waiting) is mirrored even in an opted-in
+    program (its waiter wakes itself); a Manager's (owner manager, like unit 1's) is never re-registered, found or
+    claimed as the Manager on duty's; a socket wait's row ([ap:S]) is matched by the socket its session ends on."""
+    sb, store, meta, seats = board()
+    with store.write("sb") as tx:
+        tx.execute("INSERT INTO sb_switch(scope, off, opted_in, by, at, why) VALUES ('PROG01', 0, 1, 'test', ?, 'in')",
+                   (T0,))
+    assert sb.watch("ses_x", owner=f"conductor:{P}", program=P, by=COND, now=T0)["mode"] == "deliver"   # the verb
+    mine = sb.watch(COND, owner="manager", program=P, by="cc-manager", mirror=True, now=T0)   # a Manager waits on it
+    sock = sb.watch(S, owner=f"conductor:{P}", program=P, by=COND, mirror=True, now=T0)       # a socket wait
+    assert (mine["mode"], sock["mode"]) == ("mirror", "mirror")
+    duty, already, _ = W.register(store, key=P, target=COND, program=P, conductor=True, now=T0 + 1)   # unit 1's
+    assert duty["id"] not in (mine["id"], sock["id"]) and not already and duty["mode"] == "deliver"
+    assert W.find(store, COND)["id"] == duty["id"]
+    assert W.set_claim(store, COND, {"pid": 1, "fork": "f"}, program=P)[0]["id"] == duty["id"]
+    assert [w["id"] for w in W.live(store) if W.on_duty(w)] == [duty["id"]]
+    ended(store, "ses_worker", subject="WORK01")                  # a session on the waited socket ends
+    sb.step(T0 + 2)
+    assert seats.delivered == [] and [k for k in kinds(store) if k[1] == "wake"] == [("action.done", "wake", "would",
+                                                                                     True)]
+
+
 def test_the_off_switch_stops_starts_and_conductor_wakes_never_the_managers_alerts():
     runs = []
     sb, store, meta, seats = board(admission=lambda c: (True, "lines 2"), sessions_on=lambda s: [],

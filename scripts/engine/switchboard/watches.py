@@ -11,7 +11,8 @@ What a caller learns:
   word, or in doubt (§15.3). The watches never look at a session themselves and never write ``steer.arrived``.
 - The rows (``sb_watches``, owner ``manager``): ``register`` (every Conductor start, whether or not the inbox covers),
   ``close``, ``find``, ``live``, ``update``; a fork doorbell's claim on a row (``set_claim``, ``drop_claim``,
-  ``lapse_claims``); a waiter's row (``open_row``, ``close_row``).
+  ``lapse_claims``); a waiter's row (``open_row``, ``close_row``). ``on_duty(w)``: unit 1's rows (owner ``manager``,
+  delivered), the only ones these watches ring, re-register, find or claim: a mirrored row is the doorbell rule's.
 - ``cause(stamp)``: a send stamp → relay · ask · dan · manager · resume · notice · peer · unknown (Meta's rule).
 - ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff).
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
@@ -85,6 +86,12 @@ def view(row) -> dict:
             "mark": _load(row["mark"]) or {}, "mode": extra.get("mode") or "deliver", "rule": extra.get("rule")}
 
 
+def on_duty(w: dict) -> bool:
+    """Unit 1's Manager-on-duty watch: owner ``manager``, delivered. A mirrored row with the same owner (a Manager's
+    own wait, §18; the watch verb's in stage 1) is the doorbell rule's to read, never rung or re-registered here."""
+    return w.get("owner") == MANAGER and w.get("mode") != "mirror"
+
+
 def live(store: Store) -> list[dict]:
     """The live watches (open or rang), oldest first."""
     ensure(store)
@@ -92,13 +99,15 @@ def live(store: Store) -> list[dict]:
 
 
 def find(store: Store, handle, *, live_only: bool = True) -> dict | None:
-    """A watch by its key, its target session or its program (a root handle or core); the live one first."""
+    """A Manager-on-duty watch by its key, its target session or its program (a root handle or core); the live one
+    first. A mirrored row (a wait's own) is never found here: the inbox's verbs and claims are on-duty watches'."""
     ensure(store)
     h = str(handle or "").strip().strip("`'\"")
     if not h:
         return None
     core = _core(h)
-    rows = [view(r) for r in store.read("SELECT * FROM sb_watches ORDER BY (state = 'closed'), opened_at DESC, id DESC")]
+    rows = [w for w in (view(r) for r in store.read("SELECT * FROM sb_watches ORDER BY (state = 'closed'), "
+                                                    "opened_at DESC, id DESC")) if on_duty(w)]
     if live_only:
         rows = [w for w in rows if w["state"] in LIVE]
     return (next((w for w in rows if w["key"] == h), None) or next((w for w in rows if w["target"] == h), None)
@@ -131,7 +140,7 @@ def update(store: Store, watch_id: int, **fields) -> dict | None:
 #   id=engine-sb@register,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Registers one watch (§15.1), owner the address manager, resolved when it rings: every Conductor start registers its program's watch whether or not the inbox covers. One live row per key (a Conductor's program, else the session): an open one on the same target is reused, a rang one opens again on the new run (its last facts kept, so the same Result never rings twice), a program's watch follows a new Conductor id. → (watch, already, reopened).,
+#   comment=Registers one watch (§15.1), owner the address manager, resolved when it rings: every Conductor start registers its program's watch whether or not the inbox covers. One live row per key (a Conductor's program, else the session): an open one on the same target is reused, a rang one opens again on the new run (its last facts kept, so the same Result never rings twice), a program's watch follows a new Conductor id; a mirrored row (a wait's own) is never reused. → (watch, already, reopened).,
 # ]
 def register(store: Store, *, key: str, target: str | None, program: str | None, socket: str | None = None,
              conductor: bool = False, by: str | None = None, owner: str = MANAGER,
@@ -139,8 +148,8 @@ def register(store: Store, *, key: str, target: str | None, program: str | None,
     ensure(store)
     now = time.time() if now is None else now
     with store.write("sb") as tx:
-        rows = [view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang') AND owner=?",
-                                            (MANAGER,)).fetchall()]
+        rows = [view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang') AND owner=? "
+                                            "AND mode <> 'mirror'", (MANAGER,)).fetchall()]
         same = next((w for w in rows if w["key"] == key or (target and w["target"] == target)
                      or (conductor and w.get("conductor") and program and _core(w["program"]) == _core(program))), None)
         if same is not None:
@@ -200,7 +209,8 @@ def set_claim(store: Store, handle, claim: dict, *, program: str | None = None) 
     """A fork doorbell's claim on a live watch's next stop (a newer claim replaces an older one) → (watch, previous)."""
     ensure(store)
     with store.write("sb") as tx:
-        rows = [view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang')").fetchall()]
+        rows = [w for w in (view(r) for r in tx.execute("SELECT * FROM sb_watches WHERE state IN ('open','rang')")
+                                                      .fetchall()) if on_duty(w)]
         h, core = str(handle or "").strip(), _core(program)
         w = (next((w for w in rows if w["key"] == h or w["target"] == h), None)
              or next((w for w in rows if core and _core(w["program"]) == core), None))
@@ -320,7 +330,7 @@ class Watches:
         report: dict = {"did": [], "errors": []}
         taken = [e for e in events if e.get("kind") in TAKEN]
         for w in live(self.store):
-            if w.get("owner") != MANAGER:
+            if not on_duty(w):
                 continue
             try:
                 said = self._one(w, taken, now, world)
@@ -345,7 +355,7 @@ class Watches:
         old = now - KEEP_DAYS * 86400
         closed = 0
         for w in live(self.store):
-            if w.get("owner") != MANAGER and w.get("mode") == "mirror":
+            if w.get("mode") == "mirror":
                 last = float(w.get("opened_at") or 0)   # a waiter's row its waiter never closed (a killed wait)
                 if last < now - 86400:
                     update(self.store, w["id"], state="closed", closed_at=now)
