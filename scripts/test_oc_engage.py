@@ -221,6 +221,22 @@ def test_an_unreadable_source_is_unknown_never_a_guess(host):
     assert moves(blind)["ask"]["open"]   # an unknown room never closes a move
 
 
+def test_the_workers_are_metas_members_never_a_title_rule_of_engages_own(host):
+    """M4 (spec VXED27 §5): the card's sessions are Meta's members of the program (program(p).members, through the
+    real Meta), each read from the NOW window. A session whose title leads with the program's handle while its launch
+    stamp names another program is that program's (§4: the title only corroborates), so it is no worker here; with Meta
+    unread the workers are unknown, never a guess."""
+    stray = session("ses_stray0001", f"{PROG} ▸ stray", socket="[ap:SOCK09]", program="[ap:OTHER1]", updated=10)
+    win = window(*standard_window().claude, *standard_window().sessions, stray)
+    card = card_for(look(), win)
+    assert [w["session"] for w in card["workers"]] == [WORK, HELP]
+    blind = e.build_card(look(), win, rooms=Rooms(), questions=lambda uuid: [], view=None, view_error="no store")
+    assert blind["workers"] == [] and blind["workers_unknown"] == "Meta could not answer (no store)"
+    lines = e.card_lines(blind)
+    assert "workers: unknown (Meta could not answer (no store))" in lines
+    assert "conductor: unknown · Meta could not answer (no store)" in lines
+
+
 def test_a_conductor_past_its_land_by_line_is_neither_asked_nor_offered(host):
     card = card_for(look(), window(session(COND, f"{PROG}-003 · x", updated=9)), rooms=Rooms({COND: FULL}))
     m = moves(card)

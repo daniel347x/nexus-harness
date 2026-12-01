@@ -21,8 +21,10 @@ Each source is read once; one that cannot be read shows `unknown` with its reaso
             note's live registry rows, quick_state, seal pointer and policy.job (oc_seal_status.parse_root).
   seal      oc_seal_status.sealed_now: the seal index, else the note the root pointer names.
   card      the root's 📇 Card child (cache-only), else the Library's local copy (program_cards).
-  sessions  the NOW inventory, once for every program (oc_view_now.window_inventory: both backends, any age, one fast
-            Claude host attempt). Workers are the program's other sessions still there, newest first.
+  sessions  which sessions are the program's: Meta's members (program(p).members, from its index, as the Conductor
+            below), each read from the NOW inventory, once for every program (oc_view_now.window_inventory: both
+            backends, any age, one fast Claude host attempt). Workers are the members still there other than its
+            Conductors, newest first; Meta unread: unknown.
   conductor Meta's one answer, from its index (engage only shows; each command it prints decides again when it runs):
             the newest OPEN registry row whose session is live, UNKNOWN while an open row's backend cannot be read
             (engine.meta.rules.acting_conductor, R9). On the host or the server it is mid-turn, background or idle
@@ -213,22 +215,6 @@ def room_of(reading: dict | None, why: str = "") -> dict:
 
 
 # ----------------------------------------------------------------------------- the sessions
-
-def program_sessions(window, ap: str) -> list[dict]:
-    """The program's sessions in the window, either backend: its handle in the title, or its program in the metadata."""
-    from oc_ask import program_key
-    key = program_key(ap)
-    out = []
-    every = {s.get("id"): s for s in [*(getattr(window, "claude", None) or []), *(getattr(window, "sessions", None) or [])]
-             if isinstance(s, dict)}   # every Claude session the host knows, idle ones included, then the window's
-    for session in every.values():
-        md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-        title = str(session.get("title") or "")
-        mine = program_key(md.get("program")) == key or title.lstrip().upper().startswith(ap.upper())
-        if mine and session.get("id"):
-            out.append(session)
-    return out
-
 
 def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
     """(mid-turn | background | idle | gone | unknown, why) for one session the window may or may not hold."""
@@ -500,7 +486,7 @@ def moves_of(card: dict) -> list[dict]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest open registry row whose session is live; with nobody home the newest open row reads gone, even while its row says running; UNKNOWN while a backend cannot be read), its workers with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
+#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest open registry row whose session is live; with nobody home the newest open row reads gone, even while its row says running; UNKNOWN while a backend cannot be read), its workers (Meta's members of the program, program(p).members, each read from the NOW inventory; unknown when Meta could not answer) with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None) -> dict:
@@ -508,14 +494,20 @@ def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: 
     Meta's ProgramView of the program (None, with `view_error`, when Meta could not answer)."""
     from oc_view_research import company_facing
     rooms = rooms or Rooms()
-    sessions = program_sessions(window, look["ap"]) if window is not None else []
-    conductor = conductor_card(view, look, window, sessions, rooms, view_error)
+    # every Claude session the host knows, idle ones included, then the window's; the program's are Meta's members
+    every = {s.get("id"): s for s in [*(getattr(window, "claude", None) or []), *(getattr(window, "sessions", None) or [])]
+             if isinstance(s, dict) and s.get("id")}
+    members = set(view.members) if view is not None else set()
+    sessions = [s for sid, s in every.items() if sid in members]
+    conductor = conductor_card(view, look, window, list(every.values()), rooms, view_error)
     if window is None and window_error:
         conductor["why"] = window_error
-    workers, more = workers_of(look, window, sessions, rooms) if window is not None else ([], 0)
+    unknown = window_error if window is None else (None if view is not None else
+                                                   f"Meta could not answer ({view_error or 'not read'})")
+    workers, more = workers_of(look, window, sessions, rooms) if window is not None and view is not None else ([], 0)
     card = {"handle": look["ap"], "uuid": look.get("uuid"), "title": look["title"], "kind": look["kind"],
             "root": "archived" if look["archived"] else "live", "sealed": look["seal"], "conductor": conductor,
-            "workers": workers, "workers_more": more, "workers_unknown": window_error if window is None else None,
+            "workers": workers, "workers_more": more, "workers_unknown": unknown,
             "card": look.get("card") or {"parts": None, "source": "unknown", "error": "not read"},
             "job": look.get("job"), "company_facing": company_facing(look["ap"], look.get("uuid"))}
     card["state"] = state_of(look, conductor)
@@ -550,8 +542,8 @@ def card_lines(card: dict) -> list[str]:
     """§2.8's lines, in its order."""
     c = card["conductor"]
     lines = [f"{card['handle']} · {crop(card['title'], 160)} · {card['kind']}", f"state: {card['state']['text']}"]
-    if c["status"] == "none":
-        lines.append(f"conductor: none · {c['why']}")
+    if c.get("session") is None:   # none, or unknown with no session to name (Meta could not answer)
+        lines.append(f"conductor: {c['status']} · {c['why']}")
     else:
         tail = c["room"]["text"] if c.get("room") else c["why"]
         lines.append(f"conductor: {c['session']} · -{c['number']:03d} · {c['status']} · {tail}"
