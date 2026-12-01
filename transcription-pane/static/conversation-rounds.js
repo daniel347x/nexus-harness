@@ -1,6 +1,7 @@
 /* The one Rounds owner of a conversation view (C6 → C5): its membership is the model's resident rows as round items from
    their C2 facts, its reads the round-reads store the conversation watches, its ledger the shared engine's. The desktop
-   viewer and both Programs shells feed it, and nothing else does. Pure: no DOM, timer, storage or request of its own. */
+   viewer and both Programs shells feed it, and nothing else does. Mark all read captures the tap boundary and writes
+   through the existing round-reads client; no DOM, timer, storage or request of its own. */
 (function (root) {
   'use strict';
   // The row projection, read lazily: the browser's loaded conversation-row.js, else the module beside this file.
@@ -26,7 +27,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): membership and exact order facts from the model's rows, patch-derived changed stretches consumed by one shared-engine pass, the round-reads store and ledger; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, ordinary fallback, retained on failure and retried, no cap), its certified totals and a Programs row's count; empty indexing or validating pages, or empty pages saying rows are ahead, stay partial and resume at the next existing start or refresh.,
+  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read (known keys in the tap turn then serial older discovery); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -35,6 +36,8 @@
     let orderFacts = null, positions = new Map(), sent = null, seam = null, placeable = true;
     const changed = new Set(), removed = new Map();
     const outlines = new Map(), outlineState = new WeakMap();
+    let lastLedger = null, lastLedgerKey = null, operationId = 0;
+    const running = new Set(), operationState = new WeakMap();
     let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null, latestCoverage = null;
     const count = {value: null, partial: true, refreshing: false, unsupported: false,
       sig: undefined, revision: null, counted: null, reads: null, peekAt: null, failedAt: null};
@@ -247,7 +250,108 @@
       latestReads = !!store; latestTotal = ledger.total;
       latestCoverage = {items: current, view, epoch: run.epoch};
       if (viewerComplete()) retainedTotal = latestTotal;
+      lastLedger = ledger; lastLedgerKey = d.key.join('|');
+      for (const op of running) pump(op, ledger);
       return ledger;
+    }
+    // Only read-key identity survives an epoch or binding renewal. When the boundary has gone, raw reply time
+    // is the fallback; a missing time is never evidence that an entry preceded the tap.
+    function discoveryKeys(op, ledger) {
+      if (!ledger || lastLedgerKey !== op.key) return [];
+      const rows = ledger.rounds, at = rows.findIndex(entry => entry.info.readKey === op.witness.boundaryReadKey);
+      return (at >= 0 ? rows.slice(0, at + 1) : rows.filter(entry =>
+        entry.info.readTime != null && op.witness.boundaryReadTime != null &&
+        entry.info.readTime <= op.witness.boundaryReadTime))
+        .filter(entry => entry.read === false && typeof entry.info.readKey === 'string' && !op.sent.has(entry.info.readKey))
+        .map(entry => entry.info.readKey);
+    }
+    function advance(op) {
+      const state = operationState.get(op), inFlight = op.chunks.some(chunk => chunk.state === 'inFlight');
+      if (op.status === 'running') {
+        const key = descriptor()?.key.join('|'), store = key === op.key ? reads() : null;
+        const o = key === op.key ? outline() : null;
+        if (key !== op.key || store && store.session() !== op.witness.sessionKey) {
+          op.status = 'stopped'; op.reason = 'left';
+        } else if (o?.state === 'failed') {
+          op.status = 'stopped'; op.reason = 'outline';
+        } else if (!inFlight && lastLedgerKey === op.key && lastLedger &&
+          !lastLedger.rounds.some(entry => entry.info.readKey === op.witness.boundaryReadKey) &&
+          op.witness.boundaryReadTime == null) {
+          op.status = 'stopped'; op.reason = 'boundary';
+        } else if (!inFlight && o?.state === 'completeThrough' && !discoveryKeys(op, lastLedger).length) {
+          op.status = op.rejected ? 'stopped' : 'done'; op.reason = op.rejected ? 'rejected' : null;
+        }
+      }
+      if (op.status !== 'running') {
+        running.delete(op);
+        if (!inFlight) state.resolve({marked: op.marked, status: op.status, reason: op.reason});
+      }
+    }
+    function sendChunk(op, store, keys, discovering = false) {
+      const state = operationState.get(op);
+      if (discovering) state.discovering = true;
+      for (const key of keys) op.sent.add(key);
+      const chunk = {keys, promise: null, receipt: null, state: 'inFlight'};
+      op.chunks.push(chunk);
+      // Issue the setter now, not from a promise callback: it captures the watched session synchronously.
+      // Register the in-flight chunk first: the client's optimistic notification can synchronously pump the owner.
+      const promise = chunk.promise = store.setMany(Object.fromEntries(keys.map(key => [key, true])));
+      const settled = () => {
+        if (discovering) state.discovering = false;
+        advance(op);
+        pump(op, lastLedger);
+      };
+      promise.then(receipt => {
+        chunk.receipt = receipt;
+        const parts = receipt?.chunks || [];
+        op.marked += parts.filter(part => part.state === 'confirmed').reduce((n, part) => n + part.keys.length, 0);
+        op.uncertain ||= parts.some(part => part.state === 'uncertain');
+        op.rejected += receipt ? parts.filter(part => part.state === 'rejected').reduce((n, part) => n + part.keys.length, 0) : keys.length;
+        chunk.state = parts.some(part => part.state === 'uncertain') ? 'uncertain' :
+          !receipt || parts.some(part => part.state === 'rejected') ? 'rejected' : 'confirmed';
+        settled();
+      }, () => {
+        chunk.state = 'rejected'; op.rejected += keys.length;
+        settled();
+      });
+    }
+    function pump(op, ledger) {
+      advance(op);
+      if (op.status !== 'running' || operationState.get(op).discovering) return;
+      const store = reads();
+      if (!store || store.session() !== op.witness.sessionKey) return;
+      const keys = discoveryKeys(op, ledger).slice(0, 2000); // marks.js BATCH (not exported).
+      if (keys.length) sendChunk(op, store, keys, true);
+      advance(op);
+    }
+    // @beacon[
+    //   id=opc-conversation@markAllRead,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Captures the ledger's newest read-key boundary and session at the tap; submits every known unread key synchronously in marks-client batches then discovers older keys serially through that boundary, with truthful completion and no outline wait.,
+    // ]
+    function markAllRead({button = null} = {}) {
+      const store = reads(), d = descriptor(), ledger = lastLedger;
+      if (!store || !d || !ledger || lastLedgerKey !== d.key.join('|')) return null;
+      const key = d.key.join('|'), existing = [...running].find(op => op.key === key);
+      if (existing) return existing;
+      const boundary = ledger.rounds.findLast(entry => typeof entry.info.readKey === 'string');
+      if (!boundary) return null;
+      const witness = {sessionKey: store.session(), boundaryReadKey: boundary.info.readKey,
+        boundaryReadTime: boundary.info.readTime ?? null};
+      const keys = ledger.rounds.filter(entry => entry.read === false && typeof entry.info.readKey === 'string')
+        .map(entry => entry.info.readKey);
+      let resolve;
+      const done = new Promise(yes => { resolve = yes; });
+      const op = {id: 'u27-op-' + (++operationId), witness, key, chunks: [], sent: new Set(keys),
+        status: 'running', reason: null, marked: 0, uncertain: false, rejected: 0, button, done};
+      operationState.set(op, {resolve, discovering: false});
+      running.add(op);
+      // marks.js BATCH is 2000 and is not exported. Submit ALL known groups in this synchronous tap turn:
+      // deferring even a later group would let a watch change drop its keys.
+      for (let at = 0; at < keys.length; at += 2000) sendChunk(op, store, keys.slice(at, at + 2000));
+      pump(op, ledger);
+      return op;
     }
     function total() {
       const d = descriptor();
@@ -309,7 +413,7 @@
         if (count.value !== before) host.changed?.();
       }
     }
-    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh,
+    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh, markAllRead,
       reset() { cleared = true; sent = seam = null; placeable = false; }, dispose() { off?.(); }});
   }
 
