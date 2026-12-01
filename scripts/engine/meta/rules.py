@@ -16,7 +16,7 @@ The authority table (§4), and the function that decides each row:
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
 | its role | the launch stamp's codebook row, one map to display groups | ``ROLE_GROUPS``, ``role_group`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
-| its socket, line and leg | the launch stamp's socket; the line from the socket's title through one parser | ``parse_title`` |
+| its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line from the socket's title through one parser | ``session_socket``, ``parse_title`` |
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
 | a socket's landing marks | its newest marker line and its landed section's ``For the human →`` pointer | ``socket_marks`` |
 | a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
@@ -77,6 +77,34 @@ def socket_core(handle) -> str | None:
     prefix, a UUID) names none, never every session (``Meta.socket``, ``oc_meta.on_sockets``)."""
     m = re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(program_handle(handle) or handle or ""))
     return m.group(1).upper() if m else None
+
+
+# The derived rung for unstamped history (ruling [ap:72T3YU]): a seat prompt names its worker clause first, then its
+# socket ("then read [ap:S]"), or says "socket … [ap:S]", or "read [ap:S]"; the clause is never taken for the socket.
+PROMPT_SOCKET = (re.compile(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", re.I),
+                 re.compile(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", re.I),
+                 re.compile(r"\bread\s+(\[ap:[A-Z0-9]+\])", re.I))
+
+
+# @beacon[
+#   id=engine-meta@session_socket,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A session's socket by §4's row (its socket, line and leg): its launch stamp's socket as written (an [ap:] handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names (PROMPT_SOCKET: "then read [ap:S]", "socket … [ap:S]", "read [ap:S]"), marked derived. → (handle or None, derived). The boom's worker accounts read it over the session and messages they hold (oc_view_reports).,
+# ]
+def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
+    """A session's socket (§4 "its socket, line and leg"): its launch stamp's ``socket`` as written (an ``[ap:…]``
+    handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names, marked
+    derived. → (the handle or None, derived)."""
+    stamped = program_handle(metadata(session).get("socket"))
+    if stamped:
+        return stamped, False
+    text = str(first_prompt or "")
+    for pattern in PROMPT_SOCKET:
+        found = pattern.search(text)
+        if found:
+            return program_handle(found[1]), True
+    return None, False
 
 
 def title_program(session):

@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search", "role", "bysocket", "nowkind", "findkind")
+           "search", "role", "bysocket", "nowkind", "findkind", "workersocket")
 
 
 def _at(ts) -> str:
@@ -289,6 +289,39 @@ def _kind_read(meta) -> dict:
     return _KIND
 
 
+_WORKERS: list = []
+
+
+def _workers_read():
+    """The ``workersocket`` compare's inventory (once per process): the boom's grouping (``ViewEntries``) over every
+    OpenCode session and every Claude session the host lists, in OpenCode's shape."""
+    if not _WORKERS:
+        from oc_claude_view import inventory
+        from oc_client import oc_sessions
+        from oc_view_entries import ViewEntries
+        claude = inventory()
+        if not claude.get("ok"):
+            raise RuntimeError(claude.get("note") or "the Claude host did not answer")
+        _WORKERS.append(ViewEntries([*oc_sessions(), *(claude.get("sessions") or [])]))
+    return _WORKERS[0]
+
+
+def _old_socket(session, prompt):
+    """``oc_view_reports.socket_of_worker`` before Leg 6, over the first prompt it read: the stamp's socket, else the
+    worker clause's successor ("then read"), else "socket … [ap:…]", else the first "read [ap:…]"."""
+    import re
+    from engine.meta.rules import metadata, program_handle
+    socket = program_handle(metadata(session).get("socket"))
+    if socket or prompt is None:
+        return socket
+    match = re.search(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
+    if not match:
+        match = re.search(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", prompt, re.I)
+    if not match:
+        match = re.search(r"\bread\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
+    return program_handle(match[1]) if match else None
+
+
 def _old_kind(card, root, entry):
     """``oc_view_now.program_kind`` before Leg 6: the card's kind, a cached root heading's (its title words), then the
     sessions' evidence (a Conductor's ``quick_program`` stamp, its title's ⚡, a member's ``quick`` flag)."""
@@ -524,6 +557,39 @@ def compare(meta, reader: str, handle: str) -> dict:
             new = (read["find"].get(core) or {}).get("kind")
             truth = read["held"].get(p, "not held")
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new, "truth": truth}
+    elif reader == "workersocket":
+        # the boom's worker socket: oc_view_reports.socket_of_worker before Leg 6 (_old_socket: the stamp's socket, else
+        # one read from the worker's first prompt) beside Meta's session(s).socket ([ap:72T3YU]: compare first against
+        # it), over the program's workers as the boom selects them (ViewEntries' workers over every session both backends
+        # hold); a difference is marked by its kind (found only in a prompt; a stamp naming its socket by a node's UUID or
+        # 8-hex prefix, which Meta's index does not keep); "reader" is what the boom reads now (rules.session_socket over
+        # the same session and prompt), reader_equal its equality with the old reader
+        import oc_view_reports
+        from engine.meta.rules import metadata, program_handle, session_socket
+        p = program_handle(handle) or handle
+        inventory = _workers_read()
+        entry = next((e for e in inventory.groups.values() if e.key == ("program", p)), None)
+        workers = inventory.workers(entry) if entry else []
+        old, new, now, why = {}, {}, {}, {}
+        for w in workers:
+            sid, stamped = w["id"], program_handle(metadata(w).get("socket"))
+            try:
+                prompt = None if stamped else oc_view_reports.first_prompt(w, oc_view_reports.report_messages(sid))
+            except Exception as error:  # noqa: BLE001 — its prompt unread: said, never read as none
+                old[sid] = now[sid] = f"unread: {type(error).__name__}"
+            if sid not in old:
+                old[sid], now[sid] = _old_socket(w, prompt), session_socket(w, prompt)[0]
+                why[sid] = ("its prompt only" if old[sid] and not stamped else
+                            "stamped by a UUID or 8-hex" if stamped and not stamped.startswith("[ap:") else "")
+            try:
+                new[sid] = meta.session(sid).socket
+            except Exception as error:  # noqa: BLE001
+                new[sid] = f"unread: {type(error).__name__}"
+        differ = sorted(s for s in old if old[s] != new[s])
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": not differ,
+                "only_old": [f"{s} {old[s]}" + (f" ({why[s]})" if why.get(s) else "") for s in differ],
+                "only_meta": [f"{s} {new[s]}" for s in differ], "workers": len(workers),
+                "reader_equal": old == now}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
@@ -679,6 +745,8 @@ def main(argv=None) -> int:
                         else f"\n  old  {row['old']}\n  meta {row['meta']}")
                 if "truth" in row:
                     said += f"\n  truth {row['truth']}"
+                if "reader_equal" in row:
+                    said += f"\n  the reader now: {'equal' if row['reader_equal'] else 'DIFFERS'} to the old one"
                 if "index_equal" in row:
                     said += (f"\n  index {'equal' if row['index_equal'] else 'DIFFERS'}: only index {row['only_index']}"
                              f" · not in index {row['not_in_index']}")

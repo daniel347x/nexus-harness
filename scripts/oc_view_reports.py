@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type, oc_list
-from oc_running import brief, metadata, program_handle, short_ids
+from oc_running import brief, metadata, short_ids
+from engine.meta.rules import session_socket
 from oc_view_entries import activity, links
 from oc_binding import row_session_id
 from oc_claude_view import is_claude_id, phase_note
@@ -99,22 +100,11 @@ def final_of_handoff_turn(messages, successor_created):
     return (msg_text(closing[-1]) if closing else "UNKNOWN: no assistant text in handoff turn"), wakes
 
 
-def socket_of_worker(session, messages):
-    socket = program_handle(metadata(session).get("socket"))
-    if socket:
-        return socket
+def first_prompt(session, messages) -> str | None:
+    """The first prompt this session took itself (a fork's copied history, older than the session, is not its own)."""
     created = (session.get("time") or {}).get("created") or 0
     users = [m for m in messages if msg_type(m) == "user" and (not msg_created(m) or msg_created(m) >= created)]
-    if not users:
-        return None
-    text = msg_text(users[0])
-    # A seat prompt names the worker clause first, then its socket. Do not mistake the clause for the socket.
-    match = re.search(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", text, re.I)
-    if not match:
-        match = re.search(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", text, re.I)
-    if not match:
-        match = re.search(r"\bread\s+(\[ap:[A-Z0-9]+\])", text, re.I)
-    return program_handle(match[1]) if match else None
+    return msg_text(users[0]) if users else None
 
 
 def last_worker_text(session, messages):
@@ -334,10 +324,11 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
     for row in displayed[:-1]:
         if isinstance(row.get("report"), str) and row["report"].strip():
             requests.append({"handle": row["report"], "report": True})
+    # each worker's socket by Meta's rule (its stamp's, else its first prompt's, derived) over the messages read above
+    sockets = {w["id"]: session_socket(w, first_prompt(w, histories.get(w["id"], [])))[0] for w in workers}
     for worker in workers:
-        socket = socket_of_worker(worker, histories.get(worker["id"], []))
-        if socket:
-            requests.append({"handle": socket, "report": False})
+        if sockets[worker["id"]]:
+            requests.append({"handle": sockets[worker["id"]], "report": False})
     if args.no_workflowy:
         accounts = {"accounts": {}, "calls": 0, "notes": []}
     elif wf is not None:
@@ -405,7 +396,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
         agent = worker.get("agent") or metadata(worker).get("agent") or "?"
         lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(activity(worker))}"
                      + (f" · {brief(phase_note(worker), 100)}" if phase_note(worker) else ""))
-        socket = socket_of_worker(worker, histories.get(sid, []))
+        socket = sockets[sid]
         account = found.get(socket)
         if account:
             excerpt(f"socket human account {account['source']} ← {socket}", account["text"])
