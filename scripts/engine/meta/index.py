@@ -125,13 +125,16 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
     return [_row(r) for r in _read(store, sql, args)]
 
 
-def put_sessions(tx, rows: list[dict]) -> None:
-    """Upsert whole session rows (one statement for the batch)."""
+def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
+    """Upsert whole session rows (one statement for the batch); ``replace=False`` adds only rows the index lacks (a
+    writer beside the keeper never overwrites a row it wrote meanwhile). → the rows written."""
     if not rows:
-        return
+        return 0
     cols = ",".join(SESSION_COLUMNS)
-    tx.executemany(f"INSERT OR REPLACE INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
-                   [tuple(dump(r.get(c)) if c in _JSON else r.get(c) for c in SESSION_COLUMNS) for r in rows])
+    verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+    return tx.executemany(f"{verb} INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
+                          [tuple(dump(r.get(c)) if c in _JSON else r.get(c) for c in SESSION_COLUMNS)
+                           for r in rows]).rowcount
 
 
 # ------------------------------------------------------------------ programs, legs, tenures
