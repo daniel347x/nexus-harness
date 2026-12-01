@@ -335,7 +335,7 @@
     //   id=opc-pane@contextGauge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The status bar's context pie: keeps the last measured Claude figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. A validated OpenCode Manager shows its own per-Manager server readback (measured or unknown-window, with basis and as-of) and never a Claude figure; an unvalidated OpenCode conversation has no figure: unknown.,
+    //   comment=The status bar's context pie: keeps the last measured Claude figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. A validated OpenCode Manager shows its own per-Manager server readback (measured or unknown-window, with basis and as-of) and never a Claude figure; an unvalidated OpenCode conversation shows its latest job segment's tokens from the Programs pane's telemetry entry (state.tele, read at paint time; tokens only, the entry has no window), else unknown.,
     // ]
     function contextGauge() {
       const node=$('context-gauge');if(!node)return;
@@ -348,7 +348,13 @@
       if(archived(state.session))return set('false','Context: none · an archived conversation has no live context',null);
       if(isOpenCode(state.session)) {
         const manager=state.session?.manager;
-        if(!manager)return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
+        if(!manager) {
+          const entry=state.tele.get(state.session.id),last=Array.isArray(entry?.segments)?entry.segments.at(-1):null,tokens=Number.isSafeInteger(last?.endTokens)&&last.endTokens>=0?last.endTokens:null;
+          if(tokens===null)return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
+          const at=typeof last.tEnd==='number' && Number.isFinite(last.tEnd) && last.tEnd>0 ? clock(last.tEnd/1000) : '';
+          const title='Context '+tokens.toLocaleString('en-US')+' tokens · window unknown'+(at?' · as of '+at:'')+" · from the Programs pane's telemetry";
+          return set('tokens',title,null);
+        }
         const c=manager.context||{};
         const tokens=Number.isSafeInteger(c.usedTokens) && c.usedTokens>=0 ? c.usedTokens : null;
         if(tokens===null)return set('false','Context: unknown · OpenCode Manager reported no measured call yet'+(typeof c.basis==='string'&&c.basis?' ('+c.basis+')':''),null);
@@ -3937,22 +3943,23 @@
     //   id=opc-pane@teleRead,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One /api/telemetry read (a program, or one freestanding tree's sessions): keeps each session's entry (oc_telemetry's row texts per job segment, flags, notes, live) and redraws only when one changed; "computing" asks again in 5 s, a failure in 30 s and keeps the rows' last numbers.,
+    //   comment=One /api/telemetry read (a program, or one freestanding tree's sessions): keeps each session's entry (oc_telemetry's row texts per job segment, flags, notes, live) and redraws only when one changed; "computing" asks again in 5 s, a failure in 30 s and keeps the rows' last numbers. When the open conversation's own entry changed it repaints the ribbon's context gauge (contextGauge).,
     // ]
     async function teleRead(key,w,sig) {
       state.teleReads.set(key,{...state.teleReads.get(key),loading:true});
       const query=w.program?new URLSearchParams({program:w.program}):new URLSearchParams([...w.sids].slice(0,TELE_SIDS).map(sid=>['sid',sid]));
-      let next,changed=false;
+      let next,changed=false,contextChanged=false;
       try {
         const data=await json('/api/telemetry?'+query);
         if(!data || data.schemaVersion!==1 || data.backend!=='telemetry' || !data.sessions || typeof data.sessions!=='object')throw new Error('invalid telemetry answer');
         if(data.status==='unavailable')throw new Error(data.error || 'unavailable');
         for(const [sid,entry] of Object.entries(data.sessions))
-          if(entry && Array.isArray(entry.segments) && JSON.stringify(state.tele.get(sid))!==JSON.stringify(entry)){state.tele.set(sid,entry);changed=true;}
+          if(entry && Array.isArray(entry.segments) && JSON.stringify(state.tele.get(sid))!==JSON.stringify(entry)){state.tele.set(sid,entry);changed=true;if(sid===state.session?.id)contextChanged=true;}
         next={sig:data.status==='complete'?sig:null,at:Date.now()};
       } catch(e) {next={sig,error:String(e.message || e).slice(0,200),at:Date.now()};}
       state.teleReads.set(key,next);
       if(changed)inventory();
+      if(contextChanged)contextGauge();
     }
     const ROLE_TITLE=role=>String(role).toLowerCase().replace(/^./,c=>c.toUpperCase());
     // A phase line's legend, per backend. The OpenCode (GPT) text is unchanged; a Claude run's line comes from its host's

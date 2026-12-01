@@ -12,6 +12,7 @@
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+    const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, drafts, historyHTML, model, viewer, css, order]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -72,7 +73,7 @@
     if(!app.includes(notify)||!historyJS.includes('function openManagerRow(row) {'))throw Error('fixture instrumentation seam changed');
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineSettings,refineView,ocJournal,drafts,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineSettings + '\n' + contextService,refineView,ocJournal,drafts,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     await new Promise(r=>frame.onload=r);await frames();
     const w=frame.contentWindow,d=w.document,editor=w.fixture.api;editor.setBackend('claude');

@@ -23,10 +23,10 @@
       window.u26RoundsModule='loaded';return row+bytes+'\n'+await r.text()+presenter;
     };
     const reader=await read('conversation-reader.js');
-    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','sessions.html','sessions.js','sessions.css',
+    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','sessions.html','sessions.js','sessions.css',
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
-    const [html,app,defaults,core,refineSettings,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation,selectionSource]=await Promise.all([...names,'conversation.js','conversation-selection.js'].map(read));
+    const [html,app,defaults,core,refineSettings,contextService,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation,selectionSource]=await Promise.all([...names,'conversation.js','conversation-selection.js'].map(read));
     const hjs=conversation+'\n'+selectionSource+'\n'+sessionSource;
     const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
     const A={sessionRef:'s1',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,title:'Rounds fixture',lifecycle:'live',
@@ -125,9 +125,9 @@
       window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const c of inert.channels)if(c!==this)queueMicrotask(()=>c.onmessage?.({data}));}close(){}};`;
     const scripts=xs=>xs.map(x=>'<script>'+safe(x)+'<\/script>').join('');
     const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings,refineView,reader,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings+'\n'+contextService,refineView,reader,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
-      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,core,refineSettings,editRecords,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,core,refineSettings+'\n'+contextService,editRecords,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;
     const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),button=p=>d.querySelector(`[data-pane-toggle="${p}"]`);
     const loadViewer=async()=>{inner=el('claude-sessions-frame');inner.srcdoc=viewer;await new Promise(r=>inner.onload=r);hw=inner.contentWindow;hd=hw.document;api=hw.fixture.api;await frames();};

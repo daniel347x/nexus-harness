@@ -11,6 +11,7 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<400;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
+    const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuid='33333333-3333-4333-8333-333333333333';
@@ -62,7 +63,7 @@
     phoneFixture.A=A;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging;

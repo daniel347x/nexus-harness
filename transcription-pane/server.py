@@ -4018,7 +4018,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1 after the read, and a queued departed events viewer is skipped with no answer. Send/control never waits on an observation.,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1 after the read, and a queued departed events viewer is skipped with no answer. Send/control never waits on an observation. The context route's plain session form (id with optional historyMode/budgetBytes, no witness) answers the same one history loop without a Manager target, for the desktop's OpenCode-mode target; the Manager form (id + witness) keeps its target and whole-text hash as before.,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -4070,6 +4070,13 @@ class Handler(BaseHTTPRequestHandler):
                         q["budgetBytes"] = int(q["budgetBytes"])
                     sid = q.pop("id")
                     return self._send(200, encoded(managers.context(sid, **q)))
+                if path == "/api/opencode/context" and "id" in q and "witness" not in q and not set(q) - {"id", "historyMode", "budgetBytes"}:
+                    if "budgetBytes" in q:
+                        if not re.fullmatch(r"[0-9]+", q["budgetBytes"]):
+                            raise ReaderError(400, "schema", "invalid history budget")
+                        q["budgetBytes"] = int(q["budgetBytes"])
+                    sid = q.pop("id")
+                    return self._send(200, encoded(managers.session_context(sid, **q)))
                 raise ReaderError(400, "schema", "invalid finite Manager route/query")
             if path == "/api/opencode/inspect":
                 if self.command != "POST":

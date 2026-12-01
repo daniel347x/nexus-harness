@@ -18,7 +18,9 @@ import threading
 import time
 from urllib.parse import urlencode
 
+import conversation_rows
 import oc_client
+import opencode_conversation
 from oc_common import context_profile
 from oc_running import MANAGER_AGENTS, is_manager_session
 from claude_reader import HistoryBlocks, ReaderError, check_history_mode
@@ -483,12 +485,23 @@ class OpenCodeManagers:
                      bytes=len(text.encode("utf-8")), contextHash=hashlib.sha256(text.encode("utf-8")).hexdigest())
 
     # @beacon[
+    #   id=opc-pane@OpenCodeManagers.session_context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Refine prose of any OpenCode session through the one history loop, without a Manager witness: the desktop's OpenCode-mode target, whose session needs no Manager record. It carries the session id and no target, and its whole-text hash is never part of the reply.,
+    # ]
+    def session_context(self, sid, historyMode="whole", budgetBytes=51200):
+        text, boundaries, users = self.history(sid, historyMode, budgetBytes)
+        return reply(sessionId=sid, text=text, historyBoundaries=boundaries, historyMode=historyMode, users=users, bytes=len(text.encode("utf-8")))
+
+    # @beacon[
     #   id=opc-pane@OpenCodeManagers.history,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The one OpenCode prose-history loop (Refine's context and Read Aloud's): genuine user/assistant text paged newest first through HistoryBlocks, whole or budgeted; `before` (a viewer row id) keeps only the messages before that row's message, for any session, Manager or not.,
+    #   comment=The one OpenCode history loop admits through conversation_rows.context_prose once per native message: message_rows' kind, prose(message) and its UTF-8 bytes, isMeta False (only user text and assistant text parts), assistant partial from the shared text_partial helper and user partial False. Non-blank extraction stays first; whole/budgeted HistoryBlocks and Read Aloud's before cut keep message ids and UTF-16 ends for any session.,
     # ]
     def history(self, sid, historyMode="whole", budgetBytes=51200, before=None):
+        """Admit message-level prose through the event builder's facts and shared rule, with the existing walk."""
         require(isinstance(sid, str) and SID.fullmatch(sid), "full OpenCode session id required")
         check_history_mode(historyMode)
         require(type(budgetBytes) is int and (historyMode == "whole" or 5120 <= budgetBytes <= 409600), "invalid explicit history budget")
@@ -499,9 +512,14 @@ class OpenCodeManagers:
                 found = before in message_row_refs(message)
                 continue
             text = prose(message)
-            if not text.strip():
+            admitted_prose = conversation_rows.context_prose({
+                "kind": message["type"], "text": text, "textBytes": len(text.encode("utf-8")),
+                "isMeta": False, "partial": opencode_conversation.text_partial(message)
+                if message["type"] == "assistant" else False})
+            if admitted_prose is None:
                 continue
-            admitted = blocks.add(message["id"], "[USER]" if message["type"] == "user" else "[ASSISTANT]", text)
+            label, text = admitted_prose
+            admitted = blocks.add(message["id"], label, text)
             if message["type"] == "user" and admitted != "dropped":
                 blocks.users += 1
             if historyMode == "budgeted" and admitted != "fits":

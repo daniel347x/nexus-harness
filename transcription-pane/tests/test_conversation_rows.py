@@ -205,6 +205,43 @@ class FacadeLimitTests(unittest.TestCase):
         self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), PAGE_LIMIT)
 
 
+class U31ContextProseTests(unittest.TestCase):
+    """U31 P1-A: the one Refine-context prose rule (conversation_rows.context_prose)."""
+
+    def test_u31_p1_truth_table(self):
+        """Every arm the plan names, with independent subcases: one rule, no other condition."""
+        # (case, event, expected (label, text) or None)
+        cases = [
+            ('stored user', {'kind': 'user', 'text': 'Write it down.'}, ('[USER]', 'Write it down.')),
+            ('stored assistant', {'kind': 'assistant', 'text': 'Done.', 'textBytes': 5},
+             ('[ASSISTANT]', 'Done.')),
+            ('blank text', {'kind': 'assistant', 'text': '   '}, None),
+            ('metadata on a prose role', {'kind': 'user', 'isMeta': True, 'text': 'x'}, None),
+            ('metadata kind', {'kind': 'metadata', 'text': 'x'}, None),
+            ('notice/system kind', {'kind': 'system', 'text': 'x'}, None),
+            ('tool kind', {'kind': 'tool', 'text': '\u2026'}, None),
+            ('assistant tool carrier', {'kind': 'assistant', 'text': '', 'textBytes': 0,
+                                        'calls': [{'id': 't1', 'name': 'Read'}]}, None),
+            ('thinking-only empty text', {'kind': 'assistant', 'text': '', 'thinking': [{'text': 'T'}]}, None),
+            ('partial user', {'kind': 'user', 'text': 'Do', 'partial': True}, None),
+            ('partial assistant', {'kind': 'assistant', 'text': 'Do', 'partial': True}, None),
+            ('unavailable body', {'kind': 'assistant', 'text': None, 'textBytes': 9_000_000}, None),
+            ('non-string body', {'kind': 'user', 'text': 7}, None),
+            ('unknown kind', {'kind': 'future-kind', 'text': 'x'}, None),
+            ('no kind at all', {'text': 'x'}, None),
+            # The row's own genuine prose still enters when it also carries a call.
+            ('text plus a tool', {'kind': 'assistant', 'text': 'Done.', 'textBytes': 5,
+                                  'calls': [{'id': 't1', 'name': 'Read'}]},
+             ('[ASSISTANT]', 'Done.')),
+        ]
+        # The first arm runs unguarded, so an absent rule fails this test itself, not only a subtest.
+        self.assertEqual(conversation_rows.context_prose(cases[0][1]), cases[0][2])
+        for name, event, expected in cases[1:]:
+            with self.subTest(case=name):
+                # An unknown kind answers None like any other non-prose row: never a new refusal.
+                self.assertEqual(conversation_rows.context_prose(event), expected)
+
+
 class OnePredicateTests(unittest.TestCase):
     def test_item_keys_has_prose_is_a_thin_delegate_of_the_owner(self):
         import item_keys

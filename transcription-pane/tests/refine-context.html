@@ -10,6 +10,9 @@
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
     const [html, conversationReader, app, defaults, refineCore, refineSettings] = await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js'].map(read));
+    // U31 T6: the real context service's bytes when this checkout has them, nothing before the module exists (never a fake service).
+    const optional = async name => { try { const response = await fetch(new URL(name, base)); return response.ok ? await response.text() : ''; } catch (_) { return ''; } };
+    const contextService = await optional('context-service.js');
     const mock = `
       window.fixture = {errors:[], requests:[], copies:[], deferProvider:false, pending:null};
       addEventListener('error', e => fixture.errors.push(e.message));
@@ -31,6 +34,13 @@
           {type:'assistant',content:[{type:'text',text:'Earlier answer.'},{type:'tool',input:'EXCLUDED_TOOL_INPUT'}]},
           {type:'user',text:'Earlier question.'}
         ]};
+        // U31 T6(b): the same conversation through P2's plain-session context route, route-shaped and settled.
+        else if (url.startsWith('/api/opencode/context?')) {
+          const history = '[USER]\\nEarlier question.\\n\\n---\\n\\n[ASSISTANT]\\nEarlier answer.';
+          data = {schemaVersion:1, backend:'opencode', sessionId:'ses_offline', text:history,
+            bytes:new TextEncoder().encode(history).length, historyMode:(url.match(/[?&]historyMode=([^&]*)/)||[])[1]||'whole',
+            historyBoundaries:[{id:'msg_1', end:history.indexOf('\\n\\n---')}, {id:'msg_2', end:history.length}], users:1};
+        }
         else throw new Error('No real network permitted: '+url);
         return new Response(JSON.stringify(data), {headers:{'Content-Type':'application/json'}});
       };
@@ -39,7 +49,7 @@
     const frame = document.getElementById('pane');
     frame.srcdoc = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state,readOriginals,refine}; wire(); state.target={id:"ses_offline"};')}<\/script></body>`);
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings)}<\/script><script>${safe(contextService)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nfixture.api={state,readOriginals,refine}; wire(); state.target={id:"ses_offline"};')}<\/script></body>`);
     await new Promise(resolve => { frame.onload = resolve; });
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id), box = el('transcript');
     check('actual app initializes with inert storage and transport', w.fixture.errors.length === 0 && !!w.fixture.api);

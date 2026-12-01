@@ -79,6 +79,7 @@
       window.u26RoundsModule='loaded';return bytes+'\n'+await rounds.text()+presenter;
     };
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks, itemStars, editRecords, noteEditor, noteCSS, replyCSS]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'reply.css'].map(read));
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),Promise.all(['conversation.js','sessions.js'].map(read)).then(s=>s.join('\n')),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
@@ -118,7 +119,7 @@
     const phone=async()=>{
       const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,app+'\nfixture.phone=phoneManager;']
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,app+'\nfixture.phone=phoneManager;']
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;
       const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
@@ -165,7 +166,7 @@
     const desktop=async()=>{
       const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
       desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,defaults,refineSettings,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,defaults,refineSettings + '\n' + contextService,editRecords,noteEditor,marks,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;await sleep(100);
       const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');

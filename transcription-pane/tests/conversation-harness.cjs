@@ -368,7 +368,7 @@
           indexRevision:host.revision,executionId:d.executionId,generation:d.generation,source:'host',rowSource:'host',
           authority:'live',archived:false,contextIdentity:'ctx.'+tokenOf(tuple),text,bytes:bytes(text),
           turns:prose.length,users:prose.filter(e=>e.kind==='user').length,historyMode:q.historyMode||'budgeted',
-          historyBoundaries:[],readAt:stamp()/1000,exclusions:[],status:'stored'}));
+          historyBoundaries:[],readAt:Math.floor(stamp()/1000),exclusions:[],status:'stored'}));
       }
       if (/^\/api\/(?:claude|opencode|history)\/events$/.test(path)) {
         if (!f) return response(env(path.includes('history')?'history':path.includes('opencode')?'opencode':'claude',{status:'missing',error:'fixture conversation missing'}),404);

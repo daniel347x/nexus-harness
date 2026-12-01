@@ -14,6 +14,8 @@ const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
+// The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
+const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
 
 const ref = c => c.repeat(32);
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -220,7 +222,8 @@ function phone() {
       if (url.startsWith('/api/claude/context?')) {
         const t = byRef(q.get('targetRef')), text = '[USER]\nConversation of ' + t.title;
         return json({ ...t, leafRef:t.leafRef, fileEpoch:t.fileEpoch, contextIdentity:ref('C'), schemaVersion: 1, backend: 'claude', status: 'stored',
-          targetRevision: Number(q.get('targetRevision')), historyMode: q.get('historyMode'), text, historyBoundaries: [], leafUuid: null });
+          targetRevision: Number(q.get('targetRevision')), historyMode: q.get('historyMode'), text, bytes: new TextEncoder().encode(text).length,
+          historyBoundaries: [], leafUuid: null });
       }
       if (url.startsWith('/api/claude/events?')) {
         const t = byRef(q.get('targetRef')), info = { ...t, contextIdentity:ref('C'), leafUuid: null, schemaVersion: 1, backend: 'claude' };
@@ -246,7 +249,7 @@ function phone() {
     } };
   vm.createContext(ctx);
   vm.runInContext(__u13Reader+'\n'+read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
-    read('refine-settings.js') + '\n' + __u23Selection + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
+    read('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + __u23Selection + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const p = ctx.phone, drafts = p.drafts();
   drafts.load('');
   p.state.managers = managers.map(m => ({...m}));

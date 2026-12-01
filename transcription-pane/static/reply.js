@@ -35,7 +35,7 @@
   'use strict';
   const GC_AGE = 36 * 3600 * 1000, GC_COUNT = 12, EXCERPT = 160, BREAK = '\n\n---\n\n', WRITER_LIMIT = 8 * 1024 * 1024;  // WRITER_LIMIT: note_writer.BODY_LIMIT
   const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', prefix: 'pane_replies_v1:', host: null };
-  const replies = new Map(), texts = new Map(), contexts = new Map(), jobs = new Map(), listeners = new Set();  // texts: the turn's text, page memory only
+  const replies = new Map(), texts = new Map(), jobs = new Map(), listeners = new Set();  // texts: the turn's text, page memory only
   // writers: the block writer running for a reply (its key → { controller, mode, through }), page memory only and never the view's, so
   // closing the view never stops it: its blocks land in the stored reply (writeBlocks, land).
   const writers = new Map();
@@ -499,14 +499,10 @@
     return kept;
   }
 
-  // ---- the turn's context: note-editor.js's reader, one per turn while the page lives (a turn never changes).
+  // ---- the turn's context: note-editor.js's reader, read fresh for every job (a turn never changes).
   function contextOf(r, wholeConversation = false) {
-    const key = wholeConversation ? r.key + '\0whole' : r.key;
-    let open = contexts.get(key);
-    if (!open) contexts.set(key, open = { context: { item: r.key, ref: null, whole: true,
-      ...(wholeConversation ? { surroundings: 'whole' } : {}) }, conversation: null });
-    open.context.ref = r.ref;
-    return open;
+    // Fresh for every job: no page map, so a turn that once read unavailable, or has grown since, is read again.
+    return { context: { item: r.key, ref: r.ref, whole: true, ...(wholeConversation ? { surroundings: 'whole' } : {}) } };
   }
   async function readTurn(r, settings, signal, wholeConversation = false) {
     const context = contextOf(r, wholeConversation);

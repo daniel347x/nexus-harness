@@ -11,7 +11,9 @@ Sizes are cut here, server-side, so a phone never downloads a huge tool output t
 
 - the conversation before the item: Refine's own history choice (``whole``, or ``budgeted`` with 80% of the one Refine
   context budget, newest turns first back from the item, the oldest partial turn keeping its tail), in Refine's own
-  ``[USER]`` / ``[ASSISTANT]`` serialization (``HistoryBlocks``), user and assistant prose only, no tools;
+  ``[USER]`` / ``[ASSISTANT]`` serialization (``HistoryBlocks``), admitted by the ONE rule every context path uses,
+  ``conversation_rows.context_prose``: genuine user and assistant prose, settled (no still-streaming row) and stored
+  (an unavailable body cannot be sent), never a tool, a thinking block or a notice;
 - what followed: 20% of the budget, at most 10 KiB, oldest first, the last partial turn keeping its head;
 - a noted message whole up to 32 KiB, else 20 KiB head + 8 KiB tail; a tool call's input whole up to 8 KiB (6 + 2) and
   its output up to 16 KiB (10 + 6); each cut with one marked line, ``[… 41 KB omitted from the middle …]``, never
@@ -24,6 +26,7 @@ Manager can also request the whole surroundings: the source conversation's befor
 from __future__ import annotations
 
 from claude_reader import HISTORY_SEPARATOR, HistoryBlocks, ReaderError, utf8_tail
+import conversation_rows
 import item_reader
 
 MESSAGE = (32 * 1024, 20 * 1024, 8 * 1024)   # whole up to, else head + tail (UTF-8 bytes)
@@ -34,7 +37,6 @@ WINDOW = 200          # rows read per step back from the item for a budgeted his
 AFTER_ROWS = 400      # rows scanned forward at most for what followed (tool rows carry no prose)
 MAX_PAGES = 2000      # a guard against a reader that never ends; a whole history follows every page
 SUMMARY_LIMIT = 300
-LABELS = {'user': '[USER]', 'assistant': '[ASSISTANT]'}
 KEPT = {'preview': 'only its one-line preview was kept (archived), so its input and output are not here',
         'oversize': 'it was too large to save whole: what the reader allowed is here',
         'partial': 'it was starred while it ran: its output (or input) was not final yet'}
@@ -119,14 +121,6 @@ def item_text(entry, body, whole=False):
     return '\n'.join(lines), cut
 
 
-def _prose(row):
-    """(label, text) for a user or assistant row with prose; None for tools, thinking-only rows and notices."""
-    label, text = LABELS.get(row.get('kind')), row.get('text')
-    if label is None or row.get('isMeta') or not isinstance(text, str) or not text.strip():
-        return None
-    return label, text
-
-
 def _rows(read_page, backend, address, start, stop=None, limit=None):
     """Rows with start <= seq (< stop), in order, following the reader's cursors; at most ``limit`` rows.
 
@@ -165,9 +159,9 @@ def find(key, backend, address, read_page, hint=None):
 
 
 def _admit(history, rows):
-    """Admit rows' prose newest first; True once the budget is spent."""
+    """Admit rows' prose newest first through the one rule; True once the budget is spent."""
     for row in reversed(rows):
-        prose = _prose(row)
+        prose = conversation_rows.context_prose(row)
         if prose is None:
             continue
         status = history.add(row.get('uuid') or row.get('recordRef') or 'seq:' + str(row['seq']), *prose)
@@ -197,7 +191,7 @@ def after(read_page, backend, address, last, budget):
     """What followed the item, oldest first: (text, turns). ``None`` reads the whole tail."""
     blocks, used = [], 0
     for row in _rows(read_page, backend, address, last + 1, limit=None if budget is None else AFTER_ROWS):
-        prose = _prose(row)
+        prose = conversation_rows.context_prose(row)
         if prose is None:
             continue
         label, text = prose
@@ -221,7 +215,7 @@ def after(read_page, backend, address, last, budget):
 #   id=opc-pane@note_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Builds an item's note or Reply context from its body and its own conversation (live then History, with item_reader locating the span). The usual history follows Refine's choice and the later prose has its 20% share up to 10 KiB. A whole-conversation Reply reads every prose turn before and after the exact subject with the same reader. Unavailable and item completeness stay explicit.,
+#   comment=Builds an item's note or Reply context from its body and its own conversation (live then History, with item_reader locating the span). Prose enters only through the one rule conversation_rows.context_prose (genuine user/assistant, settled and stored), so a still-streaming or metadata row is skipped and never ends the walk. The usual history follows Refine's choice and the later prose has its 20% share up to 10 KiB. A whole-conversation Reply reads every prose turn before and after the exact subject with the same reader. Unavailable and item completeness stay explicit.,
 # ]
 def build(key, entry, body, candidates, read_page, mode, budget, whole=False, *, whole_conversation=False):
     """The note-context reply's fields for one starred item; ``candidates`` are (backend, address) readers to try."""
@@ -256,7 +250,7 @@ def build(key, entry, body, candidates, read_page, mode, budget, whole=False, *,
 #   id=opc-pane@note_session_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=A session note's context: the session's WHOLE conversation, as the main Refine sends its own (user and assistant prose only, no tools or thinking, Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries; whole, or budgeted newest first with the whole one budget), from the first reader candidate that reads (live, then 📦 History). No item and nothing after it; a reader that fails leaves the note alone, with unavailable saying why.,
+#   comment=A session note's context: the session's WHOLE conversation, as the main Refine sends its own (prose enters only through the one rule conversation_rows.context_prose: genuine user and assistant words, settled and stored, never tools, thinking or notices; Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries; whole, or budgeted newest first with the whole one budget), from the first reader candidate that reads (live, then 📦 History). No item and nothing after it; a reader that fails leaves the note alone, with unavailable saying why.,
 # ]
 def session(candidates, read_page, mode, budget):
     """The note-context reply's fields for a session's note; ``candidates`` are (backend, address) readers to try."""

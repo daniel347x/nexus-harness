@@ -8,6 +8,10 @@ this module owns what they share, so it is defined once:
 * ``has_genuine_prose`` -- the genuine-prose predicate: user/assistant words (or a body too large
   to send), never a notice, metadata or tool-only row. ``item_keys.stamp_row`` admits rows through
   it, so the ☆ key rule, the rounds rule and the browser's later projection read one predicate.
+* ``context_prose`` -- the one admission rule every Refine context path uses: genuine
+  user/assistant prose through ``has_genuine_prose``, settled (never a still-streaming row) and
+  stored (an unavailable body cannot be sent), as a ``(label, text)`` pair or None. A refused row
+  is skipped and never ends a budget walk; it is never a new refusal.
 * ``semantic_kind`` -- the native kind → semantic kind mapping (``user | assistant | toolCarrier |
   receipt | task | meta | system | shell | unknown``). An unknown native kind is never rejected; it
   reads ``unknown``.
@@ -91,6 +95,29 @@ def has_genuine_prose(event):
     if isinstance(text, str):
         return bool(text.strip())
     return text is None and type(event.get('textBytes')) is int and event['textBytes'] > 0
+
+
+# @beacon[
+#   id=opc-conversation@context_prose,
+#   slice_labels=opc-conversation,opc-pane,
+#   kind=ast,
+#   comment=The one rule a Refine context admits prose by: genuine user/assistant words (has_genuine_prose), a settled row (partial falsy -- a row still streaming has no words to send), and a body actually stored (text a string -- an unavailable body is genuine prose that cannot be sent); (label, text) or None, with no other condition; every server context loop and the note/Reply context read through it.,
+# ]
+def context_prose(event):
+    """(label, text) for a user or assistant row a Refine context carries, else None.
+
+    The one admission rule every context path uses: ``has_genuine_prose`` (genuine user/assistant
+    words, never meta, a notice or a tool-only row), settled (``partial`` falsy -- a row still
+    streaming has no words a job may send, the rule ``item_keys.stamp_row`` already uses), and a
+    body that is here (``text`` a string; an unavailable body is genuine prose that cannot be
+    sent). A refused row is skipped, never ends a budget walk, and is never a new refusal.
+    """
+    if not has_genuine_prose(event) or event.get('partial'):
+        return None
+    text = event.get('text')
+    if not isinstance(text, str):
+        return None
+    return ('[USER]' if event.get('kind') == 'user' else '[ASSISTANT]'), text
 
 
 # @beacon[

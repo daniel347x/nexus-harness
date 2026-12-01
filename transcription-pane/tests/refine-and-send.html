@@ -19,6 +19,9 @@
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'rs'};await until(()=>window.deviceApplied==='rs','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,css,toastCss,...scripts]=await Promise.all(['m.html', 'm.css', 'status-toast.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'structure-pass.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'conversation-reader.js', 'conversation-selection.js', 'm.js'].map(read));
+    // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    if (contextService) scripts[5] += '\n' + contextService;
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const fx=window.rsFixture={errors:[],requests:[],unknown:[],calls:[],wake:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,
       intentPosts:[],sendPosts:[],ops:new Map(),seq:0,witnessBump:false,
@@ -86,7 +89,7 @@
         else if(u.pathname==='/api/claude/state')data=env({...byRef(q.executionId),liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
           controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
         else if(u.pathname==='/api/claude/context'){const m=byRef(q.targetRef),text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
-          data=env({status:'stored',source:'host',role:'Manager',scope:'main',uuid:m.uuid,targetRef:m.targetRef,targetRevision:Number(q.targetRevision),
+          data=env({status:'stored',source:'host',role:'Manager',scope:'main',uuid:m.uuid,targetRef:m.targetRef,sessionRef:m.sessionRef,targetRevision:Number(q.targetRevision),
             executionId:m.executionId,generation:m.generation,leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:fx.leafUuid,
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]});}
         else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);

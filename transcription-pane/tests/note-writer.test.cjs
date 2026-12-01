@@ -22,7 +22,7 @@ const GOLDEN_FILE = path.join(__dirname, 'fixtures/note-writer-golden.json');
 // dependency until it is used.
 const ctx = { TextEncoder, console };
 vm.createContext(ctx);
-vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-settings.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js') + '\n' + read('reply.js') + '\n;globalThis.__texts = { addition: NOTE_WRITER_SHORT_ADDITION, ' +
+vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-settings.js') + '\n' + read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js') + '\n' + read('reply.js') + '\n;globalThis.__texts = { addition: NOTE_WRITER_SHORT_ADDITION, ' +
   'reminder: NOTE_WRITER_SHORT_REMINDER, system: NOTE_WRITER_SYSTEM_PROMPT, reply: REPLY_WRITER_SYSTEM_ADDITION, mark: NOTE_WRITER_BLOCK_MARK, draft: REPLY_DRAFT_MARK, ' +
   'userNote: NOTE_WRITER_USER_ADDITION, userReply: REPLY_WRITER_USER_ADDITION, callNote: NOTE_WRITER_CALL_ADDITION, callReply: REPLY_WRITER_CALL_ADDITION, ' +
   'callReminder: NOTE_WRITER_CALL_REMINDER, itemPreamble: NOTE_WRITER_ITEM_PREAMBLE, replyItemPreamble: REPLY_WRITER_ITEM_PREAMBLE };', ctx);

@@ -1415,7 +1415,9 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `noted` is stamped whenever the note's text changes and goes with it). Every index reply (GET and POST) carries `stars`,
   `retainedNotes` and, additively, `retainedNoted`: the retained entries that carry a note, whole index entries as
   `stars` holds them (the ★ list's 📝 group). `GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted]
-  [&budgetBytes=5120–409600]` (default whole, 50 KiB) is the Edit Note window's Refine context, read-only (`note_context.py`):
+  [&budgetBytes=5120–409600]` (default whole, 50 KiB) is the Edit Note window's Refine context, read-only (`note_context.py`)
+  and read afresh for every job — no window and no Reply keeps a copy, so a conversation that has grown, or one that
+  once answered unavailable, is read again:
   the item from its saved copy (`item`, cut head and tail), its OWN conversation before it (`history`,
   `historyBoundaries`: Refine's `[USER]`/`[ASSISTANT]` prose, whole or 80% of the budget) and a little after it (`after`:
   20% of the budget, at most 10 KiB), read through the star readers, the live copy first, else 📦 History
@@ -1884,7 +1886,10 @@ PC and phone drafts remain independent. OpenCode browser slots are `pane_manager
 
 **Refine** and **What Refine sends** use the selected OpenCode Manager's genuine main user/assistant
 prose through a guarded server read, on both devices. Whole mode pages to exhaustion; Budgeted
-history explicitly takes the tail. Tools, reasoning, synthetic/system text, glance clips and only-loaded
+history explicitly takes the tail. The desktop's OpenCode-mode target reads the same server loop through the route's
+**plain-session form** (`GET /api/opencode/context?id=…[&historyMode=…][&budgetBytes=…]`, no Manager witness): it
+answers the session id and the one history loop, with no target and no whole-text hash, so no client prose loop
+remains. Tools, reasoning, synthetic/system text, glance clips and only-loaded
 viewer rows are never substituted. Explicit no-context Refine reads no conversation. Refine's own
 provider, key, model and billing are unchanged; it does not run through Manager inference.
 
@@ -1938,9 +1943,11 @@ partial→final replacements cannot invalidate it; incomplete/bounded history ma
 block Refine, not session Send authority. **Selecting a Manager never reads its history:** the
 editor validates the target (and the reconnect, reselect and New Manager adoption paths validate their
 row) through `GET /api/claude/target`, one host `state` read, independent of completing the conversation
-history or its lock: target authority uses the independent control lane. Refine's frozen pin is unchanged: its context
-read mints `leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
-(`_frozen_changes` still refuses a rewritten message). After pane reconstruction, handle expiry, transient
+history or its lock: target authority uses the independent control lane. Refine's frozen pin stays each source's own
+witness, judged by `validateSnapshot` on both devices: a host target's context read mints
+`leafRef`/`fileEpoch`/`contextIdentity`, and its pinned re-checks read the history with them
+(`_frozen_changes` still refuses a rewritten message, while append growth answers); a desktop native target keeps its
+exact twelve-field match; OpenCode keeps its target witness, and its whole-text hash is never a gate. After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
 A Refine (main box, session-start box or structure pass) whose Claude read meets an expired handle or a
@@ -2967,7 +2974,26 @@ Storage is browser/profile/origin-local; the phone honours its own saved/importe
 
 The **context** is read from the selected Claude or OpenCode conversation instead of hand-copied into ten slots:
 the whole earlier conversation by default, Dan's messages and the assistant's prose only. **Tool calls are never
-included**: Anthropic flags tool inputs sent back inside a user message.
+included**: Anthropic flags tool inputs sent back inside a user message. One context service (`static/context-service.js`,
+`opcContextService.create`) serves the main box, the phone, the Edit Note window and Reply, and **every job reads it
+afresh**: nothing is kept on the page, so a conversation that has grown, or one that once answered "unavailable", is
+read again for the next job. The server keeps **one prose rule** for every source (`conversation_rows.context_prose`):
+genuine user and assistant words, a settled row (a still-streaming row carries no settled words) and a stored body;
+tools, thinking, notices, metadata and partial rows never enter. Each source keeps its own extraction, budgets and
+exclusions:
+
+| Source | Read | Witness (`validateSnapshot`) | Prefix boundary | UTF-16 ends |
+|---|---|---|---|---|
+| Claude host (desktop and phone) | `GET /api/claude/context` | `claude-host`: `targetRef`, `executionId`, `generation`, `leafRef`, `fileEpoch`, `contextIdentity`; the server's `_frozen_changes` | rows read, index revision | `HistoryBlocks` |
+| Claude native (desktop only) | the same route | `claude-native`: the exact twelve-field match, no append tolerance | none | `HistoryBlocks` |
+| OpenCode Manager (both) | `GET /api/opencode/context?id&witness` | `opencode-manager`: the journal's `same(target)`; its whole-text hash is never a gate | none | `HistoryBlocks` |
+| OpenCode session (desktop OpenCode mode) | the same route, plain form | `opencode-session`: the session id | none | server `HistoryBlocks` |
+| Note item, Reply turn | `GET /api/item-stars/note-context` | `item`: identity only, no read | 80% back from the item (whole: all) | before only |
+| Session note | the same route, `key=session:…` | `session`: identity only | the whole budget | yes |
+
+Whole takes every eligible block. **Budgeted** takes a 5–400 KiB budget from the one resolver (an invalid saved value
+runs with the shared default). The Edit Note window's route divides that budget 80% before the item and 20% after it
+(at most 10 KiB); a whole-surroundings Reply takes the whole tail instead. Those cuts are unchanged.
 
 **Chat history and the unsent draft are separate.** The request carries up to four read-only/target blocks in
 draft order: `<chat-history>` (earlier turns, already sent; the editable chat-history preamble), then for a
@@ -6028,7 +6054,8 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   Undo Refine); a Send no longer overwrites it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   A host Refine re-checks that read's frozen pin (`leafRef`, `fileEpoch`, `contextIdentity` on
-  `GET /api/claude/events`, never `leafUuid`) before the provider and again before apply. A replaced
+  `GET /api/claude/events`, never `leafUuid`) through the same `validateSnapshot` the desktop uses, on the phone's own
+  transport and with its existing budgets, before the provider and again before apply. A replaced
   generation or target, a rewritten earlier message, or a pin read that cannot finish keeps the text
   and, for RA&S, sends nothing. A live turn moving on still applies. The session-start boxes do the
   same re-check (`phoneRefineAdded`: ↳'s reason and ＋'s paragraphs), and their RA&S starts a session
@@ -6387,7 +6414,7 @@ These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop; a selection made after → Send still sends to the Manager selected at the tap); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
 `reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! saying how it ended, reopening as if he had stayed (by the ↩ chip too) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its status line saying so, and a real tap where the note used to lie reaching the pill.
 `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
-the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
+the context read afresh for every job, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
 reminder, ✍️ Full as it always was), the window read-only with Stop Claude on the button tapped and the mode named meanwhile,
 on the sheet and after OK, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
@@ -7249,6 +7276,12 @@ recovery/edit guards, saved prompt overrides, the formatting and emoji rules of 
 entry points. The retained actual-markup `tests/refine-context.html` suite runs through `run_browser_checks.py` with
 inert history/provider transport and checks real textarea ranges, button focus, Alt+R/Alt+Shift+R, block order,
 replacement and recovery, and the red thinking reminder under the status at max and xhigh (none at medium or high).
+
+U31's one context service has its own Node checks, `node --test transcription-pane/tests/context-service.test.cjs`
+(the `U31-P3`, `U31-P5` and `U31-P7` rows, with transports injected at the service's own boundary), and each client
+piece runs by id: `U31-P8` in `refine-cache-adapters.test.cjs`, `U31-P9` in `refine-phone-cache.test.cjs`, and the
+browser suites `u31-p8-refine-context`, `u31-p10-note-editor` and `u31-p11-reply`. The re-expressed `note-writer` and
+`reply` rows run by name through `u26_named_checks.py`, with `--prefix "U31-P10 "` and `--prefix "U31-P11 "`.
 
 Inspector checks: `tests/tool-inspector.test.cjs` covers independent state, last-click/close/stale responses,
 streaming/terminal/error, full Unicode/falsy/empty/stub data, safe rendering, text selection/scroll/resize/copy,

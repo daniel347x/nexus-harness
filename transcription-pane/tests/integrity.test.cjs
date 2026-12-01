@@ -163,8 +163,10 @@ test('separate context budget never truncates target; tool calls excluded from R
     { type: 'assistant', content: [{type: 'text', text: 'prose'}, {type: 'tool', input: 'NEVER_INCLUDE_TOOL_INPUT'}] },
     { type: 'user', text: '你好 👩🏽‍💻 context '.repeat(20000) }
   ] });`, p.ctx);
+  // U31 T6(b): the same conversation through P2's plain-session route, settled prose only and inside the 50 KiB budget.
+  p.plainContext('ses_fixture', '[USER]\n' + '你好 👩🏽‍💻 context '.repeat(1000) + '\n\n---\n\n[ASSISTANT]\nprose');
   await p.api.refine();
-  const user = contentText(p.requests[0][1].messages[0].content);
+  const user = contentText(p.requests.find(r => String(r[0]).startsWith('https://'))[1].messages[0].content);
   assert.ok(user.includes(original)); assert.ok(user.includes('prose')); assert.ok(!user.includes('NEVER_INCLUDE_TOOL_INPUT'));
   assert.ok(p.api.state.ctx.bytes <= 50 * 1024);
 });

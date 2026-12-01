@@ -10,6 +10,8 @@ const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversat
 const {pane} = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static/' + name), 'utf8');
 const ORDER = read('manager-order.js'), RECORDS = read('edit-records.js'), DRAFTS = read('drafts.js'), DEFAULTS = read('refine-defaults.js'), CORE = read('refine-core.js'), SETTINGS = read('refine-settings.js');
+// The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
+const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
 const ref = c => c.repeat(32), OLD = '11111111-1111-4111-8111-111111111111';
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
 const response = (data, status = 200) => ({ok: status < 400, status, text: async () => JSON.stringify(data)});
@@ -159,7 +161,7 @@ function phone() {
       if (url === '/api/claude/launch-manager') { launches.push(body); return response({schemaVersion:1,backend:'claude',uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid}); }
       return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503); }};
   vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;', ctx);
-  vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + SETTINGS + '\n' + ORDER + '\n' + RECORDS + '\n' + DRAFTS, ctx);
+  vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + SETTINGS + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + ORDER + '\n' + RECORDS + '\n' + DRAFTS, ctx);
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
@@ -232,9 +234,9 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
     setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},
     fetch:async(url,options)=>{ urls.push(String(url)); const body=options?.body&&JSON.parse(options.body);
       if (String(url).startsWith('/api/claude/context?')) {
-        const q = new URL(url, 'http://fixture').searchParams;
+        const q = new URL(url, 'http://fixture').searchParams, text = '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer';
         return response({...CLAUDE, ...PIN, schemaVersion:1, backend:'claude', status:'stored', targetRevision:Number(q.get('targetRevision')),
-          historyMode:q.get('historyMode'), text:'[USER]\nQuestion\n\n[ASSISTANT]\nAnswer', historyBoundaries:[], leafUuid:null});
+          historyMode:q.get('historyMode'), text, bytes:new TextEncoder().encode(text).length, historyBoundaries:[], leafUuid:null});
       }
       if (String(url).startsWith('/api/claude/events?')) {
         eventsCount++;
@@ -253,7 +255,7 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
       return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503); }};
   vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;', ctx);
   if (opencode) vm.runInContext('globalThis.opcOpenCodeManager={create(){return {valid(){return true;},async context(){return {text:"OpenCode history",historyBoundaries:[],turns:1,bytes:16};}};}};', ctx);
-  vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + SETTINGS + '\n' + ORDER + '\n' + RECORDS + '\n' + DRAFTS, ctx);
+  vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + SETTINGS + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + ORDER + '\n' + RECORDS + '\n' + DRAFTS, ctx);
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options);
     if (!hold) return {text:'Check the overnight test run.',cache:null};
     return new Promise(resolve => { release = () => resolve({text:'Check the overnight test run.',cache:null}); }); }};

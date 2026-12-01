@@ -10,6 +10,8 @@ const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const { messageEvents, streamResponse } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
+// The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
+const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
 
 function memoryStorage() {
   const m = new Map();
@@ -44,9 +46,9 @@ function fixture(eventsMode) {
     fetch: async (url, options) => {
       url = String(url); urls.push(url);
       if (url.startsWith('/api/claude/context?')) {
-        const q = new URL(url, 'http://fixture').searchParams;
+        const q = new URL(url, 'http://fixture').searchParams, text = '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer';
         return json({ ...target, ...pin, schemaVersion: 1, backend: 'claude', status: 'stored', targetRevision: 0,
-          historyMode: q.get('historyMode'), text: '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer', historyBoundaries: [], leafUuid: null });
+          historyMode: q.get('historyMode'), text, bytes: new TextEncoder().encode(text).length, historyBoundaries: [], leafUuid: null });
       }
       if (url.startsWith('/api/claude/events?')) {
         if (eventsMode() === 'outage') return json({ error: 'bad gateway' }, 502);
@@ -59,7 +61,7 @@ function fixture(eventsMode) {
     } };
   vm.createContext(ctx);
   vm.runInContext(__u13Reader + '\n' + read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
-    read('refine-settings.js') + '\n' +
+    read('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' +
     __u23Selection + '\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const drafts = ctx.phone.drafts();

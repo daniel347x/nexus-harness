@@ -14,6 +14,8 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationSelection, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation-selection.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
+    // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
     const [runningCSS,tokensCore,runningGauges,runningStrip,gaugeFixture]=await Promise.all(['running-strip.css','tokens-core.js','running-gauges.js','running-strip.js','../tests/fixtures/tokens/gauges.json'].map(read));
     const [editRecords,noteEditor,draftsJS,ocManager,browserStorage]=await Promise.all(['edit-records.js','note-editor.js','drafts.js','opencode-manager.js','browser-storage.js'].map(read));
@@ -231,10 +233,10 @@
           if(fixture.contextFailure)return new Response(JSON.stringify(env({status:'incomplete-context',error:'replay still draining'})),{status:409});
           const t=[fixture.A,fixture.B].find(t=>t.targetRef===q.targetRef);
           const text='[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'+(fixture.longContext?'\\n[ASSISTANT] More context, line by line.'.repeat(300):'');
-          data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',role:t.role,scope:'main',uuid:t.uuid,
+          data=env({status:'stored',targetRef:q.targetRef,sessionRef:t.sessionRef,targetRevision:Number(q.targetRevision),source:'host',role:t.role,scope:'main',uuid:t.uuid,
             executionId:fixture.contextMismatch?'different':t.executionId,generation:t.generation,
             leafRef:fixture.pin.leafRef,fileEpoch:fixture.pin.fileEpoch,contextIdentity:fixture.pin.contextIdentity,leafUuid:fixture.leafUuid,
-            text,turns:2,historyMode:q.historyMode||'budgeted',historyBoundaries:[{id:'context-block-1',end:text.length}]});
+            text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'budgeted',historyBoundaries:[{id:'context-block-1',end:text.length}]});
         }else if(u.pathname==='/api/claude/reconnect'){
           fixture.reconnects.push(body);const t=target(body),old=t.generation;
           t.generation++;t.targetRef='reconnected-'+t.uuid;t.lifecycle='live';t.capabilities={nativeInput:true,controls:true,reconnect:true};
@@ -307,7 +309,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+runningCSS+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,conversationSelection,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,conversationSelection,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };

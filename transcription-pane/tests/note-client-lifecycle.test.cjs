@@ -276,7 +276,7 @@ function editorPage(sharedStore) {
     document, window, localStorage: window.localStorage, confirm: () => false, performance: {now: () => 0}};
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js'), ctx);
+  vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' + read('refine-settings.js') + '\n' + read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js'), ctx);
   // Dan, 2026-11-21: a run's outcome away from its window goes to the host's status line (captured here), never a floating toast.
   const said = [];
   ctx.opcNoteEditor.configure({notify: (text, error) => said.push({text, error})});

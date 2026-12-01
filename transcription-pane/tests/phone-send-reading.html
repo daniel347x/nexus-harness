@@ -21,6 +21,9 @@
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js'].map(read));
+    // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    if (contextService) scripts[5] += '\n' + contextService;
     const reader=await read('conversation-reader.js'),selection=await read('conversation-selection.js'),app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const uuid='55555555-5555-4555-8555-555555555555',other='66666666-6666-4666-8666-666666666666';
     const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map(),
@@ -108,7 +111,7 @@
             status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
         }
         if(u.pathname==='/api/claude/context'){const text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
-          return json(env({status:'stored',source:'host',...id(A),targetRevision:Number(q.targetRevision),
+          return json(env({status:'stored',source:'host',...id(A),sessionRef:A.sessionRef,targetRevision:Number(q.targetRevision),
             leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:null,
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]}));}
         if(u.pathname==='/api/claude/send'){fx.posts.push(body);

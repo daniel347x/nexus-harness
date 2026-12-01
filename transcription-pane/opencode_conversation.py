@@ -287,6 +287,11 @@ def input_preview(state_wire):
         return {"schemaVersion": 1, "status": "unavailable", "reason": "input lexical preview limit"}
 
 
+def text_partial(m):
+    """The assistant text-part settlement fact shared by event rows and context admission."""
+    return not (settled(m) or number(object_value(m.get("time")).get("streamed")) is not None)
+
+
 def message_rows(session_id, source):
     m = source.data
     kind, mid = m.get("type"), m["id"]
@@ -302,7 +307,7 @@ def message_rows(session_id, source):
             if typ == "text":
                 text = p.get("text") if isinstance(p.get("text"), str) else "OpenCode · text unavailable\n" + detail(p)
                 row.update(text=text, textBytes=text_bytes(text),
-                           partial=not (settled(m) or number(object_value(m.get("time")).get("streamed")) is not None))
+                           partial=text_partial(m))
             elif typ == "reasoning":
                 text = p.get("text") if isinstance(p.get("text"), str) else ""
                 times = object_value(p.get("time"))

@@ -1916,9 +1916,10 @@ class ClaudeReader:
     #   id=opc-pane@context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Frozen Refine history: the same eligible main prose in the historical byte-budgeted tail or the whole uncropped conversation, plus one UTF-16 end boundary per included block for the provider's cached prefix; Read Aloud's `before` (a record UUID) keeps only the history before that record.,
+    #   comment=Frozen Refine history admits through conversation_rows.context_prose using _event's facts: record kind, scalar isMeta exactly True, extracted prose and its UTF-8 bytes, partial False (native writes no streaming row). Main-path extraction, record reasons and BODY_LIMIT stay first; whole/budgeted HistoryBlocks keep UTF-16 ends and Read Aloud's before cut.,
     # ]
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode="budgeted", before=None):
+        """Build frozen main history through context_prose on _event's facts, preserving native exclusions and cuts."""
         mode = check_history_mode(historyMode)
         if mode == "budgeted" and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024):
             raise ReaderError(400, "schema", "native context budget must be 5–400 KiB")
@@ -1944,7 +1945,13 @@ class ClaudeReader:
                 if not prose or record.reason or record.prose_bytes > BODY_LIMIT:
                     diagnostics.append({"uuid": record.uuid, "reason": record.reason or "excluded-or-body-limit"})
                     continue
-                label = "[USER]" if record.kind == "user" else "[ASSISTANT]"
+                admitted = conversation_rows.context_prose({
+                    "kind": record.kind, "isMeta": scalar(fields, "isMeta", default=False) is True,
+                    "text": prose, "textBytes": len(prose.encode("utf-8")), "partial": False})
+                if admitted is None:
+                    diagnostics.append({"uuid": record.uuid, "reason": record.reason or "excluded-or-body-limit"})
+                    continue
+                label, prose = admitted
                 status = history.add(record.uuid or "record:" + record.hash, label, prose)
                 if status != "fits":
                     if status == "truncated":

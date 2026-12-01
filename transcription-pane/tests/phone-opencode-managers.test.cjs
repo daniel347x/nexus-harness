@@ -14,6 +14,7 @@ const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
 const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
 const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
+const CONTEXT_SERVICE=fs.readFileSync(path.join(__dirname,'../static/context-service.js'),'utf8');
 const ORDER=fs.readFileSync(path.join(__dirname,'../static/manager-order.js'),'utf8');
 const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14);
 const SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14);
@@ -160,7 +161,7 @@ function clientFor(server){
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   vm.createContext(ctx);
-  vm.runInContext(SHARED,ctx);
+  vm.runInContext(CONTEXT_SERVICE+'\n'+SHARED,ctx);
   return {client:ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage,fetch}),storage,requests};
 }
 
@@ -289,7 +290,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   // Boot/exposure only: return references to the existing private owners without changing any handler body.
   let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
   if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
 
