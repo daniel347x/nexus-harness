@@ -924,8 +924,9 @@ def test_relay_roles_leave_every_existing_role_test_title_unchanged(monkeypatch)
                 usage_db_sources.role({"title": title, "metadata": {}}),
                 usage_db_sources.role({"title": title, "metadata": {"quick": True}}))
     before = {title: readings(title) for title in titles}
+    from engine.meta import rules  # the table's one home since M1a Leg 7 (oc_telemetry imports it)
     with monkeypatch.context() as old:
-        old.setattr(T, "ROLE_RULES", tuple(row for row in T.ROLE_RULES if row[0] not in names))
+        old.setattr(rules, "ROLE_RULES", tuple(row for row in rules.ROLE_RULES if row[0] not in names))
         for title in titles:
             assert readings(title) == before[title], title
     for role in ("IMPLEMENTER", "PROSE_WORKER", "FINDINGS_AUDITOR", "SPEC_AUTHOR"):

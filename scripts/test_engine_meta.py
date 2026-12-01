@@ -212,6 +212,33 @@ def test_the_authority_rows():
     assert rules.parse_title(f"{P}-007 · Demo")["number"] == 7
 
 
+@pytest.mark.parametrize("row,seat_role,agent,title,expected", [
+    ("AUDIT_IMPL.findings", "quick worker", None, None, ("AUDIT_IMPL.findings", False)),   # its own row, as given
+    (None, "quick worker", None, None, ("IMPL", True)),            # the ledger's word, a row through LEDGER_ROWS
+    (None, "Conductor", None, None, ("CONDUCTOR", True)),
+    (None, "Manager", "manager", None, ("MANAGER", True)),
+    (None, "spec author", None, None, ("SPEC_AUTHOR.write", True)),   # oc_stamp.ROLE_ROWS
+    (None, "focused auditor", None, None, ("AUDIT_REMED.focused", True)),   # AUDIT_ROLES, a role that fixes its family
+    (None, "findings auditor", None, None, ("AUDIT.findings", True)),       # no family known: its position only
+    (None, "adjudicator / verdict", None, None, ("AUDIT.adjudicator", True)),
+    (None, "pre-pass fork", None, None, ("PREPASS", True)),
+    (None, "RECON", None, None, ("RECON_FALLBACK", True)),
+    # the ledger holds a word: no title or agent words are read, even where they would name a role
+    (None, "not a role", "conductor", "· IMPLEMENTER ·", ("unknown", True)),
+    # the ledger holds neither (no word, or "unknown"): the agent's, then the title's words
+    (None, "unknown", "conductor", None, ("CONDUCTOR", True)),
+    (None, None, None, "▸ ⚡ quick worker · [ap:ABC123] · SPEC AUTHOR · U2", ("SPEC_AUTHOR.write", True)),
+    (None, None, "build", "oc_cache_check", ("unknown", True)),
+])
+def test_a_sessions_role_is_its_row_else_one_derived_reading(row, seat_role, agent, title, expected):
+    """§4 "its role" (ruling [ap:72T3YU] item 3): the session's own row as given; with none, one derived reading every
+    role reader's no-row path takes, marked derived; posture's groups read it through ROLE_GROUPS."""
+    assert rules.role_reading(row, seat_role, agent=agent, title=title) == expected
+    assert rules.role_group(rules.role_reading(None, "series author")[0]) == "authors"
+    assert rules.title_role("worker · STEP UP IMPLEMENTER · piece P1") == "STEP UP IMPLEMENTER"
+    assert rules.label_role("strictness pass") == "STRICTNESS PASS" and rules.label_role("whatever") is None
+
+
 def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot_read():
     """rules.acting_conductor over the real Meta's cold read (§4: backend silent → UNKNOWN): an OpenCode row newer than
     the live Claude Conductor is read when OpenCode answers, and makes the answer UNKNOWN when it does not."""

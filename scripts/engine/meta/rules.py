@@ -14,7 +14,7 @@ The authority table (§4), and the function that decides each row:
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row, one map to display groups | ``ROLE_GROUPS``, ``role_group`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to display groups; unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line from the socket's title through one parser | ``session_socket``, ``parse_title`` |
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
@@ -659,9 +659,8 @@ def stamp_who(stamp) -> dict:
 
 # ------------------------------------------------------------------------------ the other duplicated questions (§5)
 
-# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group. The one table the
-# ledger's seat_role, posture's five groups, the allocator's blocks, telemetry's words and the App's badges move onto
-# (M1a); posture's row branch (oc_posture.role_group) is its reading today.
+# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group: posture's five groups
+# (oc_posture.role_group reads it over role_reading's row).
 ROLE_GROUPS: dict[str, str] = {
     "CONDUCTOR": "conductor", "MANAGER": "manager",
     "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
@@ -681,6 +680,140 @@ def role_group(row) -> str:
     if family in ROLE_GROUPS:
         return ROLE_GROUPS[family]
     return "auditors" if family.startswith("AUDIT") else "other"
+
+
+# ------------------------------------------------------------------------------ a session's role (§4 "its role")
+
+# The role words of a session or socket title (moved in from oc_telemetry, which imports them): (role, pattern), first
+# match wins, authors and helpers before the roles they serve.
+ROLE_RULES = (
+    ("CONDUCTOR", re.compile(r"\bCONDUCTOR\b")),
+    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b")),
+    ("PROMPT AUTHOR", re.compile(r"\bPROMPT AUTHOR\b")),
+    ("CONSOLIDATOR", re.compile(r"\bCONSOLIDATOR\b")),
+    ("RECON", re.compile(r"\bRECON\b")),
+    ("SERIES AUTHOR", re.compile(r"\bSERIES AUTHOR\b")),
+    ("TEST AUTHOR", re.compile(r"\bTEST AUTHOR\b")),
+    ("READINESS READER", re.compile(r"\bREADINESS READER\b")),
+    ("PIECE CHECKER", re.compile(r"\bPIECE CHECKER\b")),
+    ("STEP DOWN IMPLEMENTER", re.compile(r"\bSTEP DOWN IMPLEMENTER\b")),
+    ("STEP UP IMPLEMENTER", re.compile(r"\bSTEP UP IMPLEMENTER\b")),
+    ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
+    ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
+    ("STRICTNESS PASS", re.compile(r"\bSTRICTNESS\b|\bstrictness pass\b")),
+    ("FINDINGS AUDITOR", re.compile(r"\bFINDINGS AUDITOR\b|· Findings ·|\bAudit \d|\bspec audit\b|\bpost-revision audit\b")),
+    ("ADJUDICATOR", re.compile(r"\bADJUDICATOR\b")),
+)
+# Mixed-case and role words the uppercase rules miss, used only when ROLE_RULES misses (so an existing first match,
+# CONSOLIDATOR before "spec author", is unchanged). A quick worker's role is this word; none stays unclassified.
+ROLE_WORDS = (
+    ("CONDUCTOR", re.compile(r"\bconductor\b", re.I)),
+    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b", re.I)),
+    ("PROMPT AUTHOR", re.compile(r"\bprompt author\b", re.I)),
+    ("SERIES AUTHOR", re.compile(r"\bseries author\b", re.I)),
+    ("TEST AUTHOR", re.compile(r"\btest author\b", re.I)),
+    ("READINESS READER", re.compile(r"\breadiness reader\b", re.I)),
+    ("PIECE CHECKER", re.compile(r"\bpiece checker\b", re.I)),
+    ("SPEC AUTHOR", re.compile(r"\bspec author\b", re.I)),
+    ("CONSOLIDATOR", re.compile(r"\bconsolidator\b", re.I)),
+    ("CONSOLIDATION AUDITOR", re.compile(r"\bconsolidation auditor\b", re.I)),
+    ("RECON", re.compile(r"\brecon\b", re.I)),
+    ("TEST ANALYST", re.compile(r"\btest analyst\b", re.I)),
+    ("NAVIGATOR", re.compile(r"\bnavigator\b", re.I)),
+    ("PLANNER", re.compile(r"\bplanner\b", re.I)),
+    ("FOCUSED AUDITOR", re.compile(r"\bfocused auditor\b", re.I)),
+    ("WHOLE-UNIT AUDITOR", re.compile(r"\bwhole-?unit auditor\b", re.I)),
+    ("FINDINGS AUDITOR", re.compile(r"\bfindings auditor\b|· Findings ·|\baudit \d|\bspec audit\b|\bpost-revision audit\b", re.I)),
+    ("ADJUDICATOR", re.compile(r"\badjudicat", re.I)),
+    ("IMPLEMENTER", re.compile(r"\bimplementer\b", re.I)),
+    ("STRICTNESS PASS", re.compile(r"\bstrictness(?: pass)?\b", re.I)),
+)
+
+
+def title_role(title) -> str | None:
+    """The role word in a session or socket title (``ROLE_RULES``, then ``ROLE_WORDS``), or None. No role word is not
+    an implementer."""
+    text = str(title or "")
+    for role, rx in ROLE_RULES:
+        if rx.search(text):
+            return role
+    for role, rx in ROLE_WORDS:
+        if rx.search(text):
+            return role
+    return None
+
+
+def label_role(value) -> str | None:
+    """A socket's ``session_role:`` value (up to three words, e.g. 'IMPLEMENTER · agent …' captured as IMPLEMENTER) →
+    a role name: the longest leading run of words that names a role exactly, else None."""
+    words = str(value or "").replace("_", " ").upper().split()
+    names = {role for role, _rx in ROLE_RULES} | {role for role, _rx in ROLE_WORDS} | {"STRICTNESS"}
+    for n in range(len(words), 0, -1):
+        v = " ".join(words[:n])
+        if v in names:
+            return "STRICTNESS PASS" if v == "STRICTNESS" else v
+    return None
+
+
+# The ledger's own words for a seat (usage_db_sources.role's readings, and the allocator's ladder words) that the
+# codebook's word tables (oc_stamp.ROLE_ROWS, AUDIT_ROLES) do not hold, each → the row it reads as. "quick worker" is
+# a quick seat whose launch named no role (its title's slot says QUICK or WORKER); every reader before Meta read it as
+# doing the work (posture's W1 groups, the allocator's Stage 1 blocks), so it reads as the IMPL family. An auditor whose
+# family no container names reads as "AUDIT.‹position›" (oc_stamp.role_row's None: the family is unknown, the position
+# is not).
+LEDGER_ROWS: dict[str, str] = {
+    "conductor": "CONDUCTOR", "conductor fork": "CONDUCTOR.fork", "manager": "MANAGER",
+    "helper": "HELPER", "quick helper": "HELPER", "subagent": "HELPER",
+    "allocator": "MGR_TOOL.allocator", "allocator agent": "MGR_TOOL.allocator", "inbox agent": "MGR_TOOL.inbox",
+    "fork / forklift": "FORKLIFT", "pre-pass / base": "PREPASS.base", "pre-pass fork": "PREPASS",
+    "quick worker": "IMPL", "spike": "IMPL", "repair": "IMPL.repair", "repair leg": "IMPL.repair_chain",
+    "spine planner": "READER.planner", "support planner": "READER.planner",
+    "sidecar": "SURVEY.support", "parallelization sidecar": "SURVEY.support",
+    "strictness pass": "AUDIT_SPEC.strictness", "audit shard": "AUDIT_WAVE.fill_shard",
+    "whole-wave finder": "AUDIT_WAVE", "finder": "AUDIT.findings", "reviewer": "AUDIT.findings",
+    "adjudicator / verdict": "AUDIT.adjudicator", "verdict": "AUDIT.adjudicator", "verdict author": "AUDIT.adjudicator",
+}
+AGENT_ROWS: dict[str, str] = {"conductor": "CONDUCTOR", **{agent: "MANAGER" for agent in MANAGER_AGENTS}}
+
+
+def word_row(word) -> str | None:
+    """The row one role word reads as, or None: the ledger's own words (``LEDGER_ROWS``), then the codebook's
+    (``oc_stamp.role_row``: ``ROLE_ROWS``, and ``AUDIT_ROLES`` where the role fixes its family), then an auditor of no
+    known family by its position (``AUDIT.findings``)."""
+    import oc_stamp
+    key = " ".join(str(word or "").replace("_", " ").casefold().split())
+    if not key or key == "unknown":
+        return None
+    if key in LEDGER_ROWS:
+        return LEDGER_ROWS[key]
+    found = oc_stamp.role_row(key)
+    if found:
+        return found
+    spaced = re.sub(r"[\s-]+", " ", key)
+    if spaced in oc_stamp.AUDIT_ROLES or "auditor" in spaced:
+        return "AUDIT." + oc_stamp.AUDIT_ROLES.get(spaced, (None, "single"))[1]
+    return None
+
+
+# @beacon[
+#   id=engine-meta@role_reading,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the one derived reading every role reader's no-row path takes: the ledger's seat_role through word_row (LEDGER_ROWS, then oc_stamp.ROLE_ROWS / AUDIT_ROLES), title or agent words only where the ledger holds neither, else unknown. → (row, derived); the display tables (ROLE_GROUPS) read the row.,
+# ]
+def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
+    """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read
+    row) as given; with none, one derived reading (ruling [ap:72T3YU] item 3): the ledger's ``seat_role`` through
+    ``word_row``; title or agent words only where the ledger holds neither (no word, or ``unknown``); what still has
+    none reads ``unknown``. → (the row, derived)."""
+    code = str(row or "").strip()
+    if code:
+        return code, False
+    held = " ".join(str(seat_role or "").split())
+    if held and held.casefold() != "unknown":
+        return word_row(held) or "unknown", True
+    found = AGENT_ROWS.get(str(agent or "").strip().casefold()) or word_row(title_role(title))
+    return found or "unknown", True
 
 
 def program_of_row(stamp_program, root, kind=None) -> str | None:

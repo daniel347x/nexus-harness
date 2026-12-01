@@ -1101,73 +1101,12 @@ def cache_sweep(force=False, now=None) -> dict:
 
 # ---------------------------------------------------------------------------------------------- sessions and roles
 
-ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins; authors and helpers before targets
-    ("CONDUCTOR", re.compile(r"\bCONDUCTOR\b")),
-    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b")),
-    ("PROMPT AUTHOR", re.compile(r"\bPROMPT AUTHOR\b")),
-    ("CONSOLIDATOR", re.compile(r"\bCONSOLIDATOR\b")),
-    ("RECON", re.compile(r"\bRECON\b")),
-    ("SERIES AUTHOR", re.compile(r"\bSERIES AUTHOR\b")),
-    ("TEST AUTHOR", re.compile(r"\bTEST AUTHOR\b")),
-    ("READINESS READER", re.compile(r"\bREADINESS READER\b")),
-    ("PIECE CHECKER", re.compile(r"\bPIECE CHECKER\b")),
-    ("STEP DOWN IMPLEMENTER", re.compile(r"\bSTEP DOWN IMPLEMENTER\b")),
-    ("STEP UP IMPLEMENTER", re.compile(r"\bSTEP UP IMPLEMENTER\b")),
-    ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
-    ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
-    ("STRICTNESS PASS", re.compile(r"\bSTRICTNESS\b|\bstrictness pass\b")),
-    ("FINDINGS AUDITOR", re.compile(r"\bFINDINGS AUDITOR\b|· Findings ·|\bAudit \d|\bspec audit\b|\bpost-revision audit\b")),
-    ("ADJUDICATOR", re.compile(r"\bADJUDICATOR\b")),
-)
-# Mixed-case and role words the uppercase rules miss. Used only when ROLE_RULES misses, so an existing
-# first-match (CONSOLIDATOR before "spec author") is unchanged. A quick worker's role is this word; none stays unclassified.
-ROLE_WORDS = (
-    ("CONDUCTOR", re.compile(r"\bconductor\b", re.I)),
-    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b", re.I)),
-    ("PROMPT AUTHOR", re.compile(r"\bprompt author\b", re.I)),
-    ("SERIES AUTHOR", re.compile(r"\bseries author\b", re.I)),
-    ("TEST AUTHOR", re.compile(r"\btest author\b", re.I)),
-    ("READINESS READER", re.compile(r"\breadiness reader\b", re.I)),
-    ("PIECE CHECKER", re.compile(r"\bpiece checker\b", re.I)),
-    ("SPEC AUTHOR", re.compile(r"\bspec author\b", re.I)),
-    ("CONSOLIDATOR", re.compile(r"\bconsolidator\b", re.I)),
-    ("CONSOLIDATION AUDITOR", re.compile(r"\bconsolidation auditor\b", re.I)),
-    ("RECON", re.compile(r"\brecon\b", re.I)),
-    ("TEST ANALYST", re.compile(r"\btest analyst\b", re.I)),
-    ("NAVIGATOR", re.compile(r"\bnavigator\b", re.I)),
-    ("PLANNER", re.compile(r"\bplanner\b", re.I)),
-    ("FOCUSED AUDITOR", re.compile(r"\bfocused auditor\b", re.I)),
-    ("WHOLE-UNIT AUDITOR", re.compile(r"\bwhole-?unit auditor\b", re.I)),
-    ("FINDINGS AUDITOR", re.compile(r"\bfindings auditor\b|· Findings ·|\baudit \d|\bspec audit\b|\bpost-revision audit\b", re.I)),
-    ("ADJUDICATOR", re.compile(r"\badjudicat", re.I)),
-    ("IMPLEMENTER", re.compile(r"\bimplementer\b", re.I)),
-    ("STRICTNESS PASS", re.compile(r"\bstrictness(?: pass)?\b", re.I)),
-)
+# The role words of a session or socket title are Meta's (engine.meta.rules.title_role / label_role, the one parser
+# the derived role reading, the usage ledger and this file read; moved there in M1a Leg 7).
+from engine.meta.rules import ROLE_RULES, ROLE_WORDS  # noqa: E402,F401  (the table, for its readers and tests)
+from engine.meta.rules import label_role as role_of_label, title_role as role_of_title  # noqa: E402
+
 SUPPORTED = {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
-
-
-def role_of_title(title: str) -> str | None:
-    """The role word in a session or socket title, or None. No role word is not an implementer."""
-    t = title or ""
-    for role, rx in ROLE_RULES:
-        if rx.search(t):
-            return role
-    for role, rx in ROLE_WORDS:
-        if rx.search(t):
-            return role
-    return None
-
-
-def role_of_label(value: str) -> str | None:
-    """A socket's `session_role:` value (up to three words, e.g. 'IMPLEMENTER · agent …' captured as IMPLEMENTER) → a
-    role name: the longest leading run of words that names a role exactly, else None."""
-    words = (value or "").replace("_", " ").upper().split()
-    names = {role for role, _rx in ROLE_RULES} | {role for role, _rx in ROLE_WORDS} | {"STRICTNESS"}
-    for n in range(len(words), 0, -1):
-        v = " ".join(words[:n])
-        if v in names:
-            return "STRICTNESS PASS" if v == "STRICTNESS" else v
-    return None
 
 
 UNIT_RX = re.compile(r"\b(CUT-[A-Z0-9]+|[A-Z]{1,2}\d{1,3}[a-z]?)\b")

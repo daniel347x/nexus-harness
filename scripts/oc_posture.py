@@ -271,26 +271,13 @@ def spike_factor(family: str, resets_at: float | None, spikes: list[dict]) -> fl
 #   id=oc-posture@role_group,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=W1's role group for one session: a session with a codebook row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) takes Meta's one table (engine.meta.rules.role_group over ROLE_GROUPS, spec VXED27 §5 role: AUDIT_* auditors · IMPL doing · PROMPT_AUTHOR, PREPASS and SPEC_AUTHOR authors · CONDUCTOR · MANAGER · any other row other); a session with none falls back to the ledger's derived reading (sessions.seat_role, then its agent and title); seat_role alone hides implementers and finders behind "quick worker".,
+#   comment=W1's role group for one session, by Meta's one reading and table (spec VXED27 §5 role): its codebook row (the launch stamp's, else the taxonomy's read row: session_rows.row_code), else the one derived reading of a session with none (engine.meta.rules.role_reading: the ledger's seat_role as a row, title or agent words only where the ledger holds neither), through ROLE_GROUPS (AUDIT_* auditors · IMPL doing · PROMPT_AUTHOR, PREPASS and SPEC_AUTHOR authors · CONDUCTOR · MANAGER · any other row other).,
 # ]
 def role_group(row_code, seat_role, agent=None, title=None) -> str:
     """conductor · authors · auditors · doing · other (contract W1, with the pre-pass's correction 2), or manager for a
-    Manager's row: a codebook row by Meta's one table (``rules.role_group``)."""
-    if str(row_code or "").strip():
-        return meta_rules.role_group(row_code)
-    for text in (str(seat_role or "").lower(), f"{agent or ''} {title or ''}".lower()):
-        if not text.strip():
-            continue
-        if "conductor" in text:
-            return "conductor"
-        if any(word in text for word in ("audit", "adjudicat", "recheck", "strictness", "verdict")):
-            return "auditors"
-        if any(word in text for word in ("prompt author", "pre-pass", "prepass")):
-            return "authors"
-        if any(word in text for word in ("implement", "repair", "quick worker")):
-            return "doing"
-        return "other"
-    return "other"
+    Manager: the session's row, else Meta's derived reading of it (``rules.role_reading``), by Meta's one table
+    (``rules.role_group``)."""
+    return meta_rules.role_group(meta_rules.role_reading(row_code, seat_role, title=title, agent=agent)[0])
 
 
 def outside_lane(root) -> str:

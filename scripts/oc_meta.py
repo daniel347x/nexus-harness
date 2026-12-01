@@ -343,6 +343,36 @@ def _old_kind(card, root, entry):
     return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
 
 
+def _window(handle) -> float | None:
+    """A compare's window handle ("14d", "36h") in seconds, else None (a program handle)."""
+    import re
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([dh])\s*", str(handle or ""))
+    return float(found[1]) * (86400 if found[2] == "d" else 3600) if found else None
+
+
+def _ledger_sessions(handle) -> list[tuple]:
+    """The usage ledger's sessions a role compare reads, read-only through its own reader: a program's (program_of_row
+    over its root and stamp) or, for a window handle, every session with a call in it; each (id, row_code, seat_role,
+    agent, title), its row the launch stamp's, else the taxonomy's read row (session_rows)."""
+    import time
+    from contextlib import closing
+    from engine.meta.rules import program_handle, program_of_row
+    from usage_db_quota import default_db
+    from usage_db_sources import open_source
+    window = _window(handle)
+    with closing(open_source(default_db())) as db:
+        if window:
+            return [tuple(r) for r in db.execute(
+                "SELECT s.id, sr.row_code, s.seat_role, s.agent, s.title FROM sessions s LEFT JOIN session_rows sr "
+                "ON sr.session_id=s.id WHERE s.id IN (SELECT DISTINCT session_id FROM calls WHERE timestamp>=?)",
+                (time.time() - window,))]
+        p = program_handle(handle) or handle
+        rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind, sr.row_code, s.seat_role, s.agent, "
+                          "s.title FROM sessions s LEFT JOIN programs p ON p.id=s.program_root LEFT JOIN session_rows "
+                          "sr ON sr.session_id=s.id WHERE s.program_root=? OR s.stamp_program=?", (p, p)).fetchall()
+    return [(r[0], *r[4:]) for r in rows if program_of_row(r[2], r[1], r[3]) == p]
+
+
 def _light_workflowy():
     """The old readers' Workflowy reads through the lightweight client (the same reads; the full client's connect
     costs about a minute per handle, the lightweight one a second)."""
@@ -479,14 +509,14 @@ def compare(meta, reader: str, handle: str) -> dict:
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
     elif reader == "role":
-        # posture's role group (§5 role): its own prefix list before M1a beside oc_posture.role_group now (Meta's one
-        # table, rules.role_group, for a session with a codebook row), over the program's ledger sessions (program_of_row)
-        # with their row (session_rows.row_code: the stamp's, else the taxonomy's read row); a difference names both
-        from contextlib import closing
+        # posture's role group (§5 role) before M1a beside oc_posture.role_group now. Before: a codebook row by posture's
+        # own prefix list (Leg 5 moved it onto rules.role_group), a session with none by posture's own words over its
+        # seat_role, then its agent and title (Leg 7 moved it onto rules.role_reading). Now: the row, else Meta's one
+        # derived reading, through rules.role_group. Over a program's ledger sessions (program_of_row), or with a window
+        # for a handle ("14d", "36h": every ledger session with a call in it); a difference names the session's row, or
+        # its derived one with the ledger's role it was read from
         import oc_posture
-        from engine.meta.rules import program_handle, program_of_row
-        from usage_db_quota import default_db
-        from usage_db_sources import open_source
+        from engine.meta.rules import role_reading
 
         def prefix_group(code):
             code = str(code or "").strip().upper()
@@ -495,19 +525,31 @@ def compare(meta, reader: str, handle: str) -> dict:
                 if code.startswith(prefix):
                     return group
             return "other"
-        p = program_handle(handle) or handle
-        with closing(open_source(default_db())) as db:
-            rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind, sr.row_code, s.seat_role, s.agent, "
-                              "s.title FROM sessions s LEFT JOIN programs p ON p.id=s.program_root LEFT JOIN session_rows "
-                              "sr ON sr.session_id=s.id WHERE s.program_root=? OR s.stamp_program=?", (p, p)).fetchall()
-        rows = [r for r in rows if program_of_row(r[2], r[1], r[3]) == p]
-        old = {r[0]: (prefix_group(r[4]) if str(r[4] or "").strip() else oc_posture.role_group(None, *r[5:]))
-               for r in rows}
-        new = {r[0]: oc_posture.role_group(*r[4:]) for r in rows}
+
+        def old_words(seat_role, agent, title):
+            for text in (str(seat_role or "").lower(), f"{agent or ''} {title or ''}".lower()):
+                if not text.strip():
+                    continue
+                if "conductor" in text:
+                    return "conductor"
+                if any(word in text for word in ("audit", "adjudicat", "recheck", "strictness", "verdict")):
+                    return "auditors"
+                if any(word in text for word in ("prompt author", "pre-pass", "prepass")):
+                    return "authors"
+                if any(word in text for word in ("implement", "repair", "quick worker")):
+                    return "doing"
+                return "other"
+            return "other"
+        rows = _ledger_sessions(handle)   # (id, row_code, seat_role, agent, title)
+        old = {r[0]: prefix_group(r[1]) if str(r[1] or "").strip() else old_words(*r[2:]) for r in rows}
+        new = {r[0]: oc_posture.role_group(*r[1:]) for r in rows}
         differ = sorted(sid for sid in old if old[sid] != new[sid])
+        read = {r[0]: (role_reading(r[1], r[2], agent=r[3], title=r[4]), r[2]) for r in rows if r[0] in differ}
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": not differ,
-                "only_old": [f"{sid} {old[sid]}" for sid in differ],
-                "only_meta": [f"{sid} {new[sid]} (row {next(r[4] for r in rows if r[0] == sid)})" for sid in differ]}
+                "sessions": len(rows), "only_old": [f"{sid} {old[sid]}" for sid in differ],
+                "only_meta": [f"{sid} {new[sid]} (" + (f"derived {read[sid][0][0]} from {read[sid][1]!r}"
+                                                         if read[sid][0][1] else f"row {read[sid][0][0]}") + ")"
+                              for sid in differ]}
     elif reader == "bysocket":
         # telemetry's sessions on a socket (§5 "sessions on a socket"): Inventory.by_socket's own rule before M1a (a
         # session whose stamped socket, or whose host record's socket, is the handle's exact text) beside what it reads

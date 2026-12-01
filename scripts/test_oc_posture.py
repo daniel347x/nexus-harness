@@ -178,6 +178,13 @@ def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkey
     (None, "prompt author", None, "authors"),
     (None, None, "conductor", "conductor"),
     (None, None, None, "other"),
+    # A session with no row: Meta's one derived reading (rules.role_reading, ruling [ap:72T3YU] item 3), where
+    # posture's own words read a Manager, a spec or series author as other, and the ledger's "unknown" as a word held.
+    (None, "Manager", "manager", "manager"),
+    (None, "spec author", "quick-opus55-max", "authors"),
+    (None, "series author", None, "authors"),
+    (None, "unknown", "conductor", "conductor"),
+    (None, "not a role", "conductor", "other"),
 ])
 def test_role_groups_read_the_session_code_before_its_seat_role(code, role, agent, expected):
     assert posture.role_group(code, role, agent) == expected
