@@ -17,9 +17,10 @@
     for(const phone of [false,true]) {
       const label=phone?'Phone':'Desktop',now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
       const items=[
-        {id:'RPT001',name:'The landed report 雪',address:'https://example.invalid/r/RPT001/'},
+        {id:'RPT001',name:'The landed report 雪',address:'https://workstation1.tailnet42a.ts.net:8505/r/RPT001/?fixture=exact#section'},
         {id:'RPT002',name:'The report still under way',since:'05:45'},
-        {earlier:3},{text:'A hand-edited line with <b>literal markup</b>.'}
+        {earlier:3},{text:'A hand-edited line with <b>literal markup</b>.'},
+        {id:'RPT004',name:'A report without an address or time'}
       ];
       const fx=window.reportFixture={now:now*1000,errors:[],calls:[],copies:[],opens:[],sourceOpens:[],store:new Map(),oldServer:false,failProgress:false};
       fx.programs=['FULLAA','DONEAA','NONEAA','OLDROW'].map((core,i)=>({
@@ -94,9 +95,24 @@
         window.mouseRequest={action,x:outer.left+at.left+at.width/2,y:outer.top+at.top+at.height/2,token};
         await until(()=>window.mouseApplied===token,'trusted mouse input');
       };
+      const external=(list,where)=>{
+        const link=list.querySelector('a.program-report-name');
+        check(label+' '+where+' links to the exact card address in a new external tab',
+          link?.getAttribute('href')===items[0].address&&link.target==='_blank'&&link.getAttribute('rel')==='noopener');
+        const opened=fx.opens.length;let nativeAllowed=false;
+        // Assert the App permits ordinary anchor navigation, then prevent the fixture contacting the real report server.
+        link.addEventListener('click',event=>{nativeAllowed=!event.defaultPrevented;event.preventDefault();},{once:true});link.click();
+        check(label+' '+where+' external link needs no View step or navigation wrapper',nativeAllowed&&fx.opens.length===opened);
+        check(label+' '+where+' retains a separate View option and identifier',
+          !!list.querySelector('button.program-report-view')&&list.querySelector('.program-report-id').textContent==='[ap:RPT001]');
+        check(label+' '+where+' missing addresses stay explicit without invented links',
+          list.querySelectorAll('.program-report-unavailable').length===2&&
+          [...list.querySelectorAll('.program-report-writing')].every(row=>row.textContent.includes('Address unavailable')&&!row.querySelector('a'))&&
+          !list.textContent.includes('undefined'));
+      };
       const before=fx.calls.length;
       check(label+' snapshot supplies reports for running, finished and old unstarred programs',
-        api.runningItems().items[0].reports.length===4 && api.recentItems().items.find(p=>p.key==='p:DONEAA').reports.length===4 && api.state.cards.reports.get('OLDROW').length===4);
+        api.runningItems().items[0].reports.length===5 && api.recentItems().items.find(p=>p.key==='p:DONEAA').reports.length===5 && api.state.cards.reports.get('OLDROW').length===5);
       check(label+' report controls are sibling buttons inside the marks, never nested in the entry button',
         row('FULLAA').querySelector('.rs-row-marks .rs-reports') && !row('FULLAA').querySelector('.rs-entry button'));
       check(label+' no report icon for an empty Reports part',row('NONEAA').querySelector('.rs-reports').hidden);
@@ -104,20 +120,21 @@
         const button=row(core).querySelector('.rs-reports');button.click();
         check(label+' '+core+' reports open in the visible document, not the zero-sized source',popup()?.matches(':popover-open')&&!source.contentDocument.getElementById('program-reports-popup'));
         check(label+' report popup is separate from the Running details card',root.querySelector('.rs-card').hidden&&!root.querySelector('.rs-card .program-reports-list'));
-        check(label+' list preserves every item and literal hand-edited text',popup().querySelectorAll('li').length===4&&popup().textContent.includes('<b>literal markup</b>')&&!popup().querySelector('b'));
+        check(label+' list preserves every item and literal hand-edited text',popup().querySelectorAll('li').length===5&&popup().textContent.includes('<b>literal markup</b>')&&!popup().querySelector('b'));
+        external(popup(),core==='FULLAA'?'Running row':'Recently finished row');
         check(label+' unfinished report is gray, includes its time and still opens its record',
           popup().querySelector('.program-report-writing').textContent.includes('being written since 05:45')&&
-          w.getComputedStyle(popup().querySelector('.program-report-writing button.program-report-name')).color===w.getComputedStyle(popup().querySelector('.program-report-writing')).color);
+          w.getComputedStyle(popup().querySelector('.program-report-writing .program-report-name')).color===w.getComputedStyle(popup().querySelector('.program-report-writing')).color);
         check(label+' earlier reports remain a text line',popup().querySelectorAll('li')[2].textContent==='+3 earlier, tagged #prog-html under this program');
         const r=popup().getBoundingClientRect();check(label+' popup fits its visible host',r.left>=0&&r.right<=w.innerWidth+1&&r.top>=0&&r.bottom<=w.innerHeight+1);
         const id=popup().querySelector('.program-report-id'),openedBefore=fx.opens.length;
         await mouse('press',id);await mouse('release',id);await sleep(0);
         check(label+' identifier stays visible and copies on tap',fx.copies.at(-1)==='[ap:RPT001]'&&id.textContent==='[ap:RPT001]');
         check(label+' clickable handles do not intercept the copy button',fx.opens.length===openedBefore);
-        popup().querySelector('button.program-report-name').click();await sleep(20);
+        popup().querySelector('button.program-report-view').click();await sleep(20);
         check(label+' report opens through the visible host View bridge, not the hidden inventory View',
           fx.opens.at(-1)==='[ap:RPT001]'&&fx.sourceOpens.length===0);
-        button.click();popup().querySelector('.program-report-writing button.program-report-name').click();await sleep(20);
+        button.click();popup().querySelector('.program-report-writing button.program-report-view').click();await sleep(20);
         check(label+' a report still being written opens its ordinary Anchor Point',fx.opens.at(-1)==='[ap:RPT002]');
       }
       check(label+' icons and list rendering make no extra API reads',fx.calls.length===before);
@@ -149,15 +166,19 @@
       check(label+' Programs includes old unstarred reports without another read',!!head('OLDROW').querySelector('.program-reports-open'));
       const icon=head('FULLAA').querySelector('.program-reports-open'),expanded=head('FULLAA').getAttribute('aria-expanded');
       icon.click();check(label+' Programs report icon never folds its row',head('FULLAA').getAttribute('aria-expanded')===expanded);
-      const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===4);
+      const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===5);
+      external(pp(),'Programs row');
       const listMarkup=pp().querySelector('.program-reports-list').outerHTML;
-      const openedFromPrograms=fx.opens.length;pp().querySelector('button.program-report-name').click();await sleep(20);
+      const openedFromPrograms=fx.opens.length;pp().querySelector('button.program-report-view').click();await sleep(20);
       check(label+' Programs opens the report through the existing openHandle bridge',fx.opens.length===openedFromPrograms+1&&fx.opens.at(-1)==='[ap:RPT001]');
       pApi.openProgramCards('FULLAA');await sleep(30);
       const card=pd.querySelector('.program-card');
       check(label+' card Reports sits between Result and Owed',[...card.querySelectorAll('.program-card-part h3')].map(n=>n.textContent).join(',')==='Purpose,Progress,Result,Reports,Owed');
       check(label+' card uses the exact same report list',card.querySelector('.program-reports-list').outerHTML===listMarkup);
-      card.querySelector('button.program-report-name').click();
+      external(card,'Card');
+      const cardId=card.querySelector('.program-report-id');cardId.click();await sleep(0);
+      check(label+' card identifier copying is retained',fx.copies.at(-1)==='[ap:RPT001]'&&cardId.textContent==='[ap:RPT001]');
+      card.querySelector('button.program-report-view').click();
       check(label+' opening a report from the card uncovers View',!pd.getElementById('program-cards-overlay')&&fx.opens.at(-1)==='[ap:RPT001]');
       // Current local report metadata works in History too; it makes no live read to draw the icon.
       pApi.state.archive={units:[]};pApi.inventory(true);

@@ -674,9 +674,12 @@ away ones included: Needs you as whole cards, Running with purpose and progress,
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 **📑 HTML reports**, beside the program title's bookmark, opens the card's complete report list on desktop and
 phone, live and History, including unstarred programs. Hover for about 120 ms or tap the icon: a report's name
-opens its Anchor Point in View through the existing handle bridge; its visible identifier copies on tap. A report
-still being written is gray with its start time; `+N earlier` and hand-edited lines stay text. The card's Reports
-section uses the same list. For now View shows the report's record and address, not an embedded HTML page.
+opens its exact stored Tailscale address in a new external browser tab, in one click or tap (`target="_blank"`,
+`rel="noopener"`). **View** beside it opens the report's Anchor Point through the existing handle bridge;
+its visible identifier copies on tap. A report without an address stays visible with **Address unavailable**
+and its start time when recorded; View and copying still work, and no address is guessed. `+N earlier` and
+hand-edited lines stay text. The card's Reports section uses the same list. View shows the report's record,
+not an embedded HTML page; it is an alternative, not a step on the external-tab path.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
 The same **✓ Keep / ↩ Remove Keep** is in a starred program's **⋯** menu in Programs and Running,
 desktop and phone, and in the selection bar's **Actions ▾** with eligible counts. This is the card's existing

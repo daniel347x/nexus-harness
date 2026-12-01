@@ -1191,7 +1191,7 @@
     //   id=opc-pane@programReports,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one Reports list for program cards and both program-row icons. Structured card items only: names open their Anchor Points through the host's existing View opener, IDs copy, unfinished reports stay gray with their start time, and earlier or hand-edited lines stay text. An anchor opens a native popover in its visible document, never the hidden inventory frame or the Running details card; no read or store.,
+    //   comment=The one Reports list for cards and both row icons: report names are ordinary new-tab links to their stored addresses, View opens their Anchor Points through the existing host bridge, and IDs copy. Missing addresses stay visible and explicit, with unfinished start times; earlier and hand-edited lines stay text. An anchor opens the native popover in its visible document, never the hidden inventory frame or Running details card; no read or store.,
     // ]
     function programReports(reports,anchor=null) {
       if(anchor && !anchor.isConnected)return null;
@@ -1200,8 +1200,11 @@
       for(const item of reports || []) {
         const row=host.createElement('li');
         if(item.id) {
-          const name=host.createElement('button');name.className='program-report-name';name.textContent=item.name;
-          name.type='button';name.onclick=event=>{
+          const name=host.createElement(item.address?'a':'span');name.className='program-report-name';name.textContent=item.name;
+          if(item.address){name.href=item.address;name.target='_blank';name.rel='noopener';name.onclick=event=>event.stopPropagation();}
+          const record=host.createElement('button');record.type='button';record.className='program-report-view';record.textContent='View';
+          record.title='Open report record in View';record.setAttribute('aria-label','Open '+item.name+' in View');
+          record.onclick=event=>{
             event.stopPropagation();
             const popup=list.closest('.program-reports-popup');popup?.hidePopover();
             if(list.closest('.program-cards-overlay'))closeProgramCards();
@@ -1211,7 +1214,9 @@
           };
           if(!item.address) {
             row.className='program-report-writing';
-            name.append(host.createTextNode(' · being written since '+item.since));
+            const unavailable=host.createElement('span');unavailable.className='program-report-unavailable';
+            unavailable.textContent='Address unavailable'+(item.since?' · being written since '+item.since:'');
+            row.append(unavailable);
           }
           const id=host.createElement('button');id.type='button';id.className='program-report-id';
           id.textContent='[ap:'+item.id+']';id.title='Copy '+id.textContent;id.setAttribute('aria-label',id.title);
@@ -1225,7 +1230,7 @@
               area.remove();
             }
           };
-          row.append(name,id);
+          row.prepend(name);row.append(id,record);
         } else row.textContent=Object.hasOwn(item,'earlier')?'+'+item.earlier+' earlier, tagged #prog-html under this program':item.text;
         list.append(row);
       }
