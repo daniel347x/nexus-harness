@@ -2,7 +2,10 @@
 
 Every view carries its ``coverage`` (per source: ``ok`` · ``stale since T`` · ``silent``) and its ``problems``:
 UNKNOWN is a value, a dead source is coverage, and two sources that disagree become a problem naming both, never a
-silent pick.
+silent pick. An answer that lists sessions from Meta's index (a program's members, a socket's sessions, the overview)
+also says in its OpenCode coverage when the index's OpenCode history does not reach the beginning: ``backfill
+incomplete since F`` (every session last updated since F is indexed, older ones may be missing), or with no floor when
+none is recorded; alone when the feed reads ok, after ``; `` otherwise. ``unread(coverage)`` is the one reading of it.
 """
 from __future__ import annotations
 
@@ -10,6 +13,20 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 UNKNOWN = "UNKNOWN"
+INCOMPLETE = "backfill incomplete"   # an OpenCode coverage reading: the index's history does not reach the beginning
+
+
+# @beacon[
+#   id=engine-meta@unread,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The backends whose sessions an answer could not list whole (the reader contract: a lower bound, never none): those its coverage reads silent, and OpenCode while Meta's index does not hold that backend's whole history (backfill incomplete since its floor). Empty: whole as far as its sources say. A reader that shows a program's members or a socket's sessions names them unread when this is not empty.,
+# ]
+def unread(coverage: dict | None) -> tuple:
+    """(``claude`` and/or ``opencode``): the backends whose sessions this answer lists only in part; () when whole."""
+    cov = coverage or {}
+    return tuple(b for b in ("claude", "opencode")
+                 if str(cov.get(b, "")).startswith("silent") or INCOMPLETE in str(cov.get(b, "")))
 
 
 @dataclass(frozen=True)

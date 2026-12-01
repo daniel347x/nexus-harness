@@ -12,6 +12,10 @@
     oc.sh meta export "[ap:P]" [--library DIR]   rewrite that program's diary and shape in the Library
     oc.sh meta compare ‹reader› ‹handle›    each old reader's answer beside Meta's, on the live fleet (M1's check)
 
+A count of listed sessions (a program's members, a socket's sessions, the overview's) reads ``at least N, unread:
+‹backends›`` when Meta lists them only in part (``engine.meta.unread``: a backend silent, or the index's OpenCode
+history not whole: ``backfill incomplete`` in the coverage), never 0 as if there were none.
+
 Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Every verb but ``rebuild`` opens the store
 read-only (``Store.reader``): it never writes it; ``export`` writes only the Library's files; ``rebuild`` is the one
 writer (``--dry-run`` says what it would empty).
@@ -75,6 +79,15 @@ def _cov(coverage: dict) -> str:
     return " · ".join(f"{k} {v}" for k, v in (coverage or {}).items())
 
 
+def _at_least(coverage: dict, n: int) -> str:
+    """A count of listed sessions as a reader shows it: ``n``, or ``at least n, unread: ‹backends›`` when the answer
+    lists them only in part (``views.unread``: a backend silent, or Meta's OpenCode history not whole), never ``0``
+    as if there were none."""
+    from engine.meta.views import unread
+    short = unread(coverage)
+    return f"at least {n}, unread: {', '.join(short)}" if short else str(n)
+
+
 def show_session(v) -> str:
     return "\n".join([f"Session {v.id} ({v.backend}) · {v.place}" + (f" · {v.holds}" if v.holds else ""),
                       f"  program {v.program or '—'} · conductor {v.conductor or '—'} · role {v.role or '—'}",
@@ -96,7 +109,8 @@ def show_program(v, *, now: bool = False) -> str:
     if not now:
         out.append(f"  Tenures: " + (", ".join(f"-{t['number']:03d} {t.get('session') or '—'}" for t in v.tenures)
                                      or "—"))
-        out.append(f"  Members {len(v.members)} · support {len(v.support)} · lines {len(v.lines)} · version {v.version}")
+        out.append(f"  Members {_at_least(v.coverage, len(v.members))} · support {len(v.support)} · lines "
+                   f"{len(v.lines)} · version {v.version}")
     out += [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"]
     return "\n".join(out)
 
@@ -105,6 +119,9 @@ def show_socket(v) -> str:
     out = [f"Socket {v.handle} · program {v.program or '—'} · {v.line or '(no line)'} · Leg {v.leg or '?'} · "
            f"{v.status}" + (f" · {v.heading}" if v.heading else "")]
     out += [f"  {s.id} · {s.backend} · {s.kind or '?'} · {s.state} · started {_at(s.started)}" for s in v.sessions]
+    from engine.meta.views import unread
+    if unread(v.coverage):                          # never an empty list read as none
+        out.append(f"  Sessions: {_at_least(v.coverage, len(v.sessions))}")
     return "\n".join(out + [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"])
 
 
@@ -116,7 +133,8 @@ def show_overview(v) -> str:
                    + (f" · -{int(con.get('number') or 0):03d}" if con else "") + (f" · {len(c.running)} running"
                                                                                    if c.running else ""))
     for k, ids in v.outside.items():
-        out.append(f"{k.capitalize()} ({len(ids)}): " + (", ".join(ids[:12]) + (" …" if len(ids) > 12 else "") or "—"))
+        out.append(f"{k.capitalize()} ({_at_least(v.coverage, len(ids))}): "
+                   + (", ".join(ids[:12]) + (" …" if len(ids) > 12 else "") or "—"))
     return "\n".join(out + [f"coverage: {_cov(v.coverage)}"])
 
 

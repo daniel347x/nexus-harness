@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import html
 import json
@@ -35,7 +35,7 @@ GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet jud
 PARTS = ('purpose', 'progress', 'result', 'reports', 'owed')
 WARN_CHARS, MAX_CHARS = 700, 1400
 DONE_SUMMARY_CHARS = 240
-REPORT_LINES = 5                # HTML report lines on a card, newest first; the ones that leave are counted
+REPORT_LINES = 10               # HTML report lines on a card, newest creation first; the ones that leave are counted
 NO_REPORT_CHARS = 200           # --no-report: why a done stop has no report, in a line
 DONE_NEEDS_REPORT = True        # the done rule (a done Result names its report or says why none); on since the release
 QUIET_GRACE = 600
@@ -139,7 +139,7 @@ def _report_item(line):
 
 def _report_add(value):
     """The door's report as one card item: {id, name, address} once landed, else {id, name, since} (Eastern HH:MM;
-    epoch seconds are formatted so)."""
+    epoch seconds are formatted so), with optional actual created_at epoch seconds."""
     if not isinstance(value, dict) or not isinstance(value.get('id'), str) or not _CORE.fullmatch(value['id']):
         raise ValueError("report_add needs the report's id, its CORE or [ap:CORE]")
     name = ' '.join(str(value.get('name') or '').split())
@@ -148,22 +148,38 @@ def _report_add(value):
         raise ValueError('report_add needs the report\'s name')
     if (address is None) == (since is None):
         raise ValueError('report_add takes address (landed) or since (being written), one of the two')
+    created = value.get('created_at')
+    if created is not None:
+        if not isinstance(created, (int, float)) or isinstance(created, bool):
+            raise ValueError('created_at is the report creation time in epoch seconds')
+        try:
+            datetime.fromtimestamp(created, timezone.utc)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError('created_at is the report creation time in epoch seconds') from exc
+    extra = {'created_at': created} if created is not None else {}
     if address is not None:
         if not isinstance(address, str) or len(address.split()) != 1:
             raise ValueError('a report\'s address is one URL')
-        return {'id': core_of(value['id']), 'name': name, 'address': address.strip()}
+        return {'id': core_of(value['id']), 'name': name, 'address': address.strip(), **extra}
     if isinstance(since, (int, float)) and not isinstance(since, bool):
         since = datetime.fromtimestamp(since, EASTERN).strftime('%H:%M')
     if not isinstance(since, str) or not re.fullmatch(r'\d\d:\d\d', since):
         raise ValueError('since is the Eastern HH:MM the report was opened')
-    return {'id': core_of(value['id']), 'name': name, 'since': since}
+    return {'id': core_of(value['id']), 'name': name, 'since': since, **extra}
 
 
 def _with_report(prior, item, *, at, by):
-    """The Reports part with `item` first: the same identifier replaced, never repeated; at most REPORT_LINES report
-    lines, the ones that leave counted on one closing line; a hand-edited (text) line kept as written."""
+    """Retain REPORT_LINES newest creations, replacing an ID without losing known creation metadata.
+
+    Undated legacy reports keep their relative order after dated reports. Dropped
+    lines join the existing earlier count; hand-edited text stays verbatim.
+    """
     items = (prior or {}).get('items') or []
+    old = next((i for i in items if i.get('id') == item['id']), None)
+    if item.get('created_at') is None and old and old.get('created_at') is not None:
+        item = {**item, 'created_at': old['created_at']}
     reports = [item] + [i for i in items if i.get('id') and i['id'] != item['id']]
+    reports.sort(key=lambda i: (i.get('created_at') is not None, i.get('created_at') or 0), reverse=True)
     earlier = sum(i['earlier'] for i in items if 'earlier' in i) + max(0, len(reports) - REPORT_LINES)
     kept = reports[:REPORT_LINES] + [i for i in items if 'text' in i]
     return {'items': kept + ([{'earlier': earlier}] if earlier else []), 'at': at, 'by': by}
@@ -310,7 +326,7 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,opc-html-report,
 #   kind=ast,
-#   comment=Replace supplied card parts and stamp omitted done Progress as 100% · done — an opening-sentence excerpt of the agent's Result; explicit Progress wins and halted/running leave it alone. Revise Purpose, collapse Progress whitespace, infer quick done/halted, preserve seeded Owed or default it to none; warn at 700/refuse over 1400 characters before writes. report_add (the door's only) puts a report first in Reports, five lines at most and the rest counted, and a landing clears its Result line's (being written) mark with the stamp kept; report/no_report end a Result with its report's line; while DONE_NEEDS_REPORT a done Result with neither is refused, nothing written.,
+#   comment=Replace supplied card parts with the existing done Progress fallback and writer limits. The HTML door's report_add retains ten newest report creations with optional exact creation metadata, preserves undated legacy lines and hand edits, and counts earlier reports. Landing still clears the Result's being-written mark without changing its stamp; report/no_report and the done rule keep their existing ownership.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn,
@@ -325,8 +341,8 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
     A done Result stamps omitted Progress as 100% · done with a short excerpt
     of its opening sentence. Explicit Progress wins, including an authored summary.
     Halted and running Results leave an omitted Progress untouched.
-    report_add={id, name, address | since} writes the Reports part with that
-    report first (only oc.sh html calls it). report="[ap:CORE]" (on this card) or
+    report_add={id, name, address | since, created_at?} retains the ten newest
+    report creations (only oc.sh html calls it). report="[ap:CORE]" (on this card) or
     no_report="why", each only with result, ends the Result's text with its
     report's line; the length limits count the caller's own text. While
     DONE_NEEDS_REPORT, a done Result with neither is refused.
@@ -552,16 +568,42 @@ def _public_parts(parts):
     return result
 
 
-def _retain_precision(parts, previous, modified=None):
+def _retain_precision(parts, previous, modified=None, *, children=()):
+    """Retain exact part clocks and report creation metadata without changing the note grammar.
+
+    The report's own createdAt from the already loaded direct children wins;
+    otherwise retain its known local created_at by ID. Missing metadata stays
+    missing, never inferred from since, publication or the card's part stamp.
+    """
+    reports = parts.get('reports')
+    if reports:
+        known = {i['id']: i['created_at'] for i in ((previous or {}).get('reports') or {}).get('items', [])
+                 if i.get('id') and i.get('created_at') is not None}
+        for child in children:
+            match, created = _AP.search(child.get('name') or ''), child.get('createdAt')
+            if match and isinstance(created, (int, float)) and not isinstance(created, bool):
+                try:
+                    datetime.fromtimestamp(created, timezone.utc)
+                except (ValueError, OverflowError, OSError):
+                    continue
+                known[match[1]] = created
+        reports['items'] = [{**i, 'created_at': known[i['id']]} if i.get('id') in known else i
+                            for i in reports.get('items', [])]
     # Normal sync must not round a script-written Result down to its display
     # minute and spuriously supersede it with a same-minute resume stamp.
     for key in PARTS:
         old, new = (previous or {}).get(key), parts.get(key)
+        if key == 'reports':
+            # Creation metadata is display data, not a change to the stamped note.
+            old = {**old, 'items': [{k: v for k, v in i.items() if k != 'created_at'} for i in old.get('items', [])]} if old else old
+            new_compare = {**new, 'items': [{k: v for k, v in i.items() if k != 'created_at'} for i in new.get('items', [])]} if new else new
+        else:
+            new_compare = new
         if old and new and _stamp(old['at']) == _stamp(new['at']):
             comparable = (('by', 'rev', 'text') if key == 'purpose' else
                           ('by', 'state', 'text') if key == 'result' else
                           ('by', 'items') if key in ('owed', 'reports') else ('by', 'text'))
-            if all(old.get(k) == new.get(k) for k in comparable):
+            if all(old.get(k) == new_compare.get(k) for k in comparable):
                 new['at'] = old['at']
                 continue
         # When a changed part was written in the node's modification minute,
@@ -683,7 +725,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock preserve raw prior card clocks and write/publish through replace_parts, including the Result-excerpt fallback for omitted done Progress, without retrying writes. Unchanged progress heals only its projection; readers get display_card. A quick card's current-done transition starts the best-effort queue remover without waiting; full done entries remain dormant until seal. report_add (the HTML report door's), report and no_report pass through, validated before any mutation; report_add re-reads the live Reports part (or repairs its damaged stamp from the last local card); the done rule's refusal names the program.,
+    #   comment=Under the WSL program flock preserve raw prior clocks and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback. Unchanged progress heals only its projection; current quick done transitions retain their queue remover. HTML report inputs remain validated before mutation and live Reports are reread or repaired.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None):
@@ -703,7 +745,8 @@ class ProgramCards:
         it does not wait on that child or change the acknowledged card on failure.
         report_add is the HTML report door's (oc.sh html): a program with no card
         is refused as any new card without Purpose is. report/no_report end a
-        Result with its report's line (replace_parts).
+        Result with its report's line (replace_parts). Actual report creation
+        metadata survives the live note reread in the existing local projection.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
@@ -737,7 +780,7 @@ class ProgramCards:
                     except ValueError:
                         live = None  # The ordinary path repairs Progress or names the damaged part.
                     if live and (live.get('progress') or {}).get('text') == _progress_text(progress, lambda _: None):
-                        live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')))
+                        live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')), children=children)
                         if previous and all(previous.get(k) == v for k, v in _public_parts(live).items()):
                             return display_card(previous)
                         return self._save(self._project(identity, found, live, previous, 'sync', kind))
@@ -745,7 +788,7 @@ class ProgramCards:
                                                    ('result', result), ('reports', report_add), ('owed', owed))
                              if value is not None}
                 parts = _retain_precision(parse_note(note, replacing=replacing), previous,
-                                          found.get('modifiedAt', found.get('modified')))
+                                          found.get('modifiedAt', found.get('modified')), children=children)
                 # Purpose still needs its prior revision number when replaced.
                 # A malformed Purpose stamp is repairable from its last local
                 # revision, without inventing a second Purpose or a new gate.
@@ -761,6 +804,7 @@ class ProgramCards:
                         parts['reports'] = parse_note(note, replacing=set(PARTS) - {'reports'})['reports']
                     except ValueError:
                         parts['reports'] = (previous or {}).get('reports')
+                    parts = _retain_precision(parts, previous, found.get('modifiedAt', found.get('modified')), children=children)
             _, seen = _state(identity)
             try:
                 updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress,
@@ -794,7 +838,7 @@ class ProgramCards:
                 # A later hand edit can win after our acknowledgement; project it,
                 # not the older text we wrote. No confirmation/gate on showing it.
                 updated = _retain_precision(parse_note(record.get('note') or ''), previous,
-                                            record.get('modifiedAt', record.get('modified')))
+                                            record.get('modifiedAt', record.get('modified')), children=children)
             card = self._save(self._project(identity, record, updated, previous, 'write', kind))
             was_done = _current_done(prior_result, (previous or {}).get('resumed_at'))
             if card['kind'] == 'quick' and (card.get('result') or {}).get('state') == 'done' and not was_done:
@@ -809,7 +853,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Heal one program from a fresh daemon-cache snapshot under its WSL flock and a strict raw previous-card read; retain resume/part precision and never replace a newer Library card with older data. Updated quick state/promotion still projects through verified publication; every return uses display_card without persisting its derived done Progress.,
+    #   comment=Heal one program from the existing daemon-cache snapshot and strict raw prior card under its WSL flock. Retain resume and part precision; enrich report created_at from direct report children or known local items without altering note grammar or adding reads. Never replace newer card data with older data; return display_card without persisting derived Progress.,
     # ]
     async def sync(self, wf, root, *, source='sync'):
         """No Workflowy writes. source='fresh' for a single-card popup read.
@@ -817,7 +861,8 @@ class ProgramCards:
         The pane/CLI owns the read's observer deadline/fail-soft presentation.
         This module does not hide the last local card on a failed fresh read;
         an unreadable previous file fails the mutation rather than replacing it.
-        Return the shared display view, while storing only the source's raw parts.
+        Return the shared display view, retaining raw part clocks and optional
+        report creation metadata from the same snapshot or prior local item.
         """
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
@@ -832,7 +877,7 @@ class ProgramCards:
             old_modified = (previous or {}).get('workflowy_modified')
             if previous and old_modified is not None and (modified is None or modified < old_modified):
                 return display_card(previous)
-            parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified)
+            parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified, children=children)
             return self._save(self._project(identity, found, parts, previous, source))
 
     # @beacon[

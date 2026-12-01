@@ -19,7 +19,10 @@ singular question never guesses (``running`` is a list); cost follows the answer
 read of one program's sources); **read-only**: the five questions never write anything, ``step`` writes only Meta's
 ``meta_*`` tables and Meta's journal kinds, and nothing here writes Workflowy or starts, steers or stops a session.
 Errors: ``NoSuchProgram`` · ``NoSuchSession`` · ``NoSuchSocket``, only when no source has the handle; a dead source
-is coverage, never an exception.
+is coverage, never an exception. **A listing is whole only when its coverage says so:** an answer that lists sessions
+from the index (``program(p).members``, ``socket(s).sessions``, the overview) carries ``backfill incomplete`` in its
+OpenCode coverage until the index's record (``HISTORY``) says a read reached the beginning of OpenCode's list;
+``unread(view.coverage)`` names the backends a reader must then show as a lower bound, never none.
 
 What it hides: the feeds and their cursors (``feeds``), the index (``index``), the ownership ladder and the other rules
 (``rules``), the fold, its renderers and the Library export (``fold``, ``render``, ``export``).
@@ -37,13 +40,16 @@ import time
 from ..store import Store
 from . import feeds as _feeds
 from . import index, rules
-from .views import (UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading, RunningLeg,
-                    SessionView, SocketSession, SocketView, as_json)
+from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
+                    RunningLeg, SessionView, SocketSession, SocketView, as_json, unread)
 
 __all__ = ["Meta", "NoSuchProgram", "NoSuchSession", "NoSuchSocket", "SessionView", "SocketView", "ProgramView",
-           "Overview", "Changes", "Reading", "as_json"]
+           "Overview", "Changes", "Reading", "as_json", "unread"]
 
 FEEDS = ("claude", "opencode", "workflowy")
+# meta_cursors' row for the OpenCode history: its cursor is the floor (ms) since which the index holds every OpenCode
+# session ("0": from the beginning; NULL or no row: not known, so incomplete). The feed's own record, never a source.
+HISTORY = "opencode.history"
 STALE_AFTER = 300.0          # the keeper's heartbeat older than this: every answer's coverage reads stale (D0 §13.2)
 FRESH_PER_PASS = 1           # programs first seen, read from their records, per pass at most (live: ~1-3 s each)
 FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
@@ -112,7 +118,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); an OpenCode read that left older pages unread records the floor since which the index is whole (HISTORY, the oldest session it read), and a read from no cursor that reached the list's end records the beginning, so every listing answer says when it is a lower bound; changed sessions get the ownership ladder, their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -140,8 +146,8 @@ class Meta:
             moved["claude"] = (json.dumps(claude.cursor), (claude.cursor or {}).get("store"))
             if claude.reset:
                 report["did"].append("claude: the Catalog's store changed: resynced from 0")
-        opencode = feed("opencode", lambda: _feeds.read_opencode(self.feeds["opencode"], _num(
-            (cursors.get("opencode") or {}).get("cursor"))))
+        prior = _num((cursors.get("opencode") or {}).get("cursor"))
+        opencode = feed("opencode", lambda: _feeds.read_opencode(self.feeds["opencode"], prior))
         if opencode is not None:
             active = opencode.extra.get("active") or set()
             for s in opencode.items:
@@ -154,6 +160,10 @@ class Meta:
                 if row["id"] not in active and row["id"] not in changed:
                     changed[row["id"]] = {**row, "busy": 0}
             moved["opencode"] = (str(opencode.cursor), None)
+            if not opencode.complete:      # older pages left unread: whole only since the oldest session it read
+                moved[HISTORY] = (_oldest(opencode.items), None)
+            elif not prior:                # a read from no cursor that reached the list's end: whole from the start
+                moved[HISTORY] = ("0", None)
         for row in index.sessions(self.store, phase=UNREAD):   # a turn end whose phase was unread: read it again
             backend = "claude" if row.get("backend") == "claude" else "opencode"
             if row["id"] not in changed and backend not in silent:
@@ -585,7 +595,7 @@ class Meta:
     def socket(self, handle: str) -> SocketView:
         socket = rules.program_handle(handle) or str(handle)
         leg = index.leg(self.store, socket)
-        coverage = self._coverage()
+        coverage = self._listing(self._coverage())     # its sessions from the index (a read now replaces the backends')
         problems = []
         on = index.sessions(self.store, socket=_core(socket))
         if leg is None:
@@ -625,10 +635,11 @@ class Meta:
         else:
             snapshot = {"row": row, "legs": index.legs(self.store, p), "tenures": index.tenures(self.store, p),
                         "members": index.sessions(self.store, program=p)}
-        return self._program_view(p, snapshot, coverage, shape=shape)
+        # its members come from the index on both paths (a fresh read joins the index's to those stamped now)
+        return self._program_view(p, snapshot, self._listing(coverage), shape=shape)
 
     def overview(self) -> Overview:
-        coverage = self._coverage()
+        coverage = self._listing(self._coverage())
         cards = []
         for row in index.programs(self.store):
             view = self._program_view(row["handle"], {"row": row, "legs": index.legs(self.store, row["handle"]),
@@ -837,6 +848,8 @@ class Meta:
         out = {name: "silent: never read (the keeper's Meta step has not run on this store)" for name in FEEDS}
         if index.present(self.store):
             for name, c in index.cursors(self.store).items():
+                if name not in FEEDS:      # a feed's own record (HISTORY) is never a source of its own
+                    continue
                 if c.get("state") == "silent":
                     out[name] = f"silent since {_iso(c.get('since'))}: {c.get('why') or '?'}"
                 elif c.get("at"):
@@ -846,6 +859,22 @@ class Meta:
         if last and self.clock() - last > STALE_AFTER:
             out = {k: (f"stale since {_iso(last)}" if v == "ok" else v) for k, v in out.items()}
         return out
+
+    def _listing(self, coverage: dict) -> dict:
+        """``coverage`` for an answer that lists sessions from the index (§6: the index holds every session, whatever
+        its age): while the index's OpenCode history does not reach the beginning, its OpenCode reading also says so,
+        ``backfill incomplete since ‹floor›`` (every session last updated since the floor is indexed; older ones may be
+        missing), or with no floor when the record has none (an index built before it: the live store's). Unmarked when
+        the record says a read reached the list's end, or when there is no index (nothing of it was listed)."""
+        if not index.present(self.store):
+            return coverage
+        floor = _num((index.cursors(self.store).get(HISTORY) or {}).get("cursor"))
+        if floor == 0:
+            return coverage
+        mark = (f"{INCOMPLETE} since {_iso(floor / 1000)}: older sessions may be missing" if floor else
+                f"{INCOMPLETE} (no floor recorded): older sessions may be missing")
+        value = coverage.get("opencode")
+        return {**coverage, "opencode": mark if value in (None, "ok") else f"{value}; {mark}"}
 
 
 class _Plan:
@@ -940,6 +969,12 @@ def _num(text):
         return float(text) if text not in (None, "") else None
     except ValueError:
         return None
+
+
+def _oldest(sessions) -> str | None:
+    """The oldest ``time.updated`` (ms) among OpenCode sessions read, as ``HISTORY``'s floor; None when none says."""
+    found = [u for u in (_num((s.get("time") or {}).get("updated")) for s in sessions) if u]
+    return str(min(found)) if found else None
 
 
 def calling_session() -> str | None:

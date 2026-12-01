@@ -153,9 +153,11 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(self.request('/api/program-cards/progress?cores=CARD01', 'POST')[0], 405)
 
     def test_reports_use_both_existing_answers_without_more_reads_or_writes(self):
-        items = [{'id': 'RPT001', 'name': 'The landed report 雪', 'address': 'https://example.invalid/r/RPT001/'},
-                 {'id': 'RPT002', 'name': 'The next report', 'since': '05:45'},
+        items = [{'id': 'RPT001', 'name': 'The landed report 雪', 'address': 'https://example.invalid/r/RPT001/', 'created_at': 1784118896},
+                 {'id': 'RPT002', 'name': 'The next report', 'since': '05:45', 'created_at': 1768470896},
                  {'earlier': 3}, {'text': 'A hand-edited report line stays whole.'}]
+        items[2:2] = [{'id': f'RPT{i:03d}', 'name': f'Report {i}', 'address': f'https://example.invalid/r/RPT{i:03d}/',
+                       'created_at': 1768470896 - i} for i in range(3, 11)]
         first = self.seed('CARD01', result=None, progress='~40% · the App', reports=items)
         old = self.seed('CARD02', result=None, starred=False, reports=items[:1])
         self.seed('CARD03', result=None)
@@ -167,6 +169,7 @@ class CardsRoutes(unittest.TestCase):
         entry = next(p for g in answer['groups'] for p in g['programs'] if p['core'] == 'CARD01')
         self.assertEqual(entry['reports'], first['reports'])
         self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
+        self.assertEqual(sum('id' in item for item in answer['reports']['CARD01']), 10)
         self.assertEqual(self.single('CARD02')['program']['reports'], old['reports'])
         self.assertIsNone(self.single('CARD03')['program']['reports'])
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \

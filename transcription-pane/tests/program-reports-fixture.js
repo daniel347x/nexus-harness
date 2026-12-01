@@ -17,11 +17,15 @@
     for(const phone of [false,true]) {
       const label=phone?'Phone':'Desktop',now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
       const items=[
-        {id:'RPT001',name:'The landed report 雪',address:'https://workstation1.tailnet42a.ts.net:8505/r/RPT001/?fixture=exact#section'},
-        {id:'RPT002',name:'The report still under way',since:'05:45'},
+        {id:'RPT001',name:('The landed report 雪: recognizing the complete long report name on a small phone while keeping direct Tailscale links, its View record and identifier available without hiding any of the words. ').repeat(3).trim(),
+          address:'https://workstation1.tailnet42a.ts.net:8505/r/RPT001/?fixture=exact#section',created_at:Date.parse('2026-07-15T12:34:56Z')/1000},
+        {id:'RPT002',name:'The report still under way',since:'05:45',created_at:Date.parse('2026-01-15T12:34:56Z')/1000},
         {earlier:3},{text:'A hand-edited line with <b>literal markup</b>.'},
         {id:'RPT004',name:'A report without an address or time'}
       ];
+      items.push(...Array.from({length:7},(_,i)=>({id:'RPT'+String(i+5).padStart(3,'0'),
+        name:'Another complete report name '+(i+5)+' about the running program and its automatically generated HTML report',
+        address:'https://workstation1.tailnet42a.ts.net:8505/r/RPT'+String(i+5).padStart(3,'0')+'/'})));
       const fx=window.reportFixture={now:now*1000,errors:[],calls:[],copies:[],opens:[],sourceOpens:[],store:new Map(),oldServer:false,failProgress:false};
       fx.programs=['FULLAA','DONEAA','NONEAA','OLDROW'].map((core,i)=>({
         core,title:label+' program '+core,kind:i===0?'full':'quick',group:i===0?'running':'forgettable',starred:i===0,
@@ -111,9 +115,26 @@
           [...list.querySelectorAll('.program-report-writing')].every(row=>row.textContent.includes('Address unavailable')&&!row.querySelector('a'))&&
           !list.textContent.includes('undefined'));
       };
+      const readable=(surface,where)=>{
+        const list=surface.querySelector('.program-reports-list'),name=list.querySelector('.program-report-name'),owner=list.ownerDocument.defaultView;
+        const style=owner.getComputedStyle(name),at=name.getBoundingClientRect(),room=list.getBoundingClientRect();
+        check(label+' '+where+' gives the complete long name its own wrapping row',
+          name.textContent===items[0].name&&style.whiteSpace==='normal'&&style.overflow!=='hidden'&&
+          (!style.webkitLineClamp||style.webkitLineClamp==='none')&&name.scrollHeight<=name.clientHeight+1&&
+          at.width>=room.width-2&&at.height>parseFloat(style.lineHeight)*2);
+        check(label+' '+where+' report list has no horizontal overflow',list.scrollWidth<=list.clientWidth+1);
+        const dates=list.querySelectorAll('.program-report-created');
+        check(label+' '+where+' creation times use New York winter and summer offsets with explicit ET',
+          dates[0].textContent==='Created Jul 15, 2026, 08:34:56 ET'&&dates[0].getAttribute('datetime')==='2026-07-15T12:34:56.000Z'&&
+          dates[1].textContent==='Created Jan 15, 2026, 07:34:56 ET'&&dates[1].getAttribute('datetime')==='2026-01-15T12:34:56.000Z');
+        check(label+' '+where+' old reports without creation metadata stay honest',dates[2].textContent==='Creation time unavailable'&&!dates[2].hasAttribute('datetime'));
+        check(label+' '+where+' lists ten reports with the earlier count and hand edit intact',
+          list.querySelectorAll('.program-report-name').length===10&&list.querySelectorAll('li').length===12&&
+          list.textContent.includes('+3 earlier, tagged #prog-html under this program'));
+      };
       const before=fx.calls.length;
       check(label+' snapshot supplies reports for running, finished and old unstarred programs',
-        api.runningItems().items[0].reports.length===5 && api.recentItems().items.find(p=>p.key==='p:DONEAA').reports.length===5 && api.state.cards.reports.get('OLDROW').length===5);
+        api.runningItems().items[0].reports.length===12 && api.recentItems().items.find(p=>p.key==='p:DONEAA').reports.length===12 && api.state.cards.reports.get('OLDROW').length===12);
       check(label+' report controls are sibling buttons inside the marks, never nested in the entry button',
         row('FULLAA').querySelector('.rs-row-marks .rs-reports') && !row('FULLAA').querySelector('.rs-entry button'));
       check(label+' no report icon for an empty Reports part',row('NONEAA').querySelector('.rs-reports').hidden);
@@ -121,13 +142,15 @@
         const button=row(core).querySelector('.rs-reports');button.click();
         check(label+' '+core+' reports open in the visible document, not the zero-sized source',popup()?.matches(':popover-open')&&!source.contentDocument.getElementById('program-reports-popup'));
         check(label+' report popup is separate from the Running details card',root.querySelector('.rs-card').hidden&&!root.querySelector('.rs-card .program-reports-list'));
-        check(label+' list preserves every item and literal hand-edited text',popup().querySelectorAll('li').length===5&&popup().textContent.includes('<b>literal markup</b>')&&!popup().querySelector('b'));
+        check(label+' list preserves every item and literal hand-edited text',popup().querySelectorAll('li').length===12&&popup().textContent.includes('<b>literal markup</b>')&&!popup().querySelector('b'));
         external(popup(),core==='FULLAA'?'Running row':'Recently finished row');
+        readable(popup(),core==='FULLAA'?'Running row':'Recently finished row');
         check(label+' unfinished report is gray, includes its time and still opens its record',
           popup().querySelector('.program-report-writing').textContent.includes('being written since 05:45')&&
           w.getComputedStyle(popup().querySelector('.program-report-writing .program-report-name')).color===w.getComputedStyle(popup().querySelector('.program-report-writing')).color);
         check(label+' earlier reports remain a text line',popup().querySelectorAll('li')[2].textContent==='+3 earlier, tagged #prog-html under this program');
         const r=popup().getBoundingClientRect();check(label+' popup fits its visible host',r.left>=0&&r.right<=w.innerWidth+1&&r.top>=0&&r.bottom<=w.innerHeight+1);
+        if(!phone)check('Desktop report popup uses twice the former width when space permits',r.width>=700&&r.width<=720);
         const id=popup().querySelector('.program-report-id'),openedBefore=fx.opens.length;
         await mouse('press',id);await mouse('release',id);await sleep(0);
         check(label+' identifier stays visible and copies on tap',fx.copies.at(-1)==='[ap:RPT001]'&&id.textContent==='[ap:RPT001]');
@@ -137,6 +160,17 @@
           fx.opens.at(-1)==='[ap:RPT001]'&&fx.sourceOpens.length===0);
         button.click();popup().querySelector('.program-report-writing button.program-report-view').click();await sleep(20);
         check(label+' a report still being written opens its ordinary Anchor Point',fx.opens.at(-1)==='[ap:RPT002]');
+      }
+      if(phone) {
+        frame.style.width='320px';frame.style.height='568px';await sleep(50);
+        row('FULLAA').querySelector('.rs-reports').click();const panel=popup(),at=panel.getBoundingClientRect();
+        check('Phone report popup fits a small viewport without horizontal overflow',
+          at.width<=320&&at.left>=0&&at.right<=320&&at.top>=0&&at.bottom<=568&&panel.scrollWidth<=panel.clientWidth+1);
+        readable(panel,'small viewport');
+        panel.scrollTop=panel.scrollHeight;const last=panel.querySelector('li:last-child').getBoundingClientRect(),close=panel.querySelector('header button').getBoundingClientRect();
+        check('Phone long report list scrolls to the last item while Close stays reachable',
+          panel.scrollTop>0&&last.bottom<=at.bottom+1&&last.bottom>at.top&&close.top>=at.top&&close.bottom<=at.bottom);
+        panel.querySelector('header button').click();await sleep(20);frame.style.width='390px';frame.style.height='1000px';await sleep(50);
       }
       check(label+' icons and list rendering make no extra API reads',fx.calls.length===before);
       if(!phone) {
@@ -167,8 +201,9 @@
       check(label+' Programs includes old unstarred reports without another read',!!head('OLDROW').querySelector('.program-reports-open'));
       const icon=head('FULLAA').querySelector('.program-reports-open'),expanded=head('FULLAA').getAttribute('aria-expanded');
       icon.click();check(label+' Programs report icon never folds its row',head('FULLAA').getAttribute('aria-expanded')===expanded);
-      const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===5);
+      const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===12);
       external(pp(),'Programs row');
+      readable(pp(),'Programs row');
       const listMarkup=pp().querySelector('.program-reports-list').outerHTML;
       const openedFromPrograms=fx.opens.length;pp().querySelector('button.program-report-view').click();await sleep(20);
       check(label+' Programs opens the report through the existing openHandle bridge',fx.opens.length===openedFromPrograms+1&&fx.opens.at(-1)==='[ap:RPT001]');
@@ -177,6 +212,13 @@
       check(label+' card Reports sits between Result and Owed',[...card.querySelectorAll('.program-card-part h3')].map(n=>n.textContent).join(',')==='Purpose,Progress,Result,Reports,Owed');
       check(label+' card uses the exact same report list',card.querySelector('.program-reports-list').outerHTML===listMarkup);
       external(card,'Card');
+      readable(card,'Card');
+      if(phone) {
+        programs.style.width='320px';programs.style.height='568px';await sleep(50);
+        readable(card,'small card viewport');const body=pd.querySelector('.program-cards-body');
+        check('Phone card Reports section wraps and scrolls within a small viewport',body.scrollWidth<=body.clientWidth+1&&body.scrollHeight>body.clientHeight);
+        programs.style.width='390px';programs.style.height='844px';await sleep(50);
+      }
       const cardId=card.querySelector('.program-report-id');cardId.click();await sleep(0);
       check(label+' card identifier copying is retained',fx.copies.at(-1)==='[ap:RPT001]'&&cardId.textContent==='[ap:RPT001]');
       card.querySelector('button.program-report-view').click();
