@@ -221,7 +221,7 @@ def _recent_read(row, record, host, now):
 #   id=oc-base-warm@tick_one,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One deterministic due check under the base lock: stop on release, program stop or age; reuse actual base and matching fork cache reads; send the fixed tiny prompt only on the same live idle owner through existing quota and exact idle-only Send. A persisted UUID is queried after uncertainty, never replayed; a cold maintenance write stops further pings.,
+#   comment=One deterministic due check under the base lock: stop on release, program stop or age; reuse actual cache reads and the shared capture_fork_account decision, including relabels and routes; send the tiny prompt only on the same live idle owner through existing quota and idle-only Send. Persisted UUIDs are query-only after uncertainty; a cold maintenance write stops pings.,
 # ]
 def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=print):
     """At most one tiny input. Never resume a process or turn an observation gap into a replay."""
@@ -282,11 +282,13 @@ def tick_one(eid, *, root=None, now=None, host=None, stopped=program_stop, out=p
                     or record.get("native_retry_active") or record.get("setting_control_pending")
                     or record.get("settings_mismatch")):
                 return save("base is not idle and ready; nothing sent")
-            # Use the same recorded room rule as the fork that would consume this cache.
-            from claude_headless.accounts import fork_login_room, conductor_fork_room
-            room = conductor_fork_room if record.get("role") == "conductor" else fork_login_room
-            if not room(record.get("account") or {})[0]:
-                return save("parent affinity has no current room; nothing sent")
+            # The fork's one rule also owns relabels, usable credential routes and the Conductor exception.
+            from claude_headless.accounts import capture_fork_account
+            _, decision = capture_fork_account(
+                record, record.get("actual_model") or (record.get("controls_effective") or {}).get("model")
+                or record.get("requested_model"), for_launch=True)
+            if decision.get("source") != "parent":
+                return save("parent affinity is unavailable; nothing sent: " + decision.get("reason", "unknown"))
             oc_claude.quota_guard(host, role=record.get("role"), exclude=row["base"], out=out,
                                   account=record.get("account"), credential_binding=record.get("credential_binding"))
             pending = {"message_uuid": str(uuid.uuid4()), "at": now, "generation": record["generation"]}

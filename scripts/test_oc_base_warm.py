@@ -53,8 +53,8 @@ class Host:
 @pytest.fixture
 def sender(tmp_path, monkeypatch):
     sent, guards = [], []
-    monkeypatch.setattr(accounts, "fork_login_room", lambda *a, **kw: (True, "fixture room"))
-    monkeypatch.setattr(accounts, "conductor_fork_room", lambda *a, **kw: (True, "fixture room"))
+    monkeypatch.setattr(accounts, "capture_fork_account", lambda source, *a, **kw: (
+        source["account"], {"source": "parent", "route": source["credential_binding"]["mode"]}))
     monkeypatch.setattr(oc_claude, "quota_guard", lambda *a, **kw: guards.append(kw))
 
     def deliver(host, eid, generation, text, **kwargs):
@@ -164,6 +164,19 @@ def test_real_fork_use_preserves_the_owners_explicit_maximum_age(tmp_path):
     warm.arm(BASE, root=tmp_path, host=host, now=100, max_age=600)
     row = warm.arm(BASE, root=tmp_path, host=host, now=200, automatic=True, fork=FORK)
     assert row["expires_at"] == 800 and row["max_age"] == 600
+
+
+def test_ping_reuses_the_parent_affinity_owner_instead_of_a_second_room_rule(tmp_path, sender, monkeypatch):
+    host = Host()
+    retained(tmp_path, host)
+    choices = []
+    def unavailable(source, model, **kwargs):
+        choices.append((source, model, kwargs))
+        return {}, {"source": "default", "reason": "fixture parent route is unavailable"}
+    monkeypatch.setattr(accounts, "capture_fork_account", unavailable)
+    row = check(tmp_path, host, 3100)
+    assert not sender[0] and "parent affinity is unavailable" in row["reason"]
+    assert choices[0][1:] == ("haiku", {"for_launch": True})
 
 
 @pytest.mark.parametrize("same_route", [True, False])
@@ -277,7 +290,8 @@ def test_real_native_start_and_idle_send_reuse_the_existing_owner(tmp_path, monk
             host.sessions[sid].update(last_completed_model_call=old)
             root = tmp_path / "retention"
             warm.arm(eid, root=root, host=connection)
-            monkeypatch.setattr(accounts, "fork_login_room", lambda *a, **kw: (True, "fixture room"))
+            monkeypatch.setattr(accounts, "capture_fork_account", lambda source, *a, **kw: (
+                source["account"], {"source": "parent", "route": "stored_oauth"}))
             monkeypatch.setattr(oc_claude, "quota_guard", lambda *a, **kw: None)
             row = await asyncio.to_thread(warm.tick_one, eid, root=root, host=connection, stopped=lambda _: None)
             mid = row["pending"]["message_uuid"]
