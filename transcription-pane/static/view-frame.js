@@ -8,7 +8,7 @@ globalThis.opcTakeViewReturn = (() => {
   //   id=opc-pane@mountViewFrame,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Keeps one in-memory View return point on pagehide and an outer title-bar Back button after frame navigation; the same controller serves both desktop hosts and the phone without reading cross-origin history or changing links.,
+  //   comment=Keeps one in-memory View return point on every pagehide, including a restored browser page, and an outer title-bar Back button after frame navigation; the same controller serves both desktop hosts and the phone without reading cross-origin history or changing links.,
   // ]
   function mount(frame, button) {
     const slot = {point: null, returning: false};
@@ -20,10 +20,9 @@ globalThis.opcTakeViewReturn = (() => {
       try { view = frame.contentWindow?.opcGlimpseView; } catch (_) { /* the report has another origin */ }
       show(!view && !!frame.getAttribute('src'));
       if (!view) return;
-      frame.contentWindow.addEventListener('pagehide', () => { slot.point = view.returnPoint(); }, {once: true});
+      frame.contentWindow.addEventListener('pagehide', () => { slot.point = view.returnPoint(); });
     }
     button.addEventListener('click', () => {
-      if (slot.returning) return;
       slot.returning = true;
       // Do not reuse the first ?handle= URL: the reader may have dug much further since then.
       frame.src = '/glimpse.html';

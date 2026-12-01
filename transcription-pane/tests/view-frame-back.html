@@ -78,6 +78,7 @@
       let inaccessible = false; try { void frame.contentWindow.document; } catch (_) { inaccessible = true; }
       check(page + ': the report replaces View and the host cannot read its history or document', inaccessible && host.contentWindow === w, fx.reports.at(-1));
       const back = box.querySelector('[data-view-back]');
+      if (back) await until(() => !back.hidden, page + ' title-bar Back');
       check(page + ': the way back is outside the navigated frame', !!back && !back.hidden && back.getClientRects().length > 0);
       if (!back) continue; // Before-fix evidence still confirms the trap on all three actual hosts.
       // A deeper report URL must not replace the one remembered View. This message is test-only; product code
@@ -96,11 +97,13 @@
         api.state.held.markdown === before.markdown && JSON.stringify(api.state.current.request) === before.request &&
         JSON.stringify(api.history().state.entries.map(e => e.handle)) === JSON.stringify(before.entries) &&
         api.history().state.cursor === before.cursor && fx.renders.length === rendersAt);
-      check(page + ': Back is in the yellow View title bar', !!back.closest('.pane-title,.view-sheet-head,.view-frame-title'));
+      check(page + ': Back is in the yellow View title bar',
+        !!back.closest('.pane-title,.view-sheet-head,.view-frame-title') && w.getComputedStyle(back).color === 'rgb(255, 187, 0)');
       fx.failRender = false;
       await api.history().forward();
       check(page + ': the existing inner Forward still works', api.history().current().handle === 'ROOTCC');
       await api.openHandle('ROOTDD');
+      await api.showAll();
       const againAt = fx.reports.length;
       vw.document.querySelector('#g-doc a[href="' + report.href + '"]').click();
       await until(() => fx.reports.length > againAt && !back.hidden, page + ' repeated report');
