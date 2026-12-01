@@ -176,11 +176,10 @@ const opcViewHistory = (() => {
     const root = () => state.entries[0] || null, current = () => state.entries[state.cursor] || null;
     // ---- storage: bounded, validated on the way in; a failure only costs the history, never the page
     const wire = e => ({...e, lookup: e.lookup === 'pending' ? 'pending' : e.lookup || null});
-    const snapshot = () => ({v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(wire)});
     function save() {
       const store = storage(); if (!store || !storageKey) return;
       try {
-        const data = snapshot();
+        const data = snapshot(true);
         let text = JSON.stringify(data);
         while (text.length > STORE_MAX && data.entries.length > 2) { data.entries.splice(1, 1); data.cursor = Math.max(0, data.cursor - 1); text = JSON.stringify(data); }
         store.setItem(storageKey, text); state.stored = text;
@@ -392,7 +391,8 @@ const opcViewHistory = (() => {
       return outer.chain;
     }
     // This page's inner history as Recent roots keeps it (bounded as the page's own store is, and in bytes for the server).
-    function snapshot() {
+    function snapshot(inner = false) {
+      if (inner) return {v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(wire)};
       const first = root(), key = first ? rootKey(first) : null; if (!key) return null;
       const entries = state.entries.map(wire); let cursor = state.cursor;
       while (entries.length > 2 && utf8(JSON.stringify(entries)) > OUTER_BYTES) { entries.splice(1, 1); cursor = Math.max(0, cursor - 1); }

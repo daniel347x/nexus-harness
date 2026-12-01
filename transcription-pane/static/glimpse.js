@@ -1068,7 +1068,7 @@ const glimpseView = (() => {
   function returnPoint() {
     const controls = Object.fromEntries(['headings', 'archives', 'sort', 'direction', 'recent'].map(id =>
       [id, ['headings', 'archives'].includes(id) ? $(id).checked : $(id).value]));
-    return JSON.parse(JSON.stringify({trail: history.snapshot(), held: state.held, view: state.view, how: state.how,
+    return JSON.parse(JSON.stringify({trail: history.snapshot(true), held: state.held, view: state.view, how: state.how,
       headingsChoice: state.headingsChoice, controls, rowsAll: state.rowsAll, rowsOpen: $('rows-box').open,
       full: !state.rest, top: $('scroll').scrollTop, left: $('scroll').scrollLeft, rowsTop: $('rows').scrollTop}));
   }
@@ -1083,7 +1083,9 @@ const glimpseView = (() => {
       if (typeof value === 'boolean') $(id).checked = value; else $(id).value = value;
     }
     $('rows-box').open = point.rowsOpen;
-    await paintHeld(); paintRows();
+    await paintHeld();
+    if (seq !== state.seq) return;
+    paintRows();
     if (point.full) await showAll();
     if (seq !== state.seq) return;
     $('scroll').scrollTop = point.top; $('scroll').scrollLeft = point.left; $('rows').scrollTop = point.rowsTop;
