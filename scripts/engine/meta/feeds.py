@@ -6,6 +6,9 @@ in-memory adapter (tests and the budgets).
   its cursor is the card version and the Catalog's ``store`` identity (a changed store is a reset: resync from 0).
   On a change only: every input since the last seen (the host's ``replay`` of the session's events lists each
   one's ``stdin_intent``; its ``receipt`` gives its send stamp) and one ``state`` read (``oc_claude.seat_phase``).
+- **A Claude turn end** (``HostClaude.phase``): a ``state`` read that says ``done`` or ``attention`` costs one more
+  read, the newest input's ``receipt``, for how the turn ended (``oc_claude.turn_error``): an error the host recorded
+  is ``failed``, an authorized interrupt ``attention``; a receipt that cannot be read decides nothing.
 - **OpenCode** (``OpenCodeFeed``): the session list newest-updated first, page by page until ``time.updated`` reaches
   the cursor, and the active set once; the older pages a long list left, a few a pass (``read_backfill``); on a
   change only: the newest user messages and ``oc_seat.wait_phase``.
