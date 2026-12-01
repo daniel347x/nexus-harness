@@ -55,7 +55,7 @@ PANE = Path(__file__).resolve().parents[1] / 'transcription-pane'
 if str(PANE) not in sys.path:
     sys.path.insert(0, str(PANE))
 from claude_reader import TurnLedger
-from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
+from opencode_programs import opencode_row, _core, SESSION_ID
 
 # ARCHIVE_VERSION 2: turns and tool stubs carry their native `id` (the ☆ item keys' message and call). ARCHIVE_VERSION 3
 # keeps what V2 dropped: Claude messages delivered into a running turn (queued_command attachments) and OpenCode's
@@ -1037,14 +1037,26 @@ def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
     return dict(report)
 
 
-def program_for_opencode(info, by_id):
-    row = opencode_row(info, by_id)
-    if row is not None:
-        return row.get('program'), row
-    # Parked warm forks are hidden by the row builder, not by the archive (T9).
-    md = info.get('metadata') if isinstance(info.get('metadata'), dict) else {}
-    title = SEAT_TITLE.match(info.get('title') or '')
-    return _core(md.get('program')) or (title.group(1) if title else None), None
+# @beacon[
+#   id=opc-history@programs_for_opencode,
+#   slice_labels=opc-history,opc-engine,
+#   kind=ast,
+#   comment=Which program each session of one OpenCode read belongs to, for History's archive attribution, its seal census (source_programs) and its trim plan (spec VXED27 §5 M8): Meta's one ownership ladder (engine.meta.rules.RunningOwners: launch stamp, parent links, title flagged) judged over the whole read, never a rule of History's own; a six-character core or None, with the ladder's problem when it could not settle the owner (unclear: the trim holds it, never judges it as of no program). opencode_row stays only for the display fields History stores (kind, socket, Manager session, folder, the Manager flag). Sessions no longer live keep the program History archived them under (Meta's History adapter).,
+# ]
+def programs_for_opencode(by_id):
+    """``{sid: (core, row, unclear)}`` for every session of one OpenCode read (``by_id``, the whole list: the ladder
+    follows parent links inside it): ``core`` the program Meta's ownership ladder gives it (a six-character core; None:
+    no program, a Manager's, or an owner it could not settle), ``row`` the App's display row (``opencode_row``; None
+    for a parked warm fork, whose program still comes from the ladder) and ``unclear`` the ladder's problem when it
+    could not settle the owner (else None)."""
+    from engine.meta.rules import RunningOwners
+    owners = RunningOwners(list(by_id.values()))
+    out = {}
+    for sid, info in by_id.items():
+        owner = owners.owner(sid)
+        out[sid] = (_core(owner.identity) if owner.kind == 'program' else None, opencode_row(info, by_id),
+                    owner.problem if owner.kind == 'unknown' and owner.problem else None)
+    return out
 
 
 def unit_key(key, core, parents, cores):
@@ -1271,7 +1283,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
         failed('opencode:*', error)
         report['source_failures'].append({'source': 'opencode', 'reason': str(error)})
     by_id = {s['id']: s for s in infos}
-    attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
+    attributed = programs_for_opencode(by_id)
     parents = {t.key: t.parent_key for t in transcripts.values()}
     cores = {t.key: list_program(records.get('cc-' + t.native_uuid, {})) for t in transcripts.values()}
     for sid, info in by_id.items():
@@ -1389,7 +1401,7 @@ def archive(con, selection, *, sources=None, telemetry=None):
                 except Exception as error:
                     failed(key, error)
         for sid, info in by_id.items():
-            key, (core, fields) = 'opencode:' + sid, attributed[sid]
+            key, (core, fields, _unclear) = 'opencode:' + sid, attributed[sid]
             if wanted and key not in wanted or selection.program and core != selection.program:
                 continue
             report['source_counts']['opencode'] += 1
@@ -1473,8 +1485,9 @@ def source_programs(sources):
             failures.append({'source': 'claude', 'reason': str(error)})
     try:
         by_id = {s['id']: s for s in sources.opencode_sessions()}
-        for info in by_id.values():
-            core, _row = program_for_opencode(info, by_id)
+        attributed = programs_for_opencode(by_id)
+        for sid, info in by_id.items():
+            core = attributed[sid][0]
             if core:
                 programs[core] = max(programs.get(core, 0), *(int((info.get('time') or {}).get(k) or 0)
                                                             for k in ('updated', 'idle')))
@@ -2615,7 +2628,7 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps). Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast and are the host's questions (Sources.host_list): the records of no program, the programs not sealed and the fork bases come from History's remembered host rows brought current through changes (RememberedHostRows), never a whole-inventory read; reuses root/seal/state/keep observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps); an OpenCode conversation's program is Meta's ladder's (programs_for_opencode), and one whose owner it could not settle is held as unclear, never judged as of no program. Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast and are the host's questions (Sources.host_list): the records of no program, the programs not sealed and the fork bases come from History's remembered host rows brought current through changes (RememberedHostRows), never a whole-inventory read; reuses root/seal/state/keep observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -2676,17 +2689,18 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         by_id = {s['id']: s for s in infos}
         parents = {'opencode:' + sid: 'opencode:' + s['parentID'] if s.get('parentID') else None
                    for sid, s in by_id.items()}
-        attributed = {sid: program_for_opencode(s, by_id) for sid, s in by_id.items()}
+        attributed = programs_for_opencode(by_id)
         cores = {'opencode:' + sid: value[0] for sid, value in attributed.items()}
         for sid, info in by_id.items():
-            key, (core, fields) = 'opencode:' + sid, attributed[sid]
+            key, (core, fields, unclear) = 'opencode:' + sid, attributed[sid]
             unit = unit_key(key, core, parents, cores)
             core = unit.removeprefix('program:') if unit.startswith('program:') else None
             rows[key] = {**archived.get(key, {}), 'key': key, 'id': sid, 'backend': 'opencode',
                          'unit_key': unit, 'program_core': core, 'parent_key': parents[key],
                          'kind': 'subagent' if info.get('parentID') else 'session',
                          'role': (fields or {}).get('kind'), 'title': info.get('title'),
-                         'manager': bool((fields or {}).get('manager')), 'evidence': 'live'}
+                         'manager': bool((fields or {}).get('manager')), 'evidence': 'live',
+                         **({'unclear': unclear} if unclear and not core else {})}
         all_cores = set(ledger) | {r['program_core'] for r in rows.values() if r.get('program_core')}
         if programs is not None:
             all_cores &= {_core(handle) or handle for handle in programs}
@@ -3031,6 +3045,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 hold = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
             elif row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
                 hold = ('R7', 'source-gone', None)
+            elif unclear := row.get('unclear') or root.get('unclear'):
+                # Meta's ladder could not settle its owner (programs_for_opencode): unclear, never of no program.
+                hold = ('R1', f'its program is unclear ({unclear})', None)
             elif current := kept(ident):
                 hold = ('R5' if is_manager(root) else current[0], current[1], None)
             elif _waited_on(ident, (record or {}).get('socket') or meta.get('socket'), keeps['targets']):

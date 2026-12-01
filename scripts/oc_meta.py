@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells")
+COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history")
 
 
 def _at(ts) -> str:
@@ -181,6 +181,29 @@ def show_overview(v) -> str:
 
 # ------------------------------------------------------------------ compare (old readers beside Meta)
 
+_HISTORY: list = []
+
+
+def _history_read() -> tuple[dict, dict]:
+    """The ``history`` compare's two sides over one live OpenCode read (once per process, every handle the same read):
+    ``{sid: core}`` by History's rule before M1a (``opencode_row``'s program; a parked warm fork, which it hides, by its
+    stamp or its seat title) and by ``oc_history.programs_for_opencode`` now (Meta's ladder)."""
+    if not _HISTORY:
+        import oc_history
+        from oc_client import oc_sessions
+        from opencode_programs import SEAT_TITLE, _core, opencode_row
+        by_id = {s["id"]: s for s in oc_sessions()}
+        old = {}
+        for sid, info in by_id.items():
+            row = opencode_row(info, by_id)
+            md = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+            title = SEAT_TITLE.match(info.get("title") or "")
+            old[sid] = row.get("program") if row is not None else (
+                _core(md.get("program")) or (title.group(1) if title else None))
+        _HISTORY.extend([old, {sid: v[0] for sid, v in oc_history.programs_for_opencode(by_id).items()}])
+    return _HISTORY[0], _HISTORY[1]
+
+
 def _light_workflowy():
     """The old readers' Workflowy reads through the lightweight client (the same reads; the full client's connect
     costs about a minute per handle, the lightweight one a second)."""
@@ -287,6 +310,18 @@ def compare(meta, reader: str, handle: str) -> dict:
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
                 **({"unread": True} if handle in inv.unread else {})}
+    elif reader == "history":
+        # History's OpenCode attribution (M8): its own rule before M1a (opencode_row's program, else a parked warm fork's
+        # stamp or seat title) beside what it stores now (oc_history.programs_for_opencode: Meta's ladder over the same
+        # read); "index" is Meta's own program(p).members on OpenCode, the one answer it must equal (index_equal)
+        from engine.meta.rules import program_handle
+        p = program_handle(handle) or handle
+        old, new = (sorted(sid for sid, core in side.items() if core and f"[ap:{core}]" == p) for side in _history_read())
+        index = sorted(m for m in meta.program(p).members if str(m).startswith("ses_"))
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
+                "index_equal": new == index, "only_index": sorted(set(index) - set(new)),
+                "not_in_index": sorted(set(new) - set(index))}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
@@ -440,6 +475,9 @@ def main(argv=None) -> int:
                 differs += 0 if row["equal"] else 1
                 said = (f"\n  only old  {row['only_old']}\n  only meta {row['only_meta']}" if "only_old" in row
                         else f"\n  old  {row['old']}\n  meta {row['meta']}")
+                if "index_equal" in row:
+                    said += (f"\n  index {'equal' if row['index_equal'] else 'DIFFERS'}: only index {row['only_index']}"
+                             f" · not in index {row['not_in_index']}")
                 print(json.dumps(row, default=str) if args.json else
                       f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}"
                       + (f" ({row['error']})" if row.get("error") else "") + said, flush=True)

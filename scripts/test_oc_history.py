@@ -790,6 +790,24 @@ def test_parked_warm_and_freestanding_parent_units(archive_env):
     assert rows[child['id']]['parent_key'] == 'opencode:' + plain['id']
 
 
+def test_an_opencode_sessions_program_is_metas_ladder_through_its_parent_seat(archive_env):
+    """M8 (spec [ap:VXED27] §5): History attributes an OpenCode session by Meta's one ownership ladder over its whole
+    read (engine.meta.rules, not a stub): an unstamped quick helper whose parent seat is the program's worker is that
+    program's. The old rule (opencode_row's program, else a warm fork's stamp or seat title) followed only a plain
+    child's parentID, so it archived this helper as of no program."""
+    e = archive_env
+    helper = oc_info('ses_helperU4ABC123', metadata={'kind': 'helper', 'quick': True, 'parent_seat': SID})
+    e.sources.infos.append(helper)
+    e.sources.messages[helper['id']] = []
+    result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert result['failed'] == 0 and 'ABC123' in result['programs']
+    row = e.con.execute('SELECT program_core, unit_key FROM sessions WHERE id=?', (helper['id'],)).fetchone()
+    assert tuple(row) == ('ABC123', 'program:ABC123')
+    attributed = h.programs_for_opencode({i['id']: i for i in e.sources.infos})
+    assert attributed[helper['id']][0] == 'ABC123' and attributed[helper['id']][2] is None
+    assert attributed[SID][0] == 'ABC123' and attributed[SID][1]['kind'] == 'worker'   # display fields: opencode_row's
+
+
 def test_dry_run_and_idle_selection_do_not_write(archive_env, monkeypatch):
     e = archive_env
     monkeypatch.setattr(h, 'now_ms', lambda: MS + 3600000)
@@ -1602,6 +1620,22 @@ def test_trim_each_rule_is_the_first_exclusion(trim_env, rule):
         assert not e.sources.info_reads and not e.sources.message_reads[1:]
     if rule == 'R2':
         assert not e.wf.calls and not e.host.calls
+
+
+def test_trim_holds_an_opencode_conversation_whose_owner_is_unclear(trim_env):
+    """M8 under safe archiving's condition (Q&A [ap:YX57DK]: unresolved ownership stays unclear, never landed or
+    silently gone): an OpenCode conversation whose two parent links name different programs is one Meta's ladder
+    cannot settle. The trim holds it as unclear; it is never judged as a conversation of no program."""
+    e = trim_env
+    other = oc_info('ses_otherU4ABC123', metadata={'program': '[ap:DEF456]', 'kind': 'worker'})
+    torn = oc_info('ses_tornU4ABC1234', metadata={'kind': 'helper', 'parent_seat': SID, 'conductor_sid': other['id']})
+    e.sources.infos += [other, torn]
+    e.sources.messages.update({other['id']: [], torn['id']: []})
+    row = trim_rows(e.plan())['opencode:' + torn['id']]
+    assert not row['eligible'] and row['program_core'] is None
+    assert (row['rule'], row['reason']) == ('R1', 'its program is unclear (parent ownership conflict)')
+    assert h.programs_for_opencode({i['id']: i for i in e.sources.infos})[torn['id']][::2] == (
+        None, 'parent ownership conflict')
 
 
 def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
