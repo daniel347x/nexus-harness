@@ -33,7 +33,11 @@
       f.storage=store;
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
         getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
-      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{f.copied=text}}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:text=>{
+        f.copyCalls=(f.copyCalls||[]).concat({duringPress:!!f.pressing,bytes:new TextEncoder().encode(text).length});
+        if(f.denyCopy)return Promise.reject(new DOMException('Fixture clipboard denied','NotAllowedError'));
+        f.copied=text;return Promise.resolve();
+      }}});
       const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
       Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
       class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
@@ -107,6 +111,21 @@
       check(label+' journals the captured draft identity',[...api.state.journals.values()].some(operation=>operation.witness?.draftId===id));
     };
     await choose(older);
+    f.pressing=true;el('strip-log').click();f.pressing=false;
+    check('The first diagnostics tap opens a visible selectable snapshot, without writing into the draft',
+      el('strip-log-box').open&&el('strip-log-box').getClientRects().length>0&&el('strip-log-text').value.length>0&&box.value==='');
+    f.pressing=true;el('strip-log-copy').click();f.pressing=false;
+    await until(()=>el('strip-log-status').textContent.startsWith('Copied'),'diagnostic copy feedback');
+    check('Copy starts inside its own press and reports its size visibly',
+      f.copyCalls.at(-1).duringPress&&/Copied [\d.]+ KB/.test(el('strip-log-status').textContent));
+    const snapshot=el('strip-log-text').value;el('strip-log-text').focus();el('strip-log-text').setSelectionRange(0,12);
+    await api.loadManagers();await api.pollReceipts();
+    check('Polling does not replace, collapse or deselect the diagnostics snapshot',
+      el('strip-log-box').open&&el('strip-log-text').value===snapshot&&el('strip-log-text').selectionStart===0&&el('strip-log-text').selectionEnd===12);
+    f.denyCopy=true;el('strip-log-copy').click();await sleep(20);
+    check('Clipboard refusal keeps the full selectable snapshot and explains the fallback',
+      /Select.*copy/i.test(el('strip-log-status').textContent)&&el('strip-log-text').value===snapshot&&el('strip-log-box').open);
+    f.denyCopy=false;el('strip-log-close').click();
     check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
       el('unreadable').querySelectorAll('details').length===2&&!el('send').disabled);
     await dictate('Before the switch with unreadable records present',older);
@@ -153,8 +172,17 @@
     await until(()=>f.refines.filter(row=>row.structure).length>passes&&box.value.includes('## Dictated message'),'fault control final pass');
     check('Injected chunk Refine refusal ends idle with a structured draft and no Send POST',
       f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
-    el('strip-log').click();el('strip-log').click();await until(()=>f.copied,'diagnostic copy');
-    const trace=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1]);
+    el('strip-log').click();el('strip-log-copy').click();await until(()=>f.copied.includes('plain Finish entered'),'diagnostic copy');
+    const packed=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1].split('\n\nRecent strip')[0]);
+    const trace=packed.rows.map(values=>Object.fromEntries(packed.columns.map((key,index)=>{
+      let value=values[index]??null;
+      if(packed.stringColumns.includes(key)&&value!==null)value=packed.strings[value];
+      if(packed.arrayStringColumns.includes(key)&&value!==null){
+        if(value.runs)value=value.runs.flatMap(([item,count])=>Array(count).fill(item));
+        value=value.map(item=>packed.strings[item]);
+      }
+      return [key,value];
+    })));
     const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
     check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
       lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
