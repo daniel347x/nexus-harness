@@ -318,6 +318,22 @@ See [the no-click preflight and rollout guide](unattended-execution.md) for the 
 payload, route matrix, held activation and rollback. Repository policy edits remain **prepared**
 until the normal idle-only restart, then need post-activation certification.
 
+## Conductor bookkeeping: `step` and `handoff`
+
+- `oc.sh step PAGE [--max SECONDS] [--dry-run] [--json]` carries the Conductor's
+  one authored return page through checked socket/state/account/card projections,
+  the supplied start and its existing wait. Run it in a background shell with a
+  covering timeout: seat `--max 3000` / 3600000 ms, relay `--max 6900` / 7200000 ms.
+- `oc.sh handoff PROGRAM --file ABSOLUTE_PATH [--dry-run] [--json]` carries the
+  small session-facts file through log/tidy, Report/registry, HTML-link-before-freeze,
+  existing self-resume (hand-over only) and card. Execution is the default;
+  dry run has no domain effects. A nonzero self-resume is not proof of no successor.
+
+Forms, HOME, explicit per-job carry, receipts/recovery, observation output and
+measuring-only sizes: [conductor-bookkeeping.md](conductor-bookkeeping.md).
+The commands carry decisions, never make them; no running program adopts them
+merely because the scripts or Toolkit wording changed.
+
 ## Conductor session registry
 
 A program root's `program_interface.sessions` holds only live rows and launch reservations.
