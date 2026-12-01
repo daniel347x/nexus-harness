@@ -21,8 +21,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 CLAUDE_LIMIT = 200          # cards per Catalog page (§6)
-CLAUDE_PAGES = 25           # pages per pass at most: a cold start catches up over a few passes, never one long one
-OPENCODE_PAGES = 10         # session-list pages per pass at most (200 each)
+CLAUDE_PAGES = 5            # pages per pass at most: a cold start catches up over passes, never one long one
+OPENCODE_PAGES = 3          # session-list pages per pass at most (200 each)
 INPUT_WALK = (5, 20, 100)   # newest user messages read to find the last one seen, widening (OpenCode)
 
 
@@ -304,8 +304,10 @@ class HostClaude:
         return answer.get("row") if isinstance(answer, dict) and "row" in answer else answer
 
     def select(self, by: str, value: str) -> list[dict]:
-        from oc_claude_view import asked_rows
-        return asked_rows(self._host(), by, [value], fields="card")
+        from claude_headless.client import ask_inventory
+        from oc_claude_view import pages
+        # every page of the host's inventory by one key, each card checked against the key it was asked by
+        return [c for c in pages(ask_inventory, self._host(), by, value, fields="card") if _matches(c, by, value)]
 
 
 class ServerOpenCode:
@@ -393,11 +395,17 @@ class WorkflowyRecords:
 
     def root(self, handle: str) -> dict | None:
         async def work(wf):
+            import json
             text = await wf.read_note_text(handle)
             if text.startswith("{") and '"error"' in text[:200]:
                 return None
             first, _, note = text.partition("\n")
-            return {"name": first, "note": note, "id": None}
+            uuid = None
+            try:   # the node's UUID, which the write journal names (node.resolve: a read)
+                uuid = (json.loads(await wf.call("node", "resolve", {"node_handle": handle})) or {}).get("uuid")
+            except Exception:  # noqa: BLE001 — unresolved: its journal lines are not matched until it is
+                uuid = None
+            return {"name": first, "note": note, "id": uuid}
         return self._run(work)
 
     def registry(self, handle: str, note: str | None = None) -> list[dict]:

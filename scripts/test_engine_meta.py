@@ -51,6 +51,7 @@ def kinds(meta, since=0):
 def test_the_five_questions_answer_from_one_place():
     children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
     meta, f, clock = build(children=children)
+    meta.step(T0 - 5)                                               # the first look: the baseline
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
     f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True, labels={"row": "IMPL.primary",
                                                                                    "launched_by": C1}))
@@ -70,7 +71,11 @@ def test_the_five_questions_answer_from_one_place():
     assert [c.handle for c in overview.programs] == [P] and overview.programs[0].status == "running"
     seen = kinds(meta)
     assert ("seat.started", C1, None) in seen and ("seat.started", W1, "SOCK01") in seen
-    assert ("leg.changed", None, "[ap:SOCK01]") in seen
+    assert not any(k == "leg.changed" for k, _, _ in seen)          # a first-seen program's legs are history
+    f["records"].roots[P]["children"].append({"id": "sock2", "name": socket_name("SOCK02", "test", 1)})
+    f["journal"].append({"kind": "create", "outcome": "accepted", "parent": "root-uuid", "target": None})
+    meta.step(T0 + 5)
+    assert ("leg.changed", None, "[ap:SOCK02]") in kinds(meta)       # a leg dispatched since is news
     after = meta.changes().cursor
     assert meta.changes(after).events == () and meta.changes(after).cursor == after
 
@@ -121,7 +126,8 @@ def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
     f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
     f["claude"].put(card(W1, program=other, socket="[ap:SOCKX1]"))
     f["claude"].put(card(H1, program=P, socket="[ap:SOCKX1]"))
-    meta.step(T0)                                                 # both roots now indexed with their registries
+    meta.step(T0)
+    meta.step(T0 + 1)                                             # both roots indexed (one first-seen root a pass)
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", recency=T0 + 2))
     meta.step(T0 + 3)
     assert "conflicting registry bindings" in " ".join(meta.session(C1).problems)
@@ -264,3 +270,13 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
 def rules_kinds():
     from engine.store import EVENT_KINDS
     return EVENT_KINDS
+
+
+def test_a_cold_start_indexes_every_session_and_announces_only_the_new():
+    meta, f, _ = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, last_input_uuid="old"))
+    meta.step(T0)                                                   # cold: indexed, never announced
+    assert meta.changes().events == () and meta.session(C1).program == P
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", created=T0 + 1))
+    meta.step(T0 + 5)
+    assert [(e.kind, e.session) for e in meta.changes().events] == [("seat.started", W1)]

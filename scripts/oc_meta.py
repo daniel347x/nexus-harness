@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""oc.sh meta: the session and program record (unit 2's spec [ap:VXED27] §3), read-only on the live engine store.
+
+    oc.sh meta                              the overview: every program as a card, every session outside programs
+    oc.sh meta me                           the calling session (CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID)
+    oc.sh meta session ‹id›                 one session: place, role, program, socket, line, leg, state, coverage
+    oc.sh meta program "[ap:P]" [--now] [--shape [--svg|--mermaid]] [--fresh]
+                                            one program (--now: each running line · leg · socket · worker · since)
+    oc.sh meta socket "[ap:S]"              the leg on a socket and every session ever on it
+    oc.sh meta changes [--since N]          Meta's journal events after a cursor
+    oc.sh meta rebuild [--dry-run]          empty Meta's index and cursors (the keeper's next pass rebuilds them)
+    oc.sh meta export "[ap:P]" [--library DIR]   rewrite that program's diary and shape in the Library
+    oc.sh meta compare ‹reader› ‹handle›    each old reader's answer beside Meta's, on the live fleet (M1's check)
+
+Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Every verb but ``rebuild`` opens the store
+read-only (``Store.reader``): it never writes it; ``export`` writes only the Library's files; ``rebuild`` is the one
+writer (``--dry-run`` says what it would empty).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import datetime, timezone
+import json
+import os
+import sys
+
+COMPARE = ("conductor", "kind", "socket")
+
+
+def _at(ts) -> str:
+    return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if ts else "—"
+
+
+def open_meta(*, write: bool = False):
+    """Meta on the live store: a read-only view unless ``write``; with no store yet, an empty one in memory (every
+    answer then comes fresh from the sources). Seats only when it can read the holders without writing."""
+    from engine.meta import Meta
+    from engine.store import Store, StoreError
+    try:
+        store = Store.open() if write else Store.reader()
+    except StoreError:
+        store = Store.memory()
+    seats = None
+    try:
+        from engine.seats import Seats
+        seats = Seats(store)
+        seats.holder("inbox")
+    except Exception:  # noqa: BLE001 — holders unreadable here: sessions read without their standing tenure
+        seats = None
+    return Meta(store, seats)
+
+
+def _silent(coverage: dict) -> bool:
+    """A source the answer needed was silent: the index's feeds when the index answered, else the sources it read."""
+    cov = coverage or {}
+    fresh = "now" in str(cov.get("index") or "")
+    return any(str(v).startswith(("silent", "stale")) for k, v in cov.items()
+               if k != "index" and (not fresh or "never read" not in str(v)))
+
+
+def _cov(coverage: dict) -> str:
+    return " · ".join(f"{k} {v}" for k, v in (coverage or {}).items())
+
+
+def show_session(v) -> str:
+    return "\n".join([f"Session {v.id} ({v.backend}) · {v.place}" + (f" · {v.holds}" if v.holds else ""),
+                      f"  program {v.program or '—'} · conductor {v.conductor or '—'} · role {v.role or '—'}",
+                      f"  socket {v.socket or '—'} · line {v.line or '—'} · leg {v.leg or '—'}",
+                      f"  state {v.state.value} (at {_at(v.state.at)}) · started {_at(v.started)} · "
+                      f"by {v.started_by or '—'}"]
+                     + [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"])
+
+
+def show_program(v, *, now: bool = False) -> str:
+    c = v.conductor or {}
+    out = [f"Program {v.handle} · {v.name or 'name unavailable'} · {v.kind} · {v.status}",
+           f"  Conductor: " + (f"-{int(c.get('number') or 0):03d} {c.get('session')} ({c.get('state')})" if c
+                               else "none live (UNKNOWN when its backend is silent)")]
+    out.append(f"  Running ({len(v.running)}):" if v.running else "  Running: nothing")
+    for r in v.running:
+        out.append(f"    {r.line or '(no line)'} · Leg {r.leg or '?'} · {r.socket} · {r.worker or '—'} · since "
+                   f"{_at(r.since)}")
+    if not now:
+        out.append(f"  Tenures: " + (", ".join(f"-{t['number']:03d} {t.get('session') or '—'}" for t in v.tenures)
+                                     or "—"))
+        out.append(f"  Members {len(v.members)} · support {len(v.support)} · lines {len(v.lines)} · version {v.version}")
+    out += [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"]
+    return "\n".join(out)
+
+
+def show_socket(v) -> str:
+    out = [f"Socket {v.handle} · program {v.program or '—'} · {v.line or '(no line)'} · Leg {v.leg or '?'} · "
+           f"{v.status}" + (f" · {v.heading}" if v.heading else "")]
+    out += [f"  {s.id} · {s.backend} · {s.kind or '?'} · {s.state} · started {_at(s.started)}" for s in v.sessions]
+    return "\n".join(out + [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"])
+
+
+def show_overview(v) -> str:
+    out = [f"Programs ({len(v.programs)}):"]
+    for c in v.programs:
+        con = c.conductor or {}
+        out.append(f"  {c.handle} · {c.status} · {c.kind} · {c.name or '—'}"
+                   + (f" · -{int(con.get('number') or 0):03d}" if con else "") + (f" · {len(c.running)} running"
+                                                                                   if c.running else ""))
+    for k, ids in v.outside.items():
+        out.append(f"{k.capitalize()} ({len(ids)}): " + (", ".join(ids[:12]) + (" …" if len(ids) > 12 else "") or "—"))
+    return "\n".join(out + [f"coverage: {_cov(v.coverage)}"])
+
+
+# ------------------------------------------------------------------ compare (old readers beside Meta)
+
+def compare(meta, reader: str, handle: str) -> dict:
+    """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only."""
+    if reader == "conductor":
+        import oc_common
+        old = asyncio.run(oc_common.current_conductor(handle))
+        view = meta.program(handle, fresh=True)
+        new = (view.conductor["session"], view.conductor["number"]) if view.conductor else None
+        old = tuple(old) if old else None
+    elif reader == "kind":
+        import oc_common
+        from engine.meta.feeds import WorkflowyRecords
+        root = WorkflowyRecords().root(handle) or {}
+        old = "quick" if oc_common.quick_policy(root.get("note") or "") else "full"
+        new = meta.program(handle, fresh=True).kind
+    elif reader == "socket":
+        import oc_seat
+        from oc_client import oc_sessions, oc_status
+        ok, status = oc_status()
+        old = sorted(r[1] for r in oc_seat.socket_rows(handle, oc_sessions(), ok, status))
+        new = sorted(s.id for s in meta.socket(handle).sessions)
+    else:
+        raise ValueError(f"no reader {reader!r} to compare (one of {', '.join(COMPARE)})")
+    return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}
+
+
+# ------------------------------------------------------------------ the command
+
+# @beacon[
+#   id=oc-meta@main,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh meta (spec VXED27 §3): the overview, me, session, program (--now, --shape with --svg or --mermaid, --fresh), socket, changes --since, rebuild (--dry-run), export and compare ‹reader› ‹handle›, every verb --json; read-only on the live engine store (Store.reader) except rebuild; exit 0 known, 3 a source silent, 4 not found.,
+# ]
+def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    parser = argparse.ArgumentParser(prog="oc.sh meta", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--json", action="store_true")
+    verbs = parser.add_subparsers(dest="verb")
+    verbs.add_parser("me").add_argument("--json", action="store_true")
+    s = verbs.add_parser("session")
+    s.add_argument("id")
+    s.add_argument("--json", action="store_true")
+    p = verbs.add_parser("program")
+    p.add_argument("handle")
+    for flag in ("--now", "--shape", "--svg", "--mermaid", "--fresh", "--json"):
+        p.add_argument(flag, action="store_true")
+    k = verbs.add_parser("socket")
+    k.add_argument("handle")
+    k.add_argument("--json", action="store_true")
+    c = verbs.add_parser("changes")
+    c.add_argument("--since", type=int, default=0)
+    c.add_argument("--json", action="store_true")
+    r = verbs.add_parser("rebuild")
+    r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--json", action="store_true")
+    e = verbs.add_parser("export")
+    e.add_argument("handle")
+    e.add_argument("--library", help="write under this folder instead of the Library's engine/programs (a check)")
+    e.add_argument("--json", action="store_true")
+    m = verbs.add_parser("compare")
+    m.add_argument("reader", choices=COMPARE)
+    m.add_argument("handle")
+    m.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    from engine.meta import NoSuchProgram, NoSuchSession, NoSuchSocket, as_json, index
+    verb = args.verb or "overview"
+    try:
+        if verb == "rebuild":
+            meta = open_meta(write=not args.dry_run)
+            counts = {t: (meta.store.read(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] if index.present(meta.store)
+                          else 0) for t in index.TABLES}
+            if not args.dry_run:
+                index.drop(meta.store)
+            said = {"emptied" if not args.dry_run else "would empty": counts}
+            print(json.dumps(said) if args.json else ("Would empty " if args.dry_run else "Emptied ")
+                  + ", ".join(f"{t} ({n})" for t, n in counts.items()) + ": the keeper's next pass rebuilds them")
+            return 0
+        meta = open_meta()
+        if verb == "export":
+            from engine.meta import export
+            import time
+            if args.library:
+                meta.library = args.library
+            written = export.export_program(meta, args.handle, now=time.time(), force=True)
+            where = export.folder(meta, args.handle)
+            print(json.dumps({"lines": written, "folder": str(where)}) if args.json else
+                  f"{args.handle}: {written} new diary line(s); shape rewritten in {where}")
+            return 0
+        if verb == "compare":
+            row = compare(meta, args.reader, args.handle)
+            print(json.dumps(row, default=str) if args.json else
+                  f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}\n"
+                  f"  old  {row['old']}\n  meta {row['meta']}")
+            return 0
+        if verb == "changes":
+            v = meta.changes(args.since)
+            if args.json:
+                print(json.dumps(as_json(v), default=str))
+            else:
+                for ev in v.events:
+                    print(f"{ev.id} {_at(ev.at)} {ev.kind} {ev.program or '—'} {ev.session or ''} {ev.subject or ''}")
+                print(f"cursor {v.cursor}" + (" · RESET: re-read the overview" if v.reset else ""))
+            return 0
+        if verb in ("me", "session"):
+            v = meta.session(None if verb == "me" else args.id)
+            print(json.dumps(as_json(v), default=str) if args.json else show_session(v))
+            return 3 if _silent(v.coverage) else 0
+        if verb == "socket":
+            v = meta.socket(args.handle)
+            print(json.dumps(as_json(v), default=str) if args.json else show_socket(v))
+            return 3 if _silent(v.coverage) else 0
+        if verb == "program":
+            v = meta.program(args.handle, shape=args.shape or args.svg or args.mermaid, fresh=args.fresh)
+            if args.svg or args.mermaid:
+                from engine.meta import render
+                print(render.svg(v.shape) if args.svg else render.mermaid(v.shape))
+            else:
+                print(json.dumps(as_json(v), default=str) if args.json else show_program(v, now=args.now))
+            return 3 if _silent(v.coverage) else 0
+        v = meta.overview()
+        print(json.dumps(as_json(v), default=str) if args.json else show_overview(v))
+        return 3 if _silent(v.coverage) else 0
+    except (NoSuchProgram, NoSuchSession, NoSuchSocket) as error:
+        print(f"oc.sh meta: {error}", file=sys.stderr)
+        return 4
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    sys.exit(main())

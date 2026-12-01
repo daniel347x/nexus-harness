@@ -231,9 +231,10 @@ def test_meta_looks_first_and_records_what_it_sees_in_the_one_journal():
     s, _ = wired()
     feeds = memory_feeds()
     sid = "cc-55555555-0000-0000-0000-000000000005"
+    k = keeper(s, meta={"feeds": feeds})
+    k.run_pass(T0 - 5)                                                        # the first look: the baseline
     feeds["claude"].put({"id": sid, "title": "[ap:PROG01]-001 · Demo", "program": "[ap:PROG01]", "busy": True,
                          "created": T0, "labels": {}, "role": "seat"})
-    k = keeper(s, meta={"feeds": feeds})
     report = k.run_pass(T0)
     assert report["steps"]["meta"] == ["observed 1 seat.started"] and "meta" not in report["errors"]
     assert [(e["kind"], e["module"], e["session"]) for e in s.store.events()] == [("seat.started", "meta", sid)]

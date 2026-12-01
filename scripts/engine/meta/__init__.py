@@ -45,7 +45,8 @@ __all__ = ["Meta", "NoSuchProgram", "NoSuchSession", "NoSuchSocket", "SessionVie
 
 FEEDS = ("claude", "opencode", "workflowy")
 STALE_AFTER = 300.0          # the keeper's heartbeat older than this: every answer's coverage reads stale (D0 §13.2)
-FRESH_PER_PASS = 3           # programs first seen, read fresh from their records, per pass at most
+FRESH_PER_PASS = 1           # programs first seen, read from their records, per pass at most (live: ~1-3 s each)
+FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
 OPEN_LEGS = ("dispatched", "running")
 ENDED_PHASES = {"done": "done", "attention": "attention", "waiting": "waiting", "gone": "gone"}
@@ -210,9 +211,9 @@ class Meta:
 
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
-        A session seen for the first time contributes its inputs only when it is new since the previous look at its
-        backend (its launch, and anything after it); on a cold start, or for an older session first seen now, its
-        newest input is the baseline, never news."""
+        A session seen for the first time is news (``seat.started``, its inputs) only when it is new since the
+        previous look at its backend; on a cold start, or for an older session first seen now, it is the baseline:
+        indexed, never announced, its newest input history."""
         plan = _Plan()
         if not changed:
             return plan
@@ -242,15 +243,15 @@ class Meta:
             if program:
                 plan.touched.add(program)
             who = {"program": program, "session": sid, "subject": row.get("socket")}
-            if old is None or not old.get("tracked"):
+            backend = "claude" if row["backend"] == "claude" else "opencode"
+            previous = looked.get(backend)
+            baseline = old is None and (previous is None or float(row.get("created") or 0) < float(previous))
+            if (old is None and not baseline) or (old is not None and not old.get("tracked")):
                 plan.events.append(("seat.started", now, {**who, "backend": row["backend"], "place": row["place"],
                                                           "role": row.get("role"), "session_kind": row.get("kind"),
                                                           "parent": row.get("parent"), "title": row.get("title"),
                                                           "launched_by": row.get("launched_by")}))
             took = False
-            backend = "claude" if row["backend"] == "claude" else "opencode"
-            previous = looked.get(backend)
-            baseline = old is None and (previous is None or float(row.get("created") or 0) < float(previous))
             seen = (old or {}).get("last_input")
             after = None
             if backend == "claude":                    # the card names its newest input
@@ -372,17 +373,19 @@ class Meta:
         return out
 
     def _first_seen_programs(self, plan: "_Plan", now: float, report: dict) -> "_Plan":
-        """A program first seen (a tracked session names it) is read fresh from its records, a few per pass."""
+        """A program first seen (a tracked session names it) is read from its records, one a pass: this pass's
+        touched programs first, then the backlog of every program indexed sessions name with no row yet."""
         out = _Plan()
         known = {p["handle"] for p in index.programs(self.store)} | set(plan.programs)
-        todo = [h for h in sorted(plan.touched) if h not in known and h.startswith("[ap:")][:FRESH_PER_PASS]
+        backlog = list(dict.fromkeys([*sorted(plan.touched), *index.unindexed_programs(self.store)]))
+        todo = [h for h in backlog if h not in known and str(h).startswith("[ap:")][:FRESH_PER_PASS]
         for handle in todo:
             try:
                 root = self.feeds["records"].root(handle)
                 if root is None:
                     continue
                 self._program_row(handle, root, out, now, first=True)
-                self._read_children(handle, out, now)
+                self._read_children(handle, out, now, announce=False)   # its legs so far are history, not news
             except Exception as error:  # noqa: BLE001 — read again when it is next touched
                 report["errors"].append(f"program {handle}: {type(error).__name__}")
         return out
@@ -395,7 +398,7 @@ class Meta:
                "name": _name(root.get("name")) or old.get("name"), "kind": rules.program_kind(note),
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now}
-        live = self._live_checker()
+        live = self._live_checker([rules.row_session_id(r) for r in rows])
         current = rules.newest_live_row(rows, live["by_id"], claude_live=live["claude"])
         row["conductor"] = rules.row_session_id(current) if current else None
         row["conductor_n"] = int(current.get("number") or 0) if current else None
@@ -417,8 +420,9 @@ class Meta:
         if root is not None:
             self._program_row(handle, root, out, now)
 
-    def _read_children(self, handle: str, out: "_Plan", now: float) -> None:
-        """A root's children by title: each ``#prog-result`` socket is a leg (dispatched when first seen)."""
+    def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True) -> None:
+        """A root's children by title: each ``#prog-result`` socket is a leg (its title's status, else dispatched);
+        ``announce=False`` (a program first seen) indexes them without a ``leg.changed``."""
         for child in self.feeds["records"].children(handle):
             name = str(child.get("name") or "")
             found = _AP.search(name)
@@ -426,13 +430,15 @@ class Meta:
             if not socket or "#prog-result" not in name or index.leg(self.store, socket) is not None:
                 continue
             title = rules.parse_title(name)
+            status = title["status"] if title["status"] in rules.LEG_STATES else "dispatched"
             row = {"socket": socket, "program": handle, "line": title["line"], "leg": title["leg"],
-                   "title": _name(name), "status": "dispatched", "heading": None, "result": None,
+                   "title": _name(name), "status": status, "heading": None, "result": None,
                    "node": child.get("id"), "dispatched_at": _epoch(child.get("created")) or now, "started_at": None,
                    "landed_at": None, "worker": None, "read_at": now}
             out.legs[socket] = row
-            out.events.append(("leg.changed", now, {"program": handle, "subject": socket, "status": "dispatched",
-                                                    "previous": None, "line": row["line"], "leg": row["leg"]}))
+            if announce:
+                out.events.append(("leg.changed", now, {"program": handle, "subject": socket, "status": status,
+                                                        "previous": None, "line": row["line"], "leg": row["leg"]}))
             out.touched.add(handle)
 
     def _read_socket(self, socket: str, out: "_Plan", now: float) -> None:
@@ -469,7 +475,8 @@ class Meta:
             p = plan.programs.get(program) or index.program(self.store, program)
             if not p or p.get("conductor") != fields["session"]:
                 continue
-            live = self._live_checker(gone={fields["session"]})
+            live = self._live_checker([rules.row_session_id(r) for r in p.get("registry") or []],
+                                      gone={fields["session"]})
             if rules.newest_live_row(p.get("registry") or [], live["by_id"], claude_live=live["claude"]):
                 continue
             if not _quiet(self.open_work, program):
@@ -482,12 +489,13 @@ class Meta:
                                                            "number": p.get("conductor_n")}))
         return out
 
-    def _live_checker(self, *, gone=frozenset()) -> dict:
-        """Liveness from the index: a session known and not archived or gone (a Claude one UNKNOWN, so live, while
-        its feed reads silent: never gone)."""
+    def _live_checker(self, ids=(), *, gone=frozenset()) -> dict:
+        """Liveness of the sessions ``ids`` names, from the index and this pass's rows: a session known and not
+        archived or gone (a Claude one UNKNOWN, so live, while its feed reads silent: never gone)."""
         present = index.present(self.store)
-        rows = {r["id"]: r for r in index.sessions(self.store)} if present else {}
-        rows.update(getattr(self, "_pending", None) or {})
+        ids = [i for i in dict.fromkeys(ids) if i]
+        rows = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if present and ids else {}
+        rows.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
         state = {c["feed"]: c.get("state") for c in index.cursors(self.store).values()} if present else {}
         by_id = {sid: r for sid, r in rows.items() if r.get("backend") == "opencode" and not r.get("archived")
                  and r.get("phase") != "gone" and sid not in gone}
@@ -512,7 +520,13 @@ class Meta:
         coverage = self._coverage()
         if row is None:
             row = self._fresh_session(sid)
-            coverage = {**coverage, "index": "not indexed: read from its backend now"}
+            coverage = {**coverage, row["backend"]: "ok: read now", "index": "not indexed: read from its backend now"}
+            if row.get("socket"):           # its line and leg from its socket's title, read now (one read)
+                try:
+                    title = rules.parse_title((self.feeds["records"].socket(f"[ap:{row['socket']}]") or {}).get("name"))
+                    row["line"], row["leg"] = title["line"], title["leg"]
+                except Exception:  # noqa: BLE001 — unread: its line stays unknown
+                    pass
         return self._session_view(row, self._holds().get(sid), coverage)
 
     def socket(self, handle: str) -> SocketView:
@@ -523,7 +537,9 @@ class Meta:
         on = index.sessions(self.store, socket=_core(socket))
         if leg is None:
             found = self.feeds["records"].socket(socket)
-            on = on or self._fresh_on_socket(socket)
+            if not on:
+                on = self._fresh_on_socket(socket)
+                coverage = {**coverage, "claude": "ok: read now", "opencode": "ok: read now"}
             if found is None and not on:
                 raise NoSuchSocket(f"no source has the socket {handle}")
             title = rules.parse_title((found or {}).get("name"))
@@ -550,7 +566,7 @@ class Meta:
         coverage = self._coverage()
         if row is None:
             snapshot = self._fresh_program(p)
-            coverage = {**coverage, "index": "read fresh from its sources now" if fresh else
+            coverage = {**coverage, **snapshot["read"], "index": "read fresh from its sources now" if fresh else
                         "not indexed: read fresh from its sources now"}
         else:
             snapshot = {"row": row, "legs": index.legs(self.store, p), "tenures": index.tenures(self.store, p),
@@ -702,20 +718,30 @@ class Meta:
             except Exception:  # noqa: BLE001 — that backend reads silent for this answer
                 continue
             out.extend(_claude_row(s) if backend == "claude" else _opencode_row(s, set()) for s in found)
+        owners = self._fresh_owners({r["id"]: r for r in out}) if out else None
+        for r in out:
+            owner = owners.owner(r["id"])
+            r["program"] = owner.identity if owner.kind == "program" else None
         return out
 
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its sessions by program key from both backends,
         its children's titles (the legs). Nothing is written."""
-        root = self.feeds["records"].root(handle)
+        read = {}
+        try:
+            root = self.feeds["records"].root(handle)
+            read["workflowy"] = "ok: read now"
+        except Exception as error:  # noqa: BLE001 — the records unread: the backends may still know it
+            root, read["workflowy"] = None, f"silent: {type(error).__name__}"
         members: dict[str, dict] = {}
         for backend in ("claude", "opencode"):
             try:
                 for s in self.feeds[backend].select("program", handle):
                     row = _claude_row(s) if backend == "claude" else _opencode_row(s, set())
                     members[row["id"]] = row
-            except Exception:  # noqa: BLE001 — that backend reads silent for this answer
-                continue
+                read[backend] = "ok: read now"
+            except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
+                read[backend] = f"silent: {type(error).__name__}"
         if root is None and not members:
             raise NoSuchProgram(f"no source has the program {handle}")
         plan, now = _Plan(), self.clock()
@@ -724,14 +750,20 @@ class Meta:
             row = self._program_row(handle, root, plan, now, first=True)
             self._read_children(handle, plan, now)
         members = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **members}
-        for leg in plan.legs.values():
+        notes = 0
+        for leg in sorted(plan.legs.values(), key=lambda leg: -(leg.get("dispatched_at") or 0)):
             on = [m for m in members.values() if m.get("socket") == _core(leg["socket"])]
             if on:
-                leg["status"] = "running" if any(m.get("busy") for m in on) else leg["status"]
                 leg["worker"] = sorted(on, key=lambda m: m.get("created") or 0)[0]["id"]
+            if leg["status"] in OPEN_LEGS and notes < FRESH_NOTES:   # the title cannot say: its note decides
+                notes += 1
+                found = self.feeds["records"].socket(leg["socket"])
+                if found is not None:
+                    leg["status"], leg["heading"] = rules.leg_status(found.get("note"), found.get("name"),
+                                                                     started=bool(on))
         for m in members.values():
             m["program"] = handle
-        live = self._live_checker()
+        live = self._live_checker([rules.row_session_id(r) for r in row.get("registry") or []])
         by_id = {**live["by_id"], **{sid: m for sid, m in members.items() if m.get("backend") == "opencode"}}
         current = rules.newest_live_row(row.get("registry") or [], by_id,
                                         claude_live=lambda s: (s in members and not members[s].get("archived"))
@@ -741,7 +773,7 @@ class Meta:
         legs = sorted(plan.legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
         return {"row": row, "legs": legs or index.legs(self.store, handle),
                 "tenures": plan.tenures.get(handle) or index.tenures(self.store, handle),
-                "members": list(members.values())}
+                "members": list(members.values()), "read": read}
 
     # ------------------------------------------------------------------ coverage
 

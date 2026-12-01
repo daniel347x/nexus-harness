@@ -137,6 +137,14 @@ def programs(store) -> list[dict]:
     return [_row(r) for r in _read(store, "SELECT * FROM meta_programs ORDER BY handle")]
 
 
+def unindexed_programs(store, limit: int = 50) -> list[str]:
+    """Programs the indexed sessions name that have no program row yet (the step's backlog of first reads)."""
+    return [r["program"] for r in _read(store, "SELECT program, MAX(COALESCE(recency, created, 0)) AS last FROM "
+                                               "meta_sessions WHERE program IS NOT NULL AND program NOT IN (SELECT "
+                                               "handle FROM meta_programs) GROUP BY program ORDER BY last DESC LIMIT ?",
+                                        (limit,))]
+
+
 def put_program(tx, row: dict) -> None:
     cols = ",".join(PROGRAM_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_COLUMNS))})",
