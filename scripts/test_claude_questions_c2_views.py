@@ -601,14 +601,20 @@ def family(rows, seeds):
 
 @pytest.mark.parametrize("seed", range(4))
 def test_the_classic_views_rosters_equal_todays(seed, monkeypatch, capsys, asked):
-    """run_selected over the questions prints what it printed over every record: a named program with its helpers,
-    an exact --sid, a cc- prefix (its ambiguity included), and --title, which keeps the whole read (ruling 47)."""
+    """run_selected over the questions prints what it printed over every record, byte for byte: a named program with
+    its helpers, an exact --sid, a cc- prefix (its ambiguity included), and --title, which keeps the whole read (ruling
+    47). Both reads print at one fixed clock (``oc_view.ago`` reads it): on the wall clock a just-active helper's age
+    once crossed the age column's width between them in a slow merge set ([ap:P76F22]: ``Ns ago`` against `` Ns
+    ago``); the one planted here sits 9 s old, a tick from that width."""
     import asyncio
     import oc_view
     rows = records(seed)
     conductor = next((r for r in rows if r["role"] == "conductor"), rows[1])
     for i, r in enumerate(rows[-6:]):           # a family beneath the Conductor: helpers of helpers
         r["parent"] = conductor["execution_id"] if i < 3 else rows[-6 + i - 3]["execution_id"]
+    rows[-6]["last_activity_at"] = NOW          # a just-active helper, 9 s old at the clock below
+    rows[-6].pop("archived", None)
+    monkeypatch.setattr(oc_view, "time", SimpleNamespace(time=lambda: NOW + 9.5))   # one clock for both reads
     monkeypatch.setattr(oc_view, "oc_sessions", lambda: [])
     monkeypatch.setattr(oc_view, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_view, "history", lambda sid: [])
@@ -630,9 +636,9 @@ def test_the_classic_views_rosters_equal_todays(seed, monkeypatch, capsys, asked
                 print("exit:", error)
             printed.setdefault(n, []).append(capsys.readouterr().out)
             assert everything or "title" in view or not whole_reads(host)
-    import re
-    for n, (old, new) in printed.items():   # the seconds of a just-active session's age tick between the two runs
-        assert re.sub(r"\b\d+s ago", "Ns ago", old) == re.sub(r"\b\d+s ago", "Ns ago", new), views[n]
+    for n, (old, new) in printed.items():
+        assert old == new, views[n]
+    assert any(" 9s ago · " in out for outs in printed.values() for out in outs)   # the planted age, in its column
     assert oc_view.classic_claude_selection(SimpleNamespace(title=["x"], recent=0), []) == {}
 
 
