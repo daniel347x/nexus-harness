@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members", "telemetry")
+COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members", "telemetry", "doorbells")
 
 
 def _at(ts) -> str:
@@ -279,6 +279,19 @@ def compare(meta, reader: str, handle: str) -> dict:
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
                 **({"unread": True} if handle in inv.unread else {})}
+    elif reader == "doorbells":
+        # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
+        # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
+        import oc_claude
+        import oc_doorbells
+        from engine.meta.rules import program_handle
+        from oc_claude_view import asked_rows, observer_call
+        call = observer_call(oc_claude.connect(require_seats=False, wait=False))
+        p = program_handle(handle) or handle
+        old = sorted({r.get("execution_id") for r in asked_rows(call, "program", [p[4:-1]])})
+        new = sorted({r.get("execution_id") for r in oc_doorbells.related_records(call, [], programs=[p], meta=meta)})
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
     else:
         raise ValueError(f"no reader {reader!r} to compare (one of {', '.join(COMPARE)})")
     return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}

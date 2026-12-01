@@ -117,13 +117,27 @@ def window_records(call, records, now, since=()):
     return [rows[eid] for eid in sorted(rows)]
 
 
-def related_records(call, records, *, ids=(), programs=()):
-    """`records` plus the sessions these keys select, one indexed question per key (never every record): exact ids
-    and a program's sessions at any age."""
-    from oc_claude_view import asked_rows, program_core
+# @beacon[
+#   id=oc-doorbells@related_records,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The Claude records a doorbell listing adds (never every record): exact ids, and each named program's sessions at any age, which are Meta's members (spec VXED27 §5 M9; oc_meta.members, its index else its fresh read, never the host's own program column), all asked of the host by id in one indexed question.,
+# ]
+def related_records(call, records, *, ids=(), programs=(), meta=None):
+    """`records` plus the sessions these keys select, in one indexed question (never every record): exact ids, and a
+    program's sessions at any age, which are Meta's members (``oc_meta.members``, of ``meta`` when given: a compare's),
+    each asked of the host by id."""
+    from engine.meta.rules import program_handle
+    from oc_claude_view import asked_rows
     have = {r.get("execution_id") for r in records}
-    found = (asked_rows(call, "ids", sorted({i for i in ids if CC_ID.fullmatch(str(i or "")) and i not in have}))
-             + asked_rows(call, "program", sorted({c for c in map(program_core, programs) if c})))
+    members = set()
+    if programs:
+        import oc_meta
+        members, unread = oc_meta.members([h for h in map(program_handle, programs) if h], meta=meta)
+        for part in unread:     # said, never read as none
+            print(f"(note: Meta could not answer {', '.join(part)} whole: its sessions here are a lower bound)",
+                  file=sys.stderr)
+    found = asked_rows(call, "ids", sorted({i for i in [*ids, *members] if CC_ID.fullmatch(str(i or "")) and i not in have}))
     out = list(records)
     for r in found:
         if r.get("execution_id") not in have:

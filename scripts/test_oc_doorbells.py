@@ -251,6 +251,29 @@ def test_program_coverage_asks_the_host_only_about_forks_the_listing_shows_launc
     assert "program_target" not in bells[0]["targets"][0] and bells[1]["targets"][0]["program_target"] == COND
 
 
+def test_a_programs_sessions_are_metas_members_asked_of_the_host_by_id(monkeypatch, capsys):
+    """M9 (spec VXED27 §5): the sessions a named program adds to the listing are Meta's members (the real Meta,
+    meta_over), asked of the host by id in one indexed question, never by the host's own program column: an unstamped
+    session the program's registry binds is in; a program Meta cannot answer whole is said, never read as none."""
+    import oc_meta
+    from test_engine_meta import card, meta_over
+    p, worker, bound = "[ap:PROG12]", "cc-66666666-6666-4666-8666-666666666666", "cc-77777777-7777-4777-8777-777777777777"
+    rows = [record(COND, role="conductor", program=p), record(worker, role="seat", program=p),
+            record(bound, role="seat", labels={"title": "an unstamped Conductor"})]
+    registry = [{"number": n, "execution": {"backend": "claude", "id": sid}} for n, sid in ((1, COND), (2, bound))]
+    meta = meta_over(roots={p: {"name": f"{p} Demo", "note": "", "registry": registry}},
+                     claude=[card(COND, program=p), card(worker, program=p), card(bound, program=None)])
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    from oc_claude_view import observer_call
+    host = Host(rows)
+    found = db.related_records(observer_call(host), [rows[0]], programs=["PROG12"])
+    assert [r["execution_id"] for r in found] == [COND, worker, bound]
+    assert [m for m, _ in host.calls] == ["list"]                     # one indexed question, by id
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta_over(claude=[card(COND, program=p)], silent=("claude",)))
+    assert [r["execution_id"] for r in db.related_records(observer_call(Host(rows)), [rows[0]], programs=[p])] == [COND]
+    assert "Meta could not answer [ap:PROG12] whole" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("command,mode", [(f"bash oc.sh seat wait --forklift {LIFT} --max 3000", "auto"),
                                           (f"bash oc.sh seat wait --fork {LIFT} --max 3000", "auto"),
                                           (f"bash oc.sh seat wait --fork {LIFT} --doorbell launch", "launch"),
