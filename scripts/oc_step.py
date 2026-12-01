@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Carry one Conductor-authored return page, then observe its explicitly named work."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+from conductor_bookkeeping import BookkeepingError, BookkeepingRuntime, execute_step, plan_step
+
+
+def parser():
+    command = argparse.ArgumentParser(description=__doc__)
+    command.add_argument("page", help="The one authored return page, by AP-ID or UUID")
+    command.add_argument("--max", dest="max_s", type=int, help="Pass this many seconds unchanged to each existing wait owner")
+    command.add_argument("--dry-run", action="store_true", help="Print the read-only plan; write and start nothing")
+    command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
+    return command
+
+
+def exit_code(receipt):
+    if receipt.get("kind") == "step" and "outcome" not in receipt:
+        return 0
+    return {"completed": 0, "still running": 3, "unknown": 3, "failed": 4,
+            "observation unknown": 5, "in progress": 3}.get(receipt.get("outcome"), 3)
+
+
+async def run(args, *, runtime=None):
+    async def carry(owner):
+        operation = plan_step if args.dry_run else execute_step
+        return await operation(args.page, runtime=owner, max_s=args.max_s)
+    if runtime is not None:
+        return await carry(runtime)
+    from oc_view import Workflowy
+    async with Workflowy() as wf:
+        return await carry(BookkeepingRuntime(wf))
+
+
+def render(receipt):
+    if "outcome" not in receipt:
+        return "Dry run: no effects.\n" + json.dumps(receipt, ensure_ascii=False, indent=2)
+    lines = [f"Conductor step: {receipt['outcome']} · {receipt['operation']}",
+             f"Receipt: {receipt['produce'].get('receipt') or 'Publication is pending.'}",
+             f"Journal: {receipt['journal']}"]
+    for key, value in receipt.get("starts", {}).items():
+        lines.append(f"Job {key}: {value['status']} · {value.get('target') or 'Native identity is not established.'}")
+    for value in receipt.get("waits", {}).get("observed", []):
+        lines += [f"Wait {value['target']}: raw exit {value['raw_exit']} · bound {value['max_s']} seconds",
+                  value.get("output", "")]
+        if value["raw_exit"] != 0:
+            lines.append("Re-arm: " + value["rearm"])
+    for value in receipt.get("waits", {}).get("remaining", []):
+        lines.append("Remaining wait: " + value["rearm"])
+    if receipt.get("state_bytes_after") is not None:
+        lines.append(f"State bytes after: {receipt['state_bytes_after']} · {receipt['state_bytes_basis']} · {receipt['state_handle']}")
+    inventory = receipt.get("tidy_inventory")
+    if inventory:
+        lines += ["Tidy inventory:", *inventory["lines"], json.dumps({"inventory": inventory["inventory"]}, ensure_ascii=False)]
+    observations = receipt.get("observations", {})
+    lines += [f"Return observations: {observations.get('path', 'The path is not yet available.')}",
+              "Emitted or updated ids: " + (", ".join(observations.get("ids", [])) or "None established.")]
+    lines += observations.get("limitations", [])
+    for key, value in receipt.get("pending", {}).items():
+        lines.append(f"Unfinished effect {key}: {value['message']}")
+    lines.append(receipt["next"])
+    return "\n".join(lines)
+
+
+# @beacon[
+#   id=oc-step@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The public step command executes by default or prints the same read-only plan on dry run; expose honest native wait outcomes receipts return coverage and exact re-arms without deciding the next job.,
+# ]
+def main(argv=None):
+    """The CLI is an adapter; the shared engine owns every form and state effect."""
+    args = parser().parse_args(argv)
+    try:
+        receipt = asyncio.run(run(args))
+    except BookkeepingError as error:
+        value = {"outcome": error.outcome, "step": error.step, "code": error.code, "message": str(error)}
+        print(json.dumps(value, ensure_ascii=False) if args.json else f"step: {error.step}: {error}", file=sys.stderr)
+        return 2 if error.step == "check" else 3 if error.outcome == "unknown" else 4
+    print(json.dumps(receipt, ensure_ascii=False, indent=2) if args.json else render(receipt))
+    return exit_code(receipt)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

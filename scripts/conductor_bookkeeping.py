@@ -3,7 +3,7 @@
 The Conductor supplies the rulings, classifications and assignments. This module
 carries them; it never selects a worker, accepts work or interprets U2's rules.
 The runtime supplies Workflowy and native-owner boundaries, not another transport.
-U1's public command adapters are added at their respective implementation gates.
+The public step adapter executes returns; hand-over execution is a later gate.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import shlex
 import tempfile
 import uuid
 from collections import defaultdict
@@ -1330,7 +1331,7 @@ def _home_check(parsed, page_name, jobs, tree):
     for job in jobs:
         if job.get("blinded") and job["mode"] == "create":
             container = t.resolve(job["parent"])
-            if t.below(first, container):
+            if container["id"] != t.root["id"] and t.below(first, container):
                 parent = container["parent_id"]
                 break
     _require(page["parent_id"] == parent, "§6.1: the routine page must be at HOME, outside a blinded reader's container.")
@@ -1376,10 +1377,10 @@ def _card_preflight(card, *, kind, occasion=None):
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state and complete registry; validate all commands destinations memory and required history before any domain effect.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME and blind-copy projections; validate native commands destinations and the required history before effects.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Read-only preflight. The result is a plan, not a receipt that work happened."""
+    """Read-only preflight, including exact per-job instruction projections; no effects."""
     name, note = await runtime.wf.read_note(page)
     parsed = parse_return_page(note, page)
     run = parsed["run"]
@@ -1408,12 +1409,26 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     for descriptor in descriptors:
         job = copy.deepcopy(descriptor)
         key = job.setdefault("key", "main")
+        briefing = parsed["sections"]["For the next seat"]
+        if isinstance(run["next"], list) and job["mode"] != "none":
+            headings = [h for h in _visible_headings(briefing) if h[0] == 3 and h[1].startswith("Job · ")]
+            selected = [i for i, h in enumerate(headings) if h[1] == f"Job · {key}"]
+            _require(len(selected) == 1, f"For the next seat needs one ### Job · {key} subsection.")
+            index = selected[0]
+            briefing = briefing[headings[index][3]:headings[index + 1][2] if index + 1 < len(headings) else len(briefing)].strip()
+        job["briefing"] = briefing
         dispatch = job.get("dispatch") if job["mode"] == "create" else parsed.get("dispatch")
         blinded = _blinded(dispatch)
         _require(not (job["mode"] == "self" and blinded),
                  "§6.1: a blinded next reader needs create mode from the separate routine page at HOME.")
         if job["mode"] == "none":
-            _require(key not in start_by_job, "next.mode none has no worker start.")
+            requested = start_by_job.pop(key, None)
+            _require(requested is None or requested["command"] == "relay.resume",
+                     "next.mode none has no worker start; an existing relay may be resumed without a new socket.")
+            if requested:
+                compiled = compile_start(requested, {"program": run["program"], "page": page})
+                job["compiled_start"] = compiled
+                waits.append({"job": key, "kind": "relay", "max_s": _wait_bound(compiled, max_s)})
             jobs.append(job)
             continue
         carry = _carry(job, state_plan["after"])
@@ -1435,8 +1450,23 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             supplied = [_input(v) for v in dispatch["inputs"]]
             expected = derived["inputs"]
             _require(supplied[:len(expected)] == expected, "DISPATCH SCHEMA check 4: the supplied inputs do not preserve the derived ordered core.")
+            if blinded:
+                forbidden = [page, *(dispatch.get("reads_forbidden") or [])]
+                for value in forbidden:
+                    match = HANDLE.match(value) if isinstance(value, str) else None
+                    if not match:
+                        continue
+                    for item in supplied:
+                        _require(item["ap"] != match.group(), "DISPATCH SCHEMA check 6: a blinded input names forbidden history.")
+                        try:
+                            source, blocked = t.resolve(item["ap"]), t.resolve(match.group())
+                        except BookkeepingError:
+                            continue
+                        _require(not t.below(source, blocked) and not (
+                            item["how"] == "subtree" and t.below(blocked, source)),
+                            "DISPATCH SCHEMA check 6: a blinded input includes forbidden history.")
         else:
-            headings = {h[1] for h in _visible_headings(parsed["sections"]["For the next seat"])}
+            headings = {h[1] for h in _visible_headings(briefing)}
             _require({"Task", "Purpose", "Materials", "Known", "Readings", "May change", "Bring back"}.issubset(headings),
                      "The quick assignment needs its complete Task/Purpose/Materials/Known/Readings/May change/Bring back prompt.")
             derived = {"inputs": [], "history_status": "valid", "frontier": [], "diagnostics": [], "permitted": True}
@@ -1454,6 +1484,12 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
         jobs.append(job)
     _require(not start_by_job, "A supplied start names no next job.")
     _home_check(parsed, name, jobs, tree)
+    for job in jobs:
+        if job["mode"] == "create":
+            job["projected_note"] = project_socket({"page": page}, job)
+            from oc_records_check import check_note
+            errors = [e for block in check_note(job["projected_note"]) for e in block["errors"]]
+            _require(not errors, f"The proposed socket has records-check errors: {errors}", code="records_invalid")
     # A no-job return is administrative, not a defective worker dispatch.
     _card_preflight(run.get("card", {}), kind=state["kind"])
     hook = getattr(runtime, "preflight", None)
@@ -1569,7 +1605,7 @@ async def _file_lock(path):
 #   id=conductor-bookkeeping@OperationJournal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Keep one atomically published input and effect journal per stable operation identity with real local execution and program mutation locks; waits do not become another registry or effect identity.,
+#   comment=Keep one atomically published input and resumable effect journal per operation with execution and short mutation locks; expose native ids waits opaque U2 mappings and measuring facts without another registry.,
 # ]
 class OperationJournal:
     """Durable evidence for one operation, never another Conductor or session registry."""
@@ -1691,7 +1727,7 @@ class OperationJournal:
             self.save()
 
     def summary(self):
-        """The citable projection omits only its own recursive publication machinery."""
+        """Expose execution and measurement facts, omitting recursive publication and child output."""
         effects = []
         for name, effect in self.data["effects"].items():
             if name.startswith("receipt publication"):
@@ -1703,7 +1739,7 @@ class OperationJournal:
                 "witness": effect.get("witness"),
             })
         by_name = {effect["name"]: effect for effect in effects}
-        return {
+        value = {
             "schema_version": 1, "operation": self.operation, "kind": self.plan["kind"], "program": self.program,
             "instruction": self.plan.get("page"), "input_sha256": self.input_sha256, "journal": str(self.journal_path),
             "outcome": self.data["outcome"], "steps": [
@@ -1713,6 +1749,14 @@ class OperationJournal:
             "effects": effects, "produce": copy.deepcopy(self.data["produce"]), "next": self.data["next"],
             "pending": copy.deepcopy(self.data.get("pending", {})),
         }
+        for key in ("then", "on_return", "records_check", "waits", "observations", "state_handle",
+                    "state_bytes_after", "state_bytes_basis", "state_bytes_measured_at", "tidy_inventory"):
+            if key in self.data:
+                value[key] = copy.deepcopy(self.data[key])
+        value["starts"] = {key: {k: copy.deepcopy(v) for k, v in receipt.items()
+                                 if k not in ("output", "compiled", "evidence")}
+                           for key, receipt in self.data.get("starts", {}).items()}
+        return value
 
 
 def _reply(value):
@@ -2185,3 +2229,1013 @@ async def _record_projection(journal, plan, *, runtime):
                          next_step="The record and state projection are complete; no native work was started by this primitive.")
             await publish_receipt(journal, runtime=runtime)
             return copy.deepcopy(journal.data)
+
+
+def _carry_block(lines):
+    return ("<!-- conductor-carry:start -->\n### Carried memory\n\n" + "\n".join(lines) +
+            "\n<!-- conductor-carry:end -->\n") if lines else ""
+
+
+# @beacon[
+#   id=conductor-bookkeeping@project_socket,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render the existing recipe with its checked input core and explicit carry; ordinary jobs reference the authored briefing while blind jobs receive only the permitted copy and never the mixed source identity.,
+# ]
+def project_socket(plan, job):
+    """Mechanical instruction projection; the supplied briefing remains the only assignment."""
+    source = f"Assignment source: {plan['page']} §For the next seat. Read that section; it is the briefing, not a second account."
+    text, dispatch = "", copy.deepcopy(job.get("dispatch"))
+    if job["form"] == "full":
+        if job["blinded"]:
+            # The source preserves the authored forbidden-history declaration. The
+            # delivered blind copy carries no forbidden target handle as a reference.
+            dispatch.pop("reads_forbidden", None)
+        if not job["blinded"]:
+            inputs = dispatch["inputs"]
+            if not any(_input(v)["ap"] == plan["page"] for v in inputs):
+                inputs.append({"ap": plan["page"], "how": "note", "sections": ["For the next seat"]})
+        text = _fenced({"dispatch": dispatch}) + "\n" + REMINDER + "\n\n"
+    if job["blinded"] or job["form"] == "quick":
+        text += job["briefing"] + "\n\n"
+    if not job["blinded"]:
+        text += source + "\n\n"
+    text += _carry_block(job.get("carry_lines", []))
+    if job["blinded"]:
+        # This is the existing explicit forbidden-handle check, not a prose sanitizer.
+        forbidden = [plan["page"], *(dispatch or {}).get("reads_forbidden", [])]
+        for handle in forbidden:
+            match = HANDLE.match(handle) if isinstance(handle, str) else None
+            if match:
+                # The declaration itself may name its forbidden target; no such target is
+                # delivered as an input, provenance, briefing or carried lesson.
+                body = job["briefing"] + "\n" + "\n".join(job.get("carry_lines", []))
+                _require(match.group() not in body, "DISPATCH SCHEMA check 6: the blinded briefing or carry contains forbidden history.")
+        _require(plan["page"] not in text, "DISPATCH SCHEMA check 6: the blind socket contains the mixed source page.")
+    return text
+
+
+def _is_support(plan, job):
+    """Use the supplied role/codebook row or an existing support row, never prompt prose."""
+    socket = plan["page"] if job["mode"] == "self" else None
+    if any(r.get("socket") == socket for r in plan["state"]["value"].get("support", [])):
+        return True
+    role = (job.get("dispatch") or {}).get("role")
+    if role:
+        return role in {"PROMPT_AUTHOR", "TEST_ANALYST", "SUPPORT_PLANNER", "SPINE_PLANNER", "RECON"}
+    compiled = job.get("compiled_start") or {}
+    row = compiled.get("parsed", {}).get("row")
+    return bool(row and row != plan["context"]["policy"].get("row") and row.split(".")[0] in
+                {"PROMPT_AUTHOR", "TEST_ANALYST", "SUPPORT_PLANNER", "SPINE_PLANNER", "SURVEY", "PREPASS", "RECON_FALLBACK"})
+
+
+def _assignment_projection(plan, sockets, *, final):
+    """Project only named returned and next assignments; never alter unrelated primary work."""
+    state = copy.deepcopy(plan["state_plan"]["after" if final else "before_start"])
+    if plan["state"]["kind"] == "quick":
+        support = state.get("support", [])
+        for returned in plan["input"]["run"]["returned"]:
+            matches = [r for r in support if r.get("socket") == returned["socket"]]
+            for row in matches:
+                if returned["disposition"] != "unchanged":
+                    row["state"] = returned["disposition"]
+            if returned["disposition"] == "resolved" and not matches and final:
+                results = state.setdefault("results", [])
+                if returned["socket"] not in results:
+                    results.append(returned["socket"])
+                state["result"] = returned["socket"]
+    for job in plan["jobs"]:
+        if job["mode"] == "none" and not job.get("compiled_start"):
+            continue
+        compiled = job.get("compiled_start")
+        socket = sockets.get(job["key"]) or compiled["parsed"]["series"]
+        parsed = (compiled or {}).get("parsed", {})
+        known = parsed.get("sid") if compiled and compiled["command"] == "seat.resume" else None
+        status = "starting" if compiled else "dispatched"
+        if plan["state"]["kind"] == "full":
+            rows = state.setdefault("in_flight", [])
+            row = next((r for r in rows if r.get("socket") == socket), None)
+            if row is None:
+                row = {"socket": socket, "session_id": known}
+                rows.append(row)
+            row.update(role=(job.get("dispatch") or {}).get("role", parsed.get("row") or (
+                "RELAY" if compiled and compiled["owner"] == "relay" else "QUICK_WORKER")),
+                       agent=parsed.get("agent") or (job.get("dispatch") or {}).get("agent"),
+                       since=state["updated"], status=status)
+            if known:
+                row["session_id"] = known
+        elif _is_support(plan, job):
+            rows = state.setdefault("support", [])
+            row = next((r for r in rows if r.get("socket") == socket), None)
+            if row is None:
+                row = {"socket": socket, "session": known}
+                rows.append(row)
+            row.update(role=(job.get("dispatch") or {}).get("role") or parsed.get("row", "SUPPORT"), state=status)
+        else:
+            state["active_socket"] = socket
+            state.setdefault("worker_sessions", [])
+            state["state"] = "running"
+    return state
+
+
+async def _state_phase(journal, phase, desired, *, runtime, baseline=None):
+    """Persist exact phase edits before effects, preserving disjoint live fields on resume."""
+    key = "state phase " + phase
+    if journal.data.get(key, {}).get("completed"):
+        return
+    plan, target = journal.plan, journal.plan["state"]["handle"]
+    saved = journal.data.get(key)
+    if saved is None:
+        name, note = await runtime.wf.read_note(target)
+        live = _record(note, plan["state"]["key"], required=True)
+        baseline = baseline if baseline is not None else plan["state_plan"]["before"]
+        changes = {}
+        for field, value in desired.items():
+            if field in ("version", "updated") or value == baseline.get(field) and field in baseline:
+                continue
+            _require(live.get(field) in (baseline.get(field), value),
+                     f"The live owned field {field} changed after planning; preserve it and reconcile.",
+                     code="state_conflict", step=phase, outcome="unknown")
+            changes[field] = copy.deepcopy(value)
+        removals = list(baseline.keys() - desired.keys())
+        for field in removals:
+            _require(field not in live or live[field] == baseline[field],
+                     f"The retired field {field} changed after planning.", code="state_conflict", step=phase, outcome="unknown")
+        changes.update(version=int(live.get("version", 0)) + 1, updated=_clock(runtime))
+        state = {**plan["state"], "name": name, "note": note, "value": live}
+        edits, after = _state_edits(state, changes, [f for f in removals if f in live])
+        saved = journal.data[key] = {"edits": edits, "after_sha256": _digest(after), "completed": False}
+        journal.save()
+    for edit in saved["edits"]:
+        await exact_edit(journal, f"{phase} field: {edit['field']}", runtime=runtime, target=target,
+                         search=edit["search"], replacement=edit["replace"])
+    # Each phase's title is its own resumable effect, never P2's already-completed title.
+    title_effect = "state title " + phase
+    name, note = await runtime.wf.read_note(target)
+    if plan["state"]["kind"] == "full":
+        title = _state_title(name, _record(note, plan["state"]["key"], required=True))
+        stored = journal.data["effects"].get(title_effect)
+        if stored:
+            title = stored["params"]["name"]
+        if stored or title != _ordinary(name):
+            async def verify(effect):
+                actual, _ = await runtime.wf.read_note(target)
+                _require(_ordinary(actual) == title, "The state title readback differs.", step=phase, outcome="unknown")
+                return {"target": target, "readback": {"name": actual}}
+            async def reconcile(effect):
+                actual, _ = await runtime.wf.read_note(target)
+                return {"target": target, "readback": {"name": actual}} if _ordinary(actual) == title else None
+            await keyed_effect(journal, title_effect, runtime=runtime, family="node", verb="edit",
+                               params={"node_handle": target, "name": title}, verify=verify, reconcile=reconcile)
+    journal.data[key]["completed"] = True
+    journal.save()
+
+
+async def _self_carry(journal, job, *, runtime):
+    name = "self carry " + job["key"]
+    stored = journal.data["effects"].get(name)
+    if stored:
+        params = stored["params"]
+        await exact_edit(journal, name, runtime=runtime, target=journal.plan["page"],
+                         search=params["note_search"], replacement=params["note_replace"])
+        return
+    _, note = await runtime.wf.read_note(journal.plan["page"])
+    block = _carry_block(job.get("carry_lines", []))
+    old = re.search(r"<!-- conductor-carry:start -->.*?<!-- conductor-carry:end -->\n?", note, re.S)
+    if old:
+        search, replacement = old.group(), block
+    elif block:
+        search, replacement = "## If it happens again", block + "\n## If it happens again"
+    else:
+        return
+    if search != replacement:
+        await exact_edit(journal, name, runtime=runtime, target=journal.plan["page"], search=search, replacement=replacement)
+
+
+async def _step_sockets(journal, *, runtime):
+    plan = journal.plan
+    journal.data["produce"].setdefault("sockets", {})
+    journal.save()
+    for job in plan["jobs"]:
+        key = job["key"]
+        if job["mode"] == "none" or key in journal.data["produce"]["sockets"]:
+            continue
+        if job["mode"] == "self":
+            await _self_carry(journal, job, runtime=runtime)
+            socket = plan["page"]
+        else:
+            socket = await capture_artifact(journal, "socket " + key, runtime=runtime, parent=job["parent"],
+                                            title=job["title"], content=project_socket(plan, job), tags=job["tags"])
+            if job["node_type"] == "dock":
+                await keyed_effect(journal, "socket dock " + key, runtime=runtime, family="anchor", verb="dock.promote",
+                                   params={"node_handle": socket})
+        journal.data["produce"]["sockets"][key] = socket
+        journal.save()
+
+
+async def _step_record(journal, *, runtime):
+    plan = journal.plan
+    if "step log basis" not in journal.data:
+        _, live = await runtime.wf.read_note(plan["state"]["handle"])
+        journal.data["step log basis"] = _record(live, plan["state"]["key"], required=True)
+        journal.save()
+    content = journal.data["effects"].get("step log capture", {}).get("params", {}).get("content") or log_note(
+        plan, journal, basis=journal.data["step log basis"])
+    log = await capture_artifact(journal, "step log capture", runtime=runtime, parent=plan["program"],
+                                 title=f"Conductor log · {journal.operation}", content=content)
+    journal.data["produce"]["log"] = log
+    journal.save()
+    await _freeze_artifact(journal, "step log freeze", runtime=runtime, target=log, source=plan["page"])
+    after = _assignment_projection(plan, journal.data["produce"]["sockets"], final=True)
+    after["log_head"] = log
+    before = _assignment_projection(plan, journal.data["produce"]["sockets"], final=False)
+    await _state_phase(journal, "record and human", after, runtime=runtime, baseline=before)
+    human = await capture_artifact(
+        journal, "human capture", runtime=runtime, parent=plan["page"],
+        title="🗣️ For the human · " + _ordinary(plan["page_name"]),
+        content=plan["input"]["sections"]["For the human"] + f"\n\nFull record → {plan['page']}\n", tags=["prog-human"])
+    journal.data["produce"]["human"] = human
+    journal.save()
+    name = "human pointer"
+    stored = journal.data["effects"].get(name)
+    _, live = await runtime.wf.read_note(plan["page"])
+    pointer = f"For the human → {human}\n\n"
+    if stored:
+        params = stored["params"]
+        await exact_edit(journal, name, runtime=runtime, target=plan["page"],
+                         search=params["note_search"], replacement=params["note_replace"])
+    elif pointer not in live:
+        first_body = live.index("## What came back")
+        previous = list(re.finditer(r"^For the human → [^\n]+\n(?:\n)?", live[:first_body], re.M))
+        search = previous[-1].group() if previous else "## What came back"
+        replacement = pointer if previous else pointer + "## What came back"
+        await exact_edit(journal, name, runtime=runtime, target=plan["page"],
+                         search=search, replacement=replacement)
+
+
+async def _record_start_id(journal, job, receipt, *, runtime):
+    target = receipt.get("target")
+    if not target:
+        return
+    plan = journal.plan
+    _, note = await runtime.wf.read_note(plan["state"]["handle"])
+    live = _record(note, plan["state"]["key"], required=True)
+    after = copy.deepcopy(live)
+    socket = journal.data["produce"]["sockets"].get(job["key"]) or job["compiled_start"]["parsed"]["series"]
+    # Publish every id immediately. The batch's running marks settle together after
+    # its authored starts have been attempted, including a partial fan-out failure.
+    running = receipt["status"] == "running" and journal.data.get("starts_settled", False)
+    if plan["state"]["kind"] == "full":
+        row = next(r for r in after["in_flight"] if r["socket"] == socket)
+        row["series" if receipt.get("kind") == "relay" else "session_id"] = target
+        row["status"] = "running" if running else "starting"
+    elif _is_support(plan, job):
+        row = next(r for r in after["support"] if r["socket"] == socket)
+        row.update(session=target, state="running" if running else "starting")
+    else:
+        if target not in after["worker_sessions"]:
+            after["worker_sessions"].append(target)
+    # A recovered acceptance can advance an earlier starting receipt, but never resend.
+    phase = "start id " + job["key"] + (" accepted" if running else " known")
+    await _state_phase(journal, phase, after, runtime=runtime, baseline=live)
+
+
+async def _start_job(journal, job, *, runtime):
+    key, plan = job["key"], journal.plan
+    starts = journal.data.setdefault("starts", {})
+    receipt = starts.get(key)
+    refs = {"program": plan["program"], "page": plan["page"]}
+    if key in journal.data["produce"]["sockets"]:
+        refs["socket"] = journal.data["produce"]["sockets"][key]
+    compiled = compile_start(
+        next((s for s in (plan["input"]["run"]["start"] if isinstance(plan["input"]["run"]["start"], list) else
+                         [plan["input"]["run"]["start"]]) if s and s.get("job", "main") == key), None),
+        refs)
+    if receipt is None:
+        await _checkpoint(runtime, "before native intent", key, journal)
+        receipt = starts[key] = {"status": "in progress", "compiled": compiled, "kind": compiled["owner"],
+                                 "program": journal.program,
+                                 "target": compiled["parsed"].get("sid") if compiled["verb"] == "resume" else None}
+        journal.save()
+        await _checkpoint(runtime, "after native intent", key, journal)
+        try:
+            result = await _await(runtime.start(compiled, journal=journal, job=job))
+            receipt.update(result)
+            journal.save()
+            await _checkpoint(runtime, "after native acknowledgement", key, journal)
+        except Exception as error:
+            receipt.update(status="unknown", error=str(error))
+            journal.save()
+    if receipt["status"] != "running":
+        reconcile = getattr(runtime, "reconcile_start", None)
+        proof = await _await(reconcile(compiled, journal=journal, job=job, receipt=receipt)) if reconcile else None
+        if proof:
+            # Persist factual id/send evidence even when the first reply was lost.
+            receipt.update(proof)
+            journal.save()
+        await _record_start_id(journal, job, receipt, runtime=runtime)
+        if receipt["status"] != "running":
+            raise BookkeepingError(receipt.get("error") or "The native start needs reconciliation; no replacement was launched.",
+                                   step="start " + key, code="native_start", outcome="unknown" if receipt["status"] != "failed" else "failed")
+    await _record_start_id(journal, job, receipt, runtime=runtime)
+    receipt = journal.data["starts"][key]
+    # A lost reply is surfaced once even if immediate readback proves the accepted input.
+    if receipt.get("error") and not receipt.get("reported"):
+        receipt["reported"] = True
+        journal.save()
+        raise BookkeepingError(receipt["error"], step="start " + key, code="native_start", outcome="unknown")
+    journal.recovered("start " + key)
+    return receipt
+
+
+# @beacon[
+#   id=conductor-bookkeeping@observe_return,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Append complete consumer-shaped return observations under a short lock preserving stable completion clocks identities and paid-call unions; no launch classification or model wake is authorized by this projection.,
+# ]
+def observe_return(observation: dict, *, observation_file: str) -> dict:
+    """Append a full factual episode/update, retaining known facts and its first clock."""
+    value = copy.deepcopy(observation)
+    _mapping(value, "return observation")
+    for key in ("program", "return_id", "returned_at", "kind"):
+        _text(value.get(key), "return observation " + key)
+    _require(value["kind"] in ("seat", "relay", "in_series_piece_check"), "The observation needs an established completion kind.")
+    _text(value.get("series" if value["kind"] == "relay" else "target_session"), "The actual return target")
+    if value["kind"] == "in_series_piece_check":
+        _text(value.get("series"), "The proved piece-check series")
+    _require(value.get("handler", "Conductor") in ("Conductor", "fork", "script"), "The observation handler is invalid.")
+    if value.get("handler") == "fork":
+        _text(value.get("fork_session"), "The actual fork handler")
+    if value.get("handler") == "script":
+        _require(not any(key in value for key in ("base_session", "fork_session", "input_id", "base_call_ids", "fork_call_ids")),
+                 "A script-only observation has no paid-call identities.")
+    path = Path(observation_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            raw = path.read_bytes() if path.exists() else b""
+            complete = raw[:raw.rfind(b"\n") + 1]
+            tail = raw[len(complete):]
+            rows = [json.loads(line) for line in complete.splitlines() if line]
+            previous = next((r for r in reversed(rows) if r["return_id"] == value["return_id"]), {})
+            for key in ("program", "kind", "target_session", "series"):
+                if key in previous and key in value:
+                    _require(value[key] == previous[key], f"The stable return id changed its {key}.")
+            merged = {**previous, **value}
+            if previous:
+                merged["returned_at"] = previous["returned_at"]
+                if previous.get("handled_at") and not value.get("handled_at"):
+                    for key in ("handler", "base_session", "fork_session", "input_id", "handled_at"):
+                        if key in previous:
+                            merged[key] = previous[key]
+            for key in ("base_call_ids", "fork_call_ids"):
+                if key in previous or key in value:
+                    merged[key] = list(dict.fromkeys([*previous.get(key, []), *value.get(key, [])]))
+            payload = (_json(merged) + "\n").encode("utf-8")
+            if tail:
+                _require(payload.startswith(tail), "The incomplete observation line needs its exact durable journal record.",
+                         code="observation_pending", step="observations")
+            with path.open("r+b" if path.exists() else "w+b") as stream:
+                stream.seek(len(complete))
+                if tail:
+                    stream.truncate()
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.seek(len(complete))
+                _require(stream.read() == payload, "The return observation append readback differs.", step="observations")
+            return merged
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _observation_status(journal):
+    records = journal.data.get("observation_records", {})
+    limitations = []
+    for message in journal.data.get("observation_limitations", []):
+        repaired = next((key for key, row in records.items() if row.get("published") and
+                         message.startswith(f"Return observation {key} is pending:")), None)
+        limitations.append(f"Repaired return observation {repaired} after its earlier publication failure."
+                           if repaired else message)
+    return {"path": str(journal.observation_file),
+            "ids": list(dict.fromkeys(r["value"]["return_id"] for r in records.values() if r.get("published"))),
+            "pending": [key for key, row in records.items() if not row.get("published")],
+            "limitations": limitations}
+
+
+async def _flush_observations(journal):
+    # Publishing evidence is deliberately outside the domain-effect failure path.
+    records = journal.data.get("observation_records", {})
+    failed = []
+    for key, row in records.items():
+        try:
+            merged = await asyncio.to_thread(observe_return, row["value"], observation_file=str(journal.observation_file))
+            row.update(value=merged, published=True, error=None)
+        except Exception as error:
+            failed.append(key)
+            row.update(published=False, error=str(error))
+            limitation = f"Return observation {key} is pending: {error}"
+            if limitation not in journal.data.setdefault("observation_limitations", []):
+                journal.data["observation_limitations"].append(limitation)
+        journal.save()
+    # A later durable record can repair a torn tail that an earlier update did
+    # not own. Finish those deferred earlier appends after that proven repair.
+    if failed and any(row.get("published") for row in records.values()):
+        for key in failed:
+            row = records[key]
+            try:
+                merged = await asyncio.to_thread(observe_return, row["value"], observation_file=str(journal.observation_file))
+                row.update(value=merged, published=True, error=None)
+            except Exception:
+                pass
+        journal.save()
+    journal.data["observations"] = _observation_status(journal)
+    journal.save()
+
+
+async def _incoming_observations(journal, *, runtime):
+    plan = journal.plan
+    for index, returned in enumerate(plan["input"]["run"]["returned"]):
+        key = "incoming " + str(index)
+        records = journal.data.setdefault("observation_records", {})
+        if key in records:
+            continue
+        try:
+            value = copy.deepcopy(returned.get("observation"))
+            if value is None:
+                hook = getattr(runtime, "returned_observation", None)
+                value = await _await(hook(returned, plan=plan)) if hook else None
+            if value:
+                producer = plan["input"]["run"]["producer"]
+                value["program"] = journal.program
+                value.setdefault("handler", "fork" if producer["kind"] == "fork" else "Conductor")
+                value.setdefault("base_session", producer.get("base_session") or producer["session"])
+                if producer["kind"] == "fork":
+                    value["handler"], value["fork_session"] = "fork", producer["session"]
+                records[key] = {"value": value, "published": False}
+            else:
+                journal.data.setdefault("observation_limitations", []).append(
+                    f"The completion episode for {returned['socket']} is unavailable; no return was fabricated.")
+        except Exception as error:
+            journal.data.setdefault("observation_limitations", []).append(f"The incoming episode is unavailable: {error}")
+        journal.save()
+    await _flush_observations(journal)
+
+
+async def _handling_observations(journal, *, runtime):
+    if "handled_at" not in journal.data:
+        journal.data["handled_at"] = _clock(runtime)
+        journal.save()
+    join = {}
+    hook = getattr(runtime, "handler_join", None)
+    if hook:
+        try:
+            join = await _await(hook(journal.plan["input"]["run"]["producer"])) or {}
+        except Exception as error:
+            journal.data.setdefault("observation_limitations", []).append(f"The paid-call join is unavailable: {error}")
+    if not join.get("input_id") and not join.get("base_call_ids") and not join.get("fork_call_ids"):
+        message = "The native handling input and ledger call join are unavailable; paid calls were not measured as zero."
+        if message not in journal.data.setdefault("observation_limitations", []):
+            journal.data["observation_limitations"].append(message)
+    size = {k: journal.data[k] for k in ("state_handle", "state_bytes_after", "state_bytes_basis", "state_bytes_measured_at")}
+    for key, row in list(journal.data.get("observation_records", {}).items()):
+        if key.startswith("incoming "):
+            journal.data["observation_records"].setdefault("handled " + key, {
+                "value": {**row["value"], **join, **size, "handled_at": journal.data["handled_at"]}, "published": False})
+    journal.save()
+    await _flush_observations(journal)
+
+
+def _wait_target(journal, job, max_s):
+    receipt = journal.data.get("starts", {}).get(job["key"], {})
+    if not receipt.get("target"):
+        return None
+    kind = receipt.get("kind", "seat")
+    bound = _wait_bound(job["compiled_start"], max_s)
+    words = ["bash", str(Path(__file__).with_name("oc.sh")), "relay" if kind == "relay" else "seat", "wait"]
+    words += ["--series", receipt["target"]] if kind == "relay" else [receipt["target"]]
+    words += ["--max", str(bound)]
+    return {"job": job["key"], "kind": kind, "target": receipt["target"], "max_s": bound,
+            "rearm": shlex.join(words), "start": copy.deepcopy(receipt)}
+
+
+async def _step_wait(journal, *, runtime, max_s):
+    targets = [value for job in journal.plan["jobs"] if job.get("compiled_start") and
+               (value := _wait_target(journal, job, max_s))]
+    if not targets:
+        journal.data["waits"] = {"observed": [], "remaining": []}
+        journal.step("wait", "completed")
+        return
+    journal.step("wait", "in progress")
+    async def one(target):
+        try:
+            result = await _await(runtime.wait(target["target"], kind=target["kind"], max_s=target["max_s"], start=target["start"]))
+        except Exception as error:
+            result = {"raw_exit": 5, "output": str(error)}
+        return {**{k: v for k, v in target.items() if k != "start"}, **result}
+    tasks = {asyncio.create_task(one(t)): t for t in targets}
+    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    winner = next(task for task in tasks if task in done)
+    observed = [winner.result()]
+    others = [task for task in tasks if task is not winner]
+    remaining = [{k: v for k, v in tasks[task].items() if k != "start"} for task in others]
+    for task in others:
+        task.cancel()  # Only the bounded observation stops; no worker is signalled.
+    await asyncio.gather(*others, return_exceptions=True)
+    journal.data["waits"] = {"observed": observed, "remaining": remaining}
+    producer = journal.plan["input"]["run"]["producer"]
+    for value in observed:
+        if value.get("observation"):
+            observation = copy.deepcopy(value["observation"])
+            observation.update(program=journal.program)
+            observation.setdefault("handler", "Conductor")
+            observation.setdefault("base_session", producer.get("base_session") or producer["session"])
+            key = "wait " + observation["return_id"]
+            journal.data.setdefault("observation_records", {}).setdefault(key, {"value": observation, "published": False})
+        elif value["raw_exit"] not in (2, 5):
+            limitation = f"The wait on {value['target']} returned raw exit {value['raw_exit']}, but its completion episode is unavailable."
+            if limitation not in journal.data.setdefault("observation_limitations", []):
+                journal.data["observation_limitations"].append(limitation)
+    journal.save()
+    await _flush_observations(journal)
+    journal.step("wait", "completed")
+
+
+def _step_outcome(journal):
+    if journal.data.get("pending"):
+        return "unknown" if any(p["outcome"] == "unknown" for p in journal.data["pending"].values()) else "failed"
+    codes = [r["raw_exit"] for r in journal.data.get("waits", {}).get("observed", [])]
+    if 5 in codes:
+        return "observation unknown"
+    if 2 in codes:
+        return "still running"
+    if any(code != 0 for code in codes):
+        return "failed"
+    return "completed"
+
+
+async def _saved_step(page, *, runtime):
+    """Find this page's stored operation before reparsing a worker-filled instruction."""
+    _, note = await runtime.wf.read_note(page)
+    run = _record(note, "run")
+    directory = Path(getattr(runtime, "journal_directory", None) or
+                     Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
+    candidates = []
+    identity = None
+    for path in directory.glob("*/*/input.json") if directory.exists() else ():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        plan = saved["plan"]
+        if plan["kind"] != "step" or run and plan["input"]["run"]["id"] != run.get("id"):
+            continue
+        if plan["page"] != page:
+            if identity is None:
+                try:
+                    identity = await _resolve_reference(runtime, page)
+                except BookkeepingError:
+                    identity = {}
+            if saved["identity"][1] not in (identity.get("uuid"), identity.get("id")):
+                continue
+        candidates.append(plan)
+    _require(len(candidates) <= 1, "The filled page names several operations; retain its Run id to select the continuation.",
+             code="input_conflict", step="receipt")
+    return candidates[0] if candidates else None
+
+
+# @beacon[
+#   id=conductor-bookkeeping@execute_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Execute one authored full or quick return with resumable sockets write-ahead rows frozen logs human projection native-owner starts cards parse checks bounded waits and measuring-only observations; never decide work or run U2 slots.,
+# ]
+async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
+    """Run or resume the one return command, retaining unknown effects and every known waiter."""
+    plan = await _saved_step(page, runtime=runtime)
+    plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
+    journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
+    async with journal.executing():
+        journal.initialize()
+        plan = journal.plan
+        if journal.data.get("outcome") == "completed":
+            await _flush_observations(journal)
+            await publish_receipt(journal, runtime=runtime)
+            return copy.deepcopy(journal.data)
+        try:
+            async with journal.mutating_program():
+                if journal.data["steps"].get("check", {}).get("status") != "completed":
+                    # Recheck a new plan under the mutation section, before persisting domain effects.
+                    checked = await plan_step(page, runtime=runtime, max_s=max_s)
+                    _require(checked["input"]["note"] == plan["input"]["note"],
+                             "The submitted page changed before effects; plan the current operation.", code="input_conflict")
+                    journal.step("check", "completed")
+                await publish_receipt(journal, runtime=runtime, create_only=True)
+                if journal.data["steps"].get("socket", {}).get("status") != "completed":
+                    journal.step("socket", "in progress")
+                    await _step_sockets(journal, runtime=runtime)
+                    journal.step("socket", "completed")
+                if journal.data["steps"].get("state before start", {}).get("status") != "completed":
+                    journal.step("state before start", "in progress")
+                    desired = _assignment_projection(plan, journal.data["produce"]["sockets"], final=False)
+                    await _state_phase(journal, "state before start", desired, runtime=runtime)
+                    journal.step("state before start", "completed")
+                if journal.data["steps"].get("record and human", {}).get("status") != "completed":
+                    journal.step("record and human", "in progress")
+                    await _step_record(journal, runtime=runtime)
+                    journal.step("record and human", "completed")
+                await _incoming_observations(journal, runtime=runtime)
+                if journal.data["steps"].get("start", {}).get("status") != "completed":
+                    journal.step("start", "in progress")
+                    # Starts retain the authored order, not descriptor order.
+                    authored = plan["input"]["run"]["start"]
+                    authored = authored if isinstance(authored, list) else [authored] if authored else []
+                    by_key = {j["key"]: j for j in plan["jobs"]}
+                    for start in authored:
+                        await _start_job(journal, by_key[start.get("job", "main")], runtime=runtime)
+                    journal.data["starts_settled"] = True
+                    journal.save()
+                    for job in plan["jobs"]:
+                        if job["key"] in journal.data.get("starts", {}):
+                            await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
+                    journal.step("start", "completed")
+                if journal.data["steps"].get("card and parse", {}).get("status") != "completed":
+                    journal.step("card and parse", "in progress")
+                    if not journal.data.get("card_completed"):
+                        card = plan["input"]["run"].get("card", {})
+                        if card:
+                            journal.data.setdefault("card_intent", copy.deepcopy(card))
+                            journal.save()
+                            journal.data["card"] = await _await(runtime.write_card(plan["program"], card, journal=journal))
+                        journal.data["card_completed"] = True
+                        journal.save()
+                    checked = await _await(runtime.check_records(plan, journal=journal))
+                    journal.data["records_check"] = checked
+                    journal.save()
+                    _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
+                             code="records_invalid", step="card and parse")
+                    _, note = await runtime.wf.read_note(plan["state"]["handle"])
+                    state = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+                        plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
+                    journal.data.update(state_handle=plan["state"]["handle"], state_bytes_after=state["bytes"],
+                                        state_bytes_basis=plan["state"]["basis"], state_bytes_measured_at=_clock(runtime))
+                    if state["bytes"] >= 40000:
+                        live = {**plan["state"], "note": note, "value": _record(note, plan["state"]["key"], required=True)}
+                        journal.data["tidy_inventory"] = tidy_inventory(live)
+                    journal.save()
+                    await _handling_observations(journal, runtime=runtime)
+                    journal.step("card and parse", "completed")
+                    journal.recovered("card and parse")
+                journal.data["then"], journal.data["on_return"] = plan.get("then"), plan.get("on_return")
+                journal.save()
+            await _step_wait(journal, runtime=runtime, max_s=max_s)
+        except Exception as error:
+            step = error.step if isinstance(error, BookkeepingError) else journal.data.get("current_step", "execution")
+            outcome = error.outcome if isinstance(error, BookkeepingError) else "failed"
+            journal.failure(step, outcome, str(error))
+            if any(r.get("target") for r in journal.data.get("starts", {}).values()):
+                journal.data["starts_settled"] = True
+                journal.save()
+                try:
+                    async with journal.mutating_program():
+                        for job in plan["jobs"]:
+                            if job["key"] in journal.data.get("starts", {}):
+                                await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
+                except Exception as follow_error:
+                    journal.failure("id readback", "unknown", str(follow_error))
+                await _step_wait(journal, runtime=runtime, max_s=max_s)
+        journal.data["outcome"] = _step_outcome(journal)
+        journal.data["next"] = (
+            "The supplied return was carried out; read its receipt and the native wait outcome." if journal.data["outcome"] == "completed"
+            else "Reconcile the named unfinished bookkeeping and re-arm the retained exact wait commands; do not repeat a start.")
+        journal.save()
+        try:
+            await publish_receipt(journal, runtime=runtime)
+        except BookkeepingError as error:
+            journal.failure(error.step, error.outcome, str(error))
+        else:
+            settled = _step_outcome(journal)
+            if settled != journal.data["outcome"]:
+                journal.data["outcome"] = settled
+                journal.save()
+                try:
+                    await publish_receipt(journal, runtime=runtime)
+                except BookkeepingError as error:
+                    journal.failure(error.step, error.outcome, str(error))
+        return copy.deepcopy(journal.data)
+
+
+def _utc(value, *, milliseconds=False):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(value / 1000 if milliseconds else value, timezone.utc).isoformat().replace("+00:00", "Z")
+    if isinstance(value, str) and value:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return None
+
+
+# @beacon[
+#   id=conductor-bookkeeping@seat_return_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read the existing native terminal classifier and exact input result or own idle marker for one stable seat completion episode; unavailable clocks and identities stay unavailable and no wait or model is started.,
+# ]
+def seat_return_evidence(target, *, program):
+    """Native evidence only; repeated stopped-seat reads retain the same generation and clock."""
+    if target.startswith("cc-"):
+        import oc_claude
+        status = oc_claude.status(target)
+        record, result = status["record"], status.get("last_result")
+        if status["phase"] not in ("done", "attention") or not result or not record.get("last_input_uuid"):
+            return None
+        clock = _utc(record.get("last_activity_at"))
+        if not clock or not result.get("cursor"):
+            return None
+        return {"program": program, "return_id": _digest([program, target, record["last_input_uuid"], result["cursor"]]),
+                "returned_at": clock, "kind": "seat", "target_session": target,
+                "completion_basis": "Claude own terminal result cursor and host last_activity_at observation",
+                "completion_input_id": record["last_input_uuid"], "completion_cursor": result["cursor"]}
+    import oc_seat
+    from oc_client import oc_get, msg_type
+    phase, messages, reason = oc_seat.wait_phase(target)
+    if phase != "done" or not messages:
+        return None
+    session = oc_get(f"/api/session/{target}")
+    born = (session.get("time") or {}).get("created")
+    idle = messages[-1]
+    clock = (idle.get("time") or {}).get("created")
+    if not idle.get("id") or clock is None or born is None or clock < born:
+        return None
+    own = [m for m in messages if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed") and
+           (m.get("time") or {}).get("created", 0) >= born]
+    if not own:
+        return None
+    return {"program": program, "return_id": _digest([program, target, idle["id"], own[-1]["id"]]),
+            "returned_at": _utc(clock, milliseconds=True), "kind": "seat", "target_session": target,
+            "completion_basis": "OpenCode own closing idle marker time.created",
+            "completion_id": idle["id"], "completion_call_id": own[-1]["id"], "completion_note": reason}
+
+
+# @beacon[
+#   id=conductor-bookkeeping@relay_return_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read the existing relay terminal stop or a consumed interim report as one stable series episode; use its owner clock or the actual interim wait-observation clock without classifying ordinary seats by their titles.,
+# ]
+def relay_return_evidence(series, *, program, observed_at=None):
+    """Use the relay owner's stop identity; an interim clock needs a real wait observation."""
+    from oc_relay import SeriesStore
+    state = SeriesStore(series).read()
+    outcome = state.get("outcome")
+    if not outcome or not state.get("ended"):
+        interim = state.get("interim_return") or {}
+        if interim.get("report") and interim.get("consumed") and observed_at:
+            return {"program": program, "return_id": _digest([program, series, interim["report"], "interim"]),
+                    "returned_at": observed_at, "kind": "relay", "series": series,
+                    "completion_report": interim["report"],
+                    "completion_basis": "The existing relay interim report and actual terminal wait observation clock"}
+        return None
+    clock = _utc(state["ended"])
+    return {"program": program, "return_id": _digest([program, state.get("series", series), state["ended"], outcome]),
+            "returned_at": clock, "kind": "relay", "series": series,
+            "completion_basis": "The relay owner's terminal outcome and ended clock"}
+
+
+def _native_id(output, compiled):
+    if compiled["owner"] == "relay":
+        return compiled["parsed"].get("series")
+    if compiled["verb"] == "resume":
+        match = re.search(r"FOLLOW-UP sent to (ses_[A-Za-z0-9]+|cc-[A-Za-z0-9-]+)", output)
+        return match[1] if match else compiled["parsed"].get("sid")
+    for line in output.splitlines():
+        if line.startswith(("🚀 ", "⚡ ")):
+            match = re.search(r"\b(ses_[A-Za-z0-9]+|cc-[A-Za-z0-9-]+)\b", line)
+            if match:
+                return match[1]
+    return None
+
+
+def _send_evidence(target, socket, *, before=None):
+    """Read the existing native receipt or stamped user input; never send for reconciliation."""
+    if target.startswith("cc-"):
+        import oc_claude
+        from oc_backend import connect
+        status = oc_claude.status(target)
+        record = status["record"]
+        mid = record.get("last_input_uuid")
+        if not mid or mid == before:
+            return None
+        receipt = connect(require_seats=False).call("receipt", execution_id=target, message_uuid=mid)
+        stamp = (receipt or {}).get("stamp") or {}
+        if stamp.get("socket") != socket or receipt.get("status") in ("withheld", "uncertain", "cancelled", "stale"):
+            return None
+        if receipt.get("status") in ("accepted", "started", "completed") or receipt.get("acknowledged") or receipt.get("delivered"):
+            return {"input_id": mid, "receipt": receipt, "basis": "The existing Claude durable input receipt."}
+        return None
+    from oc_client import oc_inbox, oc_messages, msg_type
+    messages = oc_messages(target)
+    inbox = oc_inbox(target)
+    pending = inbox if isinstance(inbox, list) else (inbox.get("messages") or []) if isinstance(inbox, dict) else []
+    for message in reversed([*messages, *pending]):
+        stamp = (message.get("metadata") or {}).get("stamp") or message.get("stamp") or {}
+        if msg_type(message) == "user" and message.get("id") != before and stamp.get("socket") == socket:
+            return {"input_id": message["id"], "basis": "The existing stamped OpenCode input in native history or inbox."}
+    return None
+
+
+# @beacon[
+#   id=conductor-bookkeeping@BookkeepingRuntime,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Adapt the shared Workflowy inventory native seat and relay launcher wait card and records owners to the return engine; persist child output and reconcile native evidence without replacing a doubtful start or adding a routing service.,
+# ]
+class BookkeepingRuntime:
+    """Production boundaries, not another transport, launcher, registry or return policy."""
+    def __init__(self, wf, *, journal_directory=None):
+        self.wf = wf
+        self.journal_directory = journal_directory
+        self.launcher = str(Path(__file__).with_name("oc.sh"))
+
+    async def inventory(self, program):
+        from oc_archive_inventory import inventory_from_scry
+        value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
+                                                        "size_limit": 0, "include_archives": True}))
+        terrain = inventory_from_scry(value)
+        return {"root": terrain["root"]["id"], "nodes": terrain["rows"]}
+
+    async def children(self, parent):
+        tree = await self.inventory(parent)
+        root = tree["root"]
+        return [row for row in tree["nodes"] if row["parent_id"] == root]
+
+    async def preflight(self, context, parsed, jobs):
+        import oc_seat
+        for job in jobs:
+            compiled = job.get("compiled_start")
+            if job["mode"] == "create":
+                project_socket({"page": parsed["page"]}, job)
+            if not compiled:
+                continue
+            if compiled["owner"] == "relay":
+                await _resolve_reference(self, compiled["parsed"]["series"], context["tree"])
+                continue
+            args = compiled["parsed"]
+            try:
+                if args.get("agent") and job["form"] == "full":
+                    await asyncio.to_thread(oc_seat.cast_agent, args["agent"])
+                if args.get("row"):
+                    oc_seat.checked_row(args["row"])
+                if job["mode"] == "self" and compiled["verb"] != "resume":
+                    backend = oc_seat.seat_backend(args.get("agent"), args.get("model")) if args.get("agent") else "opencode"
+                    await asyncio.to_thread(oc_seat.guard_socket, parsed["page"], False, claude=backend == "claude")
+            except SystemExit as error:
+                raise BookkeepingError(f"The existing seat preflight refused: {error}") from error
+
+    async def _command(self, words, *, output_path=None):
+        if output_path:
+            with Path(output_path).open("ab", buffering=0) as output:
+                child = await asyncio.create_subprocess_exec("bash", self.launcher, *words, stdout=output, stderr=output)
+                code = await child.wait()
+            return code, Path(output_path).read_text(encoding="utf-8", errors="replace")
+        child = await asyncio.create_subprocess_exec("bash", self.launcher, *words,
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            output, _ = await child.communicate()
+            return child.returncode, output.decode("utf-8", errors="replace")
+        except asyncio.CancelledError:
+            # The launcher execs the waiter. This signals only the observation process.
+            if child.returncode is None:
+                child.terminate()
+                await child.wait()
+            raise
+
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.start,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Run exactly the compiled existing owner through oc.sh with durable child output pid and prior input evidence; return its raw first-send outcome and created id without a fallback or replacement launch.,
+    # ]
+    async def start(self, compiled, *, journal, job):
+        """The existing launcher owns admission and sending; this boundary keeps its evidence."""
+        key = job["key"]
+        receipt = journal.data["starts"][key]
+        log = journal.directory / ("start-" + _digest(key) + ".log")
+        receipt.update(output_path=str(log), started_at=_clock(self))
+        if compiled["verb"] == "resume" and compiled["owner"] == "seat":
+            try:
+                receipt["prior_input"] = await self._latest_input(compiled["parsed"]["sid"])
+            except Exception:
+                receipt["prior_input"] = None
+        journal.save()
+        with log.open("ab", buffering=0) as output:
+            child = await asyncio.create_subprocess_exec("bash", self.launcher, compiled["owner"], compiled["verb"],
+                                                         *compiled["argv"], stdout=output, stderr=output)
+            receipt["pid"] = child.pid
+            journal.save()
+            code = await child.wait()
+        text = log.read_text(encoding="utf-8", errors="replace")
+        with journal.process_log.open("a", encoding="utf-8") as output:
+            output.write(f"\nJob {key} · native start · raw exit {code}\n{text}\n")
+        target = _native_id(text, compiled)
+        return {"status": "running" if code == 0 and target else "unknown", "target": target,
+                "raw_exit": code, "output": text, "kind": compiled["owner"],
+                **({"error": "The native owner did not establish an accepted first send; reconcile its stored output."}
+                   if code != 0 or not target else {})}
+
+    async def _latest_input(self, target):
+        if target.startswith("cc-"):
+            import oc_claude
+            value = await asyncio.to_thread(oc_claude.status, target)
+            return value.get("last_input_uuid")
+        from oc_client import oc_messages, msg_type
+        messages = await asyncio.to_thread(oc_messages, target)
+        return next((m["id"] for m in reversed(messages) if msg_type(m) == "user"), None)
+
+    async def reconcile_start(self, compiled, *, journal, job, receipt):
+        text = Path(receipt["output_path"]).read_text(encoding="utf-8", errors="replace") if receipt.get("output_path") else ""
+        target = receipt.get("target") or _native_id(text, compiled)
+        if not target:
+            return None
+        if compiled["owner"] == "relay":
+            # The relay owns its admission and detached owner. A terminal or live owner
+            # for this explicit series is evidence, never another relay.start.
+            from oc_relay import SeriesStore, owner_alive
+            state = await asyncio.to_thread(SeriesStore(target).read)
+            return {"status": "running", "target": target, "kind": "relay", "evidence": state} if (
+                owner_alive(state) or state.get("outcome")) else {"status": "unknown", "target": target, "kind": "relay"}
+        socket = journal.data["produce"]["sockets"][job["key"]]
+        proof = await asyncio.to_thread(_send_evidence, target, socket, before=receipt.get("prior_input"))
+        return {"status": "running" if proof else "unknown", "target": target, "kind": "seat", "evidence": proof}
+
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.wait,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Observe the exact native seat or relay through its existing bounded wait with the caller bound unchanged; cancellation ends only this observer and established completions project factual episode evidence.,
+    # ]
+    async def wait(self, target, *, kind, max_s, start):
+        """No worker is cancelled when this caller-owned observation is withdrawn."""
+        words = ["relay", "wait", "--series", target, "--max", str(max_s)] if kind == "relay" else [
+            "seat", "wait", target, "--max", str(max_s)]
+        code, output = await self._command(words)
+        observation = None
+        if code not in (2, 5):
+            try:
+                extra = {"observed_at": _clock(self)} if kind == "relay" else {}
+                observation = await asyncio.to_thread(
+                    relay_return_evidence if kind == "relay" else seat_return_evidence,
+                    target, program=start.get("program", "[ap:UNAVAILABLE]"), **extra)
+            except Exception:
+                pass
+        return {"raw_exit": code, "output": output, "observation": observation}
+
+    async def returned_observation(self, returned, *, plan):
+        rows = plan["state"]["value"].get("in_flight", []) if plan["state"]["kind"] == "full" else [
+            *plan["state"]["value"].get("support", []),
+            *([{"socket": plan["state"]["value"].get("active_socket"),
+                "session_id": plan["state"]["value"].get("worker_sessions", [None])[-1]}]
+              if plan["state"]["value"].get("worker_sessions") else [])]
+        row = next((r for r in rows if r.get("socket") == returned["socket"]), {})
+        target = row.get("session_id") or row.get("session")
+        if row.get("series"):
+            value = await asyncio.to_thread(relay_return_evidence, row["series"], program=plan["program"])
+            if value:
+                return value
+            core = re.search(r"\[ap:([A-Za-z0-9]+)\]", plan["program"])
+            if core:
+                directory = Path(self.journal_directory or Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
+                path = directory / core[1] / "returns.jsonl"
+                if path.exists():
+                    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    return next((r for r in reversed(records) if r.get("kind") == "relay" and r.get("series") == row["series"]), None)
+            return None
+        return await asyncio.to_thread(seat_return_evidence, target, program=plan["program"]) if target else None
+
+    async def handler_join(self, producer):
+        # The page's author is provenance. Join only an actual matching native caller,
+        # never impersonate that author when a detached script executes a fork's page.
+        from oc_seat import own_session_id
+        caller = own_session_id()
+        if caller != producer["session"]:
+            return {}
+        value = await self._latest_input(caller)
+        return {"input_id": value} if value else {}
+
+    async def write_card(self, program, card, *, journal):
+        from program_cards import ProgramCards
+        # Progress-only writes are idempotent at the existing owner. Readback after
+        # a lost reply adopts its authored line instead of creating a second card.
+        cards = ProgramCards()
+        by = f"Conductor -{journal.plan['input']['run']['producer']['conductor_number']:03d}"
+        return await cards.write(self.wf, program, by=by, progress=card.get("progress"))
+
+    async def check_records(self, plan, *, journal):
+        from oc_records_check import check_note
+        notes = [plan["program"], plan["state"]["handle"], plan["page"],
+                 *journal.data["produce"]["sockets"].values(), journal.data["produce"]["receipt"]]
+        results, errors = {}, []
+        for handle in dict.fromkeys(notes):
+            _, note = await self.wf.read_note(handle)
+            checked = check_note(note)
+            results[handle] = checked
+            errors += [{"handle": handle, **e} for block in checked for e in block["errors"]]
+        context = await _context(plan["program"], self)
+        return {"notes": results, "state_handle": context["state"]["handle"], "errors": errors}

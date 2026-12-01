@@ -1,0 +1,155 @@
+"""P3's append-only consumer projection never authorizes or gates native work."""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+import conductor_bookkeeping as B
+from test_conductor_bookkeeping_forms import run_block
+from test_oc_step import StepRuntime, episode, execute, full_job, install, start_for
+
+
+def test_stable_episode_updates_and_completion_clocks(tmp_path):
+    path = str(tmp_path / "returns.jsonl")
+    one = episode("ses_worker")
+    B.observe_return(one, observation_file=path)
+    update = B.observe_return({**one, "returned_at": "2026-12-01T06:55:00Z", "handled_at": "2026-12-01T07:00:00Z"},
+                              observation_file=path)
+    assert update["returned_at"] == one["returned_at"]
+    B.observe_return(episode("ses_worker", "call-2"), observation_file=path)
+    B.observe_return(episode("[ap:SERIES]", "stop-2", kind="relay"), observation_file=path)
+    rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert len({r["return_id"] for r in rows}) == 3
+    assert all(row["kind"] in ("seat", "relay", "in_series_piece_check") for row in rows)
+    for kind in ("timer", "running", "unknown", "self-resume"):
+        with pytest.raises(B.BookkeepingError):
+            B.observe_return({**one, "kind": kind}, observation_file=path)
+
+
+def test_handlers_and_paid_call_join_are_factual(tmp_path):
+    path = str(tmp_path / "returns.jsonl")
+    one = episode()
+    joined = {**one, "input_id": "native-input-1", "base_call_ids": ["ledger-call-1"],
+              "handler": "fork", "fork_session": "cc-fork", "fork_call_ids": ["ledger-fork-1"]}
+    B.observe_return(joined, observation_file=path)
+    kept = B.observe_return(one, observation_file=path)
+    assert kept["input_id"] == "native-input-1" and kept["fork_call_ids"] == ["ledger-fork-1"]
+    script = {k: v for k, v in episode("ses_script").items() if k != "base_session"}
+    script["handler"] = "script"
+    assert "base_session" not in B.observe_return(script, observation_file=path)
+    runtime = StepRuntime(tmp_path / "operation")
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    result = execute(runtime)
+    rows = [json.loads(line) for line in Path(result["observations"]["path"]).read_text().splitlines()]
+    incoming = [r for r in rows if r["return_id"] == one["return_id"]][-1]
+    assert incoming["handled_at"] and "input_id" not in incoming and "base_call_ids" not in incoming
+    assert runtime.events.index("card") < runtime.events.index("wait cc-created-1")
+
+
+def test_projection_failure_does_not_gate_execution(tmp_path, monkeypatch):
+    runtime = StepRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    original = B.observe_return
+    monkeypatch.setattr(B, "observe_return", lambda *a, **k: (_ for _ in ()).throw(OSError("A controlled disk failure.")))
+    first = execute(runtime)
+    assert len(runtime.started) == len(runtime.waited) == 1 and first["outcome"] == "completed"
+    assert first["observations"]["pending"] and first["observations"]["limitations"]
+    monkeypatch.setattr(B, "observe_return", original)
+    result = execute(runtime)
+    assert not result["observations"]["pending"] and len(runtime.started) == 1
+    rows = [json.loads(line) for line in Path(result["observations"]["path"]).read_text().splitlines()]
+    assert len({r["return_id"] for r in rows}) == 2
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_state_and_open_prefix_size_tracking(tmp_path, quick):
+    runtime = StepRuntime(tmp_path, quick=quick)
+    run = run_block(next={"mode": "none"}, start=None)
+    run["state"]["set"]["next_step"] = "A café observation 🧭. " * 2500
+    install(runtime, run)
+    result = execute(runtime)
+    state_handle = "[ap:PROG]" if quick else "[ap:STATE]"
+    note = runtime.notes[state_handle][1]
+    if quick:
+        body, offset, key, value = B._document(note, "quick_state")
+        measured = note[offset + body.rfind("\n", 0, key.start_mark.index) + 1:offset + value.end_mark.index]
+    else:
+        measured = note
+    assert result["state_bytes_after"] == len(measured.encode("utf-8")) > 40000
+    rows = [json.loads(line) for line in Path(result["observations"]["path"]).read_text().splitlines()]
+    handled = [r for r in rows if r.get("handled_at")][-1]
+    assert all(handled[k] == result[k] for k in
+               ("state_handle", "state_bytes_after", "state_bytes_basis", "state_bytes_measured_at"))
+    assert not runtime.started and not runtime.waited
+
+
+def test_interrupted_final_line_is_repaired_from_the_durable_pending_record(tmp_path):
+    runtime = StepRuntime(tmp_path)
+    install(runtime, run_block(next={"mode": "none"}, start=None))
+    result = execute(runtime)
+    path = Path(result["observations"]["path"])
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(lines[:-1]) + lines[-1][:15])
+    repaired = execute(runtime)
+    assert not repaired["observations"]["pending"]
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert {r["return_id"] for r in rows} == {episode()["return_id"]}
+
+
+def test_native_episode_adapters_use_owner_clocks_and_ignore_copied_calls(monkeypatch):
+    import oc_client
+    import oc_claude
+    import oc_seat
+    born = 1800000000000
+    messages = [{"id": "msg_own", "type": "assistant", "time": {"created": born + 10, "completed": born + 20}},
+                {"id": "msg_idle", "type": "idle", "time": {"created": born + 30}}]
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda target: ("done", messages, ""))
+    monkeypatch.setattr(oc_client, "oc_get", lambda *args, **kwargs: {"time": {"created": born}})
+    first = B.seat_return_evidence("ses_worker", program="[ap:PROG]")
+    assert first["returned_at"] == B._utc(born + 30, milliseconds=True)
+    assert first == B.seat_return_evidence("ses_worker", program="[ap:PROG]")
+    messages[-1]["id"] = "msg_next_idle"
+    assert first["return_id"] != B.seat_return_evidence("ses_worker", program="[ap:PROG]")["return_id"]
+    messages[0]["time"]["created"] = born - 10
+    assert B.seat_return_evidence("ses_worker", program="[ap:PROG]") is None
+    record = {"last_input_uuid": "native-input-1", "last_activity_at": 1800000030}
+    result = {"cursor": "store:13"}
+    monkeypatch.setattr(oc_claude, "status", lambda target: {"phase": "done", "record": record, "last_result": result})
+    first = B.seat_return_evidence("cc-worker", program="[ap:PROG]")
+    assert first["returned_at"] == B._utc(1800000030) and first["completion_input_id"] == "native-input-1"
+    record["last_input_uuid"], result["cursor"] = "native-input-2", "store:24"
+    assert first["return_id"] != B.seat_return_evidence("cc-worker", program="[ap:PROG]")["return_id"]
+    monkeypatch.setattr(oc_claude, "status", lambda target: {"phase": "unknown", "record": record, "last_result": result})
+    assert B.seat_return_evidence("cc-worker", program="[ap:PROG]") is None
+
+
+def test_relay_episode_adapter_uses_terminal_owner_generation(monkeypatch):
+    import oc_relay
+    state = {"series": "[ap:SERIES]", "outcome": {"code": 3, "reason": "check_due"},
+             "ended": "2026-12-01T07:00:00+00:00"}
+    monkeypatch.setattr(oc_relay.SeriesStore, "read", lambda self: state)
+    first = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
+    assert first["kind"] == "relay" and first["returned_at"] == "2026-12-01T07:00:00Z"
+    assert first == B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")
+    state["ended"] = "2026-12-01T07:01:00+00:00"
+    assert first["return_id"] != B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]")["return_id"]
+    state["outcome"] = None
+    assert B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]") is None
+
+
+def test_interim_relay_clock_requires_the_actual_wait_and_piece_kind_is_explicit(monkeypatch, tmp_path):
+    import oc_relay
+    state = {"interim_return": {"report": "[ap:REPORT]", "consumed": True}}
+    monkeypatch.setattr(oc_relay.SeriesStore, "read", lambda self: state)
+    assert B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]") is None
+    first = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", observed_at="2026-12-01T07:05:00Z")
+    later = B.relay_return_evidence("[ap:SERIES]", program="[ap:PROG]", observed_at="2026-12-01T07:06:00Z")
+    assert first["return_id"] == later["return_id"]
+    path = str(tmp_path / "returns.jsonl")
+    B.observe_return(first, observation_file=path)
+    assert B.observe_return(later, observation_file=path)["returned_at"] == first["returned_at"]
+    author = {**episode("cc-series-author"), "title": "A series author"}
+    assert B.observe_return(author, observation_file=path)["kind"] == "seat"
+    check = {**episode("cc-piece-check"), "kind": "in_series_piece_check", "series": "[ap:SERIES]"}
+    assert B.observe_return(check, observation_file=path)["kind"] == "in_series_piece_check"

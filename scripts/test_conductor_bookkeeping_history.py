@@ -224,3 +224,37 @@ def test_coverage_preserves_row_order_and_does_not_launder_results():
                              "conductor_run": {"schema_version": 1, "program": "[ap:PROG]"}})
     got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
     assert next(f for f in got["frontier"] if f["prefix"])["leaves"][1]["ap"] == "[ap:R2]"
+
+
+def test_blindness_never_reads_the_mixed_page(tmp_path):
+    import asyncio
+    from test_conductor_bookkeeping_forms import dispatch, fenced, page, run_block
+    from test_oc_step import StepRuntime, execute, full_job, install, memory_entry, start_for
+    B = engine()
+    runtime = StepRuntime(tmp_path)
+    job = full_job(blinded=True, carry={"threads": ["neutral"]})
+    run = run_block(next=job, start=start_for())
+    run["state"]["memory"]["threads"] = {"neutral": memory_entry("Use the public interface.")}
+    install(runtime, run, briefing="Inspect the public interface independently.")
+    result = execute(runtime)
+    socket = result["produce"]["sockets"]["main"]
+    note = runtime.notes[socket][1]
+    assert "Inspect the public interface independently." in note and "neutral ·" in note
+    assert "[ap:PAGE]" not in note and "[ap:OLD]" not in note and "What came back" not in note
+    assert all("[ap:PAGE]" not in runtime.notes[row["id"]][1] for row in asyncio.run(runtime.children(socket)))
+    receipt = result["produce"]["receipt"]
+    assert runtime.parents[receipt] == "[ap:PAGE]"
+    # The ordinary reader gets the source reference and exactly its explicit carry.
+    ordinary = StepRuntime(tmp_path / "ordinary")
+    job["dispatch"] = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+    install(ordinary, run_block(next=job, start=start_for(), state=run["state"]))
+    other = execute(ordinary)
+    assert "Assignment source: [ap:PAGE]" in ordinary.notes[other["produce"]["sockets"]["main"]][1]
+    # A blinded routine self page is malformed before any effect.
+    bad = StepRuntime(tmp_path / "self")
+    bad.notes["[ap:PAGE]"] = "[ap:PAGE] Next instruction", page(
+        run_block(next={"mode": "self", "form": "full"}),
+        header=fenced({"dispatch": full_job(blinded=True)["dispatch"]}) + B.REMINDER + "\n")
+    with pytest.raises(B.BookkeepingError, match="6.1"):
+        asyncio.run(B.plan_step("[ap:PAGE]", runtime=bad))
+    assert not bad.calls
