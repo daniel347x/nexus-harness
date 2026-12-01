@@ -299,11 +299,12 @@ def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
     that same thread), so nothing reached the inbox. Every verb works on any thread, whichever thread opened the store."""
     folder = tmp_path / "engine"
     store = on_another_thread((lambda: Store.open(folder / FILE_NAME)) if kind == "file" else Store.memory)
-    assert store.schema("seats.t", ["CREATE TABLE seats_t(v TEXT)"]) == 1
-    with store.write("seats") as tx:
-        tx.execute("INSERT INTO seats_t(v) VALUES ('loop')")
+    # The Switchboard's own table and kinds: M0's one-writer rule (store.WRITERS) records seat.* verdicts as sb's.
+    assert store.schema("sb.t", ["CREATE TABLE sb_t(v TEXT)"]) == 1
+    with store.write("sb") as tx:
+        tx.execute("INSERT INTO sb_t(v) VALUES ('loop')")
         assert tx.event("seat.waiting", program="[ap:PROG01]", why="threads") > 0
-    assert store.event("seats", "seat.rested", program="[ap:PROG01]") > 0
+    assert store.event("sb", "seat.rested", program="[ap:PROG01]") > 0
     assert [e["kind"] for e in store.events()] == ["seat.waiting", "seat.rested"]
     with store.once("wake:inbox:1") as act:
         act.intend({"session": "cc-one"})
@@ -315,15 +316,15 @@ def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
         act.release()
 
     def worker_turn():   # and back again: a third thread writes and reads the same store
-        with store.write("seats") as tx:
-            tx.execute("INSERT INTO seats_t(v) VALUES ('executor')")
+        with store.write("sb") as tx:
+            tx.execute("INSERT INTO sb_t(v) VALUES ('executor')")
         with store.once("wake:inbox:3") as act:
             act.intend({"session": "cc-three"})
-        return [r["v"] for r in store.read("SELECT v FROM seats_t ORDER BY rowid")]
+        return [r["v"] for r in store.read("SELECT v FROM sb_t ORDER BY rowid")]
     assert asyncio.run(asyncio.to_thread(worker_turn)) == ["loop", "executor"]
     assert [p.key for p in store.intents_pending()] == ["wake:inbox:3"]
     copy = store.backup(tmp_path / "copies" / f"{kind}.sqlite3")
-    assert [r["v"] for r in Store.open(copy).read("SELECT v FROM seats_t ORDER BY rowid")] == ["loop", "executor"]
+    assert [r["v"] for r in Store.open(copy).read("SELECT v FROM sb_t ORDER BY rowid")] == ["loop", "executor"]
     store.close()   # closed here, though another thread opened it
     if kind == "file":
         assert _open_under(folder.resolve()) == []
