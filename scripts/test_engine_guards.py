@@ -311,7 +311,9 @@ def test_meta_writes_only_meta_tables_and_its_own_journal_kinds(planted):
         store.event("meta", "socket.landed")                       # a Switchboard verdict, never Meta's
     with pytest.raises(WriteRefused, match="seat.started is recorded by meta, never by sb"):
         store.event("sb", "seat.started")                           # Meta's observation, never the Switchboard's
-    assert store.event("meta", "seat.started") > 0 and store.event("sb", "steer.arrived") > 0   # until S0 (§19)
+    with pytest.raises(WriteRefused, match="steer.arrived is recorded by meta, never by sb"):
+        store.event("sb", "steer.arrived")                          # Meta's alone since S0: the watches read it (§19)
+    assert store.event("meta", "seat.started") > 0 and store.event("meta", "steer.arrived") > 0
     engine = planted / "scripts" / "engine"
     (engine / "meta" / "planted.py").write_text(
         "def steal(store):\n    with store.write('sb') as tx:\n        tx.execute('DELETE FROM sb_watches')\n",

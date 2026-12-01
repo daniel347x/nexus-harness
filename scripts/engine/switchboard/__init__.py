@@ -213,11 +213,11 @@ class Switchboard:
         events, last = self._events()
         for e in events:                                   # MATCH, then CHECK and ACT, one event at a time
             part(f"event {e['id']}", lambda e=e: self._match(e, now, world))
-        if last is not None:
+        duty = self.watches.step(now, events, world=world)   # the Manager on duty's watches, on Meta's events (§19)
+        report["did"].extend(duty.get("did") or [])
+        report["errors"].extend(duty.get("errors") or [])
+        if last is not None:                               # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
-        legacy = self.watches.step(now, world=world)   # the Manager on duty's watches (unit 1's looks, for now)
-        report["did"].extend(legacy.get("did") or [])
-        report["errors"].extend(legacy.get("errors") or [])
         part("hang", lambda: self._hang_check(now, world))
         part("tell", lambda: self._tell(now, world))
         return report
@@ -351,7 +351,8 @@ class Switchboard:
             return [f"{program}: nobody home (told already); held: {what}"]
         flight = "; ".join(f"{r.socket} ({r.line or '?'} · Leg {r.leg or '?'})" for r in view.running) or "nothing"
         text = self.rules.text(rule.text, what=what, program=program, cause=cause_, flight=flight,
-                               command=f'oc.sh launch "{program}" --resume')
+                               command=f'oc.sh launch "{program}" --resume --model ‹provider/model›')   # [ap:2QSGA4] 3:
+        # oc_launch has no default model, so the Manager fills the model in
         try:
             got = self.seats.deliver("manager", text, label=LABEL, key=row["key"], sender=LABEL, kind="seat.gone")
             receipt = {"state": got.state, "session": got.session, "class": getattr(got, "cls", None)}

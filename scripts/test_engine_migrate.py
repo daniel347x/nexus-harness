@@ -200,9 +200,9 @@ def test_the_inbox_watches_move_into_the_switchboards_table_and_the_state_file_i
     assert published["pages"] == {"[ap:INBX36]": "[ap:LOG330]"}
     assert watches.migrate_apply(s.store, rows) == "watches: the store already holds 2: left as it is"
     # a migrated watch that rang rests: its program's same state never rings again
-    assert watches.changes(rested["facts"], {"state": "done", "kind": "quick", "result": "[ap:R]", "landed": "Result",
+    assert watches.facts_changed(rested["facts"], {"state": "done", "kind": "quick", "result": "[ap:R]", "landed": "Result",
                                              "unreadable": False, "owed": []}) == []
-    assert watches.changes(rested["facts"], {"state": "halted", "kind": "quick", "question": "Which?",
+    assert watches.facts_changed(rested["facts"], {"state": "halted", "kind": "quick", "question": "Which?",
                                              "unreadable": False, "owed": []}) == ["halt"]
 
 

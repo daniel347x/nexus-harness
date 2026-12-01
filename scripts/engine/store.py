@@ -84,10 +84,9 @@ META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed
 SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.rested", "seat.stalled", "seat.waiting",
                    "timer.fired", "commitment.changed", "action.done")
 EVENT_KINDS: tuple = META_KINDS + SB_KINDS
-# kind → the module(s) that may record it. steer.arrived is Meta's (§7); unit 1's watches still record it for the
-# sessions they watch until S0 deletes that write (§19), so "sb" stays beside "meta" for that one kind until then.
-WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
-                 "steer.arrived": ("meta", "sb")}
+# kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
+# (§19), and never write it.
+WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()

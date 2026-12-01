@@ -98,8 +98,11 @@ def session(store, sid: str) -> dict | None:
     return _row(rows[0]) if rows else None
 
 
-def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None) -> list[dict]:
+def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None) -> list[dict]:
     where, args = [], []
+    if phase is not None:
+        where.append("phase=?")
+        args.append(phase)
     if ids is not None:
         ids = list(ids)
         if not ids:

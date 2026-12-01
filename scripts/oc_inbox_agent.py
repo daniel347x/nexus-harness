@@ -67,7 +67,6 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
-import hashlib
 import io
 import json
 import os
@@ -103,6 +102,7 @@ QUEUE_KEYS = ("items", "batches", "next_item", "next_batch", "findings", "window
 PUBLISHED = "📜 "                   # a findings key `📜 YYYY-MM-DD`: that day's published log pages {page: handle}
 
 from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
+from engine.meta.rules import HUMAN_POINTER as _HUMAN_POINTER  # noqa: E402 — Meta's one pointer rule (R7)
 from engine.seats.batch import reply_target as route_of  # noqa: E402,F401 — the item's reply address
 
 
@@ -796,7 +796,6 @@ LAST_WORDS_EXCERPT = 160     # maximum characters in the batch teaser, including
 NEEDS_LOOK = ("halt",)       # ring kinds the inbox model reads itself (the halt bar)
 _RULE_LINE = re.compile(r"^\s*[-─━]{20,}\s*$")
 _QUICK_PIN = re.compile(r"📌 (?:result \S+|no result yet) · quick_state \S+ · program \S+")
-_HUMAN_POINTER = re.compile(r"\bFor the human[ \t]+→[ \t]+(\[ap:[A-Za-z0-9]{4,}\])")
 _SENTENCE_TOKEN = re.compile(r"""`+[^`]+`+|(?P<end>[.!?]+["'”’)\]*_]*)(?=\s|$)""")
 _ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|mr|mrs|ms|dr|prof|vs)|\b(?:[a-z]\.)+[a-z])\.$", re.I)
 CAUSE_WORDS = {"relay": "the inbox's relay of the primary's answer", "ask": "a question (oc.sh ask)",
@@ -849,11 +848,11 @@ def keeper_alive(now: float | None = None) -> tuple[bool, str]:
     return True, f"the engine's keeper runs (pass {beat.get('pass')})"
 
 
-def program_conductor(program: str) -> str | None:
-    """A program's current Conductor session (oc_common.current_conductor: its newest live registry row), or None."""
-    from oc_common import WorkflowyHTTP, current_conductor
-    found = asyncio.run(asyncio.wait_for(current_conductor(program, workflowy=WorkflowyHTTP), 90))
-    return str(found[0]) if found else None
+def _conductor_now(program: str) -> str | None:
+    """A program's current Conductor session as Meta answers it (spec VXED27 §19: its index, or a fresh read of its
+    sources on a store the keeper's Meta step has not indexed it on), or None."""
+    from engine.meta import Meta
+    return (Meta.reader().program(program).conductor or {}).get("session")
 
 
 def describe_target(handle: str) -> dict:
@@ -864,7 +863,7 @@ def describe_target(handle: str) -> dict:
         if not program:
             raise ValueError(f"{handle!r} is neither a session id (cc-…, ses_…) nor a program root ([ap:PROG])")
         try:
-            return {"target": program_conductor(program), "program": program, "conductor": True, "why": None}
+            return {"target": _conductor_now(program), "program": program, "conductor": True, "why": None}
         except Exception as exc:  # noqa: BLE001 - the keeper looks for its Conductor again
             return {"target": None, "program": program, "conductor": True,
                     "why": f"its Conductor could not be read now ({' '.join(str(exc).split())[:120]})"}
@@ -988,122 +987,6 @@ def _sentence_excerpt(text: str, budget: int, *, leading_cut: bool = False) -> s
     return ("… " if start else "") + flat[start:end] + (" …" if end < len(flat) else "")
 
 
-def _read_note(handle: str) -> str:
-    from oc_common import WorkflowyHTTP
-
-    async def read() -> str:
-        async with WorkflowyHTTP() as wf:
-            return (await wf.read_note(handle))[1]
-    return asyncio.run(asyncio.wait_for(read(), 60))
-
-
-def _result_human(note: str, marker: tuple[str, int] | None) -> str | None:
-    """Use the current Result section, not a prompt example, older Result or fenced record."""
-    if not marker or marker[0] != "Result":
-        return None
-    lines = note.splitlines()
-    heading = lines[marker[1]]
-    level = len(heading) - len(heading.lstrip("#"))
-    fenced = False
-    for line in lines[marker[1] + 1:]:
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-        elif not fenced:
-            if re.match(rf"^#{{1,{level}}}[ \t]", line):
-                break
-            if pointer := _HUMAN_POINTER.fullmatch(line.strip()):
-                return _ap(pointer[1])
-    return None
-
-
-def _heading(note: str, marker) -> str | None:
-    """The socket's newest heading, as a ring compares it: its line number and text (a new Result or PARTIAL moves
-    it or changes it)."""
-    if not marker:
-        return None
-    lines = note.splitlines()
-    return f"{marker[1]}:{lines[marker[1]].strip()}" if 0 <= marker[1] < len(lines) else f"{marker[1]}:"
-
-
-def program_facts(program: str, *, since: float | None = None, read_note=None, read_card=None) -> dict:
-    """What a script can say about a program at a turn end of its Conductor: one read of its root (a quick program's
-    quick_state: state, result, question; else full), its Result socket's newest marker (Result or PARTIAL,
-    oc_socket_wait.landed) and heading, note digest and human pointer, and its local 📇 card (state, when, Owed). A
-    card Result predating a resume or `since` is stale. Read failures are named in `why` (a ring then says so)."""
-    facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
-             "card": None, "why": []}
-    read = read_note or _read_note
-    try:
-        note = read(program)
-    except Exception as exc:  # noqa: BLE001 - doubt rings, with what is known
-        facts["why"].append(f"its root could not be read ({' '.join(str(exc).split())[:100]})")
-        note = None
-    if note is not None:
-        from oc_common import quick_policy
-        quick = quick_policy(note)
-        if quick:
-            st = quick[1]
-            facts.update(kind="quick", state=st.get("state"), result=_ap(st.get("result")), question=st.get("question"))
-            if facts["result"]:
-                try:
-                    import oc_socket_wait
-                    result_note = read(facts["result"])
-                    marker = oc_socket_wait.landed(result_note)
-                    facts["landed"] = marker[0] if marker else "none"
-                    facts["heading"] = _heading(result_note, marker)
-                    facts["result_digest"] = hashlib.sha256(result_note.encode("utf-8")).hexdigest()
-                    if human := _result_human(result_note, marker):
-                        facts["human"] = human
-                except Exception as exc:  # noqa: BLE001
-                    facts["why"].append(f"its Result socket could not be read ({' '.join(str(exc).split())[:100]})")
-        else:
-            facts["kind"] = "full"
-    try:
-        if read_card is not None:
-            card = read_card(program)
-        else:
-            from program_cards import ProgramCards
-            card = ProgramCards().load(program)
-        result = (card or {}).get("result") if isinstance(card, dict) else None
-        if isinstance(result, dict):
-            at, resumed = result.get("at") or 0, (card or {}).get("resumed_at")
-            stale = (resumed is not None and at < resumed) or (since is not None and at < since)
-            owed = card.get("owed")
-            facts["card"] = {"state": None if stale else result.get("state"), "stale": stale, "at": at,
-                             "text": " ".join(str(result.get("text") or "").split()),
-                             "owed": (owed or {}).get("items") if isinstance(owed, dict) else None}
-            if facts["kind"] != "quick" and not stale and (pointer := _HUMAN_POINTER.search(facts["card"]["text"])):
-                facts["human"] = _ap(pointer[1])
-    except Exception as exc:  # noqa: BLE001
-        facts["why"].append(f"its card could not be read ({' '.join(str(exc).split())[:100]})")
-    return facts
-
-
-def watch_facts(w: dict, *, read_note=None, read_card=None) -> dict:
-    """The facts a turn end is decided on: a Conductor watch's program facts; a seat's own socket (its newest heading,
-    its human pointer), for a seat that is no program's Conductor."""
-    if w.get("conductor") and w.get("program"):
-        return program_facts(w["program"], since=w.get("reopened_at") or w.get("opened_at"), read_note=read_note,
-                             read_card=read_card)
-    facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
-             "card": None, "why": []}
-    socket = w.get("socket")
-    if not socket and _is_session(w.get("target")):   # watches registered before sockets were saved
-        socket = describe_target(w["target"]).get("socket")
-    if socket:
-        facts["socket"] = socket
-        try:
-            from oc_socket_wait import landed as note_landed
-            note = (read_note or _read_note)(socket)
-            marker = note_landed(note)
-            facts.update(landed=marker[0] if marker else "none", heading=_heading(note, marker))
-            if human := _result_human(note, marker):
-                facts["human"] = human
-        except Exception as exc:  # noqa: BLE001 - doubt rings
-            facts["why"].append(f"its socket could not be read ({' '.join(str(exc).split())[:100]})")
-    return facts
-
-
 def last_words(target: str) -> tuple[int, str]:
     """A watched session's final text and state, read once (a zero-second `seat wait`, as a stopped Conductor's
     closing message is read) → (its exit code, its output). Unreadable: (5, why)."""
@@ -1135,7 +1018,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, facts_reader=None, 
     reasons = list(reasons_ or []) + [line.strip()[2:] for line in (output or "").splitlines() if line.startswith("   - ")]
     conductor = bool(program and watch_entry.get("conductor"))
     seat = target
-    facts = (facts_reader or (lambda *_a, **_k: watch_facts(watch_entry)))(program, since=watch_entry.get("opened_at"))
+    facts = (facts_reader or (lambda *_a, **_k: {}))(program, since=watch_entry.get("opened_at"))
     if facts.get("socket") and not conductor:
         seat += f" (socket {facts['socket']})"
     card = facts.get("card") or {}

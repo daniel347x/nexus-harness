@@ -83,6 +83,7 @@ def keeper_rings(s, program, world, now, *, target=COND):
     """The keeper's Switchboard step on one Conductor's watch, registered an hour before → the rings' reports."""
     W.register(s.store, key=policy._core(program), target=target, program=program, conductor=True,
                by="oc.sh quick", now=now - 3600)
+    world.program, world.target = program, target        # Meta's feeds play this program's records and Conductor
     real = Real(world, target)
     look(W.Watches(s.store), real, now)
     return real.rings

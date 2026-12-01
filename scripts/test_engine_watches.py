@@ -1,16 +1,23 @@
-"""The Manager on duty's watches (spec [ap:D0GOY0] §15, S-C): a watch rings only on a change of state.
+"""The Manager on duty's watches (spec [ap:D0GOY0] §15, S-C), a reader of Meta's events (spec [ap:VXED27] §19, S0): a
+watch rings only on a change of state.
 
 The four no-op kinds of symptom 2 ([ap:X6YKXD]) as fixtures, the cause table on real send stamps of both backends
 (read from the Claude host's receipts and OpenCode's user messages on 2026-11-30), doubt ringing, a stall after a
-Manager's word ringing once on both runtimes, the fork doorbell's claim on the new rows, and the batch record.
+Manager's word ringing once on both runtimes, the boom's three lost inputs ([ap:0F7Z97] §3: the first after a
+registration, the first after a followed handover, two in one pass), the fork doorbell's claim on the new rows, and
+the batch record. Every scenario is played through Meta's in-memory feeds (the cards, sessions, records and write
+journal the keeper's one look reads): the watches see only Meta's journal and views, as in production.
 """
 from __future__ import annotations
 
 import os
 import time
+import weakref
 
 import pytest
 
+from engine.meta import Meta
+from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import Store
 from engine.switchboard import cause
 from engine.switchboard import watches as W
@@ -96,20 +103,47 @@ def test_the_inbox_relay_is_stamped_inbox_whichever_process_sends_it():
     assert (plain["sender_kind"], cause(plain)) == ("manager", "manager")
 
 
-# ------------------------------------------------------------------ a world the keeper's step looks at
+# ------------------------------------------------------------------ a world Meta's look reads, the watches decide on
+
+OBSERVED = ("seat.started", "seat.ended", "leg.changed", "conductor.seated", "conductor.gone")   # Meta's own record
+_FLEETS: dict = {}   # one store's in-memory fleet: every World on one store plays the same feeds (one Meta index)
+
+
+def fleet(store) -> tuple[dict, bool]:
+    """The feeds every World on ``store`` plays (made on first use → (feeds, new))."""
+    for key, (ref, _) in list(_FLEETS.items()):
+        if ref() is None:
+            del _FLEETS[key]
+    found = _FLEETS.get(id(store))
+    if found and found[0]() is store:
+        return found[1], False
+    feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
+             "records": MemoryRecords()}
+    _FLEETS[id(store)] = (weakref.ref(store), feeds)
+    return feeds, True
+QUICK = "```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: {state}\n{more}```\n"
+
 
 class World:
-    """A watched target's turns, and the program's facts, as the tests play them; every ring recorded."""
+    """A watched target's turns and its program's records as a test plays them, through Meta's in-memory feeds: each
+    ``turn`` queues what happens (an input with its send stamp, the turn's phase, the program's facts), and each pass
+    hands it to Meta's one look, whose journal events the watches then take (``step``). Every ring is recorded."""
 
-    def __init__(self):
-        self.phase, self.input, self.stamp, self.reasons = "running", "1:launch", CLAUDE["launch"], []
+    def __init__(self, target=COND, program=PROG):
+        self.target, self.program, self.reasons, self.conductor = target, program, [], None
         self.facts = facts()
-        self.rings, self.conductor = [], None
+        self.rings, self.queue, self.meta, self.cursor = [], [], None, 0
+        self.applied, self.seated, self.n, self.clock, self.feeds = None, None, 1, T0, None
 
+    @property
+    def root(self):
+        return f"root-{self.program}"
+
+    # -- the script
     def turn(self, phase, input_=None, stamp=None, **fact_changes):
-        self.phase = phase
         if input_ is not None:
-            self.input, self.stamp = input_, stamp
+            self.queue.append(("input", input_, stamp))
+        self.queue.append(("phase", phase))
         if fact_changes:
             self.facts = facts(**{**self.facts_args, **fact_changes})
         return self
@@ -121,12 +155,117 @@ class World:
                 "owed": (f["card"] or {}).get("owed"), "question": f["question"], "why": f["why"]}
 
     def world(self):
-        return {"look": lambda target: {"phase": self.phase, "input": self.input, "stamp": receipt(self.stamp)
-                                        if self.stamp else None, "stamp_read": True, "reasons": self.reasons},
-                "facts": lambda w: self.facts, "conductor_of": lambda program: self.conductor or COND,
-                "ring": lambda w, ring, now: self.rings.append(ring) or {"n": len(self.rings), "to": "inbox",
+        return {"ring": lambda w, ring, now: self.rings.append(ring) or {"n": len(self.rings), "to": "inbox",
                                                                         "summary": ring["kind"]},
-                "settle": lambda now: {}}
+                "settle": lambda now: {}, "restarts": lambda: []}
+
+    # -- the passes
+    def step(self, sb, at, world=None):
+        """One keeper pass: Meta's look at ``at``, then the watches on the journal's new events."""
+        self._bind(sb, at)
+        self.clock = at
+        for item in self.queue:
+            getattr(self, "_" + item[0])(at, *item[1:])
+        self.queue = []
+        if self.facts != self.applied:
+            self._facts(at)
+        if self.conductor and self.conductor != self.seated:
+            self._seat(at)
+        self.meta.step(at)
+        events = [e for e in sb.store.events() if e["id"] > self.cursor]
+        self.cursor = max([self.cursor] + [e["id"] for e in events])
+        return sb.step(at, events, world=world or self.world())
+
+    def _bind(self, sb, at):
+        if self.meta is None:
+            self.feeds, new = fleet(sb.store)
+            self.feeds["records"].roots[self.program] = {"name": f"{self.program} ⚡ QUICK · Demo #prog", "note": "",
+                                                         "id": self.root, "registry": [row(1, self.target)],
+                                                         "children": []}
+            self.cursor = max([0] + [e["id"] for e in sb.store.events()])   # this World's events from here on
+            self.meta = Meta(sb.store, None, feeds=self.feeds, clock=lambda: self.clock)
+            if new:
+                self.meta.step(at - 20)                   # the look before the target started: the cursors exist
+            self._start(at - 10)
+        if sb.meta is None:
+            sb.meta = self.meta
+
+    def _start(self, at):
+        """The target starts on its launch message (a new session, so Meta announces it and journals its input)."""
+        if self.target.startswith("cc-"):
+            self.feeds["claude"].receipts[(self.target, "u1")] = {"stamp": CLAUDE["launch"]}
+            self.feeds["claude"].put(card(self.target, self.program, at, busy=True, last_input_uuid="u1"))
+        else:
+            self.feeds["opencode"].messages[self.target] = [user("m1", at, CLAUDE["launch"])]
+            self.feeds["opencode"].write(session(self.target, self.program, at, at))
+            self.feeds["opencode"].busy.add(self.target)
+        self.meta.step(at)
+
+    def _input(self, at, input_, stamp):
+        self.n += 1
+        if self.target.startswith("cc-"):
+            uuid_ = f"u{self.n}"
+            self.feeds["claude"].take_input(self.target, uuid_, stamp, busy=True)
+        else:
+            self.feeds["opencode"].messages[self.target].append(user(f"m{self.n}", at + self.n / 100, stamp))
+            self.feeds["opencode"].busy.add(self.target)
+            self.feeds["opencode"].write(session(self.target, self.program, T0 - 10, at + self.n / 100))
+
+    def _phase(self, at, phase):
+        busy = phase == "running"
+        if self.target.startswith("cc-"):
+            c = self.feeds["claude"]
+            c.records[self.target] = {"phase": phase, "reasons": list(self.reasons)}
+            c.put({**c.session(self.target), "busy": busy})
+        else:
+            o = self.feeds["opencode"]
+            (o.busy.add if busy else o.busy.discard)(self.target)
+            o.phases[self.target] = (phase, "; ".join(self.reasons) or None)
+            o.write(session(self.target, self.program, T0 - 10, at + 0.5))
+
+    def _facts(self, at):
+        """The program's records as a ring reads them: its root's quick_state, its 📇 card, its Result socket."""
+        f, records = self.facts, self.feeds["records"]
+        more = (f"  result: '{f['result']}'\n" if f["result"] else "") + (
+            f"  question: \"{f['question']}\"\n" if f["question"] else "")
+        records.roots[self.program]["note"] = QUICK.format(state=f["state"], more=more)
+        card_ = {"result": {"state": f["card"]["state"], "at": f["card"]["at"], "text": ""},
+                 "owed": {"items": list(f["card"]["owed"])}}
+        records.cards[self.program] = OSError(f["why"][0]) if f["why"] else card_
+        if f["result"]:
+            line, _, text = (f["heading"] or (f"0:## {f['landed']}" if f["landed"] in ("Result", "PARTIAL") else
+                                              "")).partition(":")
+            note = ("\n" * int(line) + text + "\n" if text else "the task\n") + (f.get("result_digest") or "")
+            records.sockets[f["result"]] = {"name": f"{f['result']} Result #prog-result", "note": note}
+        self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": self.root, "parent": None})
+        self.applied = dict(f)
+
+    def _seat(self, at):
+        """A successor Conductor bound in the registry (a self-resume): Meta reads the root and journals it."""
+        self.feeds["claude"].put(card(self.conductor, self.program, at, busy=True))
+        root = self.feeds["records"].roots[self.program]
+        root["registry"] = root["registry"] + [row(len(root["registry"]) + 1, self.conductor)]
+        self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": self.root, "parent": None})
+        self.seated = self.conductor
+
+
+def row(number, sid):
+    return {"number": number, "execution": {"backend": "claude" if sid.startswith("cc-") else "opencode", "id": sid}}
+
+
+def card(sid, program, at, **kw):
+    return {"id": sid, "title": f"{program}-001 · Demo", "program": program, "created": at, "busy": False,
+            "labels": {}, "role": "seat", "state": "ready", **kw}
+
+
+def session(sid, program, created, updated):
+    return {"id": sid, "title": f"{program}-001 · Demo", "time": {"created": created * 1000,
+                                                                   "updated": updated * 1000},
+            "metadata": {"program": program}}
+
+
+def user(mid, at, stamp):
+    return {"id": mid, "type": "user", "time": {"created": at * 1000}, "metadata": {"stamp": stamp} if stamp else {}}
 
 
 def facts(*, state="working", result=None, landed=None, heading=None, owed=None, question=None, why=()):
@@ -141,15 +280,16 @@ def watched(store, *, target=COND, conductor=True):
 
 
 def run(sb, world, at):
-    """One look now, and (a Conductor's turn end waits out the handover grace) one more after it."""
-    sb.next_look.clear()
-    sb.step(at, world=world.world())
-    sb.next_look.clear()
-    return sb.step(at + W.HANDOVER_GRACE + 1, world=world.world())
+    """One pass now, and (a Conductor's turn end waits out the handover grace) one more after it. A wrapper with its
+    own ``world()`` (test_engine_policy's Real: the inbox's real ring) plays its ``inner`` World."""
+    inner = getattr(world, "inner", world)
+    inner.step(sb, at, world.world())
+    return inner.step(sb, at + W.HANDOVER_GRACE + 1, world.world())
 
 
 def kinds(store):
-    return [(e["kind"], e.get("cause")) for e in store.events()]
+    """The journal as the watches' verdicts and Meta's inputs: (kind, cause), Meta's other observations left out."""
+    return [(e["kind"], e.get("cause")) for e in store.events() if e["kind"] not in OBSERVED]
 
 
 # ------------------------------------------------------------------ the four no-op kinds of symptom 2
@@ -187,7 +327,7 @@ def test_bjnc65_the_inbox_relay_waking_a_resting_conductor_does_not_ring():
     store, world = Store.memory(), World()
     sb = W.Watches(store)
     watched(store)
-    run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0)
+    run(sb, world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result"), T0)
     run(sb, world.turn("running", "2:relay", CLAUDE["inbox relay"]), T0 + 600)
     run(sb, world.turn("done"), T0 + 700)
     assert [r["kind"] for r in world.rings] == ["result"] and kinds(store)[-1] == ("seat.rested", "relay")
@@ -197,7 +337,7 @@ def test_a_changed_owed_rings_once():
     store, world = Store.memory(), World()
     sb = W.Watches(store)
     watched(store)
-    run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result", owed=["a"]), T0)
+    run(sb, world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result", owed=["a"]), T0)
     run(sb, world.turn("running", "2:steer", CLAUDE["fork's steer"]), T0 + 600)
     run(sb, world.turn("done", owed=["a", "the Manager's call on the archive"]), T0 + 700)
     assert [r["kind"] for r in world.rings] == ["result", "owed"]
@@ -207,7 +347,7 @@ def test_a_changed_owed_rings_once():
 
 
 @pytest.mark.parametrize("phase, changed, rings", [
-    ("done", {"result": "[ap:R2]"}, "result"),
+    ("done", {"result": "[ap:RESLT2]"}, "result"),
     ("done", {"heading": "12:## Result"}, "result"),
     ("done", {"result": None, "landed": None, "heading": None}, "result"),
     ("done", {"landed": "PARTIAL", "heading": "15:## PARTIAL"}, "partial"),
@@ -221,17 +361,17 @@ def test_a_changed_owed_rings_once():
 def test_after_a_relay_a_stop_with_new_information_still_rings_and_one_without_is_logged(phase, changed, rings):
     """What the bell's repeat filter guarded, on the new rows: after the finish rang and a relay woke the Conductor,
     a stop that brings anything the facts hold rings (its cause the relay); one that brings nothing (an edit under the
-    same heading, new last words) is logged only."""
+    same heading, new last words) is logged only. A second landing on one socket moves its marker line (R7)."""
     store, world = Store.memory(), World()
     sb = W.Watches(store)
     watched(store)
-    run(sb, world.turn("done", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0)
+    run(sb, world.turn("done", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result"), T0)
     run(sb, world.turn("running", "2:relay", CLAUDE["inbox relay"]), T0 + 600)
     changed = dict(changed)
     digest = changed.pop("result_digest", None)
     world.turn(phase, **changed)
     if digest:
-        world.facts = {**world.facts, "result_digest": digest}           # program_facts reads it; a ring never does
+        world.facts = {**world.facts, "result_digest": digest}           # the socket's body edited, its marker kept
     run(sb, world, T0 + 700)
     assert [r["kind"] for r in world.rings] == ["result"] + ([rings] if rings else [])
     if rings:
@@ -257,21 +397,23 @@ def test_an_input_of_unknown_cause_rings_and_unreadable_facts_ring():
 
 def test_a_running_or_unreadable_target_decides_nothing_and_its_turn_end_is_classified_once():
     """What the bell's re-arm guarded: a target still running, or one whose phase cannot be read, makes no ring and
-    no journal row; once its turn end can be read it is classified, and only once."""
+    no verdict; Meta reads its turn end again (never lost), and once it can be read it is classified, only once."""
     store, world = Store.memory(), World()
     sb = W.Watches(store)
     watched(store)
     run(sb, world.turn("running"), T0)
-    run(sb, world.turn("unknown", result="[ap:R1]", state="done", landed="Result", heading="9:## Result"), T0 + 600)
-    assert world.rings == [] and kinds(store) == []                      # nothing decided from an unreadable source
+    run(sb, world.turn("unknown", result="[ap:RESLT1]", state="done", landed="Result", heading="9:## Result"), T0 + 600)
+    assert world.rings == [] and kinds(store) == [("steer.arrived", "resume")]   # its launch, journalled by Meta
+    assert world.meta.session(COND).state.value == "UNKNOWN"             # never idle by default
     run(sb, world.turn("done"), T0 + 700)
     run(sb, world, T0 + 800)
-    assert [r["kind"] for r in world.rings] == ["result"] and kinds(store) == [("socket.landed", "resume")]
+    assert [r["kind"] for r in world.rings] == ["result"]
+    assert kinds(store) == [("steer.arrived", "resume"), ("socket.landed", "resume")]
 
 
 @pytest.mark.parametrize("target", [COND, "ses_dd30f9d92ffek3uCv4qcgVhdMy"], ids=["claude", "opencode"])
 def test_a_stall_after_a_managers_steer_with_no_background_wait_rings_once(target):
-    store, world = Store.memory(), World()
+    store, world = Store.memory(), World(target)
     sb = W.Watches(store)
     watched(store, target=target)
     run(sb, world.turn("waiting"), T0)
@@ -286,43 +428,41 @@ def test_a_stall_after_a_managers_steer_with_no_background_wait_rings_once(targe
 
 
 def test_both_runtimes_report_an_idle_turn_on_its_own_background_work_as_waiting(monkeypatch):
-    """busy_reasons for Claude (background tasks, native idle, no pending input), wait_phase's own-shell rule for
-    OpenCode (idle marker, its own running shell): both are `waiting`, never a turn end that could stall."""
-    import oc_claude
+    """Meta's production phase readers: busy_reasons for Claude (background tasks, native idle, no pending input),
+    wait_phase's own-shell rule for OpenCode (idle marker, its own running shell): both are `waiting`, never a turn end
+    that could stall."""
     import oc_seat
-    import oc_client
+    from engine.meta.feeds import HostClaude, ServerOpenCode
 
     class Host:
-        def call(self, verb, **kw):
-            if verb == "state":
-                return {"owner": "host", "state": "ready", "generation": 3, "last_input_uuid": "u9",
-                        "native_session_state": "idle", "background_tasks": {"b1": {}}, "native_state_required": True}
-            return {"message_uuid": "u9", "completed": True, "stamp": CLAUDE["Manager's Dan rules"]}
-    monkeypatch.setattr(oc_claude, "connect", lambda **kw: Host())
-    seen = W.look_claude(COND)
-    assert (seen["phase"], seen["input"], cause(seen["stamp"])) == ("waiting", "3:u9", "dan")
-
+        def __call__(self, verb, **kw):
+            return {"owner": "host", "state": "ready", "generation": 3, "last_input_uuid": "u9",
+                    "native_session_state": "idle", "background_tasks": {"b1": {}}, "native_state_required": True}
+    claude = HostClaude()
+    claude._call = Host()
+    assert claude.phase(COND)[0] == "waiting"
     monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], "idle, waiting on its own background shell "
                                                                        "sh1 `oc.sh seat wait ses_W`"))
-    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda sid, n, type=None: [message(OPENCODE["launch"])])
-    seen = W.look_opencode("ses_dd30f9d92ffek3uCv4qcgVhdMy")
-    assert (seen["phase"], seen["input"], cause(seen["stamp"])) == ("waiting", "msg_1", "resume")
+    assert ServerOpenCode().phase("ses_dd30f9d92ffek3uCv4qcgVhdMy")[0] == "waiting"
     monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", [], ""))
-    assert W.look_opencode("ses_dd30f9d92ffek3uCv4qcgVhdMy")["phase"] == "done"
+    assert ServerOpenCode().phase("ses_dd30f9d92ffek3uCv4qcgVhdMy")[0] == "done"
 
 
 def test_a_self_resumed_conductor_is_followed_never_rung_even_when_the_registry_lags_its_stop():
-    """The program's registry is read after the handover grace, never at the stop: a successor's row that lands
-    within the grace is followed, with no ring."""
+    """The program's registry binds a successor within the grace after the stop (Meta's conductor.seated): it is
+    followed, with no ring, and the stop it ended is never decided."""
     store, world = Store.memory(), World()
     sb = W.Watches(store)
     watched(store)
-    sb.step(T0, world=world.turn("done").world())               # the stop: the registry still names the old Conductor
+    world.step(sb, T0)
+    world.turn("done")
+    world.step(sb, T0 + 5)                                       # the stop: the registry still names the old Conductor
     world.conductor = "cc-c01ac000-0000-4000-8000-000000000002"  # its successor's row lands within the grace
-    sb.next_look.clear()
-    sb.step(T0 + W.HANDOVER_GRACE + 1, world=world.world())
+    world.step(sb, T0 + 10)
+    world.step(sb, T0 + 10 + W.HANDOVER_GRACE + 1)
     w = W.find(store, PROG)
     assert world.rings == [] and w["target"] == world.conductor and w["handovers"][0][0] == COND
+    assert not (w.get("mark") or {}).get("pending") and kinds(store) == [("steer.arrived", "resume")]
 
 
 def test_every_conductor_start_registers_its_watch_owned_by_the_manager_whether_or_not_the_inbox_covers(
@@ -335,6 +475,64 @@ def test_every_conductor_start_registers_its_watch_owned_by_the_manager_whether_
     alive()
     again = ia.watch(COND, program=PROG, conductor=True, by="oc.sh launch")
     assert again["already"] and again["keeper"] and "for the Manager on duty" in ia.watch_line(again)
+
+
+# ------------------------------------------------------------------ the boom's three lost inputs ([ap:0F7Z97] §3)
+
+def test_the_first_input_after_a_registration_is_journalled_and_decides_the_turn():
+    """Unit 1 journalled no input it saw first after a watch was registered: a Manager's steer there was missing from
+    the record P10's check reads. Meta journals every input; the turn it starts is decided on it."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    world.step(sb, T0 - 100)                                             # the Conductor runs before its watch exists
+    watched(store)
+    run(sb, world.turn("running", "2:steer", CLAUDE["fork's steer"]), T0)   # the first input after the registration
+    run(sb, world.turn("done"), T0 + 60)
+    assert ("steer.arrived", "manager") in kinds(store)
+    assert [(r["kind"], r["cause"]) for r in world.rings] == [("stalled", "manager")]
+
+
+def test_the_first_input_after_a_followed_handover_is_journalled_and_decides_the_turn():
+    """Unit 1 reset a followed watch's record to {}, so its successor's first input was never journalled."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    successor = "cc-c01ac000-0000-4000-8000-000000000002"
+    world.conductor = successor
+    run(sb, world, T0)
+    assert W.find(store, PROG)["target"] == successor                    # followed on conductor.seated
+    world.target = successor                                             # the scripted turns are now the successor's
+    run(sb, world.turn("running", "2:steer", CLAUDE["fork's steer"]), T0 + 60)
+    run(sb, world.turn("done"), T0 + 120)
+    steers = [(e["session"], e["cause"]) for e in store.events() if e["kind"] == "steer.arrived"]
+    assert (successor, "manager") in steers
+    assert [(r["kind"], r["cause"]) for r in world.rings] == [("stalled", "manager")]
+
+
+@pytest.mark.parametrize("target", [COND, "ses_dd30f9d92ffek3uCv4qcgVhdMy"], ids=["claude", "opencode"])
+def test_two_inputs_in_one_pass_are_both_journalled_and_the_most_ringing_decides(target):
+    """Unit 1 saw only the newest of two inputs between two looks: a Manager's steer followed by a worker's question
+    rested as the question's. Meta journals both, in order; the turn's cause is the most-ringing of them."""
+    store, world = Store.memory(), World(target)
+    sb = W.Watches(store)
+    watched(store, target=target)
+    run(sb, world.turn("waiting"), T0)
+    world.turn("running", "2:steer", OPENCODE["Manager's steer"])
+    world.turn("running", "3:ask", CLAUDE["worker question"])           # both before one pass
+    run(sb, world.turn("done"), T0 + 600)
+    assert [k for k in kinds(store) if k[0] == "steer.arrived"][-2:] == [("steer.arrived", "manager"),
+                                                                          ("steer.arrived", "ask")]
+    assert [(r["kind"], r["cause"]) for r in world.rings] == [("stalled", "manager")]
+
+
+def test_the_watches_never_write_an_input_and_read_no_session_themselves():
+    """steer.arrived is Meta's alone (spec VXED27 §7, §19), and the watches' own looks are gone."""
+    from engine.store import WRITERS
+    assert WRITERS["steer.arrived"] == ("meta",)
+    for gone in ("look_claude", "look_opencode", "_look", "LOOK_OPEN", "LOOK_RESTING", "LOOK_LATER", "RESOLVE_EVERY",
+                 "changes"):
+        assert not hasattr(W, gone), gone
+    assert set(W._WORLD) == {"ring", "settle"} and not hasattr(W.Watches(Store.memory()), "next_look")
 
 
 # ------------------------------------------------------------------ the fork doorbell's claim, on the new rows
@@ -360,9 +558,9 @@ def test_the_fork_doorbells_claim_still_takes_a_stop(tmp_path, monkeypatch):
     real = {**world.world(), "ring": lambda w, ring, now: ia.ring(w, ring, now=now, words=words)}
     sb = W.Watches(ia.seats().store)
     world.turn("done", result="[ap:LEG2]", state="done", landed="Result", heading="3:## Result")
-    for at in (time.time(), time.time() + W.HANDOVER_GRACE + 1):
-        sb.next_look.clear()
-        sb.step(at, world=real)
+    now = time.time()
+    for at in (now, now + W.HANDOVER_GRACE + 1):
+        world.step(sb, at, real)
     look = ia.claimed(got["key"])
     assert look["state"] == "ready" and look["item"]["state"] == ia.CLAIMED
     assert "finished, Result ready: [ap:LEG2]" in look["item"]["summary"] and ia.waiting(ia.load()) == []

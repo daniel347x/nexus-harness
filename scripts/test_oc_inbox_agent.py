@@ -696,17 +696,35 @@ def watched(tmp_path, sid=COND, program="[ap:PROGQ1]"):
                        alive=alive)
 
 
+def meta_facts(watch, *, roots=None, sockets=None, cards=None, cards_=None, sessions=()):
+    """The facts a turn end is decided on, as the keeper's watches read them from Meta's views (spec VXED27 §19, R7),
+    over in-memory records: program roots, sockets, 📇 cards and the sessions the backends list."""
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    from engine.store import Store
+    from engine.switchboard import watches as sb
+    records = MemoryRecords()
+    records.roots.update(roots or {})
+    records.sockets.update(sockets or {})
+    records.cards.update(cards or {})
+    claude = MemoryClaude([s for s in sessions if s["id"].startswith("cc-")])
+    opencode = MemoryOpenCode([s for s in sessions if not s["id"].startswith("cc-")])
+    meta = Meta(Store.memory(), None, feeds={"claude": claude, "opencode": opencode, "journal": MemoryJournal(),
+                                             "records": records})
+    return sb.Watches(meta.store, meta=meta)._facts(watch)
+
+
 def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=(), code=0, output=None,
-              now=T0 + 2 * MIN, handle=COND):
-    """One ring as the keeper's Switchboard step makes it: `ring` (the facts it decided on, its class), then the
-    watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang, rang_at, rings,
-    last_item and the ring's own kind)."""
+              now=T0 + 2 * MIN, handle=COND, records=None):
+    """One ring as the keeper's Switchboard step makes it: `ring` (the facts it decided on, from Meta's views, and its
+    class), then the watch row marked as that step's `_classify` marks it (engine.switchboard.watches.update: rang,
+    rang_at, rings, last_item and the ring's own kind)."""
     from engine.switchboard import watches as sb
     watch = inbox.load(tmp_path)["watches"][handle]
     output = stop_output(watch.get("target") or handle, "HALT: which schema?" if kind == "halt" else "Done.") \
         if output is None else output
     got = inbox.ring(watch, {"kind": kind, "cause": cause,
-                             "facts": facts_ if facts_ is not None else inbox.watch_facts(watch),
+                             "facts": facts_ if facts_ is not None else meta_facts(watch, **(records or {})),
                              "reasons": list(reasons)},
                      now=now, state_dir=tmp_path,
                      words=lambda target: (code, output))
@@ -763,13 +781,12 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
     else:
         monkeypatch.setattr(oc_client, "oc_get", session)
 
-    def note(handle):
-        assert handle == "[ap:YGEEGV]"
-        return ("## Task\nUse `For the human → [ap:DECOY1]`.\n\n## Result\nFor the human → [ap:DECOY2]\n"
-                "## Continuation\nUpdated work.\n## Result\n```yaml\nFor the human → [ap:DECOY3]\n```\n\n"
-                "For the human → [ap:NMBB1W]\nThe check passed.")
-
-    monkeypatch.setattr(inbox, "_read_note", note)
+    note = ("## Task\nUse `For the human → [ap:DECOY1]`.\n\n## Result\nFor the human → [ap:DECOY2]\n"
+            "## Continuation\nUpdated work.\n## Result\n```yaml\nFor the human → [ap:DECOY3]\n```\n\n"
+            "For the human → [ap:NMBB1W]\nThe check passed.")
+    seat = ({"id": sid, "socket": "[ap:YGEEGV]", "created": T0} if backend == "claude" else
+            {"id": sid, "metadata": {"kind": "seat", "socket": "[ap:YGEEGV]"}, "time": {"created": T0 * 1000}})
+    records = {"sockets": {"[ap:YGEEGV]": {"name": "[ap:YGEEGV] seat", "note": note}}, "sessions": [seat]}
     covering(tmp_path)
     registered = inbox.watch(sid, now=T0 + MIN, state_dir=tmp_path, alive=alive)
     assert registered["watch"]["socket"] == "[ap:YGEEGV]"
@@ -778,10 +795,11 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
 
         sb.update(inbox.seats().store, registered["watch"]["id"], socket=None)
     final = ("OpenCode **2.3.2 passes `--check`**. Both alarms came from stale source patterns.")
-    ring_stop(tmp_path, kind="stalled", cause="dan", handle=sid,
+    ring_stop(tmp_path, kind="stalled", cause="dan", handle=sid, records=records,
               output=stop_output(sid, final + " The rest of the message belongs in the source record and is not "
                                                        "repeated here at all."))
-    assert len(calls) == (2 if backend == "opencode legacy watch" else 1)
+    assert len(calls) == 1          # the seat's own record is read once, at its registration; a legacy watch's socket
+    #                                 comes from Meta's session (spec VXED27 §19), never a second read
     batch = inbox.compose_batch("B0080", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0)
     assert batch.splitlines()[2].split(" · ", 3)[3] == (
         f"{sid} (socket [ap:YGEEGV]) stopped without a next step after Dan's ruling · For the human → [ap:NMBB1W]; "
@@ -794,14 +812,10 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
     # a later Continuation means the work resumed: its Result is no longer the current one (oc_socket_wait.landed)
     "## Result\nFor the human → [ap:DECOY1]\n## Continuation\nWork resumed.",
 ])
-def test_the_socket_stays_in_the_notice_without_an_available_current_human_pointer(monkeypatch, note):
-    def read(_):
-        if note is None:
-            raise RuntimeError("Workflowy unavailable")
-        return note
-
-    monkeypatch.setattr(inbox, "_read_note", read)
-    stop = inbox.ring_facts({"target": COND, "socket": "[ap:SOCK01]"}, 0, stop_output(COND, "Done."))
+def test_the_socket_stays_in_the_notice_without_an_available_current_human_pointer(note):
+    watch = {"target": COND, "socket": "[ap:SOCK01]"}
+    found = meta_facts(watch, sockets={} if note is None else {"[ap:SOCK01]": {"name": "[ap:SOCK01] s", "note": note}})
+    stop = inbox.ring_facts(watch, 0, stop_output(COND, "Done."), facts_reader=lambda *_a, **_k: found)
     assert stop["summary"] == (f"{COND} (socket [ap:SOCK01]) stopped without a next step after an input of unknown "
                                "cause; last words: Done.")
 
@@ -844,9 +858,9 @@ def test_finish_annotations_do_not_make_a_batch_too_long_to_send(monkeypatch):
 def quick_finish(*, result="[ap:RESQ01]", note="## Result\nPushed commit a012bc3.", owed=(), since=None):
     root = f'```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: done\n  result: "{result}"\n```\n'
     card = {"result": {"at": T0, "state": "done", "text": "Pushed commit a012bc3."}, "owed": {"items": list(owed)}}
-    return inbox.program_facts("[ap:PROGQ1]", since=since,
-                               read_note=lambda p: note if p == result else root,
-                               read_card=lambda _: card)
+    return meta_facts({"conductor": True, "program": "[ap:PROGQ1]", "opened_at": since},
+                      roots={"[ap:PROGQ1]": {"name": "[ap:PROGQ1] Demo", "note": root, "registry": []}},
+                      sockets={result: {"name": f"{result} Result", "note": note}}, cards={"[ap:PROGQ1]": card})
 
 
 def test_a_full_finish_reads_its_card_and_is_held_while_the_keeper_keeps_watching(tmp_path):
@@ -855,8 +869,9 @@ def test_a_full_finish_reads_its_card_and_is_held_while_the_keeper_keeps_watchin
                 describe=lambda h: {"target": COND, "program": "[ap:PROGF1]", "conductor": True, "why": None})
     card = {"result": {"at": T0, "state": "done", "text": "FINAL landed. For the human → [ap:HUMAN1]"}}
     got = ring_stop(tmp_path, kind="result", handle="PROGF1", output=stop_output(COND, "FINAL landed; sealed."),
-                    facts_=inbox.program_facts("[ap:PROGF1]", read_note=lambda _: "A full program.",
-                                               read_card=lambda _: card))
+                    facts_=meta_facts({"conductor": True, "program": "[ap:PROGF1]"},
+                                      roots={"[ap:PROGF1]": {"name": "[ap:PROGF1] Full", "note": "A full program.",
+                                                             "registry": []}}, cards={"[ap:PROGF1]": card}))
     (item,) = inbox.load(tmp_path)["items"].values()
     assert got["to"] == "inbox" and item["state"] == "held"
     assert item["summary"] == "[ap:PROGF1] finished, Result ready (card: FINAL landed.) · For the human → [ap:HUMAN1]"
@@ -964,16 +979,16 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
         "📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond")
     # the keeper's own step rings its stop (a turn end after its launch, a new Result) through the real `ring`
     from engine.switchboard import watches as sb
+    from test_engine_watches import World
     launch = {"v": 1, "kind": "launch", "sender": "cc-conductor", "sender_kind": "conductor"}
-    world_ = {"look": lambda target: {"phase": "done", "input": "1:u1", "stamp": launch, "reasons": []},
-              "facts": lambda w: facts(state="done", result="[ap:RESQ01]", landed="Result"),
-              "conductor_of": lambda program: COND, "settle": lambda now: {},
-              "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path,
-                                                      words=lambda target: (0, stop_output(COND, "Done.")))}
+    world = World(COND, "[ap:PROGQ1]").turn("done", "1:u1", launch, state="done", result="[ap:RESQ01]",
+                                            landed="Result")
+    world_ = {**world.world(), "ring": lambda w, ring, now: inbox.ring(w, ring, now=now, state_dir=tmp_path,
+                                                                       words=lambda target: (0, stop_output(COND,
+                                                                                                            "Done.")))}
     keeper = sb.Watches(inbox.seats().store)
     for at in (T0 + 2 * MIN, T0 + 2 * MIN + sb.HANDOVER_GRACE + 1):
-        keeper.next_look.clear()
-        keeper.step(at, world=world_)
+        world.step(keeper, at, world_)
     inbox.unwatch("[ap:PROGQ1]", now=T0 + 9 * MIN, state_dir=tmp_path)
     text = inbox.render_log(inbox.read_log(tmp_path))
     assert "🔔 watching [ap:PROGQ1] (ses_cond000000000000000001) · by oc.sh quick" in text

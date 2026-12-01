@@ -50,6 +50,7 @@ FRESH_NOTES = 12             # a cold program() reads at most this many open leg
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
 OPEN_LEGS = ("dispatched", "running")
 ENDED_PHASES = {"done": "done", "attention": "attention", "waiting": "waiting", "gone": "gone"}
+UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
 ROLES = ("inbox", "allocator", "primary", "watch")
 _AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)
 
@@ -152,6 +153,10 @@ class Meta:
                 if row["id"] not in active and row["id"] not in changed:
                     changed[row["id"]] = {**row, "busy": 0}
             moved["opencode"] = (str(opencode.cursor), None)
+        for row in index.sessions(self.store, phase=UNREAD):   # a turn end whose phase was unread: read it again
+            backend = "claude" if row.get("backend") == "claude" else "opencode"
+            if row["id"] not in changed and backend not in silent:
+                changed[row["id"]] = row
         journal = feed("workflowy", lambda: _feeds.read_journal(self.feeds["journal"],
                                                                 (cursors.get("workflowy") or {}).get("cursor")))
         if journal is not None:
@@ -283,7 +288,9 @@ class Meta:
                     row["last_input"], row["last_input_at"] = taken[-1].get("id"), now
                 took = bool(taken) or not complete
             was_busy = bool((old or {}).get("busy"))
-            ended = (was_busy or took) and not row.get("busy")
+            # a turn idle on its own background work runs on: when it changes, its phase is read again (its wait ended)
+            waiting = (old or {}).get("phase") == "waiting"
+            ended = (was_busy or took or waiting or (old or {}).get("phase") == UNREAD) and not row.get("busy")
             if row.get("archived") and not (old or {}).get("archived"):
                 ended = True
             if ended and old is not None:
@@ -292,13 +299,17 @@ class Meta:
                     continue
                 try:
                     phase, reasons = self.feeds[backend].phase(sid)
-                except Exception as error:  # noqa: BLE001 — unread: nothing is decided
+                except Exception as error:  # noqa: BLE001 — unread: nothing is decided, and it is read again
                     report["errors"].append(f"phase {sid}: {type(error).__name__}")
-                    continue
+                    phase, reasons = None, ()
+                if phase == "waiting" and waiting and not (was_busy or took):
+                    continue                     # still waiting on its own background work: no new turn end
                 if phase in ENDED_PHASES:
                     row["phase"], row["phase_at"] = ENDED_PHASES[phase], now
                     plan.events.append(("seat.ended", now, {**who, "phase": ENDED_PHASES[phase],
                                                             "reasons": list(reasons)}))
+                else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
+                    row["phase"], row["phase_at"] = UNREAD, now
         return plan
 
     def _owners(self, changed: dict[str, dict]) -> rules.RunningOwners:
@@ -897,6 +908,8 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
         return Reading("ended", row.get("phase_at") or row.get("updated_at"))
     if row.get("busy"):
         return Reading("busy", row.get("updated_at"))
+    if row.get("phase") == UNREAD:   # its turn ended and its phase could not be read: never idle by default
+        return Reading(UNKNOWN, row.get("phase_at"))
     if row.get("phase") == "waiting":
         return Reading("waiting", row.get("phase_at"))
     return Reading("idle", row.get("phase_at") or row.get("updated_at"))

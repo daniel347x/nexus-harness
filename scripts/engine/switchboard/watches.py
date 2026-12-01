@@ -1,36 +1,39 @@
-"""The Switchboard's first step (spec [ap:D0GOY0] §15; ruling [ap:1188XR]): the Manager on duty's watches, kept by
-the keeper. A watch rings only on a change of state.
+"""The Manager on duty's watches (spec [ap:D0GOY0] §15; ruling [ap:1188XR]), a reader of Meta's events (spec
+[ap:VXED27] §19). A watch rings only on a change of state.
 
 What a caller learns:
 
-- ``Switchboard(store, seats).step(now, world=)``: the keeper's pass, step 2. Each live watch's target is looked at
-  (one host ``state`` read with its newest input's receipt, or OpenCode's ``wait_phase`` and its newest user message:
-  the reads ``seat_phase`` and ``wait_phase`` already make). A new input is journalled as ``steer.arrived`` with its
-  cause (``cause``, §15.2); a turn end is compared with the facts the watch last held, and rings the Manager on duty
-  only when they changed, on a stall after Dan's or a Manager's word, or in doubt (§15.3).
+- ``Watches(store, seats, meta).step(now, events, world=)``: the Switchboard's pass hands it the journal's events since
+  its cursor. Meta's ``steer.arrived`` (every input, with its cause) and ``seat.ended`` (a turn end, with its phase)
+  on a watched target, and ``conductor.seated`` on a watched program, are taken in journal order; a turn end is then
+  decided once, when its time has come, against the facts Meta's views give (``meta.program(p).records``,
+  ``meta.socket(s)``: R7), and rings the Manager on duty only when they changed, on a stall after Dan's or a Manager's
+  word, or in doubt (§15.3). The watches never look at a session themselves and never write ``steer.arrived``.
 - The rows (``sb_watches``, owner ``manager``): ``register`` (every Conductor start, whether or not the inbox covers),
   ``close``, ``find``, ``live``, ``update``; a fork doorbell's claim on a row (``set_claim``, ``drop_claim``,
-  ``lapse_claims``).
-- ``cause(stamp)``: a send stamp → relay · ask · dan · manager · resume · notice · peer · unknown.
+  ``lapse_claims``); a waiter's row (``open_row``, ``close_row``).
+- ``cause(stamp)``: a send stamp → relay · ask · dan · manager · resume · notice · peer · unknown (Meta's rule).
+- ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff).
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
 
-What it hides: the look cadence, turn-end detection (the newest input and the turn's phase, a background wait included),
-the handover grace (a self-resumed Conductor is followed, never rung), the facts comparison, which event a turn end is
-and the journal's events. Each event's class is the delivery table's (Seats' ``policy``, §17): ``log only`` is
-journalled and never rung; anything else is rung with its class. The ring's delivery is the inbox's
-(``oc_inbox_agent.ring``: at once, an urgent item the keeper sends on its next pass; batch, the role's queue), reached
-through the injectable world as the batch reaches the inbox's relay. It writes only ``sb_*`` (and the journal through
-the store) and imports the Store and Seats.
+What it hides: the turn's cause (the most-ringing of the inputs since its last turn end), the handover grace (a
+Conductor's turn end waits for a successor the registry binds, followed and never rung), the facts comparison, a stop
+the world explains (a named restart rests, §20), which event a turn end is and the journal's verdicts. Each event's
+class is the delivery table's (Seats' ``policy``, §17): ``log only`` is journalled and never rung; anything else is
+rung with its class. The ring's delivery is the inbox's (``oc_inbox_agent.ring``: at once, an urgent item the keeper
+sends on its next pass; batch, the role's queue), reached through the injectable world. It writes only ``sb_*`` (and
+the journal through the store) and reads Meta only through its questions.
 """
 from __future__ import annotations
 
 import json
 import time
 
-from ..meta.rules import (CAUSES, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS, RESUME_KINDS,  # noqa: F401
-                          cause)   # the wake cause is a reading rule: Meta's (spec VXED27 §6), re-exported
+from ..meta.rules import (CAUSES, HUMAN_POINTER, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS,  # noqa: F401
+                          RESUME_KINDS, cause)   # the wake cause is a reading rule: Meta's (spec VXED27 §6)
 from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
 from ..store import Store
+from . import death
 
 SCHEMA_NAME = "sb.watches"
 SCHEMA = (
@@ -48,16 +51,15 @@ SCHEMA = (
 MANAGER = "manager"                  # the owner of unit 1's watches: the Manager on duty, resolved when one rings
 LIVE = ("open", "rang")              # waiting for its target's next turn end · its last turn end rang (a stop is out)
 _COLUMNS = ("program", "target", "socket", "owner", "grp", "opened_by", "opened_at", "state", "closed_at")
-LOOK_OPEN, LOOK_RESTING, LOOK_LATER = 15.0, 60.0, 600.0   # seconds between looks (open · rang · rang over an hour ago)
-RESOLVE_EVERY = 300.0                # a program watch with no Conductor yet looks for one this often
-HANDOVER_GRACE = 30.0                # a Conductor's turn end is classified this long after it is first seen (a resume)
+HANDOVER_GRACE = 30.0                # a Conductor's turn end is decided this long after Meta saw it (a successor bound)
 KEEP_DAYS = 7                        # a watch quiet this long closes; a closed one leaves the store after as long
+TAKEN = ("steer.arrived", "seat.ended", "conductor.seated")   # Meta's events a Manager-on-duty watch reads (§19)
 
 # §15.2: the wake cause, from the send stamp (oc_stamp.SEND_KEYS · KINDS · SENDER_KINDS), read on real stamps of both
 # backends. A cause in LOG_ONLY never rings a turn end whose facts did not change; one in STALL rings it once when no
 # background wait runs; ``unknown`` (no stamp, an unreadable one, one no row reads) takes the ringing branch.
 LOG_ONLY = ("relay", "ask", "resume", "notice", "peer")
-STALL = ("dan", "manager", "unknown")
+STALL = ("dan", "manager", "unknown")   # also the order a turn's cause is chosen in: the most-ringing, most specific
 STEERS = ("dan", "manager")          # a steer: after one, a program that had already finished only rests (§17, S-D)
 SAID = {"relay": "the inbox's relay of the primary's answer", "ask": "a question (oc.sh ask)",
         "dan": "Dan's ruling", "manager": "a Manager's steer", "resume": "a launch or resume",
@@ -255,12 +257,12 @@ def derived(s: dict) -> str | None:
 
 
 # @beacon[
-#   id=engine-sb@changes,
+#   id=engine-sb@facts_changed,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What changed between the facts a watch last held and now (§15.3): halt (a HALT, or its question changed), partial, result (a new Result, or a Result whose heading, handle or card changed), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
+#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (a HALT, or its question changed), partial, result (a new Result, or a Result whose heading, handle or card changed; the heading is the socket's marker line, so a second landing rings), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
 # ]
-def changes(base: dict | None, now: dict) -> list[str]:
+def facts_changed(base: dict | None, now: dict) -> list[str]:
     """→ the changes that ring, in order (empty: nothing the facts hold changed)."""
     if now.get("unreadable"):
         return ["unreadable"]
@@ -293,37 +295,37 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 # ---------------------------------------------------------------------------------------------- the step
 
 # @beacon[
-#   id=engine-sb@Switchboard,
+#   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Switchboard's step in the keeper's pass (§15, §21): every live watch is looked at (open every 15 s; a rang one every minute, every ten after an hour); a new input is journalled steer.arrived with its cause; a turn end (done, attention, gone, or idle with a background wait) is decided once, after the handover grace for a Conductor (a self-resumed Conductor is followed, never rung), as one event: changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word with no background wait (seat.stalled), else seat.rested or seat.waiting; a program whose facts already hold its finish only rests after a steer. The delivery table classes each event (Seats' policy): log only is journalled, never rung; anything else rings the Manager on duty with its class through the world's ring (oc_inbox_agent.ring). Unreadable phase decides nothing.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring). A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
-    """The Manager on duty's watches on one store. ``world`` (tests) replaces the readers and the ring: ``look(target)
-    → {phase, input, stamp, stamp_read, reasons, why}``, ``facts(watch) → program/socket facts``, ``conductor_of(program)
-    → session | None``, ``classify(event, watch) → the delivery table's Verdict`` (default: Seats' policy on this
-    store), ``ring(watch, ring, now=) → {n, to, summary}``, ``settle(now=) → {settled, returned, lapsed}`` (the fork
-    doorbells' claims on these rows, oc_inbox_agent.settle_claims)."""
+    """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
+    (tests) replaces what the watches reach outside the store: ``classify(event, watch) → the delivery table's
+    Verdict`` (default: Seats' policy on this store), ``ring(watch, ring, now=) → {n, to, summary}``, ``settle(now=)
+    → {settled, returned, lapsed}`` (the fork doorbells' claims on these rows, oc_inbox_agent.settle_claims) and
+    ``restarts()`` (the restarts the world records, ``death.restarts``)."""
 
     def __init__(self, store: Store, seats=None, meta=None):
         self.store = store
         self.seats = seats
         self.meta = meta
-        self.next_look: dict[int, float] = {}
 
-    def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
-        """One look at the watches → {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
+    def step(self, now: float | None = None, events=(), *, world: dict | None = None) -> dict:
+        """This pass's journal events taken in order, then each pending turn end whose time has come decided →
+        {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
         now = time.time() if now is None else now
         world = {**_WORLD, "classify": self._delivery, **(world or {})}
         report: dict = {"did": [], "errors": []}
+        taken = [e for e in events if e.get("kind") in TAKEN]
         for w in live(self.store):
-            if w.get("owner") != MANAGER or now < self.next_look.get(w["id"], 0):
+            if w.get("owner") != MANAGER:
                 continue
             try:
-                said = self._one(w, now, world)
-            except Exception as error:  # noqa: BLE001 — looked at again next pass
+                said = self._one(w, taken, now, world)
+            except Exception as error:  # noqa: BLE001 — what it holds stays pending: decided again next pass
                 report["errors"].append(f"{w['key']}: {type(error).__name__}: {' '.join(str(error).split())[:240]}")
-                self.next_look[w["id"]] = now + LOOK_OPEN
                 continue
             if said:
                 report["did"].append(said)
@@ -360,67 +362,169 @@ class Watches:
 
     # ------------------------------------------------------------------ one watch
 
-    def _one(self, w: dict, now: float, world: dict) -> str | None:
-        if not w.get("target"):
-            self.next_look[w["id"]] = now + RESOLVE_EVERY
-            if w.get("program"):
-                found = world["conductor_of"](w["program"])
-                if found:
-                    update(self.store, w["id"], target=found, mark={})
-                    return f"{w['program']}: its Conductor is {found}"
-            return None
-        look = world["look"](w["target"])
-        rang_ago = now - float(w.get("rang_at") or 0)
-        self.next_look[w["id"]] = now + (LOOK_OPEN if w["state"] == "open" else LOOK_RESTING if rang_ago < 3600
-                                         else LOOK_LATER)
-        phase = look.get("phase")
-        if phase in (None, "unknown"):
-            return None                                   # nothing is decided from an unreadable source
-        mark = dict(w.get("mark") or {})
+    def _one(self, w: dict, events: list[dict], now: float, world: dict) -> str | None:
         said = []
-        new_input = look.get("input") and look.get("input") != mark.get("input")
-        if new_input:
-            why = cause(look.get("stamp")) if look.get("stamp_read", True) else "unknown"
-            first = "input" not in mark
-            mark.update(input=look["input"], cause=why, at=now)
-            mark.pop("hang_rang", None)
-            if first and w.get("migrated") and w["state"] == "rang":   # carried from the bell: that stop already rang
-                mark["classified"] = [look["input"], _turn(phase)]
-            elif not first:
-                self._event("steer.arrived", w, now, cause=why, input=look["input"], **_who(look.get("stamp")))
-                said.append(f"{w['program'] or w['target']}: new input ({why})")
-            if w["state"] == "rang":
-                w = update(self.store, w["id"], state="open", mark=mark)
-        turn = _turn(phase)
-        if turn is None or mark.get("classified") == [look.get("input"), turn]:
-            if mark != (w.get("mark") or {}):
-                update(self.store, w["id"], mark=mark)
-            return "; ".join(said) or None
-        if w.get("conductor") and w.get("program") and turn in ("ended", "gone"):
-            seen = mark.get("ended_seen")
-            if seen != [look.get("input"), turn]:
-                mark["ended_seen"], mark["ended_at"] = [look.get("input"), turn], now
-                update(self.store, w["id"], mark=mark)
-                self.next_look[w["id"]] = now + HANDOVER_GRACE
-                return "; ".join(said) or None
-            if now - float(mark.get("ended_at") or now) < HANDOVER_GRACE:
-                return "; ".join(said) or None
-            successor = _quiet(world["conductor_of"], w["program"])
-            if successor and successor != w["target"]:
-                handovers = list(w.get("handovers") or []) + [[w["target"], successor, now]]
-                update(self.store, w["id"], target=successor, mark={}, handovers=handovers, state="open")
-                return f"{w['program']}: followed its Conductor {w['target']} → {successor}"
-        said.append(self._classify(w, look, mark, turn, now, world))
+        if not w.get("target") and w.get("program"):   # a program watch with no Conductor yet: Meta's answer now
+            found = self._conductor(w["program"])
+            if found:
+                w = update(self.store, w["id"], target=found, mark={})
+                said.append(f"{w['program']}: its Conductor is {found}")
+        for e in events:
+            if w.get("state") not in LIVE:
+                break
+            w, line = self._take(w, e, now)
+            if line:
+                said.append(line)
+        if w.get("state") in LIVE and (w.get("mark") or {}).get("pending"):
+            said.append(self._decide(w, now, world))
         return "; ".join(s for s in said if s) or None
 
-    def _classify(self, w: dict, look: dict, mark: dict, turn: str, now: float, world: dict) -> str:
-        """One turn end, decided once (§15.3), as one event; its class the delivery table's (§17)."""
-        facts = world["facts"](w)
-        snap = snapshot(facts)
-        found = changes(w.get("facts"), snap)
-        why = mark.get("cause") or "unknown"
-        mark["classified"] = [look.get("input"), turn]
+    def _take(self, w: dict, e: dict, now: float) -> tuple[dict, str | None]:
+        """One journal event, if it concerns this watch: an input (its cause kept since the last turn end; a rang watch
+        opens again), a turn end (pending until decided), a Conductor seated (followed, never rung)."""
+        kind, mark = e["kind"], dict(w.get("mark") or {})
+        if kind == "conductor.seated":
+            if not (w.get("conductor") and w.get("program") and _core(e.get("program")) == _core(w["program"])):
+                return w, None
+            successor = self._conductor(w["program"]) or e.get("session")
+            if not successor or successor == w.get("target"):
+                return w, None
+            return self._follow(w, successor, now), f"{w['program']}: followed its Conductor {w.get('target')} → " \
+                                                    f"{successor}"
+        if not w.get("target") or e.get("session") != w["target"] or e["id"] <= int(mark.get("seen") or 0):
+            return w, None
+        mark["seen"] = e["id"]
+        if kind == "steer.arrived":
+            why = e.get("cause") or "unknown"
+            mark.update(input=e.get("input"), cause=why, at=e.get("at"), causes=[*(mark.get("causes") or []), why])
+            mark.pop("hang_rang", None)
+            return update(self.store, w["id"], mark=mark, **({"state": "open"} if w["state"] == "rang" else {})), None
+        mark["pending"] = {"event": e["id"], "phase": e.get("phase"), "at": float(e.get("at") or now),
+                           "reasons": list(e.get("reasons") or [])}
         mark.pop("hang_rang", None)
+        return update(self.store, w["id"], mark=mark), None
+
+    def _decide(self, w: dict, now: float, world: dict) -> str | None:
+        """The pending turn end, once its time has come: a Conductor's after the handover grace (a successor Meta
+        names is followed); never while Meta reads the target UNKNOWN (nothing is decided from doubt)."""
+        mark = dict(w.get("mark") or {})
+        pending = mark["pending"]
+        turn = _turn(pending.get("phase"))
+        if turn is None:
+            mark.pop("pending")
+            update(self.store, w["id"], mark=mark)
+            return None
+        if self._unknown(w["target"]):
+            return None
+        if w.get("conductor") and w.get("program") and turn in ("ended", "gone"):
+            if now - float(pending["at"]) < HANDOVER_GRACE:
+                return None
+            successor = self._conductor(w["program"])
+            if successor and successor != w["target"]:
+                self._follow(w, successor, now)
+                return f"{w['program']}: followed its Conductor {w['target']} → {successor}"
+        return self._classify(w, mark, turn, now, world)
+
+    def _follow(self, w: dict, successor: str, now: float) -> dict:
+        handovers = list(w.get("handovers") or []) + [[w.get("target"), successor, now]]
+        return update(self.store, w["id"], target=successor, mark={}, handovers=handovers, state="open")
+
+    def _conductor(self, program: str) -> str | None:
+        """The program's Conductor now, as Meta answers it (its newest live registry row), or None."""
+        try:
+            return (self.meta.program(program).conductor or {}).get("session")
+        except Exception:  # noqa: BLE001 — unread: no successor is followed and no Conductor is named
+            return None
+
+    def _unknown(self, target: str) -> bool:
+        """Meta reads the target UNKNOWN now (its backend silent, or its turn end's phase unread)."""
+        try:
+            return self.meta.session(target).state.value == "UNKNOWN"
+        except Exception:  # noqa: BLE001 — Meta cannot say more than the event it recorded: decide on that
+            return False
+
+    def _cause(self, w: dict, mark: dict, pending: dict) -> str:
+        """The turn's cause (§15.2, §19): the most-ringing of the inputs Meta journalled since its last turn end, a wait
+        included (dan, then manager, then unknown, else the newest); with none, the cause of its newest input before (a turn that ran on
+        after a wait), from the watch or, for a watch that never saw one, from the journal; else unknown."""
+        causes = mark.get("causes") or []
+        for why in STALL:
+            if why in causes:
+                return why
+        if causes:
+            return causes[-1]
+        if mark.get("cause"):
+            return mark["cause"]
+        rows = self.store.read("SELECT body FROM engine_events WHERE kind='steer.arrived' AND session=? AND id < ? "
+                               "ORDER BY id DESC LIMIT 1", (w["target"], int(pending.get("event") or 0)))
+        return (json.loads(rows[0]["body"]).get("cause") if rows and rows[0]["body"] else None) or "unknown"
+
+    def _facts(self, w: dict) -> dict:
+        """The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records
+        (quick_state, the 📇 card, stale before this run) and its Result socket's marks; a seat's own socket's marks.
+        What Meta cannot give is named in ``why`` (doubt rings)."""
+        facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
+                 "card": None, "why": []}
+        if w.get("conductor") and w.get("program"):
+            try:
+                records = self.meta.program(w["program"]).records
+            except Exception as error:  # noqa: BLE001
+                facts["why"].append(f"its program could not be read ({type(error).__name__})")
+                return facts
+            if not records:
+                facts["why"].append("its root's records are not read yet")
+                return facts
+            facts["why"] += list(records.get("why") or [])
+            quick = records.get("quick")
+            facts["kind"] = "quick" if quick else "full"
+            if quick:
+                facts.update(state=quick.get("state"), result=quick.get("result"), question=quick.get("question"))
+                if facts["result"]:
+                    self._marks(facts["result"], facts, "Result socket")
+            card = records.get("card")
+            if card:
+                at, resumed, since = card.get("at") or 0, card.get("resumed_at"), w.get("reopened_at") or w.get(
+                    "opened_at")
+                stale = (resumed is not None and at < resumed) or (since is not None and at < since)
+                facts["card"] = {"state": None if stale else card.get("state"), "stale": stale, "at": at,
+                                 "text": card.get("text") or "", "owed": card.get("owed")}
+                pointer = HUMAN_POINTER.search(facts["card"]["text"])
+                if not quick and not stale and pointer:
+                    facts["human"] = f"[ap:{_core(pointer[1])}]"
+            return facts
+        socket = w.get("socket")
+        if not socket:
+            try:
+                socket = self.meta.session(w["target"]).socket
+            except Exception:  # noqa: BLE001 — no socket known: nothing more to read
+                socket = None
+        if socket:
+            facts["socket"] = socket
+            self._marks(socket, facts, "socket")
+        return facts
+
+    def _marks(self, socket: str, facts: dict, what: str) -> None:
+        try:
+            s = self.meta.socket(socket)
+        except Exception as error:  # noqa: BLE001 — doubt rings
+            facts["why"].append(f"its {what} could not be read ({type(error).__name__})")
+            return
+        facts["landed"] = "PARTIAL" if s.status == "partial" else "Result" if s.marker else "none"
+        facts["heading"] = s.marker
+        if s.human:
+            facts["human"] = s.human
+
+    def _classify(self, w: dict, mark: dict, turn: str, now: float, world: dict) -> str:
+        """One turn end, decided once (§15.3), as one event; its class the delivery table's (§17)."""
+        pending = mark.pop("pending")
+        facts = self._facts(w)
+        snap = snapshot(facts)
+        found = facts_changed(w.get("facts"), snap)
+        why = self._cause(w, mark, pending)
+        phase, reasons = pending.get("phase"), pending.get("reasons") or []
+        mark["classified"] = pending["event"]
+        mark.pop("hang_rang", None)
+        mark["causes"] = []   # the next turn's inputs start afresh (with none, its cause is the newest input's)
         ring, said = None, None
         if turn == "gone" and _finished(snap) and "unreadable" not in found:
             event, said = "seat.rested", "its session is gone after its Result"
@@ -428,16 +532,20 @@ class Watches:
             event, ring = "seat.gone", "gone"
         elif found:
             event, ring = EVENT_OF[found[0]], found[0]
-        elif look.get("phase") == "attention":
+        elif phase == "attention":
             event, ring = "seat.stalled", "attention"
         elif turn == "waiting":
-            event, said = "seat.waiting", "; ".join(look.get("reasons") or []) or "idle, waiting on its own background work"
+            event, said = "seat.waiting", "; ".join(reasons) or "idle, waiting on its own background work"
         elif why in LOG_ONLY:
             event, said = "seat.rested", f"rested after {SAID[why]}"
         elif why in STEERS and _finished(snap):   # a Conductor resting after it answered a steer: nothing is owed
             event, said = "seat.rested", f"rested after {SAID[why]}; its program had already finished"
         else:
             event, ring = "seat.stalled", "stalled"
+        if ring in ("gone", "stalled"):   # a stop the world explains is named and rests, never a death (§20)
+            named = death.stop_cause(w["target"], float(pending["at"]), death.restarts(world))
+            if named:
+                event, ring, said = "seat.rested", None, f"its stop was {named}"
         verdict = world["classify"](event, w)
         closing = "closed" if turn == "gone" else None
         if verdict.cls == LOG_ONLY_CLASS:
@@ -445,8 +553,8 @@ class Watches:
                              delivery=verdict.why)
         ring = ring or "stalled"   # a resting turn end the table still sends reads as a stop with no next step
         got = world["ring"](w, {"kind": ring, "event": event, "class": verdict.cls, "why_class": verdict.why,
-                                "changes": found, "cause": why, "facts": facts, "reasons": look.get("reasons") or [],
-                                "phase": look.get("phase")}, now=now) or {}
+                                "changes": found, "cause": why, "facts": facts, "reasons": reasons,
+                                "phase": phase}, now=now) or {}
         kept = snap if not snap.get("unreadable") else w.get("facts")   # doubt never replaces what was known
         w = update(self.store, w["id"], state=closing or "rang", rang_at=now,
                    rings=int(w.get("rings") or 0) + 1, kind=ring, last_item=got.get("n"), facts=kept, mark=mark)
@@ -496,88 +604,12 @@ class Watches:
 
 
 def _turn(phase: str | None) -> str | None:
-    """A look's phase as a turn end: ``ended`` (done or attention), ``waiting`` (idle on a background wait), ``gone``;
-    None while it runs."""
+    """A turn end's phase (Meta's seat.ended) as the ring table reads it: ``ended`` (done or attention), ``waiting``
+    (idle on a background wait), ``gone``; None for any other."""
     return {"done": "ended", "attention": "ended", "waiting": "waiting", "gone": "gone"}.get(phase or "")
 
 
-def _who(stamp) -> dict:
-    import oc_stamp
-    read = oc_stamp.read_send_stamp(stamp) if stamp else None
-    return {"stamp_kind": read.get("kind"), "sender": read.get("sender"), "sender_kind": read.get("sender_kind")} \
-        if read else {}
-
-
-def _quiet(read, *args):
-    try:
-        return read(*args)
-    except Exception:  # noqa: BLE001 — an unread registry: the turn end is classified as it stands
-        return None
-
-
 # ---------------------------------------------------------------------------------------------- the world
-
-def look_claude(target: str) -> dict:
-    """One host ``state`` read and its newest input's receipt (its send stamp), as ``seat_phase`` reads them; a turn
-    idle only on background tasks is ``waiting`` (busy_reasons' background work, with no pending input)."""
-    import oc_claude
-    try:
-        host = oc_claude.connect(require_seats=False, wait=False)
-        record = host.call("state", execution_id=target, wait=False)
-    except Exception as error:  # noqa: BLE001
-        if "unknown exact execution ID" in str(error):
-            return {"phase": "gone", "why": "its Claude session is gone"}
-        return {"phase": "unknown", "why": f"the host is unreadable ({' '.join(str(error).split())[:120]})"}
-    if not isinstance(record, dict):
-        return {"phase": "unknown", "why": "the host returned no session record"}
-    if record.get("archived"):
-        return {"phase": "gone", "why": "its Claude session is archived"}
-    uuid_, receipt, read = record.get("last_input_uuid"), None, True
-    if uuid_:
-        try:
-            receipt = host.call("receipt", execution_id=target, message_uuid=uuid_, wait=False) or None
-        except Exception:  # noqa: BLE001 — its stamp unread: the cause is unknown, which rings in doubt
-            read = False
-    phase, reasons = oc_claude.seat_phase(record, receipt=receipt)
-    phase = "running" if phase in ("starting", "recovering") else phase
-    if (phase == "running" and record.get("native_session_state") == "idle" and not record.get("pending_message_uuids")
-            and (record.get("background_tasks") or record.get("background_unsettled"))):
-        phase = "waiting"
-    return {"phase": phase, "input": f"{record.get('generation')}:{uuid_}" if uuid_ else None,
-            "stamp": (receipt or {}).get("stamp"), "stamp_read": read and receipt is not None, "reasons": reasons}
-
-
-def look_opencode(target: str) -> dict:
-    """``wait_phase``'s one read (an idle owner of a running shell is ``waiting``, its own-shell rule) and the newest
-    user message, whose ``metadata.stamp`` is the send stamp."""
-    import oc_seat
-    from oc_client import oc_recent_messages
-    phase, _, reason = oc_seat.wait_phase(target)
-    if phase in ("unknown", "gone"):
-        return {"phase": phase, "why": reason}
-    if phase == "running" and reason:
-        phase = "waiting"
-    try:
-        newest = (oc_recent_messages(target, 1, type="user") or [None])[0]
-    except Exception:  # noqa: BLE001
-        return {"phase": phase, "input": None, "stamp": None, "stamp_read": False, "reasons": [reason] if reason else []}
-    return {"phase": phase, "input": (newest or {}).get("id"), "stamp": newest, "stamp_read": newest is not None,
-            "reasons": [reason] if reason else []}
-
-
-def _look(target: str) -> dict:
-    return look_claude(target) if str(target).startswith("cc-") else look_opencode(target)
-
-
-def _facts(watch: dict) -> dict:
-    import oc_inbox_agent
-    return oc_inbox_agent.watch_facts(watch)
-
-
-def _conductor_of(program: str):
-    import oc_inbox_agent
-    return oc_inbox_agent.program_conductor(program)
-
 
 def _ring(watch: dict, ring: dict, *, now: float) -> dict:
     import oc_inbox_agent
@@ -589,7 +621,7 @@ def _settle(*, now: float) -> dict:
     return oc_inbox_agent.settle_claims(now=now)
 
 
-_WORLD = {"look": _look, "facts": _facts, "conductor_of": _conductor_of, "ring": _ring, "settle": _settle}
+_WORLD = {"ring": _ring, "settle": _settle}
 
 
 # ---------------------------------------------------------------------------------------------- migration (§19.1)
