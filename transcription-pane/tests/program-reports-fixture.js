@@ -136,6 +136,10 @@
       const programs=d.createElement('iframe');programs.style.cssText='width:'+(phone?'390px':'900px')+';height:844px;border:0';d.body.append(programs);
       const programsReady=new Promise(resolve=>programs.onload=resolve);programs.srcdoc=sourcePage(assets[phone?'m-programs.html':'sessions.html']);await programsReady;
       const pApi=fx.api,pd=programs.contentDocument,pw=programs.contentWindow;await pApi.list();await pApi.ocList();await pApi.loadStars();await pApi.loadBookmarks();await pApi.loadProgramCards();pApi.inventory(true);
+      if(!phone) {
+        const viewFrame=pd.getElementById('desktop-view-frame');viewFrame.src='about:blank';await sleep(20);
+        viewFrame.contentWindow.opcGlimpseView={openHandle:handle=>fx.opens.push(handle)};
+      }
       for(const key of [...pApi.state.sections.collapsed])pd.querySelector('[data-group="'+key+'"] > h3')?.click();
       const head=core=>pd.querySelector('.program-head[data-anchor="p:'+core+'"]');
       check(label+' Programs shows the icon beside the bookmark',head('FULLAA').querySelector('.program-bookmark-mark').nextElementSibling.className==='program-reports-open');
@@ -144,15 +148,20 @@
       icon.click();check(label+' Programs report icon never folds its row',head('FULLAA').getAttribute('aria-expanded')===expanded);
       const pp=()=>pd.getElementById('program-reports-popup');check(label+' Programs uses the same list markup',pp().querySelectorAll('li').length===4);
       const listMarkup=pp().querySelector('.program-reports-list').outerHTML;
-      pp().hidePopover();await sleep(20);
+      const openedFromPrograms=fx.opens.length;pp().querySelector('button.program-report-name').click();await sleep(20);
+      check(label+' Programs opens the report through the existing openHandle bridge',fx.opens.length===openedFromPrograms+1&&fx.opens.at(-1)==='[ap:RPT001]');
       pApi.openProgramCards('FULLAA');await sleep(30);
       const card=pd.querySelector('.program-card');
       check(label+' card Reports sits between Result and Owed',[...card.querySelectorAll('.program-card-part h3')].map(n=>n.textContent).join(',')==='Purpose,Progress,Result,Reports,Owed');
       check(label+' card uses the exact same report list',card.querySelector('.program-reports-list').outerHTML===listMarkup);
-      pApi.closeProgramCards();
+      card.querySelector('button.program-report-name').click();
+      check(label+' opening a report from the card uncovers View',!pd.getElementById('program-cards-overlay')&&fx.opens.at(-1)==='[ap:RPT001]');
       // Current local report metadata works in History too; it makes no live read to draw the icon.
-      pApi.state.archive={};pApi.inventory(true);
+      pApi.state.archive={units:[]};pApi.inventory(true);
       check(label+' History program rows retain the Reports icon',!!head('OLDROW')?.querySelector('.program-reports-open'));
+      pApi.state.cards.byCore.set('OLDROW',{...fx.programs.find(p=>p.core==='OLDROW')});
+      fx.programs.find(p=>p.core==='OLDROW').reports=null;await pApi.loadProgramCards();pApi.inventory(true);
+      check(label+' removing unstarred reports removes the icon without removing the program',!!head('OLDROW')&&!head('OLDROW').querySelector('.program-reports-open'));
       check(label+' no report-specific route or unexpected script error',!fx.calls.some(url=>/api\/reports|\/report\//.test(url))&&fx.errors.length===0);
       programs.remove();
     }
