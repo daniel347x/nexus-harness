@@ -2029,9 +2029,12 @@
         value.descriptor.scopes=[{label:'main',scopeRef:value.descriptor.scopeRef}];
       }});
       a.before=capture(a);b.before=capture(b);
-      renew(a,null,{generation:2});renew(b,null,{generation:3});
+      renew(b,null,{generation:3});
       b.wire.plan({id:'u22-host-B-held',tab:b.actor.id,path:b.path,match:request=>request.query.fromSeq!==undefined,hold:true,ignoreAbort:true});
       await start(b);await until(()=>pending(b,'u22-host-B-held'),'the second host read is held');
+      // Invalidate A only when its intended stale-epoch response can be armed in the same task.
+      // Otherwise A's real poll can see an unmodelled missing handle while we await B's held read.
+      renew(a,null,{generation:2});
       await start(a);await complete(a);b.wire.release('u22-host-B-held');await complete(b);
       report('each actual model retains only its own nodes binding and epoch',survivors(a,a.before)&&survivors(b,b.before)&&
         a.actor.api.conversationSnapshot().binding.sessionRef===a.data.descriptor.sessionRef&&
