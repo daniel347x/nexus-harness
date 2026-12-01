@@ -600,6 +600,22 @@ def test_then_start_is_checked_before_the_author_starts_and_armed_after(monkeypa
         assert oc_seat.parser().parse_args([*cmd, "--socket", A, "--then-start"]).then_start, cmd
 
 
+@pytest.mark.parametrize("argv, refusal", [
+    (["quick", "--fork-self", "--title", "a fork", "--row", "IMPL.primary"], "--fork-self takes only"),  # a Manager's
+    (["fork", "--self", "--return", "[ap:RET001]"], "fork --self takes only"),                           # a Conductor's
+    (["fork", "--return-action", "act-0001"], "fork --return-action takes only"),                        # the engine's
+])
+def test_then_start_is_refused_on_the_socketless_forks_before_anything_starts(monkeypatch, argv, refusal):
+    """A fork with no socket has no author socket's prompt_for to arm: its own flag check refuses --then-start in one
+    line, never dropping it silently (S1 Leg 1's found-not-fixed 2), and nothing starts."""
+    import oc_seat
+    for name in ("start_manager_fork", "start_conductor_fork", "start_return_conductor_fork"):
+        monkeypatch.setattr(oc_seat, name, lambda *a, _n=name, **k: pytest.fail(f"a refused call reached {_n}"))
+    a = oc_seat.parser().parse_args([*argv, "--then-start"])
+    with pytest.raises(SystemExit, match=rf"{refusal}.*\(--then-start given\)\. Nothing started"):
+        a.fn(a)
+
+
 def test_a_conductor_owning_watches_reads_running_on_both_runtimes_and_the_managers_doorbell_waits(monkeypatch):
     import oc_claude
     import oc_seat

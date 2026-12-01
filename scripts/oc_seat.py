@@ -1930,7 +1930,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
 #   id=oc-seat@then_start,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=--then-start on quick, dispatch and fork (spec VXED27 §18, stage 2): before the author's start, the Switchboard checks the author socket's prompt_for (the program opted in, each target socket and quick agent named, none already armed) and refuses with nothing started; after it, one commitment per entry is armed on the author's session, and the call returns at once (the Switchboard starts the worker when the author lands clear, and wakes the Conductor only when a check fails or the worker lands).,
+#   comment=--then-start on quick, dispatch and fork (spec VXED27 §18, stage 2): before the author's start, the Switchboard checks the author socket's prompt_for (the program opted in, each target socket and quick agent named, none already armed) and refuses with nothing started; after it, one commitment per entry is armed on the author's session, and the call returns at once (the Switchboard starts the worker when the author lands clear, and wakes the Conductor only when a check fails or the worker lands). The socketless forks (quick --fork-self, fork --self, fork --return-action) have no author socket and refuse the flag in their own flag checks.,
 # ]
 def then_start(a, program: str | None, sid: str | None = None) -> int | None:
     """``--then-start``: with no ``sid`` the check made before the author starts (SystemExit on a refusal: nothing
@@ -3999,7 +3999,8 @@ def cmd_fork_self(a) -> int:
                                       ("--force", getattr(a, "force", False)),
                                       ("--target", getattr(a, "target", None) is not None),
                                       ("--model", getattr(a, "model", None)), ("--row", getattr(a, "row", None)),
-                                      ("--allow-gpt62", getattr(a, "allow_gpt62", False))) if value]
+                                      ("--allow-gpt62", getattr(a, "allow_gpt62", False)),
+                                      ("--then-start", getattr(a, "then_start", False))) if value]   # no author socket
     if given:
         raise SystemExit(f"❌ fork --self takes only --return, --note, --max, --variant and --allow-high-context: the "
                          "fork is this Conductor's own conversation, model and level, and the call is its doorbell "
@@ -4037,7 +4038,8 @@ def cmd_fork_return(a) -> int:
                                       ("--variant", getattr(a, "variant", None)),
                                       ("--model", getattr(a, "model", None)), ("--row", getattr(a, "row", None)),
                                       ("--allow-high-context", getattr(a, "allow_high_context", False)),
-                                      ("--allow-gpt62", getattr(a, "allow_gpt62", False))) if value]
+                                      ("--allow-gpt62", getattr(a, "allow_gpt62", False)),
+                                      ("--then-start", getattr(a, "then_start", False))) if value]   # no author socket
     if given:
         raise SystemExit(f"❌ fork --return-action takes only the engine's action id (and --no-wait): the arm's stored "
                          f"packet, model and variant are the action's own, and the engine watches the fork "
@@ -4327,7 +4329,8 @@ def cmd_quick(a) -> int:
                                           ("--parent-seat", parent_seat), ("--helper", helper),
                                           ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
-                                          ("--force", force)) if value]
+                                          ("--force", force),
+                                          ("--then-start", getattr(a, "then_start", False))) if value]   # no author socket
         if given:
             raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, --login, "
                               "--row, --allow-gpt62 and --allow-high-context: "
