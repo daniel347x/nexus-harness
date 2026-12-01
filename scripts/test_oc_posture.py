@@ -168,6 +168,9 @@ def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkey
     ("CONDUCTOR", "Conductor", "conductor", "conductor"),
     ("PROSE.prose", "prose worker", None, "other"),
     ("RESEARCH.evaluate", "quick worker", None, "other"),
+    # Meta's one table (rules.ROLE_GROUPS, spec [ap:VXED27] §5 role): a spec author writes, as a prompt author does;
+    # posture's own prefix list lacked the family and read it as other (Leg 3's triage, its old bug).
+    ("SPEC_AUTHOR.write", "spec author", "quick-opus55-max", "authors"),
     (None, "adjudicator", "opus55-max", "auditors"),
     (None, "quick worker", "quick-opus55-max", "doing"),
     (None, "prompt author", None, "authors"),

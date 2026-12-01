@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import usage_db_quota as quota  # noqa: E402
 from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
+from engine.meta import rules as meta_rules  # noqa: E402  (one table for a codebook row's role group, §5 role)
 
 QUEUE_PAGE = "[ap:153CP4]"
 AIM = 95.0
@@ -270,21 +271,13 @@ def spike_factor(family: str, resets_at: float | None, spikes: list[dict]) -> fl
 #   id=oc-posture@role_group,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=W1's role group for one session, by its row code first (AUDIT_* auditors · IMPL.* doing · PROMPT_AUTHOR and PREPASS authors · CONDUCTOR · any other code other), then sessions.seat_role, then its agent and title; seat_role alone hides implementers and finders behind "quick worker".,
+#   comment=W1's role group for one session: a session with a codebook row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) takes Meta's one table (engine.meta.rules.role_group over ROLE_GROUPS, spec VXED27 §5 role: AUDIT_* auditors · IMPL doing · PROMPT_AUTHOR, PREPASS and SPEC_AUTHOR authors · CONDUCTOR · MANAGER · any other row other); a session with none falls back to the ledger's derived reading (sessions.seat_role, then its agent and title); seat_role alone hides implementers and finders behind "quick worker".,
 # ]
 def role_group(row_code, seat_role, agent=None, title=None) -> str:
-    """conductor · authors · auditors · doing · other (contract W1, with the pre-pass's correction 2)."""
-    code = str(row_code or "").strip().upper()
-    if code:
-        if code.startswith("AUDIT"):
-            return "auditors"
-        if code.startswith("IMPL"):
-            return "doing"
-        if code.startswith("PROMPT_AUTHOR") or code.startswith("PREPASS"):
-            return "authors"
-        if code.startswith("CONDUCTOR"):
-            return "conductor"
-        return "other"
+    """conductor · authors · auditors · doing · other (contract W1, with the pre-pass's correction 2), or manager for a
+    Manager's row: a codebook row by Meta's one table (``rules.role_group``)."""
+    if str(row_code or "").strip():
+        return meta_rules.role_group(row_code)
     for text in (str(seat_role or "").lower(), f"{agent or ''} {title or ''}".lower()):
         if not text.strip():
             continue

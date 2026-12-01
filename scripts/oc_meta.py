@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search")
+           "search", "role")
 
 
 def _at(ts) -> str:
@@ -357,6 +357,36 @@ def compare(meta, reader: str, handle: str) -> dict:
         new = sorted(s["id"] for s in every if oc_search.admits(s, args))
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
+    elif reader == "role":
+        # posture's role group (§5 role): its own prefix list before M1a beside oc_posture.role_group now (Meta's one
+        # table, rules.role_group, for a session with a codebook row), over the program's ledger sessions (program_of_row)
+        # with their row (session_rows.row_code: the stamp's, else the taxonomy's read row); a difference names both
+        from contextlib import closing
+        import oc_posture
+        from engine.meta.rules import program_handle, program_of_row
+        from usage_db_quota import default_db
+        from usage_db_sources import open_source
+
+        def prefix_group(code):
+            code = str(code or "").strip().upper()
+            for prefix, group in (("AUDIT", "auditors"), ("IMPL", "doing"), ("PROMPT_AUTHOR", "authors"),
+                                  ("PREPASS", "authors"), ("CONDUCTOR", "conductor")):
+                if code.startswith(prefix):
+                    return group
+            return "other"
+        p = program_handle(handle) or handle
+        with closing(open_source(default_db())) as db:
+            rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind, sr.row_code, s.seat_role, s.agent, "
+                              "s.title FROM sessions s LEFT JOIN programs p ON p.id=s.program_root LEFT JOIN session_rows "
+                              "sr ON sr.session_id=s.id WHERE s.program_root=? OR s.stamp_program=?", (p, p)).fetchall()
+        rows = [r for r in rows if program_of_row(r[2], r[1], r[3]) == p]
+        old = {r[0]: (prefix_group(r[4]) if str(r[4] or "").strip() else oc_posture.role_group(None, *r[5:]))
+               for r in rows}
+        new = {r[0]: oc_posture.role_group(*r[4:]) for r in rows}
+        differ = sorted(sid for sid in old if old[sid] != new[sid])
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": not differ,
+                "only_old": [f"{sid} {old[sid]}" for sid in differ],
+                "only_meta": [f"{sid} {new[sid]} (row {next(r[4] for r in rows if r[0] == sid)})" for sid in differ]}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
