@@ -18,7 +18,7 @@ import oc_seat
 import opencode_server
 from claude_headless import seat_prompt
 from oc_backend import SeatError
-from oc_sessions import socket_of
+from engine.meta.rules import session_socket
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
 CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max",
@@ -93,7 +93,7 @@ def test_the_first_message_is_the_one_worker_line_after_who_it_is():
                            "base")
     assert lead.endswith("\n\nRead [ap:6EKDRI], then read [ap:SOCK01] and follow it exactly.")
     for text in (worker, lead):                       # the viewers find the socket from the first prompt, as before
-        assert socket_of(text) == "SOCK01"
+        assert session_socket({}, text)[0] == "[ap:SOCK01]"
     assert "LEAD SEAT" not in worker and "HELPER" not in worker       # PWC §4.6: an ordinary worker is neither
 
 

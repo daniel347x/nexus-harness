@@ -856,8 +856,8 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertIn("HELPER", h)
         self.assertTrue(h.endswith("Read [ap:6EKDRI], then read [ap:H1] and follow it exactly."))
         self.assertEqual(re.findall(r"\[ap:([A-Z0-9]{6})\]", h.replace("[ap:P]", "")), ["6EKDRI"] + [])  # no other clause
-        import oc_sessions
-        self.assertEqual(oc_sessions.socket_of(p), "SOCK01")
+        from engine.meta.rules import session_socket        # the viewers read it by Meta's one rule
+        self.assertEqual(session_socket({}, p), ("[ap:SOCK01]", True))
 
     def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
@@ -1036,18 +1036,25 @@ class SessionsView(unittest.TestCase):
         import oc_sessions as S
         self.assertEqual(S._clean_title("COMPARATOR A vs B (@astra subagent)"), "COMPARATOR A vs B")
 
-    def test_socket_of_worker_prompt(self):
+    def test_a_workers_socket_is_metas_one_rule_with_the_seat_prompts_own_sentence_first(self):
+        # M2: the snapshot's own socket_of is gone; an unstamped worker's socket is rules.session_socket's derived rung,
+        # whose first shape is the seat prompt's own sentence (socket_of's, moved in: a fan-out UUID socket too)
         import oc_sessions as S
-        self.assertEqual(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
-        self.assertEqual(S.socket_of("Read [ap:PAGE01] first, by itself, and finish it before anything else. "
-                                     "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
-        self.assertEqual(S.socket_of("Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
-        self.assertEqual(S.socket_of("Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly"), "VHJ5V1")
-        self.assertEqual(S.socket_of("You are a HELPER … It holds these snapshot init clauses in full: [ap:INIT01]. "
-                                     "…\n\nNow read [ap:TASK01] and follow it exactly."), "TASK01")
+        from engine.meta.rules import session_socket
+        self.assertFalse(hasattr(S, "socket_of"))
+        for prompt in ("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
+                       "Read [ap:PAGE01] first, by itself, and finish it before anything else. "
+                       "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
+                       "Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly"):
+            self.assertEqual(session_socket({}, prompt), ("[ap:VHJ5V1]", True))
+        self.assertEqual(session_socket({}, "You are a HELPER … It holds these snapshot init clauses in full: "
+                                            "[ap:INIT01]. Read [ap:PAGE01] first.\n\nNow read [ap:TASK01] and follow it "
+                                            "exactly."), ("[ap:TASK01]", True))
         uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
-        self.assertEqual(S.socket_of(f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."), uuid)
-        self.assertIsNone(S.socket_of("Read [ap:PAGE01] first. Read [ap:6EKDRI]."))
+        self.assertEqual(session_socket({}, f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."),
+                         (uuid, True))                                     # never the worker clause [ap:6EKDRI]
+        self.assertEqual(session_socket({"metadata": {"socket": "[ap:STAMP1]"}}, "then read [ap:VHJ5V1]"),
+                         ("[ap:STAMP1]", False))                           # a stamp first, never the prompt
 
     def test_workers_note_toc_and_seat_paths(self):
         import oc_sessions as S
@@ -1278,10 +1285,10 @@ class SessionsView(unittest.TestCase):
         sessions = [mk("ses_PLIVE1_c"), mk("ses_PLIVE1_w0", "ses_PLIVE1_c"), mk("ses_PPERS1_c"),
                     mk("ses_PPERS1_w0", "ses_PPERS1_c"), mk("ses_junkparent"), mk("ses_junkchild1", "ses_junkparent"),
                     mk("ses_busy00001"), mk("ses_twin_aaaa"), mk("ses_twin_bbbb")]
-        status = {"ses_busy00001": "busy"}
+        states = {**{s["id"]: "idle" for s in sessions}, "ses_busy00001": "busy"}      # Meta's readings
         plans, refused = S.delete_plan(
             ["ses_junkparent", "ses_PLIVE1_w0", "ses_PLIVE1_c", "ses_PPERS1_c", "ses_busy00001", "ses_twin",
-             "ses_", "ses_nothere"], sessions, [live, pers], status)
+             "ses_", "ses_nothere"], sessions, [live, pers], states)
         self.assertEqual([(sid, order) for sid, order, _ in plans],
                          [("ses_junkparent", ["ses_junkchild1", "ses_junkparent"]),     # children first
                           ("ses_PLIVE1_w0", ["ses_PLIVE1_w0"])])                      # a live program's worker is fine
@@ -1293,9 +1300,19 @@ class SessionsView(unittest.TestCase):
         self.assertIn("ambiguous", why["ses_twin"])
         self.assertIn("too short", why["ses_"])
         self.assertIn("no session", why["ses_nothere"])
-        plans, refused = S.delete_plan(["ses_PLIVE1_c", "ses_PPERS1_c"], sessions, [live, pers], status, force=True)
+        plans, refused = S.delete_plan(["ses_PLIVE1_c", "ses_PPERS1_c"], sessions, [live, pers], states, force=True)
         self.assertEqual([len(o) for _, o, _ in plans], [2, 2])                          # --force: conductor + its worker
         self.assertEqual(refused, [])
+        # Meta's reading, never idle by default: a child that owns a running shell (waiting), or a session Meta did not
+        # read (UNKNOWN), refuses its delete; an ended one is deletable
+        waiting = {**states, "ses_junkchild1": "waiting"}
+        unread = {k: v for k, v in states.items() if k != "ses_junkparent"}
+        for held in (waiting, unread):
+            plans, refused = S.delete_plan(["ses_junkparent"], sessions, [live, pers], held)
+            self.assertEqual(plans, [])
+            self.assertIn("busy, waiting or UNKNOWN", dict(refused)["ses_junkparent"])
+        plans, _ = S.delete_plan(["ses_junkparent"], sessions, [live, pers], {**states, "ses_junkchild1": "ended"})
+        self.assertEqual([sid for sid, _, _ in plans], ["ses_junkparent"])
 
 
 class ReadNoteGuardOptOut(unittest.TestCase):

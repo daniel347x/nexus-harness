@@ -6,6 +6,7 @@ What a caller learns:
     from engine.meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket
     meta = Meta(store, seats)              # Meta.open(seats=…) on the live store; Meta.reader() never writes it
     meta.session(id=None)   -> SessionView # None: the calling session (CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID)
+    meta.sessions(ids, *, fresh=False) -> {id: SessionView}   # question 1 for many at once: the index, read once
     meta.socket(handle)     -> SocketView  # the leg on this socket and every session ever on it
     meta.program(handle, *, shape=False, fresh=False) -> ProgramView
     meta.overview()         -> Overview    # every program as a card, and every session outside programs
@@ -39,9 +40,12 @@ How a command-line reader asks Meta (the reader contract, M1a; every reader move
   programs it could not answer whole: a lower bound, never none), each member then read by id from the reader's own
   records (NOW, telemetry, the doorbells, search); a socket's sessions likewise through ``oc_meta.on_sockets(handles)``
   (``socket(s).sessions``; only an ``[ap:…]`` handle names any).
+- **Many sessions' states, to show:** ``meta.sessions(ids)``, one batch (the holders and the coverage read once),
+  never one ``session(s)`` per session; an id the index lacks reads UNKNOWN, never idle (the snapshot).
 - **Index or fresh:** a reader that only shows (a listing, a card, a report) reads the index (``program(p)``,
-  ``session(s)``, ``socket(s)``, ``overview()``: what the keeper's last pass saw, with its coverage); a reader that
-  acts on the answer (sends, starts, hands over, refuses) reads ``fresh=True`` (``program_now`` from async code).
+  ``session(s)``, ``sessions(ids)``, ``socket(s)``, ``overview()``: what the keeper's last pass saw, with its coverage);
+  a reader that acts on the answer (sends, starts, hands over, refuses, deletes) reads ``fresh=True`` (``program_now``
+  from async code; ``sessions(ids, fresh=True)`` for its sessions' busy now).
 - **The acting answer:** the Conductor a caller acts on is ``rules.acting_conductor(view)``: the view's own
   ``conductor`` (decided by ``rules.conductor_now``, R9 as amended in [ap:S0QDQS]), or why there is none (UNKNOWN
   while the newest bound row's backend cannot be read; nobody home); a caller holding its own registry rows maps it with
@@ -89,6 +93,8 @@ ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "w
 UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
 ROLES = ("inbox", "allocator", "primary", "watch")
 NO_SOCKET_CORE = "none named: a handle with no [ap:] core names no session by socket (rules.socket_core)"
+BATCH = 500                  # ids a batch read (sessions()) asks the index for at once (SQLite's bound on parameters)
+NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch never reads one cold)"
 _AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)
 
 
@@ -811,6 +817,58 @@ class Meta:
                 except Exception:  # noqa: BLE001 — unread: its line stays unknown
                     pass
         return self._session_view(row, self._holds().get(sid), coverage)
+
+    # @beacon[
+    #   id=engine-meta@sessions,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=Question 1 for many sessions at once (a reader that shows thousands: the snapshot): the index read in chunks of BATCH, the coverage and the four standing holders read once, never one session() per session (each reads the holders); an id the index does not hold answers place and state UNKNOWN with its coverage (never a cold read per session, never idle). fresh=True (a reader about to act on a session's state: a delete's last look) reads each backend's busy now, OpenCode's active set once and a Claude session by id; a backend unread then reads silent, so its sessions read UNKNOWN. → {id: SessionView}.,
+    # ]
+    def sessions(self, ids, *, fresh: bool = False) -> dict[str, SessionView]:
+        """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
+        read of the coverage and of the standing holders for the whole batch, the index in chunks. An id the index does
+        not hold reads place and state UNKNOWN, its coverage saying so (``session(id)`` reads such a one fresh, one by
+        one). ``fresh``: each indexed session's busy read from its backend now (OpenCode's active set, a Claude session
+        by id), the coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
+        wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
+        coverage, holds, rows = self._coverage(), self._holds(), {}
+        for at in range(0, len(wanted), BATCH):
+            rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
+        if fresh:
+            coverage = {**coverage, **self._busy_now(wanted, rows)}
+        out = {}
+        for sid in wanted:
+            row = rows.get(sid)
+            out[sid] = self._session_view(row, holds.get(sid), coverage) if row else SessionView(
+                sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
+                None, None, _holding(holds.get(sid)), (), {**coverage, "index": NOT_INDEXED})
+        return out
+
+    def _busy_now(self, ids, rows: dict) -> dict:
+        """``sessions(fresh=True)``: each indexed session's busy read from its backend now, ``rows`` updated in place
+        (a Claude session its host no longer knows is gone) → each backend's read, ``ok: read now`` or ``silent: why``."""
+        read = {}
+        for backend in ("opencode", "claude"):
+            mine = [sid for sid in ids if sid in rows and rules.backend_of(sid) == backend]
+            if not mine:
+                continue
+            try:
+                if backend == "opencode":
+                    active = set(self.feeds["opencode"].active())
+                    now = {sid: {"busy": 1 if sid in active else 0} for sid in mine}
+                else:
+                    now = {}
+                    for sid in mine:
+                        card = self.feeds["claude"].session(sid)
+                        now[sid] = ({"busy": 1 if card.get("busy") else 0, "archived": 1 if card.get("archived") else 0}
+                                    if card else {"busy": 0, "phase": "gone"})
+            except Exception as error:  # noqa: BLE001 — that backend unread now: its sessions read UNKNOWN (§3)
+                read[backend] = f"silent: {type(error).__name__}"
+                continue
+            read[backend] = "ok: read now"
+            for sid, said in now.items():
+                rows[sid] = {**rows[sid], **said}
+        return read
 
     def socket(self, handle: str) -> SocketView:
         socket = rules.program_handle(handle) or str(handle)

@@ -43,14 +43,21 @@ The shape (program → conductor -NNN → what that conductor started):
     │     └─ 🪑 … · seat · …
     └─ ❔ Unattributed · 143 sessions   (counts by name in the note; recent/busy ones as children)
 
-How a session finds its place, in order:
-  1. CONDUCTOR — its id is in a program root's `sessions` registry (authoritative); fallback: a top-level
-     title `[ap:PROG]-NNN …`.
+Which program a session belongs to is Meta's answer, the one every reader shows (spec [ap:VXED27] §5 M2): the program
+list is meta.overview()'s, each program's members its program(p).members, its current Conductor Meta's Conductor now
+(rules.conductor_now: the newest bound registry row while its session lives, else none or UNKNOWN), and every session's
+state Meta's reading from one meta.sessions() batch (busy · waiting · idle · ended · UNKNOWN: never idle when unread).
+Each member is read by id from the OpenCode list (cost, title, links) and laid out by its own links, display only:
+  1. CONDUCTOR — a registry tenure (Meta's program(p).tenures); a top-level member titled `[ap:PROG]-NNN …` at a number
+     no tenure holds.
   2. WORKER    — an OpenCode subagent child: its parentID chain leads to a conductor. It stays under the conductor
      that started it, even if that conductor has since handed off.
-  3. SEAT/WARM — a top-level fork: `metadata.program` + `metadata.conductor_n` (or `conductor_sid`), or a title
-     `[ap:PROG]-NNN ▸ seat|warm · …`. Program known but conductor not → under the program, "conductor unknown".
-  4. UNATTRIBUTED — everything else: counted by name prefix; busy or recently active ones listed.
+  3. SEAT/WARM — a top-level member naming the program (`metadata.program`, or a title `[ap:PROG]-NNN ▸ seat|warm · …`),
+     under the conductor its `conductor_n`, `conductor_sid` or title number names; else "conductor unknown".
+  4. HELPER    — a member whose parentID or `parent_seat` is a seat or worker of the program.
+  5. Any other member: under the program, "conductor unknown". UNATTRIBUTED — every OpenCode session Meta places in
+     no program: counted by name prefix; busy or recently active ones listed.
+The root is still read, for its name, its `#oc-persist` tag and its Conductor Report pointers (Meta's view holds none).
 
 The program snapshot (not --program, not --no-worktrees) ends with 🌳 Git worktrees: every linked worktree of the
 three repositories in WORKTREE_REPOS, whether its HEAD is in main (ancestry or `git cherry`), dirty or clean, its
@@ -104,7 +111,6 @@ from oc_common import (  # noqa: E402
     oc_messages,
     oc_request,
     oc_sessions,
-    oc_status,
     program_short_name,
     registry_from_note,
     row_session_id,
@@ -148,8 +154,18 @@ def _model(s: dict) -> str:
     return str(m or "?")
 
 
-def _status(sid: str, status: dict[str, str]) -> str:
-    return status.get(sid, "idle")
+UNKNOWN = "UNKNOWN"
+DELETABLE = ("idle", "ended")   # the readings --delete accepts: never busy, waiting (a running shell) or UNKNOWN
+
+
+def _reading(sid: str, states: dict[str, str]) -> str:
+    """Meta's reading of a session's state as the snapshot holds it (one ``meta.sessions()`` batch): busy · waiting ·
+    idle · ended · UNKNOWN; a session the batch did not answer reads UNKNOWN, never idle."""
+    return states.get(sid) or UNKNOWN
+
+
+def _state_txt(value: str) -> str:
+    return "🟢 BUSY" if value == "busy" else value
 
 
 def _clean_title(title: str) -> str:
@@ -222,8 +238,11 @@ class Node:
     def count(self) -> int:
         return 1 + sum(c.count() for c in self.children)
 
-    def busy(self, status: dict[str, str]) -> int:
-        return int(_status(self.sid, status) != "idle") + sum(c.busy(status) for c in self.children)
+    def busy(self, states: dict[str, str]) -> int:
+        return int(_reading(self.sid, states) == "busy") + sum(c.busy(states) for c in self.children)
+
+    def unknown(self, states: dict[str, str]) -> int:
+        return int(_reading(self.sid, states) == UNKNOWN) + sum(c.unknown(states) for c in self.children)
 
     def last(self) -> int:
         return max([_t(self.s, "updated")] + [c.last() for c in self.children])
@@ -237,8 +256,9 @@ class Program:
         self.seal_handle = ""                       # the seal index line's seal: the Program Seal AP
         self.sealed_at = 0                          # ms: the seal index line's sealed_at (0 = unknown)
         self.persisted = False                      # root carries #oc-persist: never pruned
-        self.registry: dict[str, int] = {}          # sid -> conductor number
-        self.max_n = 0
+        self.conductor: dict | None = None          # Meta's Conductor now {session, number, state}, else None
+        self.no_conductor = ""                      # why Meta names none (rules.acting_conductor; "UNKNOWN: …")
+        self.unread: tuple = ()                     # backends whose members Meta listed only in part (views.unread)
         self.conductors: dict[int, Node] = {}       # number -> conductor node
         self.orphans: list[Node] = []               # seats/warms whose conductor is unknown
         self.read_error = ""
@@ -246,6 +266,10 @@ class Program:
         self.socket_index: dict[str, list[dict]] = {}   # socket AP core / UUID -> its #prog-human reports
         self.texts: dict[str, str] = {}             # human-report UUID (or seat answer handle) -> note text (read live)
         self.names: dict[str, str] = {}             # same keys -> the node's title
+
+    @property
+    def handle(self) -> str:
+        return f"[ap:{self.core}]"
 
     def nodes(self) -> list[Node]:
         return [self.conductors[n] for n in sorted(self.conductors)] + self.orphans
@@ -256,8 +280,11 @@ class Program:
     def cost(self) -> float:
         return sum(_cost(n.s) + n.subtree_cost() for n in self.nodes())
 
-    def busy(self, status: dict[str, str]) -> int:
-        return sum(n.busy(status) for n in self.nodes())
+    def busy(self, states: dict[str, str]) -> int:
+        return sum(n.busy(states) for n in self.nodes())
+
+    def unknown(self, states: dict[str, str]) -> int:
+        return sum(n.unknown(states) for n in self.nodes())
 
     def last(self) -> int:
         return max([n.last() for n in self.nodes()] or [0])
@@ -286,34 +313,34 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 
 
 # @beacon[
-#   id=oc_sessions@build_view,
-#   slice_labels=opc-basic,
+#   id=oc_sessions@programs_from_meta,
+#   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Classify every OpenCode session: conductor (registry) → worker (parentID chain) → seat/warm (metadata or [ap:PROG]-NNN ▸ title) → unattributed.,
+#   comment=The snapshot's programs, all Meta's (spec VXED27 §5 M2 and C7): the list from meta.overview() (the programs the OpenCode list's sessions belong to, or those named by --program), each one's members, tenures and Conductor now from program(p), every session's state from one meta.sessions() batch (never a session() call per session); each member read by id from the OpenCode list (cost, title, links) and laid out by its own links (lay_out, display only); the root read only for its name, #oc-persist and Conductor Report pointers. → (programs, unattributed, states, Meta's coverage).,
 # ]
-async def build_view(sessions: list[dict], only_programs: list[str] | None = None) -> tuple[list[Program], list[dict]]:
-    """→ (programs with their session trees, unattributed sessions). Reads each program root once.
+async def programs_from_meta(sessions: list[dict], only_programs: list[str] | None = None, *, meta=None,
+                             ) -> tuple[list[Program], list[dict], dict[str, str], dict]:
+    """→ (programs with their session trees, unattributed sessions, {sid: Meta's reading}, Meta's coverage). Meta is
+    asked once, on a worker thread (its records reads run event loops of their own); each root is read once.
 
     only_programs: limit the view to these programs (AP-IDs or bare cores); each one named is shown even with no
     sessions on the server, and the Unattributed group is dropped (--program, repeatable / comma-separated)."""
-    wants = {ap_core(h) or h for h in (only_programs or [])}
+    from engine.meta import unread
+    from engine.meta.rules import acting_conductor, program_handle
+    wants = list(dict.fromkeys(h for h in (program_handle(x) for x in (only_programs or [])) if h))
     sessions = [dict(s) for s in sessions]   # cost corrections never mutate a caller's server snapshot
     by_id = {s["id"]: s for s in sessions}
+    coverage, views, states = await asyncio.to_thread(_ask_meta, meta, list(by_id), wants)
+    programs: dict[str, Program] = {}
+    for handle, (view, why) in views.items():
+        p = programs[handle] = Program(handle[4:-1])
+        if view is None:                          # unreadable (said), or no source has it (a --program name only)
+            p.unread, p.no_conductor = (("claude", "opencode"), f"UNKNOWN: {why}") if why else ((), "no such program")
+            continue
+        p.conductor, p.no_conductor = view.conductor, "" if view.conductor else acting_conductor(view)[1]
+        p.unread = unread(view.coverage)
+        lay_out(p, [by_id[m] for m in view.members if m in by_id], view.tenures, by_id)
 
-    # which programs? every AP core named by a conductor title, a seat/warm title, or metadata.program
-    cores: set[str] = set()
-    for s in sessions:
-        title = s.get("title") or ""
-        m = SEAT_TITLE_RE.match(title) or CONDUCTOR_TITLE_RE.match(title)
-        if m:
-            cores.add(m.group(1))
-        c = _md_core((s.get("metadata") or {}).get("program"))
-        if c:
-            cores.add(c)
-    if wants:
-        cores = set(wants)
-
-    programs: dict[str, Program] = {c: Program(c) for c in sorted(cores)}
     import oc_seal_ledger
     seals = oc_seal_ledger.read()   # sealed now: the index (reopened programs dropped), never the root pointer
     async with Workflowy() as wf:
@@ -333,119 +360,139 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
                     return
             p.name = program_short_name(name_line, f"[ap:{core}]")
             p.persisted = bool(PERSIST_RE.search(name_line or ""))
-            iface, rows = registry_from_note(note)
-            for r in rows:
-                n = int(r.get("number") or 0)
-                p.max_n = max(p.max_n, n)
-                if row_session_id(r):
-                    p.registry[row_session_id(r)] = n
+            for r in registry_from_note(note)[1]:     # the Conductor Report pointers Meta's view does not carry
                 if r.get("report"):
-                    p.report_of_n[n] = str(r["report"])
+                    p.report_of_n[int(r.get("number") or 0)] = str(r["report"])
 
-        await asyncio.gather(*(read_root(c, p) for c, p in programs.items()))
+        await asyncio.gather(*(read_root(p.core, p) for p in programs.values()))
 
-    # 1 · conductors: registry first, then a top-level `[ap:PROG]-NNN` title
-    cond_of: dict[str, tuple[str, int]] = {}
-    for core, p in programs.items():
-        for sid, n in p.registry.items():
-            if sid in by_id:
-                cond_of[sid] = (core, n)
+    # OpenCode forks copy earlier message timestamps AND charges. Discount that history from all packaged session
+    # kinds, including cached helpers and unattributed package seats. Actual warm-ups keep their own spend. The shared
+    # timestamp boundary also handles more than one inherited turn, without guessing from an ACK or the session's kind.
+    placed = {n.sid: n for p in programs.values() for top in p.nodes() for n in _postorder(top)}
     for s in sessions:
-        if s["id"] in cond_of or s.get("parentID"):
-            continue
-        m = CONDUCTOR_TITLE_RE.match(s.get("title") or "")
-        if m and m.group(1) in programs:
-            cond_of[s["id"]] = (m.group(1), int(m.group(2)))
-    nodes: dict[str, Node] = {}
-    for sid, (core, n) in cond_of.items():
-        node = Node(by_id[sid], "conductor")
-        nodes[sid] = node
-        programs[core].conductors[n] = node
-        programs[core].max_n = max(programs[core].max_n, n)
+        node = placed.get(s["id"])
+        kind = node.kind if node else (s.get("metadata") or {}).get("kind")
+        if kind in SEAT_KINDS or SEAT_TITLE_RE.match(s.get("title") or ""):
+            s.update(_account_session(s))
+    unattributed = [s for s in sessions if s["id"] not in placed]
+    progs = [p for p in programs.values() if p.nodes() or p.handle in wants]
+    return progs, ([] if wants else unattributed), states, coverage
 
-    # 2 · workers: OpenCode subagent children, attached along the parentID chain (sub-workers nest)
+
+def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[str, str]]:
+    """Meta's answers the snapshot shows (off any event loop), each read from its index: the overview's programs that
+    the OpenCode list's sessions belong to (or ``wants``), each one's ``program(p)``, and one ``sessions()`` batch of
+    every session's state. → (the overview's coverage, {handle: (view, None) | (None, why unread) | (None, None) no
+    source has it}, {sid: reading})."""
+    import oc_meta
+    from engine.meta import NoSuchProgram
+    meta = meta or oc_meta.open_meta()
+    overview = meta.overview()
+    batch = meta.sessions(ids)
+    named = {v.program for v in batch.values() if v.program}
+    held = [c.handle for c in overview.programs]
+    # every program Meta holds that a session here belongs to; then any it knows only by its sessions (its first read
+    # of the root still queued), so no member falls into Unattributed for want of a card
+    handles = wants or [h for h in held if h in named] + sorted(named - set(held))
+    views: dict[str, tuple] = {}
+    for handle in handles:
+        try:
+            views[handle] = (meta.program(handle), None)
+        except NoSuchProgram:
+            views[handle] = (None, None)
+        except Exception as error:  # noqa: BLE001 — this program unread: said, never shown as none
+            views[handle] = (None, f"{type(error).__name__}: {' '.join(str(error).split())[:120]}")
+    return overview.coverage, views, {sid: v.state.value for sid, v in batch.items()}
+
+
+# @beacon[
+#   id=oc_sessions@lay_out,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One program's members (Meta's) laid out by each session's own links, display only: the registry's tenures as conductors (a top-level member titled [ap:P]-NNN at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program under the conductor their conductor_n / conductor_sid / title number names, a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
+# ]
+def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict] | None = None) -> None:
+    """Fill ``p.conductors`` and ``p.orphans`` from Meta's members (the OpenCode list's session dicts) and tenures
+    (``{number, session}``). ``linked``: every session the OpenCode list holds, so a parent chain may pass through a
+    session that is not a member. Which program a session belongs to is never decided here."""
+    mine = {s["id"]: s for s in members}
+    linked = {**(linked or {}), **mine}
+    ordered = sorted(members, key=lambda s: _t(s, "created"))
+    nodes: dict[str, Node] = {}
+    for t in sorted(tenures or (), key=lambda t: int(t.get("number") or 0)):     # 1 · conductors: the tenures
+        sid, n = t.get("session"), int(t.get("number") or 0)
+        if sid in mine and sid not in nodes and n not in p.conductors:
+            nodes[sid] = p.conductors[n] = Node(mine[sid], "conductor")
+    for s in ordered:                                                             # … then a top-level conductor title
+        m = CONDUCTOR_TITLE_RE.match(s.get("title") or "")
+        if m and m.group(1) == p.core and s["id"] not in nodes and not s.get("parentID") \
+                and int(m.group(2)) not in p.conductors:
+            nodes[s["id"]] = p.conductors[int(m.group(2))] = Node(s, "conductor")
+    cond_of = {node.sid: n for n, node in p.conductors.items()}
+
     def root_conductor(s: dict) -> str | None:
-        seen = 0
-        cur = s
+        seen, cur = 0, s
         while cur.get("parentID") and seen < 20:
-            pid = cur["parentID"]
-            if pid in cond_of:
-                return pid
-            cur = by_id.get(pid) or {}
-            seen += 1
+            if cur["parentID"] in cond_of:
+                return cur["parentID"]
+            cur, seen = linked.get(cur["parentID"]) or {}, seen + 1
         return None
 
-    children = [s for s in sessions if s.get("parentID") and s["id"] not in cond_of]
-    attributed_workers = {s["id"] for s in children if root_conductor(s)}
-    for s in sorted(children, key=lambda s: _t(s, "created")):
-        if s["id"] in attributed_workers:
-            # a conductor's child is a subagent worker unless its metadata names a seat kind (a warm parked as a child)
-            mk = str((s.get("metadata") or {}).get("kind") or "")
-            nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else "worker")
-    for sid in attributed_workers:
-        parent = by_id[sid]["parentID"]
-        (nodes.get(parent) or nodes[root_conductor(by_id[sid])]).children.append(nodes[sid])
+    # 2 · workers: OpenCode subagent children, along the parentID chain to a conductor (sub-workers nest)
+    workers = [s for s in ordered if s["id"] not in nodes and s.get("parentID") and root_conductor(s)]
+    for s in workers:   # a conductor's child is a subagent worker unless its metadata names a seat kind (a parked warm)
+        mk = str((s.get("metadata") or {}).get("kind") or "")
+        nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else "worker")
+    for s in workers:
+        (nodes.get(s["parentID"]) or nodes[root_conductor(s)]).children.append(nodes[s["id"]])
 
-    # 3 · seats and warms: top-level forks, by metadata or `[ap:PROG]-NNN ▸ seat|warm` title
-    placed = set(nodes)
-    for s in sorted(sessions, key=lambda s: _t(s, "created")):
-        if s["id"] in placed or s.get("parentID"):
+    # 3 · seats and warms: top-level members naming the program (metadata or `[ap:PROG]-NNN ▸ seat|warm` title)
+    for s in ordered:
+        if s["id"] in nodes or s.get("parentID"):
             continue
         md = s.get("metadata") or {}
         m = SEAT_TITLE_RE.match(s.get("title") or "")
-        core = _md_core(md.get("program")) or (m.group(1) if m else None)
-        if not core or core not in programs:
-            continue
+        if not (_md_core(md.get("program")) or m):
+            continue                                   # named by no stamp or title: a link places it (4), or 5
         kind = str(md.get("kind") or (m.group(3).lower() if m else "seat"))
         kind = kind if kind in KIND_EMOJI else "seat"
-        # Cached helpers are top-level forks too. Leave them for step 4 so their work rolls up
-        # under the lead, just like fresh helpers with parentID; never attach them twice.
-        if kind == "helper" and md.get("parent_seat") in by_id:
+        # Cached helpers are top-level forks too: left for step 4 so their work rolls up under the lead, just like
+        # fresh helpers with parentID; never attached twice.
+        if kind == "helper" and md.get("parent_seat") in linked:
             continue
         n = md.get("conductor_n") or (int(m.group(2)) if m else None)
         if not n and md.get("conductor_sid") in cond_of:
-            n = cond_of[md["conductor_sid"]][1]
+            n = cond_of[md["conductor_sid"]]
         if not n and md.get("conductor") in cond_of:            # oc_ask --parent (pre-055 key)
-            n = cond_of[md["conductor"]][1]
-        node = Node(s, kind)
-        nodes[s["id"]] = node
-        placed.add(s["id"])
-        host = programs[core].conductors.get(int(n)) if n else None
-        (host.children if host else programs[core].orphans).append(node)
+            n = cond_of[md["conductor"]]
+        nodes[s["id"]] = Node(s, kind)
+        host = p.conductors.get(int(n)) if n else None
+        (host.children if host else p.orphans).append(nodes[s["id"]])
 
     # 4 · children of a seat: a lead seat's HELPERS (`oc_seat spawn --fire` makes each a child of its lead, with
-    #     metadata.kind helper + parent_seat), and any subagent child a seat opened. A seat is a top-level fork, so
-    #     step 2's conductor chain never reaches them (Manager-Session-058). Repeat until nothing more attaches.
+    #     metadata.kind helper + parent_seat), and any subagent child a seat opened. Repeat until nothing more attaches.
     grew = True
     while grew:
         grew = False
-        for s in sorted(sessions, key=lambda s: _t(s, "created")):
+        for s in ordered:
             if s["id"] in nodes:
                 continue
             md = s.get("metadata") or {}
             host = nodes.get(s.get("parentID") or "") or nodes.get(str(md.get("parent_seat") or ""))
             if host is None or host.kind == "conductor":
                 continue
-            node = Node(s, "helper" if md.get("kind") == "helper" else "worker")
-            nodes[s["id"]] = node
-            host.children.append(node)
+            nodes[s["id"]] = Node(s, "helper" if md.get("kind") == "helper" else "worker")
+            host.children.append(nodes[s["id"]])
             grew = True
 
-    # 5 · OpenCode forks copy earlier message timestamps AND charges. Discount that history
-    # from all packaged session kinds, including cached helpers and unattributed package seats.
-    # Actual warm-ups keep their own spend. The shared timestamp boundary also handles more
-    # than one inherited turn, without guessing from an ACK or from the session's kind.
-    for s in sessions:
-        node = nodes.get(s["id"])
-        kind = node.kind if node else (s.get("metadata") or {}).get("kind")
-        if kind in SEAT_KINDS or SEAT_TITLE_RE.match(s.get("title") or ""):
-            s.update(_account_session(s))
-
+    for s in ordered:   # 5 · a member no link places: under the program, conductor unknown (never dropped)
+        if s["id"] not in nodes:
+            mk = str((s.get("metadata") or {}).get("kind") or "")
+            nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else ("worker" if s.get("parentID") else "seat"))
+            p.orphans.append(nodes[s["id"]])
     for n in nodes.values():
         n.children.sort(key=lambda c: _t(c.s, "created"))
-    unattributed = [s for s in sessions if s["id"] not in nodes]
-    progs = [p for p in programs.values() if p.nodes() or p.core in wants]
-    return progs, ([] if wants else unattributed)
 
 
 # ----------------------------------------------------------------------------- human reports
@@ -458,20 +505,7 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
 _HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{8,36})\]\s+(.*?)(?:\s+▸[\d?]+(?:\s+·.*)?)?\s*$")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 _AP_ANY_RE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-# The socket is the handle the prompt says to "read … and follow exactly" (an optional "· entry …" may sit between).
-# No page handle is known here, so a prompt may name any pages before the socket (Manager-Session-069).
-_SOCKET_RE = re.compile(r"read\s+(?:\[ap:([A-Z0-9]{6})\]|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))"
-                        r"(?:\s*·[^\[\n]*?)?\s+and follow it exactly", re.IGNORECASE)
 READ_CONCURRENCY = 8
-
-
-def socket_of(first_prompt: str) -> str | None:
-    """'… then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1', whatever pages the prompt names before it (old and new
-    prompt shapes alike); a fan-out candidate names its socket by UUID instead → that UUID. No such phrase → None."""
-    m = _SOCKET_RE.search(first_prompt or "")
-    if not m:
-        return None
-    return m.group(1) or m.group(2)
 
 
 def index_human_reports(render_md: str) -> dict[str, list[dict]]:
@@ -515,32 +549,33 @@ def _workers_of(node: Node) -> list[Node]:
 #   id=oc_sessions@attach_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Worker → socket (the handle its first prompt names) → the socket's #prog-human reports (one headings-only render per program) → their notes, read concurrently.,
+#   comment=Session → socket by Meta's one rule (rules.session_socket: its launch stamp's socket; an unstamped subagent worker's from its first prompt, derived) → the socket's #prog-human reports (one headings-only render per program) → their notes, read concurrently. A stamped helper shows its socket's ## Result; an unstamped seat its stamped answer.,
 # ]
 async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str] | None = None) -> None:
-    """Fill p.socket_index, each worker's .socket, and p.texts for live programs (sealed too if with_sealed;
-    `also` = cores of sealed programs shown in full anyway, i.e. the most recently sealed)."""
+    """Fill p.socket_index, each session's .socket (or .direct), and p.texts for live programs (sealed too if
+    with_sealed; `also` = cores of sealed programs shown in full anyway, i.e. the most recently sealed)."""
+    from engine.meta.rules import session_socket
     targets = [p for p in progs if with_sealed or not p.sealed or p.core in (also or set())]
     for p in targets:
         sessions_here = [w for c in p.conductors.values() for w in _workers_of(c)] + list(p.orphans)
         for w in sessions_here:
-            if w.kind != "worker":
-                # a seat (top-level fork) has no socket prompt: it is linked by what oc_ask stamped at creation
-                md = w.s.get("metadata") or {}
-                if w.kind == "helper" and md.get("socket"):
-                    w.direct = str(md["socket"])           # a helper has no For the human: show its ## Result
-                elif md.get("socket"):
-                    w.socket = ap_core(str(md["socket"])) or str(md["socket"])
-                elif md.get("answer_ap"):
-                    w.direct = str(md["answer_ap"])
+            md = w.s.get("metadata") or {}
+            if w.kind == "helper" and md.get("socket"):
+                w.direct = str(md["socket"])               # a helper has no For the human: show its ## Result
                 continue
-            try:
-                msgs = oc_messages(w.sid)
-            except Exception:  # noqa: BLE001
-                continue
-            first = next((m for m in msgs if msg_type(m) == "user"), None)
-            text = msg_text(first) if first else ""
-            w.socket = socket_of(text)
+            prompt = None
+            if w.kind == "worker" and not md.get("socket"):   # an unstamped subagent: its first prompt names it
+                try:
+                    msgs = oc_messages(w.sid)
+                except Exception:  # noqa: BLE001
+                    continue
+                first = next((m for m in msgs if msg_type(m) == "user"), None)
+                prompt = msg_text(first) if first else ""
+            socket, _ = session_socket(w.s, prompt)
+            if socket:
+                w.socket = ap_core(socket) or socket
+            elif w.kind != "worker" and md.get("answer_ap"):
+                w.direct = str(md["answer_ap"])            # a seat stamped with its captured answer
     async with Workflowy() as wf:
         for p in targets:
             try:
@@ -581,10 +616,9 @@ async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str]
 # ----------------------------------------------------------------------------- rendering
 
 
-def session_line(node: Node, status: dict[str, str]) -> str:
+def session_line(node: Node, states: dict[str, str]) -> str:
     s = node.s
-    st = _status(node.sid, status)
-    st_txt = "🟢 BUSY" if st != "idle" else "idle"
+    st_txt = _state_txt(_reading(node.sid, states))
     arch = " · archived" if _t(s, "archived") else ""
     if node.kind == "conductor":
         head = "-???"                                   # the number comes from the registry: conductor_label()
@@ -597,8 +631,8 @@ def session_line(node: Node, status: dict[str, str]) -> str:
             f"{ago(_t(s, 'updated'))} · ${_cost(s):.2f}{arch} · {node.sid[:12]}")
 
 
-def conductor_label(p: Program, n: int, node: Node, status: dict[str, str]) -> str:
-    return session_line(node, status).replace("-???", f"-{n:03d}", 1)
+def conductor_label(p: Program, n: int, node: Node, states: dict[str, str]) -> str:
+    return session_line(node, states).replace("-???", f"-{n:03d}", 1)
 
 
 def session_note(s: dict) -> str:
@@ -613,15 +647,31 @@ def session_note(s: dict) -> str:
     return " · ".join(b for b in bits if b) + f"\n\nRead it: `oc.sh peek --sid {s['id'][:14]} --index`"
 
 
-def program_label(p: Program, status: dict[str, str]) -> str:
-    b = p.busy(status)
-    dot = "🟢" if b else ("🔒" if p.sealed else "⚪")
-    cur = f"current -{p.max_n:03d}" if p.max_n else "no registry"
+def current(p: Program, short: bool = False) -> str:
+    """Meta's Conductor now as the snapshot shows it: `current -NNN`; else why there is none (no registry row bound,
+    the newest bound row's session not live, or UNKNOWN while its backend cannot be read: never an older row)."""
+    if p.conductor:
+        n = f"-{int(p.conductor.get('number') or 0):03d}"
+        return n if short else f"current {n}"
+    if p.no_conductor.startswith("UNKNOWN"):
+        return "UNKNOWN" if short else "current UNKNOWN"
+    if p.no_conductor.startswith("no registry"):
+        return "—" if short else "no registry"
+    return "none live" if short else "no current Conductor"
+
+
+def program_row(p: Program, states: dict[str, str]) -> str:
+    """One program's row: Meta's Conductor now (``current``), its members (a lower bound when Meta read them only in
+    part), their states as Meta reads them, last activity and cost."""
+    b, u = p.busy(states), p.unknown(states)
+    dot = "🟢" if b else ("🔒" if p.sealed else ("❔" if u else "⚪"))
+    state = " · ".join(x for x in (f"{b} busy" if b else "", f"{u} UNKNOWN" if u else "")) or "idle"
+    count = (f"at least {p.count()} sessions, unread: {', '.join(p.unread)}" if p.unread else f"{p.count()} sessions")
     sealed = f" · sealed {seal_date_txt(p)}" if p.sealed else ""
     sealed += " · 📌 persisted" if p.persisted else ""
     err = f" · ⚠️ root unreadable ({p.read_error[:40]})" if p.read_error else ""
-    return (f"{dot} {p.name} [ap:{p.core}] · {cur} · {p.count()} sessions · "
-            f"{f'{b} busy' if b else 'idle'} · last {ago(p.last())} · ${p.cost():.2f}{sealed}{err}")
+    return (f"{dot} {p.name} [ap:{p.core}] · {current(p)} · {count} · {state} · last {ago(p.last())} · "
+            f"${p.cost():.2f}{sealed}{err}")
 
 
 REPORT_CHARS = 6000   # per human report inside a Workers & seats note; longer ones are cut, with the handle to the full text
@@ -669,9 +719,9 @@ def _usd(x: float) -> str:
     return f"${x:.4f}" if 0 < x < 0.005 else f"${x:.2f}"
 
 
-def _row(w: Node, status: dict[str, str]) -> str:
+def _row(w: Node, states: dict[str, str]) -> str:
     s = w.s
-    st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
+    st = _state_txt(_reading(w.sid, states))
     who = f" @{s.get('agent')}" if s.get("agent") else ""
     arch = " · archived" if _t(s, "archived") else ""
     inh = f" (excl. ${s['inherited_cost']:.2f} inherited history)" if s.get("inherited_cost") else ""
@@ -680,7 +730,7 @@ def _row(w: Node, status: dict[str, str]) -> str:
             f"{ago(_t(s, 'updated'))} · {_usd(_cost(s))}{inh}{arch}")
 
 
-def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str], cap: int) -> tuple[str, list[str]]:
+def workers_note(p: Program, title: str, ws: list[Node], states: dict[str, str], cap: int) -> tuple[str, list[str]]:
     """(rich-Markdown note: a Contents table, then one `## N ·` section per worker/seat; console one-liners)."""
     last_of: dict[str, int] = {}
     for i, w in enumerate(ws):
@@ -729,15 +779,15 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
             body, mark = (f"*A {w.kind} created before seats were stamped: no socket or captured answer is recorded "
                           "on it.*"), "—"
         s = w.s
-        st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
+        st = _state_txt(_reading(w.sid, states))
         name = _clean_title(s.get("title") or "").replace("|", "/")
         toc.append(f"| {i + 1} | {name} | {KIND_EMOJI.get(w.kind, '•')} {w.kind} | {s.get('agent') or '—'} | {st} | "
                    f"{ago(_t(s, 'updated'))} | {_usd(_cost(s))} | {mark} |")
         where = f"socket {_handle(w.socket)}" if w.socket else (f"answer {_handle(ap_core(w.direct) or w.direct)}" if w.direct else "socket —")
-        sections += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
+        sections += ["---", "", f"## {i + 1} · {_row(w, states)}", "",
                      f"`{w.sid}` · {where} · model `{_model(s)}` · "
                      f"read it: `oc.sh peek --sid {w.sid[:14]} --index`", "", body, ""]
-        console.append(f"{i + 1:>3} {mark} {_row(w, status)}")
+        console.append(f"{i + 1:>3} {mark} {_row(w, states)}")
     head = [f"# {title}", "",
             "One section per session, in the order they ran. Under each, the `🗣️ For the human` report its socket "
             f"holds (`#prog-human`), or a seat's captured answer, read live when this snapshot was made; long reports "
@@ -756,26 +806,26 @@ def conductor_note(p: Program, n: int, c: Node, cap: int) -> str:
     return note
 
 
-def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict:
+def to_tree(p: Program, states: dict[str, str], cap: int = REPORT_CHARS) -> dict:
     """Program → one node per conductor session → ONE `🧾 Workers & seats` child whose note holds every session
     it started (Dan, Manager-Session-055: few nodes, everything readable in the Markdown view)."""
     kids = []
     for n in sorted(p.conductors):
         c = p.conductors[n]
         ws = _workers_of(c)
-        cnode: dict = {"name": conductor_label(p, n, c, status), "note": conductor_note(p, n, c, cap)}
+        cnode: dict = {"name": conductor_label(p, n, c, states), "note": conductor_note(p, n, c, cap)}
         if ws:
             found = sum(1 for w in ws if p.socket_index.get(w.socket or "") or w.direct)
             cost = sum(_cost(w.s) for w in ws)
             title = f"🧾 Workers & seats · -{n:03d} · {len(ws)} sessions · {found} with a human report · ${cost:.2f}"
-            note, console = workers_note(p, title, ws, status, cap)
+            note, console = workers_note(p, title, ws, states, cap)
             cnode["children"] = [{"name": title, "note": note, "_console": console}]
         kids.append(cnode)
     if p.orphans:
         title = f"❓ Not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program"
-        note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), status, cap)
+        note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), states, cap)
         kids.append({"name": title, "note": note, "_console": console})
-    return {"name": program_label(p, status), "children": kids}
+    return {"name": program_row(p, states), "children": kids}
 
 
 def seal_date_txt(p: Program) -> str:
@@ -803,7 +853,7 @@ def pick_sealed(sealed: list[Program], keep: int, show: set[str] | frozenset = f
     return shown + extra, [p for p in collapsed if p not in extra]
 
 
-def sealed_tree(sealed: list[Program], status: dict[str, str], shown: int = 0) -> dict | None:
+def sealed_tree(sealed: list[Program], states: dict[str, str], shown: int = 0) -> dict | None:
     """Older sealed programs: ONE node; its note is a table, newest seal first, with a totals row."""
     if not sealed:
         return None
@@ -830,7 +880,7 @@ def sealed_tree(sealed: list[Program], status: dict[str, str], shown: int = 0) -
                          f"${p.cost():.2f}" for p in sealed]}
 
 
-def unattributed_tree(rest: list[dict], status: dict[str, str], show_sids: set[str] | frozenset = frozenset()) -> dict | None:
+def unattributed_tree(rest: list[dict], states: dict[str, str], show_sids: set[str] | frozenset = frozenset()) -> dict | None:
     """ONE node: counts by name prefix, plus busy / recently active sessions (and any --show'n), all in the note."""
     if not rest:
         return None
@@ -843,10 +893,10 @@ def unattributed_tree(rest: list[dict], status: dict[str, str], show_sids: set[s
     for k, c in counts.most_common():
         table.append(f"| {c} | `{k}` | {ago(newest[k])} |")
     now = time.time() * 1000
-    listed = [s for s in rest if _status(s["id"], status) != "idle" or (now - _t(s, "updated")) < RECENT_UNATTRIBUTED_S * 1000]
+    listed = [s for s in rest if _reading(s["id"], states) != "idle" or (now - _t(s, "updated")) < RECENT_UNATTRIBUTED_S * 1000]
     listed = sorted(listed, key=lambda s: _t(s, "updated"), reverse=True)[:MAX_UNATTRIBUTED_LISTED]
     listed += [s for s in rest if s["id"] in show_sids and s not in listed]
-    recent = [f"- {_row(Node(s, 'worker' if s.get('parentID') else 'session'), status)} · `{s['id']}`" for s in listed]
+    recent = [f"- {_row(Node(s, 'worker' if s.get('parentID') else 'session'), states)} · `{s['id']}`" for s in listed]
     note = ("Sessions no program claims: tests, probes, plain sessions, and pre-055 warms and seats without a program "
             "stamp.\n\n" + "\n".join(table)
             + (f"\n\n## Busy, active in the last {RECENT_UNATTRIBUTED_S // 3600}h, or named by --show\n\n" + "\n".join(recent) if recent else ""))
@@ -873,7 +923,7 @@ def live_tree(live: list[Program], shown: int = 0) -> dict | None:
              "|---|---|---|---:|---:|---|"]
     for p in live:
         convs = " · ".join(f"-{n:03d} `{p.conductors[n].sid[:12]}`" for n in sorted(p.conductors)) or "—"
-        cur = f"-{p.max_n:03d}" if p.max_n else "—"
+        cur = current(p, short=True)
         table.append(f"| {'📌 ' if p.persisted else ''}{p.name} [ap:{p.core}] | {cur} | {convs} | {p.count()} | "
                      f"${p.cost():.2f} | {ago(p.last())} |")
     total = sum(p.count() for p in live)
@@ -889,7 +939,7 @@ def live_tree(live: list[Program], shown: int = 0) -> dict | None:
                          for p in live]}
 
 
-def forest(progs: list[Program], rest: list[dict], status: dict[str, str], sealed_detail: bool,
+def forest(progs: list[Program], rest: list[dict], states: dict[str, str], sealed_detail: bool,
            cap: int = REPORT_CHARS, recent_sealed: int = 3, show: set[str] | frozenset = frozenset(),
            show_persisted: bool = False, show_sids: set[str] | frozenset = frozenset(),
            recent_live: int = 0) -> list[dict]:
@@ -899,17 +949,17 @@ def forest(progs: list[Program], rest: list[dict], status: dict[str, str], seale
     programs (one table node; all in full with --sealed-detail) → Unattributed (one node)."""
     live = [p for p in progs if not p.sealed]
     for p in live:
-        p._busy = p.busy(status)
+        p._busy = p.busy(states)
     live_shown, live_collapsed = pick_live(live, recent_live, show)
     sealed = [p for p in progs if p.sealed]
     shown, collapsed = pick_sealed(sealed, len(sealed) if sealed_detail else recent_sealed, show, show_persisted)
-    out = [to_tree(p, status, cap) for p in live_shown]
+    out = [to_tree(p, states, cap) for p in live_shown]
     if (lt := live_tree(live_collapsed, len(live_shown))):
         out.append(lt)
-    out += [to_tree(p, status, cap) for p in shown]
-    if (s := sealed_tree(collapsed, status, len(shown))):
+    out += [to_tree(p, states, cap) for p in shown]
+    if (s := sealed_tree(collapsed, states, len(shown))):
         out.append(s)
-    if (u := unattributed_tree(rest, status, show_sids)):
+    if (u := unattributed_tree(rest, states, show_sids)):
         out.append(u)
     return out
 
@@ -1071,8 +1121,21 @@ def total_tracked(progs: list[Program], rest: list[dict]) -> float:
     return sum(p.cost() for p in progs) + sum(_cost(s) for s in rest)
 
 
-def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str, str],
-               cost: float | None = None) -> None:
+def busy_count(states: dict[str, str]) -> str:
+    """The snapshot's busy count over Meta's readings, with the sessions whose state is UNKNOWN named beside it."""
+    busy = sum(1 for v in states.values() if v == "busy")
+    unknown = sum(1 for v in states.values() if v == UNKNOWN)
+    return f"{busy} busy" + (f" · {unknown} UNKNOWN" if unknown else "")
+
+
+def coverage_note(coverage: dict) -> str:
+    """Meta's coverage when a source is not ok (the snapshot then says what its answers rest on), else ''."""
+    off = {k: v for k, v in (coverage or {}).items() if str(v) != "ok"}
+    return "⚠️ Meta: " + " · ".join(f"{k} {v}" for k, v in off.items()) if off else ""
+
+
+def print_text(trees: list[dict], total: int, n_programs: int, states: dict[str, str],
+               cost: float | None = None, coverage: dict | None = None) -> None:
     def walk(d: dict, depth: int) -> None:
         print("   " * depth + d["name"])
         for line in d.get("_console", []):
@@ -1080,9 +1143,10 @@ def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str,
         for c in d.get("children", []):
             walk(c, depth + 1)
 
-    busy = sum(1 for v in status.values() if v != "idle")
-    print(f"{total} sessions on the server · {n_programs} program(s) · {busy} busy"
+    print(f"{total} sessions on the server · {n_programs} program(s) · {busy_count(states)}"
           + (f" · ${cost:,.2f} total tracked" if cost is not None else ""))
+    if coverage_note(coverage or {}):
+        print(coverage_note(coverage or {}))
     print("(in Workers & seats: 🗣️ report shown · 📝 helper's ## Result · 📄 the socket itself · ↓ same socket as a later retry · ✗ nothing readable · "
           "? no socket · — warm-up/unstamped seat · ↳ 🔩 helper of the 🪑 lead seat above)")
     print("=" * 100)
@@ -1270,9 +1334,11 @@ def run_prune(older_than_s: float | None = None, dry_run: bool = False, **kwargs
     return len(result['deleted']), len(result['failures'])
 
 
-def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], status: dict[str, str],
+def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], states: dict[str, str],
                 force: bool = False) -> tuple[list[tuple[str, list[str], str]], list[tuple[str, str]]]:
-    """--delete: → (plans: (sid, sessions in delete order = children first, label) · refused: (handle, why))."""
+    """--delete: → (plans: (sid, sessions in delete order = children first, label) · refused: (handle, why)). A
+    session is deleted only while Meta reads it, and every child, idle or ended: busy, waiting (it owns a running
+    shell) or UNKNOWN refuses it."""
     by_id = {s["id"]: s for s in sessions}
     kids: dict[str, list[str]] = {}
     for s in sessions:
@@ -1312,7 +1378,7 @@ def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], 
         if sid in seen:
             continue
         order = post(sid)
-        busy = [x for x in order if _status(x, status) != "idle"]
+        busy = [x for x in order if _reading(x, states) not in DELETABLE]
         where = "unattributed"
         if sid in owner:
             p, n = owner[sid]
@@ -1325,7 +1391,7 @@ def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], 
                                    "--force to delete anyway"))
                 continue
         if busy:
-            refused.append((h, f"{len(busy)} session(s) busy right now (itself or a child)"))
+            refused.append((h, f"{len(busy)} session(s) busy, waiting or UNKNOWN right now (itself or a child)"))
             continue
         s = by_id[sid]
         cost = sum(_cost(by_id[x]) for x in order)
@@ -1339,12 +1405,14 @@ def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], 
 #   id=oc_sessions@run_delete,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=--delete ses_…[,…]: delete exactly the named sessions, children first; refuses ambiguous/short ids, busy sessions, a live program's conductor and persisted programs (--force overrides those two).,
+#   comment=--delete ses_…[,…]: delete exactly the named sessions, children first; refuses ambiguous/short ids, a session (or child) Meta reads busy, waiting or UNKNOWN (read again fresh through Meta just before the delete), a live program's conductor and persisted programs (--force overrides those two).,
 # ]
-def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], status: dict[str, str],
-               dry_run: bool, force: bool = False) -> tuple[int, int]:
-    """→ (sessions deleted, failures + refusals). Prints the plan, then acts on it unless dry_run."""
-    plans, refused = delete_plan(handles, sessions, progs, status, force)
+def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], states: dict[str, str],
+               dry_run: bool, force: bool = False, *, meta=None) -> tuple[int, int]:
+    """→ (sessions deleted, failures + refusals). Prints the plan, then acts on it unless dry_run: each plan's sessions
+    are read again just before their delete, fresh from their backend through Meta (``sessions(ids, fresh=True)``),
+    and skipped unless every one still reads idle or ended."""
+    plans, refused = delete_plan(handles, sessions, progs, states, force)
     print(f"{'DRY RUN — ' if dry_run else ''}delete: {len(plans)} session(s) named → "
           f"{sum(len(o) for _, o, _ in plans)} to delete (children included)")
     for sid, _, label in plans:
@@ -1353,11 +1421,13 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
         print(f"   ⛔ {h} · refused: {why}")
     if dry_run or not plans:
         return 0, len(refused)
-    _, fresh = oc_status()
+    import oc_meta
+    now = (meta or oc_meta.open_meta()).sessions([x for _, order, _ in plans for x in order], fresh=True)
+    fresh = {x: v.state.value for x, v in now.items()}
     deleted, failed = 0, len(refused)
     for sid, order, _ in plans:
-        if any(_status(x, fresh) != "idle" for x in order):
-            print(f"   ⏭️ {sid[:14]}: became busy, skipped")
+        if any(_reading(x, fresh) not in DELETABLE for x in order):
+            print(f"   ⏭️ {sid[:14]}: now busy, waiting or UNKNOWN, skipped")
             failed += 1
             continue
         ok, bad = _delete(order)
@@ -1539,11 +1609,27 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------------- main
 
 
+def read_programs(sessions: list[dict], only_programs: list[str] | None, meta) -> tuple[list, list, dict, dict]:
+    """``programs_from_meta`` for the command, programs sorted busy first then most recent. Refused (SystemExit) when
+    Meta's index is absent: with no index no session can be placed in a program, and a snapshot, a persist or a delete
+    resting on none would be a silent pick, never a reading."""
+    try:
+        progs, rest, states, coverage = asyncio.run(programs_from_meta(sessions, only_programs, meta=meta))
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"❌ Meta could not be read ({type(e).__name__}: {str(e)[:200]}): nothing shown, deleted or "
+                         "written")
+    if str((coverage or {}).get("index", "")).startswith("absent"):
+        raise SystemExit(f"❌ Meta's index is absent ({coverage['index']}): which program each session belongs to "
+                         "cannot be read, so nothing is shown, deleted or written")
+    progs.sort(key=lambda p: (-p.busy(states), -p.last()))
+    return progs, rest, states, coverage
+
+
 # @beacon[
 #   id=oc_sessions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode snapshot entry point, with --prune delegated directly to the shared history plan/executor before snapshot reads; --older-than overrides the one setting and --keep-unattributed is accepted without effect. --delete remains its separate explicit by-hand path; --to-dock retains snapshots and unscoped worktree advice.,
+#   comment=OpenCode snapshot entry point: programs, members, Conductors now and states from Meta (read_programs; refused when Meta's index is absent, its coverage shown when a source is not ok), with --prune delegated directly to the shared history plan/executor before snapshot reads; --older-than overrides the one setting and --keep-unattributed is accepted without effect. --delete remains its separate explicit by-hand path; --to-dock retains snapshots and unscoped worktree advice.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenCode snapshot: OpenCode sessions grouped by program")
@@ -1629,10 +1715,13 @@ def main() -> int:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"OpenCode unavailable: {e}")
-    _, status = oc_status()
     t0 = time.time()
-    progs, rest = asyncio.run(build_view(sessions, a.program))
-    progs.sort(key=lambda p: (-p.busy(status), -p.last()))
+    import oc_meta
+    try:
+        meta = oc_meta.open_meta()
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"❌ Meta could not be opened ({type(e).__name__}: {e}): nothing shown, deleted or written")
+    progs, rest, states, coverage = read_programs(sessions, a.program, meta)
 
     persist_failed = 0
     for values, on in ((a.persist, True), (a.unpersist, False)):
@@ -1650,7 +1739,7 @@ def main() -> int:
 
     deleted, failed = trim_deleted, trim_failed
     if a.delete:
-        d, f = run_delete(split_handles(a.delete), sessions, progs, status, a.dry_run, a.force)
+        d, f = run_delete(split_handles(a.delete), sessions, progs, states, a.dry_run, a.force, meta=meta)
         deleted, failed = deleted + d, failed + f
     if a.prune and not prune_done:
         d, f = run_prune(a.older_than, a.dry_run, programs=a.program)
@@ -1660,9 +1749,7 @@ def main() -> int:
             return 1 if failed else 0
         if deleted and not prune_done:                # an early prune already precedes this fresh snapshot read
             sessions = oc_sessions()
-            _, status = oc_status()
-            progs, rest = asyncio.run(build_view(sessions, a.program))
-            progs.sort(key=lambda p: (-p.busy(status), -p.last()))
+            progs, rest, states, coverage = read_programs(sessions, a.program, meta)
         print()
 
     expand_sealed = a.sealed_detail or bool(a.program)
@@ -1673,37 +1760,40 @@ def main() -> int:
     recent_live = 0 if a.program else a.recent
     live = [p for p in progs if not p.sealed]
     for p in live:
-        p._busy = p.busy(status)
+        p._busy = p.busy(states)
     _, live_hidden = pick_live(live, recent_live, show_cores)
     if not a.no_reports:                          # hidden live programs are never read: that is the time --recent saves
         asyncio.run(attach_reports([p for p in progs if p not in live_hidden], expand_sealed, {p.core for p in full}))
-    trees = forest(progs, rest, status, expand_sealed, a.report_chars, a.recent_sealed, show_cores,
+    trees = forest(progs, rest, states, expand_sealed, a.report_chars, a.recent_sealed, show_cores,
                    a.show_persisted, show_sids, recent_live)
     if not (a.program or a.no_worktrees) and (wt := worktrees_tree(*worktree_rows(sessions))):
         trees.append(wt)
     print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (a.to_dock and a.quiet):
-        print_text(trees, len(sessions), len(progs), status, total_tracked(progs, rest))
+        print_text(trees, len(sessions), len(progs), states, total_tracked(progs, rest), coverage)
     if not a.to_dock:
         return 0
 
-    busy = sum(1 for v in status.values() if v != "idle")
     live = sum(1 for p in progs if not p.sealed)
+    warn = coverage_note(coverage)
     scope = f" · {', '.join(a.program)}" if a.program else ""
     prefix = PROGRAM_SNAPSHOT_PREFIX if a.program else SNAPSHOT_PREFIX
     root = {
         "name": f"{prefix} program monitoring · {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
-                f"{len(progs) - live} sealed · {len(sessions)} sessions · {busy} busy · "
-                f"${total_tracked(progs, rest):,.2f} total tracked{scope}",
+                f"{len(progs) - live} sealed · {len(sessions)} sessions · {busy_count(states)} · "
+                f"${total_tracked(progs, rest):,.2f} total tracked{scope}" + (" · ⚠️ Meta not whole" if warn else ""),
         "note": ("Generated by `scripts/oc_sessions.py --to-dock` (opencode-companion). **Transitory:** the next run "
                  "deletes this snapshot and writes a fresh one. Never edit it by hand; regenerate it.\n\n"
                  "Kinds: 🎼 conductor · 🔧 worker (OpenCode subagent child) · 🪑 seat (top-level fork doing a worker's "
-                 "job) · 🔥 warm (package base) · 💬 plain session. 🟢 = busy right now. Costs are the server's "
+                 "job) · 🔥 warm (package base) · 💬 plain session. Which program each session belongs to, each "
+                 "program's current Conductor and each session's state (🟢 busy · waiting · idle · ended · UNKNOWN) are "
+                 "Meta's answers, as its index read them at this snapshot. Costs are the server's "
                  "`cost` field (USD); *total tracked* on this row sums every session shown (live and sealed programs "
                  "and unattributed sessions; pruned ones are gone from the server and no longer count). Each "
                  "conductor's `🧾 Workers & seats` child holds every session it started, one "
-                 "section each, with that worker's `🗣️ For the human` report. Design: [ap:HXRRRB]."),
+                 "section each, with that worker's `🗣️ For the human` report. Design: [ap:HXRRRB]."
+                 + (f"\n\n{warn}" if warn else "")),
         "children": [etchable(t) for t in trees],
     }
     return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="scoped" if a.program else "program",

@@ -79,9 +79,13 @@ def socket_core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
-# The derived rung for unstamped history (ruling [ap:72T3YU]): a seat prompt names its worker clause first, then its
-# socket ("then read [ap:S]"), or says "socket … [ap:S]", or "read [ap:S]"; the clause is never taken for the socket.
-PROMPT_SOCKET = (re.compile(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", re.I),
+# The derived rung for unstamped history (ruling [ap:72T3YU]): a seat prompt's own sentence first, "read S and follow
+# it exactly" (an optional "· entry …" between; S an [ap:] handle, or a fan-out candidate's node UUID: the snapshot's
+# socket_of, moved in), whatever pages it names before; then its worker clause and socket ("then read [ap:S]"), or
+# "socket … [ap:S]", or "read [ap:S]"; the clause is never taken for the socket.
+PROMPT_SOCKET = (re.compile(r"\bread\s+(\[ap:[A-Z0-9]+\]|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+                            r"(?:\s*·[^\[\n]*?)?\s+and follow it exactly", re.I),
+                 re.compile(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", re.I),
                  re.compile(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", re.I),
                  re.compile(r"\bread\s+(\[ap:[A-Z0-9]+\])", re.I))
 
@@ -90,7 +94,7 @@ PROMPT_SOCKET = (re.compile(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", re.I),
 #   id=engine-meta@session_socket,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's socket by §4's row (its socket, line and leg): its launch stamp's socket as written (an [ap:] handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names (PROMPT_SOCKET: "then read [ap:S]", "socket … [ap:S]", "read [ap:S]"), marked derived. → (handle or None, derived). The boom's worker accounts read it over the session and messages they hold (oc_view_reports).,
+#   comment=A session's socket by §4's row (its socket, line and leg): its launch stamp's socket as written (an [ap:] handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names (PROMPT_SOCKET: "read S … and follow it exactly" with S an [ap:] handle or a node's UUID, then "then read [ap:S]", "socket … [ap:S]", "read [ap:S]"), marked derived. → (handle or None, derived). The boom's worker accounts and the snapshot read it over the session and messages they hold (oc_view_reports, oc_sessions).,
 # ]
 def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
     """A session's socket (§4 "its socket, line and leg"): its launch stamp's ``socket`` as written (an ``[ap:…]``

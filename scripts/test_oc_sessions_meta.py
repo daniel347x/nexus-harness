@@ -1,0 +1,109 @@
+"""The snapshot on Meta (spec [ap:VXED27] §5 M2 and C7): its programs, members, Conductor now and states are Meta's
+answers, asked of the real Meta on in-memory adapters with its index built ([ap:RVDI86]: never a stubbed answer), from
+async code (``programs_from_meta`` asks Meta on a worker thread: the records adapter's reads run loops of their own)."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import oc_sessions as S
+from test_engine_meta import T0, meta_indexed
+
+P, Q = "[ap:PROGAA]", "[ap:PROGBB]"
+MS = int(T0 * 1000)
+NOTE = ('```yaml\nprogram_interface:\n  seal: null\n  sessions:\n    - number: 1\n      opencode_session_id: ses_c1\n'
+        '      report: "[ap:REPRT1]"\n    - number: 2\n      opencode_session_id: ses_c2\n```\n')
+
+
+def oc(sid, *, title=None, parent=None, minute=0, **metadata):
+    s = {"id": sid, "title": title or sid, "time": {"created": MS + minute * 60_000, "updated": MS + minute * 60_000},
+         "cost": 0.5, "metadata": metadata}
+    return {**s, "parentID": parent} if parent else s
+
+
+SESSIONS = [
+    oc("ses_c1", title=f"{P}-001 · Demo", minute=1),                       # registry -001 (its report pointer)
+    oc("ses_w", parent="ses_c1", minute=2),                                # a subagent worker of -001
+    oc("ses_seat", minute=3, program=P, kind="seat", conductor_n=1, socket="[ap:SOCK01]"),
+    oc("ses_h", minute=4, program=P, kind="helper", parent_seat="ses_seat", socket="[ap:HELP01]"),
+    oc("ses_title", title=f"{P}-001 ▸ seat · ask", minute=5),              # a seat named by its title alone
+    oc("ses_q", minute=6, program=Q, kind="seat"),                         # Q: known by its sessions, never its root
+    oc("ses_probe01", title="probe · one", minute=7),                            # no program: Unattributed
+]
+# -002 is bound to ses_c2, which is no longer on the server: Meta's Conductor now is none (C7 named -002, the highest)
+ROOTS = {P: {"name": f"{P} 🧪 Demo program #prog-root", "note": NOTE,
+             "registry": [{"number": 1, "opencode_session_id": "ses_c1"},
+                          {"number": 2, "opencode_session_id": "ses_c2"}]}}
+
+
+class WF:
+    """The snapshot's own root read: name, #oc-persist and the Conductor Report pointers."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def read_note(self, handle):
+        if handle != P:
+            raise LookupError(f"no root {handle}")
+        return f"[name: not editable] {P} 🧪 Demo program #prog-root #oc-persist", NOTE
+
+
+@pytest.fixture
+def snapshot(monkeypatch):
+    monkeypatch.setattr(S, "Workflowy", WF)
+    monkeypatch.setattr(S, "_account_session", lambda s: s)
+    import oc_seal_ledger
+    monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
+
+    def run(meta, only=None):
+        return asyncio.run(S.programs_from_meta(SESSIONS, only, meta=meta))
+    return run
+
+
+def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot):
+    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    progs, rest, states, coverage = snapshot(meta)
+    by = {p.handle: p for p in progs}
+    assert set(by) == {P, Q} and [s["id"] for s in rest] == ["ses_probe01"]
+    p = by[P]
+    # its Conductor now is Meta's (the newest bound row's session is gone: none), never C7's highest number (-002)
+    assert p.conductor is None and S.current(p) == "no current Conductor" and "current -002" not in S.program_row(p, states)
+    assert (p.name, p.persisted, p.report_of_n) == ("Demo program", True, {1: "[ap:REPRT1]"})
+    # laid out by each member's own links (display only): -001 is its tenure; worker, seat and title seat under it
+    assert list(p.conductors) == [1] and p.conductors[1].sid == "ses_c1" and not p.orphans
+    under = {n.sid: n for n in p.conductors[1].children}
+    assert set(under) == {"ses_w", "ses_seat", "ses_title"} and under["ses_w"].kind == "worker"
+    assert [(h.sid, h.kind) for h in under["ses_seat"].children] == [("ses_h", "helper")]
+    assert states["ses_c1"] == "busy" and states["ses_probe01"] == "idle" and p.busy(states) == 1
+    row = S.program_row(p, states)
+    assert row.startswith("🟢 ") and "· 5 sessions · 1 busy ·" in row and "📌 persisted" in row
+    # Q is known to Meta only by its sessions (its root unread): listed with its member, read on Meta's cold path
+    assert [n.sid for n in by[Q].nodes()] == ["ses_q"] and by[Q].read_error
+    assert S.coverage_note(coverage) == ""
+
+
+def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapshot):
+    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+
+    def down(*_, **__):
+        raise ConnectionError("the server is down")
+    meta.feeds["opencode"].page = down
+    meta.step(T0 + 5)                                       # the keeper's look: OpenCode now silent
+    progs, rest, states, coverage = snapshot(meta)
+    assert {states[s["id"]] for s in SESSIONS} == {"UNKNOWN"}
+    p = next(p for p in progs if p.handle == P)
+    row = S.program_row(p, states)
+    assert row.startswith("❔ ") and "5 UNKNOWN" in row and "idle" not in row
+    assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent since")
+    plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, states)
+    assert plans == [] and "UNKNOWN" in dict(refused)["ses_probe01"]
+
+
+def test_a_named_program_is_shown_alone_with_no_unattributed_group(snapshot):
+    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
+    progs, rest, _, _ = snapshot(meta, ["[ap:PROGAA]"])
+    assert [p.handle for p in progs] == [P] and rest == []

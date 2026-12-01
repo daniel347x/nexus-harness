@@ -123,7 +123,10 @@ def test_sealed_comes_from_the_seal_index_not_the_root_pointer(monkeypatch):
     monkeypatch.setattr(S, "oc_messages", lambda sid: [])
     sessions = [{"id": f"ses_{c.lower()}", "title": f"ses_{c.lower()}", "time": {"created": 1, "updated": 2},
                  "cost": 0, "metadata": {"kind": "seat", "program": f"[ap:{c}]"}} for c in pointers]
-    progs, _ = asyncio.run(S.build_view(sessions))
+    from test_engine_meta import meta_indexed              # the real Meta, its index built over these programs
+    meta = meta_indexed(roots={f"[ap:{c}]": {"name": f"[ap:{c}] Test", "note": "", "registry": []} for c in pointers},
+                        opencode=sessions)
+    progs, _, _, _ = asyncio.run(S.programs_from_meta(sessions, meta=meta))
     by_core = {p.core: p for p in progs}
     assert {c for c, p in by_core.items() if p.sealed} == {"SEALAA", "DOCKSL"}
     assert (by_core["SEALAA"].seal_handle, by_core["SEALAA"].sealed_at) == ("[ap:SEAL0A]", 1_700_000_000_000)

@@ -78,6 +78,59 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0):
     return Meta(Store.memory(), None, feeds=feeds, clock=lambda: now)
 
 
+def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0):
+    """``meta_over``'s real Meta with its index built: the keeper's step run over these facts until every root it can
+    read is indexed (one first-seen root a pass), so ``overview()`` lists the programs and every answer reads the index,
+    as a display reader on the live store does. ``busy``: the OpenCode sessions in the active set at the step."""
+    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now)
+    meta.seats = seats
+    meta.feeds["opencode"].busy = set(busy)
+    for _ in range(len(roots or {}) + 1):
+        assert meta.step(now)["errors"] == []
+    return meta
+
+
+def test_sessions_is_question_one_for_many_at_once_reading_the_holders_and_coverage_once():
+    """``Meta.sessions(ids)`` (M2: the snapshot's states for ~2,700 sessions): each indexed id's answer is
+    ``session(id)``'s, read from the index with the four standing holders read once for the whole batch, never once a
+    session; an id the index does not hold reads UNKNOWN, never idle; ``fresh=True`` reads each backend's busy now
+    (OpenCode's active set, a Claude session by id) and a backend unread now reads UNKNOWN."""
+    import types
+
+    class Seats:
+        reads = 0
+
+        def holder(self, role):
+            Seats.reads += 1
+            return types.SimpleNamespace(session="ses_two") if role == "inbox" else None
+    opencode = [{"id": sid, "title": sid, "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                 "metadata": {"program": P, "kind": "seat"}} for sid in ("ses_one", "ses_two")]
+    meta = meta_indexed(roots={P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE,
+                                   "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}]}},
+                        opencode=opencode, claude=[card(C1, title=f"{P}-001 · Demo")], busy={"ses_two"}, seats=Seats())
+    Seats.reads = 0
+    views = meta.sessions(["ses_one", "ses_two", C1, "ses_never", "ses_one"])
+    assert Seats.reads == 4 and list(views) == ["ses_one", "ses_two", C1, "ses_never"]   # four roles, once
+    assert {sid: v.state.value for sid, v in views.items()} == {"ses_one": "idle", "ses_two": "busy", C1: "idle",
+                                                                "ses_never": "UNKNOWN"}
+    assert views["ses_two"].holds == "the inbox's holder" and views["ses_one"].program == P
+    assert views["ses_never"].place == "UNKNOWN" and views["ses_never"].coverage["index"].startswith("not indexed")
+    assert all(views[sid] == meta.session(sid) for sid in ("ses_one", "ses_two", C1))   # one answer per question
+    meta.feeds["opencode"].busy = {"ses_one"}                                            # turned busy since the step
+    meta.feeds["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    now = meta.sessions(["ses_one", "ses_two", C1], fresh=True)
+    assert [now[s].state.value for s in ("ses_one", "ses_two", C1)] == ["busy", "idle", "busy"]
+    assert now["ses_one"].coverage["opencode"] == "ok: read now" and now[C1].coverage["claude"] == "ok: read now"
+    assert meta.sessions(["ses_one"])["ses_one"].state.value == "idle"                  # the index is untouched
+
+    def down(*_, **__):
+        raise ConnectionError("the server is down")
+    meta.feeds["opencode"].active = down
+    unread = meta.sessions(["ses_one", C1], fresh=True)
+    assert unread["ses_one"].state.value == "UNKNOWN" and unread["ses_one"].coverage["opencode"].startswith("silent")
+    assert unread[C1].state.value == "busy"                                              # Claude was read: known
+
+
 def test_the_five_questions_answer_from_one_place():
     children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
     meta, f, clock = build(children=children)

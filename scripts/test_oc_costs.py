@@ -163,9 +163,13 @@ class RollupTests(unittest.TestCase):
             async def read_note(self, handle):
                 return "[ap:PROGRM] Test", '```yaml\nprogram_interface:\n  seal: null\n  sessions:\n    - number: 1\n      opencode_session_id: ses_c\n```'
 
+        from test_engine_meta import meta_indexed          # the real Meta, its index built over these sessions
+        meta = meta_indexed(roots={"[ap:PROGRM]": {"name": "[ap:PROGRM] Test #prog-root", "note": "",
+                                                   "registry": [{"number": 1, "opencode_session_id": "ses_c"}]}},
+                            opencode=sessions)
         with patch.object(V, "Workflowy", WF), patch.object(V, "oc_messages", side_effect=lambda sid: history[sid]):
-            progs, rest = asyncio.run(V.build_view(sessions))
-            again, _ = asyncio.run(V.build_view(sessions))
+            progs, rest, _, _ = asyncio.run(V.programs_from_meta(sessions, meta=meta))
+            again, _, _, _ = asyncio.run(V.programs_from_meta(sessions, meta=meta))
         self.assertEqual(sessions, before)
         self.assertEqual(len(progs), 1)
         self.assertAlmostEqual(progs[0].cost(), 1.74)
