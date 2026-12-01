@@ -536,15 +536,20 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
 #   id=engine-meta@acting_conductor,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), with the rule's why when there is none (UNKNOWN while an open row's backend cannot be read; nobody home). → (conductor or None, why).,
+#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), with the rule's why when there is none (UNKNOWN while an open row's backend cannot be read, or while the registry itself could not be read: no tenures and its records silent in the view's coverage; nobody home). → (conductor or None, why).,
 # ]
 def acting_conductor(view) -> tuple[dict | None, str]:
     """→ (``{session, number, state}``, "") when the view names a Conductor; else (None, why) from ``conductor_now``
-    over the same tenures: no row bound, no open row live, or UNKNOWN (an open row's backend cannot be read)."""
+    over the same tenures: no row bound, no open row live, or UNKNOWN (an open row's backend cannot be read). A view
+    with no tenures whose records (Workflowy) read silent never read its registry: UNKNOWN, never "no row is bound"."""
     current = getattr(view, "conductor", None)
     if current:
         return dict(current), ""
-    return None, conductor_now(getattr(view, "tenures", None) or ())[1]
+    tenures = getattr(view, "tenures", None) or ()
+    records = str((getattr(view, "coverage", None) or {}).get("workflowy") or "")
+    if not tenures and records.startswith("silent"):
+        return None, f"UNKNOWN: its registry could not be read (Workflowy {records})"
+    return None, conductor_now(tenures)[1]
 
 
 def acting_row(view, rows: list[dict]) -> tuple[dict | None, str]:

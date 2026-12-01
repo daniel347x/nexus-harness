@@ -221,6 +221,21 @@ def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot
 C3 = "cc-55555555-0000-0000-0000-000000000005"
 
 
+def test_a_registry_that_could_not_be_read_is_unknown_never_unbound():
+    """5a of [ap:AATW97], through the real Meta: Workflowy silent on a cold read (no index, so no tenures) never read
+    the registry, so the Conductor a caller may act on is UNKNOWN, never "no registry row is bound"; the same program
+    read with Workflowy answering names its Conductor, and a registry read with no bound row still says so."""
+    roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": _claude_rows((1, C1, "running"))}}
+    claude = [card(C1, title=f"{P}-001 · Demo")]
+    view = meta_over(roots=roots, claude=claude, silent=("records",)).program(P, fresh=True)
+    assert view.coverage["workflowy"].startswith("silent") and view.tenures == () and view.conductor is None
+    found, why = rules.acting_conductor(view)
+    assert found is None and why == ("UNKNOWN: its registry could not be read (Workflowy silent: ConnectionError)")
+    assert rules.acting_conductor(meta_over(roots=roots, claude=claude).program(P, fresh=True))[0]["session"] == C1
+    unbound = meta_over(roots={P: {**roots[P], "registry": [{"number": 1}]}}, claude=claude).program(P, fresh=True)
+    assert rules.acting_conductor(unbound) == (None, "no registry row is bound to a session")
+
+
 def _claude_rows(*rows):
     """Registry rows bound to Claude sessions: (number, session, state)."""
     return [{"number": n, "state": state, "execution": {"backend": "claude", "id": sid}} for n, sid, state in rows]
