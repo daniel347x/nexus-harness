@@ -71,6 +71,14 @@ def program_handle(value):
     return None
 
 
+def socket_core(handle) -> str | None:
+    """The core by which a socket names its sessions, or None. A launch stamps its socket as an ``[ap:…]`` handle (§4
+    "its socket, line and leg"), so only a handle with an AP core names any session by socket; any other (an 8-hex node
+    prefix, a UUID) names none, never every session (``Meta.socket``, ``oc_meta.on_sockets``)."""
+    m = re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(program_handle(handle) or handle or ""))
+    return m.group(1).upper() if m else None
+
+
 def title_program(session):
     if session.get("parentID"):
         return None

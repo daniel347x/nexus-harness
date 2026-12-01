@@ -88,6 +88,7 @@ OPEN_LEGS = ("dispatched", "running")
 ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "waiting": "waiting", "gone": "gone"}
 UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
 ROLES = ("inbox", "allocator", "primary", "watch")
+NO_SOCKET_CORE = "none named: a handle with no [ap:] core names no session by socket (rules.socket_core)"
 _AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)
 
 
@@ -816,7 +817,10 @@ class Meta:
         leg = index.leg(self.store, socket)
         coverage = self._listing(self._coverage())     # its sessions from the index (a read now replaces the backends')
         problems = []
-        on = index.sessions(self.store, socket=_core(socket))
+        core = rules.socket_core(socket)     # no [ap:] core: it names no session by socket, never every session
+        on = index.sessions(self.store, socket=core) if core else []
+        if core is None:
+            coverage = {**coverage, "sessions": NO_SOCKET_CORE}
         if leg is None:
             try:
                 found, read = self.feeds["records"].socket(socket), {"workflowy": "ok: read now"}
@@ -981,7 +985,10 @@ class Meta:
 
     def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
         """The sessions both backends hold on this socket now, judged by the one ladder → (rows, each backend's read:
-        ``ok: read now`` or ``silent: why``)."""
+        ``ok: read now`` or ``silent: why``). A handle with no ``[ap:]`` core names none (``rules.socket_core``): no
+        backend is asked, and the coverage says why."""
+        if rules.socket_core(socket) is None:
+            return [], {"sessions": NO_SOCKET_CORE}
         out, read = [], {}
         for backend in ("claude", "opencode"):
             try:

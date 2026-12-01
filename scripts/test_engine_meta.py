@@ -512,6 +512,34 @@ def test_a_handle_whose_sources_are_silent_answers_with_its_coverage_never_no_su
         meta_over().socket("[ap:NOPE02]")
 
 
+def test_a_handle_with_no_ap_core_names_no_session_by_socket_never_every_one():
+    """[ap:72T3YU] item 2 (Leg 5's spec point 1), through the real Meta: a socket handle with no ``[ap:]`` core (an 8-hex
+    node prefix, as telemetry's handles are) names no session by socket, on the index and on the fresh read: an empty
+    list with its coverage saying why, never every session the index holds, and no backend is asked (a stamp whose
+    socket is that bare text names nothing); an ``[ap:]`` handle still names its own; ``oc_meta.on_sockets`` (on its
+    worker thread) asks only a handle that can name any."""
+    import oc_meta
+    node = "3f3754e2"
+    meta, f, _ = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True))
+    meta.step(T0)
+    assert {r["id"] for r in index.sessions(meta.store)} == {C1, W1}
+    f["records"].sockets[f"[ap:{node}]"] = {"name": "a node read by its 8-hex handle", "note": ""}  # Memory's key
+    view = meta.socket(node)
+    assert view.sessions == () and view.coverage["sessions"].startswith("none named: a handle with no [ap:] core")
+    assert [s.id for s in meta.socket("[ap:SOCK01]").sessions] == [W1]
+    assert oc_meta.on_sockets([node, "[ap:SOCK01]"], meta=meta) == ({W1}, [])
+    fresh = meta_over(claude=[card(H1, socket=node), card(W1, socket="[ap:SOCK01]")])
+    fresh.feeds["records"].sockets[f"[ap:{node}]"] = {"name": "the same node", "note": ""}
+    view = fresh.socket(node)
+    assert view.sessions == () and view.coverage["sessions"].startswith("none named")
+    assert "claude" not in view.coverage or not view.coverage["claude"].startswith("ok: read now")   # never asked
+    assert [s.id for s in fresh.socket("[ap:SOCK01]").sessions] == [W1]
+    assert rules.socket_core(node) is None and rules.socket_core(f"{node}-0000-0000-0000-000000000000") is None
+    assert rules.socket_core("[ap:sock01]") == rules.socket_core("SOCK01") == "SOCK01"
+
+
 def test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))

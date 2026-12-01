@@ -91,10 +91,10 @@ def members(handles, *, meta=None) -> tuple[set, list]:
 def on_sockets(handles, *, meta=None) -> tuple[set, list]:
     """(the ids of every session ever on these sockets, ``[[handle], …]`` for each socket Meta could not answer whole)
     from ``meta`` (default: ``open_meta()``), on a worker thread. Only an ``[ap:…]`` handle names a socket's sessions
-    (every launch stamps its socket so): any other handle has none here, never every session (``Meta.socket`` reads a
-    handle with no AP core unfiltered, a Meta defect this keeps out of the readers)."""
-    from engine.meta.rules import program_handle
-    return _gather([h for h in handles if str(program_handle(h) or "").startswith("[ap:")], meta, "socket")
+    (``rules.socket_core``, the rule ``Meta.socket`` answers by): any other handle has none, so it is not asked (its
+    answer would cost a records read for no session)."""
+    from engine.meta.rules import socket_core
+    return _gather([h for h in handles if socket_core(h)], meta, "socket")
 
 
 def _gather(handles, meta, question: str) -> tuple[set, list]:
