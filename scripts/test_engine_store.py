@@ -330,6 +330,42 @@ def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
         assert _open_under(folder.resolve()) == []
 
 
+def test_a_reader_opened_on_one_thread_reads_on_every_other_and_refuses_every_write(tmp_path):
+    """Store.reader (oc.sh meta, meta compare) takes the store's one lock and check_same_thread=False, as __init__ does
+    (the integration fix in ed0cc101, [ap:351PB2]): opened on one thread, it reads on another and on an
+    asyncio.to_thread executor, and stays read-only on each of them."""
+    path = tmp_path / "engine" / FILE_NAME
+    with Store.open(path) as live:
+        live.schema("sb.t", ["CREATE TABLE sb_t(v TEXT)"])
+        with live.write("sb") as tx:
+            tx.execute("INSERT INTO sb_t(v) VALUES ('kept')")
+    reader = on_another_thread(lambda: Store.reader(path))
+
+    def rows():
+        return [r["v"] for r in reader.read("SELECT v FROM sb_t")]
+
+    def refused() -> list[str]:
+        said = []
+        with pytest.raises(WriteRefused) as caught:
+            with reader.write("sb") as tx:
+                tx.execute("INSERT INTO sb_t(v) VALUES ('written')")
+        said.append(str(caught.value))
+        with pytest.raises(WriteRefused) as caught:
+            reader.read("UPDATE sb_t SET v='changed'")
+        said.append(str(caught.value))
+        return said
+
+    assert rows() == ["kept"]                                          # the test's own thread
+    assert on_another_thread(rows) == ["kept"]                         # a third thread
+    assert asyncio.run(asyncio.to_thread(rows)) == ["kept"]            # an executor, as oc_managers reads
+    said = asyncio.run(asyncio.to_thread(refused))
+    assert "read-only store" in said[0] and "read() never writes" in said[1]
+    assert on_another_thread(refused)
+    on_another_thread(reader.close)                                    # closed from yet another thread
+    with Store.open(path) as live:
+        assert [r["v"] for r in live.read("SELECT v FROM sb_t")] == ["kept"]   # nothing was written
+
+
 def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
     """One connection, one transaction at a time: a write begun on another thread while this one is open waits for its
     end (as another process's write does), never nests into it (rolled back with it, though its own block ended
