@@ -665,7 +665,7 @@ def program_row(p: Program, states: dict[str, str]) -> str:
     part), their states as Meta reads them, last activity and cost."""
     b, u = p.busy(states), p.unknown(states)
     dot = "🟢" if b else ("🔒" if p.sealed else ("❔" if u else "⚪"))
-    state = " · ".join(x for x in (f"{b} busy" if b else "", f"{u} UNKNOWN" if u else "")) or "idle"
+    state = " · ".join(x for x in (f"{b} busy" if b else "", f"{u} UNKNOWN" if u else "") if x) or "idle"
     count = (f"at least {p.count()} sessions, unread: {', '.join(p.unread)}" if p.unread else f"{p.count()} sessions")
     sealed = f" · sealed {seal_date_txt(p)}" if p.sealed else ""
     sealed += " · 📌 persisted" if p.persisted else ""

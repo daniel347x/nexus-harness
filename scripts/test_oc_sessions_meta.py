@@ -80,7 +80,7 @@ def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot)
     assert [(h.sid, h.kind) for h in under["ses_seat"].children] == [("ses_h", "helper")]
     assert states["ses_c1"] == "busy" and states["ses_probe01"] == "idle" and p.busy(states) == 1
     row = S.program_row(p, states)
-    assert row.startswith("🟢 ") and "· 5 sessions · 1 busy ·" in row and "📌 persisted" in row
+    assert row.startswith("🟢 ") and "· 5 sessions · 1 busy · last " in row and "📌 persisted" in row
     # Q is known to Meta only by its sessions (its root unread): listed with its member, read on Meta's cold path
     assert [n.sid for n in by[Q].nodes()] == ["ses_q"] and by[Q].read_error
     assert S.coverage_note(coverage) == ""
@@ -97,7 +97,8 @@ def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapsh
     assert {states[s["id"]] for s in SESSIONS} == {"UNKNOWN"}
     p = next(p for p in progs if p.handle == P)
     row = S.program_row(p, states)
-    assert row.startswith("❔ ") and "5 UNKNOWN" in row and "idle" not in row
+    assert row.startswith("❔ ") and "idle" not in row            # a lower bound, its Conductor UNKNOWN: never a pick
+    assert "· current UNKNOWN · at least 5 sessions, unread: opencode · 5 UNKNOWN · last " in row
     assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent since")
     plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, states)
     assert plans == [] and "UNKNOWN" in dict(refused)["ses_probe01"]
