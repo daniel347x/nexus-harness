@@ -111,13 +111,15 @@ def arm(eid, *, host, program=None, owner=None, fork=None, root=None, now=None,
         old = _read(path)
         if automatic and old.get("reason") == "released by owner":
             return old
+        if automatic and old.get("max_age"):
+            max_age = old["max_age"]
         forks = list(old.get("forks") or [])
         if fork and fork not in forks:
             forks.append(fork)
         row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
                "program": program or old.get("program"), "owner": owner or old.get("owner"),
                "active": True, "reason": "retained for future forks", "used_at": now,
-               "expires_at": now + max_age, "interval": INTERVAL, "forks": forks}
+               "expires_at": now + max_age, "max_age": max_age, "interval": INTERVAL, "forks": forks}
         # Registration is not proof of a cache hit. First actual call evidence replaces this initial clock.
         row.setdefault("registered_at", now)
         _write(path, row)

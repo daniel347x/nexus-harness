@@ -159,6 +159,13 @@ def test_owner_release_is_sticky_and_real_use_alone_renews_the_horizon(tmp_path,
     assert not sender[0]
 
 
+def test_real_fork_use_preserves_the_owners_explicit_maximum_age(tmp_path):
+    host = Host()
+    warm.arm(BASE, root=tmp_path, host=host, now=100, max_age=600)
+    row = warm.arm(BASE, root=tmp_path, host=host, now=200, automatic=True, fork=FORK)
+    assert row["expires_at"] == 800 and row["max_age"] == 600
+
+
 @pytest.mark.parametrize("same_route", [True, False])
 def test_real_fork_reads_refresh_only_the_matching_login_model_and_route(tmp_path, sender, same_route):
     child = record()
