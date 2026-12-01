@@ -939,7 +939,7 @@ class _Projector:
     #   id=opc@projector._Projector.open,
     #   slice_labels=opc-rows,opc-claude-restart,
     #   kind=ast,
-    #   comment=Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1): a few rows_meta keys and the store's sequence, never a whole-file read. A file of another store, schema or store_epoch, not in WAL mode, or ahead of its store (W2 c: its newest projected event past the store's newest, or another event at its mark) is set aside, never deleted, and made again. A kept file's quick_check starts beside the passes (_Check); a new one starts the rebuild walk; the start walk reads the sets' statuses beside them too.,
+    #   comment=Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1): a few rows_meta keys and the store's sequence, never a whole-file read. A file of another store, schema or store_epoch, not in WAL mode, or ahead of its store (W2 c: its newest projected event past the store's newest, or another event at its mark) is set aside, never deleted, and made again. A kept file's quick_check starts beside the passes (_Check); a new one starts the rebuild walk; the start walk reads the sets' statuses beside them too. Every open is a fresh connection, so the carried store data_version is dropped: the idle wake always runs one pass before it trusts the per-connection counter again.,
     # ]
     def open(self):
         """Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1, WorkOrder [ap:P6XFH2] W1):
@@ -951,7 +951,10 @@ class _Projector:
         A kept file's whole-file check (R1.3's quick_check) starts beside the passes (:class:`_Check`); its sets'
         statuses, the sets it continues and the ones it deletes come from the start walk, beside them too. A new file
         starts the rebuild walk (W2 a): every conversation with events and a set in neither file is made again.
-        Forget requests not yet confirmed are kept, and so is a check of this same file (a reopen after a failed pass)."""
+        Forget requests not yet confirmed are kept, and so is a check of this same file (a reopen after a failed pass).
+        Every open installs a fresh connection, and ``PRAGMA store.data_version`` is per-connection: the value carried
+        from the closed one is dropped, so the idle wake runs one pass before it trusts the counter again — a store
+        commit that landed while the file was replaced is never invisible."""
         started = time.monotonic()
         try:
             current = os.stat(self.path).st_ino
@@ -977,6 +980,7 @@ class _Projector:
         if made:
             db = self._make(identity, epoch)
         self.db, self.inode = db, os.stat(self.path).st_ino
+        self.data_version = None  # a new connection every open: data_version is per-connection, so changed() wakes once
         self.store = _stand_in(self.root, db, identity)
         self.shim = _Shim(self.store)
         meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
