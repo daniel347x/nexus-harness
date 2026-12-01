@@ -1059,6 +1059,35 @@ const glimpseView = (() => {
     const again = history?.sync();
     return again ? renderEntry(again) : Promise.resolve(false);
   }
+  // @beacon[
+  //   id=opc-pane@glimpseReturnPoint,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Captures one plain-data return point for the surrounding frame host: the existing trail, held reply, render options and reading position; no document, window, callback or second navigation history is retained.,
+  // ]
+  function returnPoint() {
+    const controls = Object.fromEntries(['headings', 'archives', 'sort', 'direction', 'recent'].map(id =>
+      [id, ['headings', 'archives'].includes(id) ? $(id).checked : $(id).value]));
+    return JSON.parse(JSON.stringify({trail: history.snapshot(), held: state.held, view: state.view, how: state.how,
+      headingsChoice: state.headingsChoice, controls, rowsAll: state.rowsAll, rowsOpen: $('rows-box').open,
+      full: !state.rest, top: $('scroll').scrollTop, left: $('scroll').scrollLeft, rowsTop: $('rows').scrollTop}));
+  }
+  // Restore through the existing painters, not a new render request: Back works even while the daemon is unavailable.
+  async function restorePoint(point) {
+    const seq = ++state.seq;
+    history.restore(point.trail);
+    state.held = point.held; state.selection = point.held?.selection || null;
+    state.current = point.held ? {selection: point.held.selection, request: point.held.request} : null;
+    state.view = point.view; state.how = point.how; state.headingsChoice = point.headingsChoice; state.rowsAll = point.rowsAll;
+    for (const [id, value] of Object.entries(point.controls)) {
+      if (typeof value === 'boolean') $(id).checked = value; else $(id).value = value;
+    }
+    $('rows-box').open = point.rowsOpen;
+    await paintHeld(); paintRows();
+    if (point.full) await showAll();
+    if (seq !== state.seq) return;
+    $('scroll').scrollTop = point.top; $('scroll').scrollLeft = point.left; $('rows').scrollTop = point.rowsTop;
+  }
   // A handle tapped on this page (handle-links.js): in Boom's sheet a fresh root (fromBoom); in the root's pop-up a new
   // root (its card's session the active one; the root's own handle just shows the root again), anywhere else in View a new entry.
   function openFromPage(handle, context = null) {
@@ -1322,7 +1351,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: Boom's full-frame sheet (openBoom, its component mounted on first open), the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
+    //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: Boom's full-frame sheet (openBoom, its component mounted on first open), the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. The surrounding host's one report-return point restores the held document and reading place first; otherwise a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL renders a fresh root, or the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1389,7 +1418,9 @@ const glimpseView = (() => {
     });
     showFind(); showStatus(); applySplits();
     const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
-    if (asked?.get('handle')) {
+    const returning = aroundFn('opcTakeViewReturn')?.(window.frameElement);
+    if (returning) void restorePoint(returning);
+    else if (asked?.get('handle')) {
       const origin = {from: asked.get('from') || 'outside'};
       for (const k of ['active', 'where']) if (asked.get(k)) origin[k] = asked.get(k);
       try { const turn = JSON.parse(asked.get('turn') || 'null'); if (turn && typeof turn === 'object') origin.turn = turn; } catch (_) { /* no turn */ }
@@ -1399,7 +1430,7 @@ const glimpseView = (() => {
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
-    renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
+    renderHandle, openHandle, openFromPage, resume, returnPoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, findWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;

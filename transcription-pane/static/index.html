@@ -308,7 +308,7 @@
   <!-- OpenCode mode has no conversation column: View opens as a sheet over this pane (loaded on first use), with Close.
        Claude mode opens View in its own pane right of the conversation instead (sessions.html). -->
   <section id="view-sheet" role="dialog" aria-modal="true" aria-label="View" hidden>
-    <div class="view-sheet-head"><strong>📄 View</strong><span class="dim small">dictation stays as it is</span><span class="spacer"></span><button id="view-sheet-close" type="button" class="mini">Close</button></div>
+    <div class="view-sheet-head view-frame-title"><strong>📄 View</strong><button type="button" data-view-back="desktop-view-frame" title="Return to the View you were reading" hidden>← Back</button><span class="dim small">dictation stays as it is</span><span class="spacer"></span><button id="view-sheet-close" type="button" class="mini">Close</button></div>
     <iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe>
   </section>
   <!-- 📊 Tokens, docked (app.js tokensDock; style.css #tokens-dock): a band across the bottom under every pane, in either mode,
@@ -321,6 +321,7 @@
     <iframe id="tokens-frame" title="Tokens: where every subscription's tokens go"></iframe>
   </section>
 
+  <link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
   <script src="structure-pass.js"></script>

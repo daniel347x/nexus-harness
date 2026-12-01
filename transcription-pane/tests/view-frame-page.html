@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>The actual View page over inert transport</title>
+<script>
+(async () => {
+  const base = new URL('../static/', location.href);
+  let html = await fetch(new URL('glimpse.html', base)).then(r => r.text());
+  const mock = `
+    window.fetch = (...args) => top.viewBackFixture.transport(...args);
+    addEventListener('error', e => top.viewBackFixture.errors.push(e.message));
+    addEventListener('unhandledrejection', e => top.viewBackFixture.errors.push(String(e.reason?.stack || e.reason)));
+  `;
+  html = html.replace('<script>', () => '<script>' + mock + '<' + '/script><script>')
+    .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g, (_, attr, file) => attr + '="' + new URL(file, base) + '"');
+  document.open(); document.write(html); document.close();
+})();
+</script>

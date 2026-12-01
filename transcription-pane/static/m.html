@@ -158,6 +158,7 @@
         </section>
         <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
         <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
+          <div class="view-frame-title" data-view-back-bar hidden><span>View</span><button type="button" data-view-back="m-glimpse-frame" title="Return to the View you were reading" hidden>← Back to View</button></div>
           <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)" allow="fullscreen"></iframe>
         </section>
         <section id="m-context" aria-label="Context and allotments" hidden>
@@ -435,5 +436,6 @@
   <script src="/help-content.js"></script>
   <script src="/help.js"></script>
   <script src="/tokens-open.js"></script>
+<link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
 </body>
 </html>

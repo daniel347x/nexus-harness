@@ -1,0 +1,16 @@
+/* View's way back belongs to the host, outside the frame that a report navigates. */
+.view-frame-title {
+  flex: none; display: flex; align-items: center; gap: 8px; padding: 3px 8px 2px;
+  border-bottom: 1px solid rgba(255,187,0,.45); color: #ffbb00;
+  font: 800 11px/14px system-ui, -apple-system, "Segoe UI", sans-serif;
+  letter-spacing: .09em; text-transform: uppercase;
+}
+[data-view-back] {
+  margin: 0 0 0 8px; padding: 0 4px; min-height: 0; border: 1px solid currentColor; border-radius: 3px;
+  color: #ffbb00; background: transparent; font: inherit; line-height: 12px; letter-spacing: 0;
+  text-transform: none; vertical-align: top; cursor: pointer;
+}
+[data-view-back]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+[data-view-back][hidden], [data-view-back-bar][hidden] { display: none; }
+#m-glimpse > .view-frame-title { justify-content: space-between; }
+#m-glimpse [data-view-back] { min-height: 44px; padding: 4px 10px; font-size: 14px; }

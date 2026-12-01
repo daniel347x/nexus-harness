@@ -4256,6 +4256,13 @@ header's sixth pane toggle), in OpenCode mode as a sheet over the pane with **Cl
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
+- **Back from an HTML report:** a report link still opens inside View. Once the frame leaves View, **← Back**
+  appears in the desktop's yellow View title bar (also in OpenCode mode's sheet); the phone shows **← Back to View**
+  above the report. It returns to the document, inner-history cursor, render options and reading position left behind,
+  without a new daemon render. The host keeps one temporary return point in memory (`static/view-frame.js`,
+  `glimpse.js` `returnPoint` / `restorePoint`, the existing `view-history.js` snapshot); it reads no cross-origin history,
+  changes no links and creates no report catalogue or persistent store. A later departure replaces that one point.
+  Reload the desktop App and `/m` to activate these browser assets; no server restart.
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
   up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).

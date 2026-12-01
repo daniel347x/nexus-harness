@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Owns View's inner history shared Recent roots saved views and name-first header. Saved note callers send text only while intentional trail saves and Undo carry whole:true through the same kind; no editor or retry owner changes. Saved doors keep their opening-only mode; Recent-root editors retain queued ACK settlement and cards keep whole Markdown notes with 256-character name/description cuts.,
+    //   comment=Owns View's inner history shared Recent roots saved views and name-first header; snapshot and restore also carry the same trail through a report's frame navigation without a new history store. Saved note callers send text only while intentional trail saves and Undo carry whole:true through the same kind; no editor or retry owner changes. Saved doors keep their opening-only mode; Recent-root editors retain queued ACK settlement and cards keep whole Markdown notes with 256-character name/description cuts.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -176,10 +176,11 @@ const opcViewHistory = (() => {
     const root = () => state.entries[0] || null, current = () => state.entries[state.cursor] || null;
     // ---- storage: bounded, validated on the way in; a failure only costs the history, never the page
     const wire = e => ({...e, lookup: e.lookup === 'pending' ? 'pending' : e.lookup || null});
+    const snapshot = () => ({v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(wire)});
     function save() {
       const store = storage(); if (!store || !storageKey) return;
       try {
-        const data = {v: VERSION, n: state.n, cursor: state.cursor, entries: state.entries.map(wire)};
+        const data = snapshot();
         let text = JSON.stringify(data);
         while (text.length > STORE_MAX && data.entries.length > 2) { data.entries.splice(1, 1); data.cursor = Math.max(0, data.cursor - 1); text = JSON.stringify(data); }
         store.setItem(storageKey, text); state.stored = text;
@@ -198,10 +199,10 @@ const opcViewHistory = (() => {
       return {...out, root: true, kind: turn ? 'turn' : position ? position.kind : 'node', from: str(e.from, 20) || 'outside', where: str(e.where, 40), active: str(e.active, 120),
         position, turn, lookup: e.lookup === 'pending' ? 'pending' : position || e.lookup === 'done' ? 'done' : null};
     }
-    function load() {
+    function load(data = null) {
       try {
-        const raw = storage()?.getItem(storageKey); state.stored = raw ?? null; if (!raw) return false;
-        const data = JSON.parse(raw);
+        const raw = data ? null : storage()?.getItem(storageKey); state.stored = raw ?? null;
+        if (!data) { if (!raw) return false; data = JSON.parse(raw); }
         if (!data || data.v !== VERSION || !Array.isArray(data.entries) || !data.entries.length) return false;
         const entries = data.entries.slice(0, MAX_ENTRIES).map((e, i) => cleanEntry(e, i === 0));
         if (entries.some(e => !e)) return false;
@@ -276,8 +277,9 @@ const opcViewHistory = (() => {
       }
       save(); queueSave(); paint(); scheduleDescriptions();
     }
-    function restore() {
-      if (!load()) return null;
+    function restore(trail = null) {
+      if (!load(trail)) return null;
+      if (trail) save();
       const first = root();
       if (first && !first.selection && first.lookup === 'pending') lookup(first);
       paint();
@@ -1347,7 +1349,7 @@ const opcViewHistory = (() => {
       const first = root(), key = first ? rootKey(first) : null;
       if (key && outer.status === 'ready' && !outer.visiting && !outer.list.some(c => c.key === key)) { outer.pending = true; void flushSave(); }
     }
-    return {state, outer, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, restore, sync, current, root, openRoot, openSheet, closeAll,
+    return {state, outer, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, snapshot, restore, sync, current, root, openRoot, openSheet, closeAll,
       inPosition: node => !!node?.closest?.('#g-pos'), positionSession: node => node?.closest?.('[data-pos-id]')?.dataset.posId || null, paint,
       startOuter, readOuter, flushOuter: keepalive => flushSave(keepalive), openRoots, closeRoots, selectRoot: select, saveNote, startNote, cards, settled: () => outer.chain,
       saved: {star: starRoot, save: saveView, unstar: unstarSaved, undo: undoUnstar, open: openSaved, note: noteSaved, cards: savedCards, show: setShow, views},

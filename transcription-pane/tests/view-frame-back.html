@@ -1,0 +1,117 @@
+<!doctype html><meta charset="utf-8"><title>View return from real cross-origin frame navigation</title>
+<style>body{margin:0}#host{width:1400px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="host" title="The actual View host"></iframe><pre id="results">running…</pre>
+<script src="view-roots-fake.js"></script>
+<script>
+(async () => {
+  const checks = [], check = (name, passed, detail = null) => checks.push({name, passed: !!passed, detail});
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, name) => { for (let i = 0; i < 1000; i++) { if (fn()) return; await sleep(10); } throw Error(name); };
+  const report = new URL('view-frame-report.html', location.href); report.hostname = 'localhost';
+  const fx = window.viewBackFixture = {errors: [], renders: [], reports: [], roots: viewRootsFake(), failRender: false};
+  const json = (status, body) => new Response(JSON.stringify(body), {status});
+  fx.transport = async (url, init = {}) => {
+    const u = new URL(url, location.href), body = init.body ? JSON.parse(init.body) : null;
+    if (!u.pathname.startsWith('/api/')) return fetch(url, init);
+    if (u.pathname === '/api/glimpse/catalog') return json(200, {docks: [], groups: [], errors: []});
+    if (u.pathname === '/api/marks/view-roots') {
+      const r = fx.roots.mark(init.method || 'GET', u.searchParams, body); return json(r.status, r.body);
+    }
+    if (u.pathname === '/api/glimpse/render') {
+      fx.renders.push(body);
+      if (fx.failRender) return json(502, {error: 'The daemon is unavailable while the report is open.'});
+      const handle = body.value.node || body.value.subtree || 'spec';
+      const markdown = '# ' + handle + ' · Return fixture\n\n' +
+        Array.from({length: 240}, (_, i) => 'Paragraph ' + i + ': a long document keeps its reading place.').join('\n\n') +
+        '\n\n[Read the HTML report](' + report + ')\n\nEnd of document.';
+      return json(200, {markdown, bytes: markdown.length, renderedAt: '2026-12-01T08:00:00Z', request: body, rows: []});
+    }
+    return json(404, {status: 'missing', error: 'This fixture has no live API.'});
+  };
+  addEventListener('message', e => { if (e.data?.type === 'view back fixture report') fx.reports.push(e.data.url); });
+  const host = document.getElementById('host'), base = new URL('../static/', location.href);
+  try {
+    for (const [page, frameId, containerId] of [
+      ['sessions.html', 'desktop-view-frame', 'desktop-view'],
+      ['index.html', 'desktop-view-frame', 'view-sheet'],
+      ['m.html', 'm-glimpse-frame', 'm-glimpse']
+    ]) {
+      fx.failRender = false;
+      let html = await fetch(new URL(page, base)).then(r => r.text());
+      // Keep the actual host markup, styles and return controller. The unrelated conversation and composer
+      // scripts are outside this fixture; desktop-view.html independently exercises their real owners.
+      html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, script => /src="\/view-frame\.js"/.test(script) ? script : '')
+        .replace(/(src|href)="\/([^"]+)"/g, (_, attr, file) => attr + '="' + new URL(file, base) + '"')
+        .replace('</head>', '<style>html,body{height:100%}#desktop-view,#view-sheet,#m-glimpse{min-height:650px}</style></head>');
+      const ready = new Promise(r => host.onload = r); host.srcdoc = html; await ready;
+      const w = host.contentWindow, d = w.document, frame = d.getElementById(frameId), box = d.getElementById(containerId);
+      d.documentElement.classList.add('view-on'); box.hidden = false;
+      if (page === 'm.html') { host.style.width = '390px'; d.body.dataset.view = 'glimpse'; }
+      else host.style.width = '1400px';
+      // Only the pane server's /glimpse.html static alias is adapted. The frame really navigates, and the
+      // ordinary report link is never intercepted or rewritten.
+      const nativeSrc = Object.getOwnPropertyDescriptor(w.HTMLIFrameElement.prototype, 'src');
+      Object.defineProperty(frame, 'src', {configurable: true, get() { return nativeSrc.get.call(frame); }, set(value) {
+        const u = new URL(value, location.href);
+        nativeSrc.set.call(frame, u.pathname === '/glimpse.html'
+          ? new URL('view-frame-page.html' + u.search + u.hash, location.href).href : value);
+      }});
+      frame.src = '/glimpse.html?handle=ROOTAA';
+      await until(() => frame.contentWindow?.opcGlimpseView?.state.held, page + ' first View');
+      let vw = frame.contentWindow, api = vw.opcGlimpseView;
+      await api.openHandle('ROOTBB', 'node', {from: 'view'});
+      await api.openHandle('ROOTCC', 'node', {from: 'view'});
+      await api.history().back(); // Keep a forward entry as well as the root and current entry.
+      await api.render({...api.state.held.selection, focus: {uuid: 'fixture focus'}},
+        {...api.state.current.request, options: {headings_only: false, include_archives: true, sort_by: 'modified', sort_direction: 'desc'}});
+      await api.showAll();
+      const scroll = vw.document.getElementById('g-scroll');
+      scroll.scrollTop = scroll.scrollHeight - scroll.clientHeight - 8;
+      await sleep(50);
+      const before = {top: scroll.scrollTop, markdown: api.state.held.markdown, request: JSON.stringify(api.state.current.request),
+        entries: api.history().state.entries.map(e => e.handle), cursor: api.history().state.cursor};
+      const link = vw.document.querySelector('#g-doc a[href="' + report.href + '"]');
+      check(page + ': the shared renderer leaves the report link in this frame', !!link && (!link.target || link.target === '_self'), link?.outerHTML);
+      const reportsAt = fx.reports.length;
+      link.click();
+      await until(() => fx.reports.length > reportsAt, page + ' cross-origin report');
+      let inaccessible = false; try { void frame.contentWindow.document; } catch (_) { inaccessible = true; }
+      check(page + ': the report replaces View and the host cannot read its history or document', inaccessible && host.contentWindow === w, fx.reports.at(-1));
+      const back = box.querySelector('[data-view-back]');
+      check(page + ': the way back is outside the navigated frame', !!back && !back.hidden && back.getClientRects().length > 0);
+      if (!back) continue; // Before-fix evidence still confirms the trap on all three actual hosts.
+      // A deeper report URL must not replace the one remembered View. This message is test-only; product code
+      // neither messages nor reads the cross-origin report.
+      frame.src = report.href + '?next=1';
+      await until(() => fx.reports.length > reportsAt + 1, page + ' second report');
+      // A different View sharing desktop storage must not change this frame's return point.
+      w.localStorage.removeItem('pane_view_history_v1:desktop');
+      w.localStorage.removeItem('pane_view_history_v1:phone');
+      const rendersAt = fx.renders.length; fx.failRender = true;
+      back.click();
+      await until(() => { try { return !!frame.contentWindow?.opcGlimpseView?.state.held; } catch (_) { return false; } }, page + ' return to View');
+      vw = frame.contentWindow; api = vw.opcGlimpseView;
+      await until(() => back.hidden && Math.abs(vw.document.getElementById('g-scroll').scrollTop - before.top) < 2, page + ' reading place');
+      check(page + ': Back restores the same document, focus, options, trail, cursor and reading place without a daemon render',
+        api.state.held.markdown === before.markdown && JSON.stringify(api.state.current.request) === before.request &&
+        JSON.stringify(api.history().state.entries.map(e => e.handle)) === JSON.stringify(before.entries) &&
+        api.history().state.cursor === before.cursor && fx.renders.length === rendersAt);
+      check(page + ': Back is in the yellow View title bar', !!back.closest('.pane-title,.view-sheet-head,.view-frame-title'));
+      fx.failRender = false;
+      await api.history().forward();
+      check(page + ': the existing inner Forward still works', api.history().current().handle === 'ROOTCC');
+      await api.openHandle('ROOTDD');
+      const againAt = fx.reports.length;
+      vw.document.querySelector('#g-doc a[href="' + report.href + '"]').click();
+      await until(() => fx.reports.length > againAt && !back.hidden, page + ' repeated report');
+      back.click();
+      await until(() => { try { return frame.contentWindow?.opcGlimpseView?.history()?.current()?.handle === 'ROOTDD'; } catch (_) { return false; } }, page + ' fresh return point');
+      check(page + ': a later departure remembers the later View rather than the first URL', true);
+    }
+    check('all hosts: no product errors', fx.errors.length === 0, fx.errors);
+  } catch (e) { check('fixture completed: ' + e.message, false, e.stack); }
+  window.testResults = {passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks};
+  document.body.dataset.testPassed = String(!testResults.failed);
+  document.getElementById('results').textContent = JSON.stringify(testResults, null, 2);
+})();
+</script>

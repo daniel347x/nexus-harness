@@ -1,0 +1,5 @@
+<!doctype html><meta charset="utf-8"><title>A report on another origin</title>
+<h1>HTML report inside View</h1>
+<p>The browser followed the document's ordinary link, in the same frame.</p>
+<a id="next" href="?next=1">Read another report</a>
+<script>top.postMessage({type: 'view back fixture report', url: location.href}, '*');</script>
