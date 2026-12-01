@@ -429,7 +429,7 @@ def test_the_live_checker_asks_for_one_id_never_the_whole_inventory(monkeypatch)
     assert not whole_reads(host)
     monkeypatch.setattr(oc_claude, "connect", absent)
     unknown = oc_common.claude_live_checker()
-    assert unknown(gone) and unknown(rows[0]["execution_id"])   # UNKNOWN: every id stays live, never 'gone'
+    assert unknown(gone) is None and unknown(rows[0]["execution_id"]) is None   # UNKNOWN: never live, never 'gone'
 
 
 # ------------------------------------------------------------------------------------ doorbells

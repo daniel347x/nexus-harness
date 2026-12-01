@@ -81,7 +81,7 @@ __all__ = [
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
     "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
-    "newest_live_row", "pick_workers",
+    "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
@@ -333,21 +333,23 @@ from oc_binding import is_reservation, row_backend, row_binding, row_session_id 
 #   id=oc-common@claude_live_checker,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=newest_live_row's Claude membership test: one indexed question per id asked (inventory by ids, contract rev 1 §4), cached; the host reads only that record, at any age (an old host answers today's execution_ids list). A host that does not answer counts every Claude id live: UNKNOWN is never gone.,
+#   comment=current_conductor's Claude liveness (the one rule, engine.meta.rules.conductor_now): one indexed question per id asked (inventory by ids, contract rev 1 §4), cached; the host reads only that record, at any age (an old host answers today's execution_ids list). A host that does not answer reads None (UNKNOWN): never live, never gone (R9).,
 # ]
 def claude_live_checker():
-    """→ live(cc_id) -> bool for newest_live_row: the Claude host knows that session (a record exists, in any state, as
-    an OpenCode session exists until deleted). One `inventory by ids` question per id asked (oc_claude_view.asked_rows;
-    an old host answers it with today's exact `execution_ids` list read), cached: the host reads only that record, at
-    any age, and an unknown id is an empty answer, never an error. Never a whole-inventory walk: many concurrent peeks
-    once starved the host's loop, and the Manager App with it, on `all` walks (11-28).
-    A host that does not answer — or a missing socket — counts every Claude id as live: UNKNOWN is never 'gone'."""
+    """→ live(cc_id) -> bool | None for ``engine.meta.rules.conductor_now``: the Claude host knows that session (a
+    record exists, in any state, as an OpenCode session exists until deleted). One `inventory by ids` question per id
+    asked (oc_claude_view.asked_rows; an old host answers it with today's exact `execution_ids` list read), cached: the
+    host reads only that record, at any age, and an unknown id is an empty answer, never an error. Never a
+    whole-inventory walk: many concurrent peeks once starved the host's loop, and the Manager App with it, on `all`
+    walks (11-28).
+    A host that does not answer — or a missing socket — reads None for every Claude id: UNKNOWN, never live and never
+    'gone', so the rule answers UNKNOWN rather than take an older row (R9 of [ap:IPTGJH])."""
     known: dict = {}
     host_seen: dict = {}
 
-    def live(sid: str) -> bool:
+    def live(sid: str) -> bool | None:
         if host_seen.get("unknown"):
-            return True
+            return None
         if sid not in known:
             import oc_backend
             import oc_claude
@@ -359,8 +361,8 @@ def claude_live_checker():
                 known[sid] = any(r.get("execution_id") == sid
                                  for r in asked_rows(observer_call(host_seen["host"]), "ids", [sid]))
             except (oc_backend.SeatError, HostError):
-                host_seen["unknown"] = True   # UNKNOWN: every Claude id stays live, never 'gone'
-                return True
+                host_seen["unknown"] = True   # UNKNOWN: every Claude id reads None, never live and never 'gone'
+                return None
         return known[sid]
 
     return live
@@ -416,9 +418,9 @@ def policy_maps(policy: dict) -> list[str]:
     return maps
 
 
-# The current-Conductor rule lives in Meta's rules (spec [ap:VXED27] §5 C1): newest_live_row and current_conductor
-# are re-exported here until their callers move (M1a).
-from engine.meta.rules import current_conductor, newest_live_row  # noqa: E402,F401
+# The current-Conductor rule lives in Meta's rules (spec [ap:VXED27] §5 C1, R9: engine.meta.rules.conductor_now):
+# current_conductor stays re-exported here, because the Claude host (observer_recovery) imports the name.
+from engine.meta.rules import current_conductor  # noqa: E402,F401
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:

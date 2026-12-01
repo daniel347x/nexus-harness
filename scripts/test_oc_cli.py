@@ -515,11 +515,13 @@ class Common(unittest.TestCase):
                                                     "[ap:NAME01]"), "word-with-en–dash—inside")
         self.assertEqual(oc_common.program_short_name("[ap:NAME01] 🧰 #prog-root", "[ap:NAME01]"), "NAME01")
 
-    def test_newest_live_row(self):
-        rows = [{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"}, {"number": 3, "opencode_session_id": None}]
-        self.assertEqual(oc_common.newest_live_row(rows, {"a": {}, "b": {}})["number"], 2)
-        self.assertEqual(oc_common.newest_live_row(rows, {"a": {}})["number"], 1)
-        self.assertIsNone(oc_common.newest_live_row(rows, {}))
+    def test_conductor_now(self):
+        from engine.meta import rules
+        rows = rules.tenures([{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"},
+                              {"number": 3, "opencode_session_id": None}])
+        self.assertEqual(rules.conductor_now(rows, lambda s: s in ("a", "b"))[0]["number"], 2)
+        self.assertEqual(rules.conductor_now(rows, lambda s: s == "a")[0]["number"], 1)
+        self.assertIsNone(rules.conductor_now(rows, lambda s: False)[0])
 
     def test_pick_workers(self):
         sessions = [

@@ -624,17 +624,17 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: the newest registry row whose session its backend reports live; UNKNOWN, nothing sent, while a newer row's backend cannot be read, so with OpenCode down only a Claude newest row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
+#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: Meta's one answer, the newest open registry row whose session its backend reports live; UNKNOWN, nothing sent, while an open row's backend cannot be read, so with OpenCode down only a Claude Conductor no open OpenCode row outranks is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
     """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
     OpenCode session dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host
     record). Without --sid the Conductor is Meta's one answer, read now: ``program(p, fresh=True)`` through
-    ``rules.acting_conductor``, the newest registry row whose session its backend reports live, and UNKNOWN while a
-    newer row lives on a backend that cannot be read. sessions None = OpenCode did not answer (oc_error says why), and
-    Meta's coverage is read the same way: only a Claude target can still be steered, and only when it is the program's
-    NEWEST bound row (an OpenCode row above it may be live: never steer past it).
+    ``rules.acting_conductor``, the newest open registry row whose session its backend reports live, and UNKNOWN while
+    an open row lives on a backend that cannot be read (R9: decided once, in Meta's own fresh read of both backends).
+    sessions None = this run's OpenCode read failed (oc_error says why): a Claude Conductor is still steered; an
+    OpenCode one, or none, is refused as OpenCode unavailable.
     An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
     by_id = sessions_by_id(sessions) if sessions is not None else {}
     root_name = ""
@@ -654,7 +654,6 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
         return s, root_name, program_short_name(root_name, program), None
-    import dataclasses
     import oc_meta
     from engine.meta import NoSuchProgram
     from engine.meta.rules import acting_conductor
@@ -666,9 +665,7 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         unread = str(((view.coverage if view else {}) or {}).get("workflowy") or "")
         raise SystemExit(f"{program}: " + (f"its root could not be read ({unread})" if unread.startswith("silent")
                                            else "no `sessions` registry rows in the root note") + " — give --sid")
-    if sessions is None:   # this run's own OpenCode read failed: an OpenCode row's liveness is unknown here too
-        view = dataclasses.replace(view, coverage={**view.coverage, "opencode": f"silent: {oc_error}"})
-    current, why = acting_conductor(view)
+    current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of both backends (R9)
     if current is None and sessions is None:
         raise SystemExit(f"OpenCode unavailable: {oc_error}")
     if current is None:
@@ -680,6 +677,8 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     if is_claude_handle(current["session"]):
         # the program's current Conductor runs on Claude Code: never fall back to an older OpenCode row
         return claude_target(current["session"]), root_name, program_short_name(root_name, program), row
+    if sessions is None:   # an OpenCode Conductor, and this run cannot read OpenCode to reach it
+        raise SystemExit(f"OpenCode unavailable: {oc_error}")
     if current["session"] not in by_id:
         raise SystemExit(f"{program}: Meta names -{row['number']:03d} ({current['session']}), but this run's OpenCode "
                          "session list does not hold it — give --sid")

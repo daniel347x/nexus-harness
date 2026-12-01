@@ -100,10 +100,11 @@ def show_session(v) -> str:
 
 
 def show_program(v, *, now: bool = False) -> str:
-    c = v.conductor or {}
+    from engine.meta.rules import acting_conductor
+    c, why = acting_conductor(v)
     out = [f"Program {v.handle} · {v.name or 'name unavailable'} · {v.kind} · {v.status}",
            f"  Conductor: " + (f"-{int(c.get('number') or 0):03d} {c.get('session')} ({c.get('state')})" if c
-                               else "none live (UNKNOWN when its backend is silent)")]
+                               else f"none · {why}")]
     out.append(f"  Running ({len(v.running)}):" if v.running else "  Running: nothing")
     for r in v.running:
         out.append(f"    {r.line or '(no line)'} · Leg {r.leg or '?'} · {r.socket} · {r.worker or '—'} · since "
@@ -152,16 +153,20 @@ def _light_workflowy():
 def compare(meta, reader: str, handle: str) -> dict:
     """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only.
 
-    ``conductor``: the one current-Conductor rule as the old readers applied it (``current_conductor``: the newest
-    registry row whose session is live, the rule oc_steer.resolve_conductor kept its own copy of) beside the Conductor
-    a caller may act on now (``rules.acting_conductor`` over ``program(p, fresh=True)``: what the steer asks)."""
+    ``conductor``: the one current-Conductor rule (``rules.conductor_now``, R9) over C1's own sources
+    (``current_conductor``: the registry, the OpenCode server's sessions, the Claude host's records; the re-export the
+    Claude host and ``oc_ask``/``oc_seat`` call) beside the Conductor a caller may act on now (``rules.acting_conductor``
+    over ``program(p, fresh=True)``: what the steer asks); UNKNOWN on either side reads ``UNKNOWN``."""
     if reader == "conductor":
         import oc_common
-        from engine.meta.rules import acting_conductor
-        old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
+        from engine.meta.rules import ConductorUnknown, acting_conductor
+        try:
+            old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
+            old = tuple(old) if old else None
+        except ConductorUnknown:
+            old = "UNKNOWN"
         found, why = acting_conductor(meta.program(handle, fresh=True))
-        new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
-        old = tuple(old) if old else None
+        new = (found["session"], found["number"]) if found else ("UNKNOWN" if why.startswith("UNKNOWN") else None)
     elif reader == "newest":
         # the newest-bound rule (oc_launch's self-resume predecessor before M1a; oc_engage.conductor_of's row): the
         # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now

@@ -31,6 +31,21 @@ drain a few a pass as history (never announced), the record's floor lowering as 
 What it hides: the feeds and their cursors (``feeds``), the index (``index``), the ownership ladder and the other rules
 (``rules``), the fold, its renderers and the Library export (``fold``, ``render``, ``export``).
 
+How a command-line reader asks Meta (the reader contract, M1a; every reader moved onto Meta follows it):
+- **The opener:** ``oc_meta.open_meta()`` (the live store read-only, never written; with no store yet every answer is
+  read fresh from the sources); from inside a running event loop, ``await oc_meta.program_now(p)`` (``program(p,
+  fresh=True)`` on a thread: the records adapter runs each Workflowy read in a loop of its own).
+- **Index or fresh:** a reader that only shows (a listing, a card, a report) reads the index (``program(p)``,
+  ``session(s)``, ``socket(s)``, ``overview()``: what the keeper's last pass saw, with its coverage); a reader that
+  acts on the answer (sends, starts, hands over, refuses) reads ``fresh=True`` (``program_now`` from async code).
+- **The acting answer:** the Conductor a caller acts on is ``rules.acting_conductor(view)``: the view's own
+  ``conductor`` (decided by ``rules.conductor_now``, R9 of [ap:IPTGJH]), or why there is none (UNKNOWN while an open
+  row's backend cannot be read; nobody home); a caller holding its own registry rows maps it with
+  ``rules.acting_row(view, rows)``. No reader keeps a rule of its own over the tenures.
+- **The test seam:** each rewired reader is tested at least once through the real Meta on in-memory adapters
+  (``test_engine_meta.meta_over``), never a stubbed answer alone; the conftest fence ``_no_live_meta`` refuses
+  ``oc_meta.open_meta`` in every test, so a test hands the reader its ``meta_over`` (patching ``open_meta``).
+
 Imports: the Store and Meta's own modules only (§2, guard §9); it reads Seats through ``holder()`` on the object it is
 handed, and the live sources through the feeds' lazily imported readers.
 """
@@ -182,6 +197,7 @@ class Meta:
         looked = {name: (cursors.get(name) or {}).get("at") for name in ("claude", "opencode")}
         plan = self._plan(changed, now, report, silent, looked)
         self._pending = plan.sessions                  # this pass's sessions count as known before they are written
+        self._silent_now = set(silent)                 # and this pass's silent feeds decide liveness (UNKNOWN)
         if journal is not None:
             mark = pass_mark()
             plan.merge(self._records(journal.items, now, report))
@@ -190,9 +206,9 @@ class Meta:
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report))
-        plan.merge(self._conductors_gone(plan, now))
+        plan.merge(self._conductor_ended(plan, now))
 
-        self._pending = {}
+        self._pending, self._silent_now = {}, None
         with self.store.write("meta") as tx:
             index.put_sessions(tx, list(plan.sessions.values()))
             for row in plan.programs.values():
@@ -571,11 +587,8 @@ class Meta:
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
                "records": {"quick": rules.quick_records(note), **self._card(handle), "read_at": now}}
-        live = self._live_checker([rules.row_session_id(r) for r in rows])
-        current = rules.newest_live_row(rows, live["by_id"], claude_live=live["claude"])
-        row["conductor"] = rules.row_session_id(current) if current else None
-        row["conductor_n"] = int(current.get("number") or 0) if current else None
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
+        row["conductor"], row["conductor_n"] = self._remembered(old, tenures)
         before = {t["number"]: t for t in index.tenures(self.store, handle)}
         if not first:
             for t in tenures:
@@ -667,51 +680,73 @@ class Meta:
         if row.get("program"):
             out.touched.add(row["program"])
 
-    def _conductors_gone(self, plan: "_Plan", now: float) -> "_Plan":
-        """A program whose Conductor reads gone, with no newer live row and open work → ``conductor.gone`` once."""
+    # @beacon[
+    #   id=engine-meta@_conductor_ended,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=A turn end of a program's current Conductor (point 3 of IPTGJH, one place in Meta's step): the program's Conductor is decided again by the one rule (rules.conductor_now) over this pass's liveness and its index row follows, so the step's record never keeps a dead Conductor until the next registry write; a Conductor gone with no open row live and open work → conductor.gone once; UNKNOWN (a backend silent this pass) moves nothing and announces nothing.,
+    # ]
+    def _conductor_ended(self, plan: "_Plan", now: float) -> "_Plan":
         out = _Plan()
-        if self.open_work is None:
-            return out
         for kind, _, fields in list(plan.events):
-            if kind != "seat.ended" or fields.get("phase") != "gone" or not fields.get("program"):
+            program, session = fields.get("program"), fields.get("session")
+            if kind != "seat.ended" or not program:
                 continue
-            program = fields["program"]
-            p = plan.programs.get(program) or index.program(self.store, program)
-            if not p or p.get("conductor") != fields["session"]:
+            before = index.program(self.store, program)   # the step writes at its end: this is the pass's start
+            if not before or before.get("conductor") != session:
                 continue
-            live = self._live_checker([rules.row_session_id(r) for r in p.get("registry") or []],
-                                      gone={fields["session"]})
-            if rules.newest_live_row(p.get("registry") or [], live["by_id"], claude_live=live["claude"]):
+            p = out.programs.get(program) or plan.programs.get(program) or before
+            tenures = plan.tenures.get(program) or index.tenures(self.store, program)
+            found, why = rules.conductor_now(tenures, self._live([t.get("session") for t in tenures]))
+            if why.startswith("UNKNOWN"):
+                continue
+            now_is = (found["session"], int(found.get("number") or 0)) if found else (None, None)
+            if now_is != (p.get("conductor"), p.get("conductor_n")):
+                out.programs[program] = {**p, "conductor": now_is[0], "conductor_n": now_is[1], "updated_at": now}
+                out.touched.add(program)
+            if found or fields.get("phase") != "gone" or self.open_work is None:
                 continue
             if not _quiet(self.open_work, program):
                 continue
             already = self.store.read("SELECT 1 FROM engine_events WHERE kind='conductor.gone' AND program=? AND "
-                                      "session=? LIMIT 1", (program, fields["session"]))
+                                      "session=? LIMIT 1", (program, session))
             if not already:
-                out.events.append(("conductor.gone", now, {"program": program, "session": fields["session"],
+                out.events.append(("conductor.gone", now, {"program": program, "session": session,
                                                            "cause": "its session is gone",
-                                                           "number": p.get("conductor_n")}))
+                                                           "number": before.get("conductor_n")}))
         return out
 
-    def _live_checker(self, ids=(), *, gone=frozenset()) -> dict:
-        """Liveness of the sessions ``ids`` names, from the index and this pass's rows: a session known and not
-        archived or gone (a Claude one UNKNOWN, so live, while its feed reads silent: never gone)."""
-        present = index.present(self.store)
-        ids = [i for i in dict.fromkeys(ids) if i]
-        rows = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if present and ids else {}
-        rows.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
-        state = {c["feed"]: c.get("state") for c in index.cursors(self.store).values()} if present else {}
-        by_id = {sid: r for sid, r in rows.items() if r.get("backend") == "opencode" and not r.get("archived")
-                 and r.get("phase") != "gone" and sid not in gone}
+    def _remembered(self, old: dict, tenures) -> tuple[str | None, int | None]:
+        """The step's record of a program's Conductor (``meta_programs.conductor``, which ``_conductor_ended`` reads to
+        know whose turn end moves it): the one rule over this pass's liveness; UNKNOWN keeps what it said before, so a
+        silent backend decides nothing. Answers never read it: each view decides again (``_program_view``)."""
+        found, why = rules.conductor_now(tenures, self._live([t.get("session") for t in tenures]))
+        if found:
+            return found["session"], int(found.get("number") or 0)
+        if why.startswith("UNKNOWN"):
+            return old.get("conductor"), old.get("conductor_n")
+        return None, None
 
-        def claude(sid):
-            if sid in gone:
-                return False
-            if state.get("claude") == "silent":
-                return True
-            r = rows.get(sid)
+    def _live(self, sessions=(), *, rows: dict | None = None, silent=None):
+        """→ ``live(session) → True | False | None``, the one liveness the rule reads (``rules.conductor_now``): None
+        while its backend reads silent (``silent``; in the step, this pass's silent feeds; else the index's), else
+        whether it is known (``rows``, the sessions an answer read; this pass's rows; the index) and neither archived
+        nor gone."""
+        ids = [s for s in dict.fromkeys(sessions) if s]
+        known = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {}
+        known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
+        known.update({k: v for k, v in (rows or {}).items() if k in ids})
+        if silent is None:
+            silent = getattr(self, "_silent_now", None)
+        if silent is None:
+            silent = {c["feed"] for c in index.cursors(self.store).values() if c.get("state") == "silent"}
+
+        def live(session):
+            if rules.backend_of(session) in silent:
+                return None
+            r = known.get(session)
             return bool(r) and not r.get("archived") and r.get("phase") != "gone"
-        return {"by_id": by_id, "claude": claude}
+        return live
 
     # ================================================================== the five questions (read-only)
 
@@ -834,7 +869,14 @@ class Meta:
 
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
-        tenures = tuple({"number": t["number"], "session": t.get("session"), "state": t.get("state")}
+        # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures
+        # and this answer's liveness: a session it read, or the index's, neither archived nor gone; None (UNKNOWN)
+        # while its backend reads silent in this answer's coverage. acting_conductor reads the same tenures.
+        silent = {b for b in ("claude", "opencode") if str((coverage or {}).get(b, "")).startswith("silent")}
+        read = {m["id"]: m for m in members}
+        live = self._live([t.get("session") for t in snap.get("tenures") or []], rows=read, silent=silent)
+        tenures = tuple({"number": t["number"], "session": t.get("session"), "state": t.get("state"),
+                         "live": live(t["session"]) if t.get("session") else None}
                         for t in snap.get("tenures") or [])
         problems = []
         registry = {rules.row_session_id(r) for r in (row.get("registry") or []) if rules.row_session_id(r)}
@@ -844,9 +886,10 @@ class Meta:
             if named and registry and named not in registry and md.get("conductor_n") is not None:
                 problems.append(f"{m['id']} names a Conductor {named} the registry lacks")
         conductor = None
-        if row.get("conductor"):
-            c = next((m for m in members if m["id"] == row["conductor"]), None)
-            conductor = {"session": row["conductor"], "number": row.get("conductor_n"),
+        found, _ = rules.conductor_now(tenures)
+        if found:
+            c = read.get(found["session"]) or index.session(self.store, found["session"])
+            conductor = {"session": found["session"], "number": found["number"],
                          "state": _state(c, coverage).value if c else UNKNOWN}
         lines: dict[str, list] = {}
         running = []
@@ -969,13 +1012,7 @@ class Meta:
                                                                      started=bool(on))
         for m in members.values():
             m["program"] = handle
-        live = self._live_checker([rules.row_session_id(r) for r in row.get("registry") or []])
-        by_id = {**live["by_id"], **{sid: m for sid, m in members.items() if m.get("backend") == "opencode"}}
-        current = rules.newest_live_row(row.get("registry") or [], by_id,
-                                        claude_live=lambda s: (s in members and not members[s].get("archived"))
-                                        or live["claude"](s))
-        row["conductor"] = rules.row_session_id(current) if current else None
-        row["conductor_n"] = int(current.get("number") or 0) if current else None
+        # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
         legs = sorted(plan.legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
         return {"row": row, "legs": legs or index.legs(self.store, handle),
                 "tenures": plan.tenures.get(handle) or index.tenures(self.store, handle),

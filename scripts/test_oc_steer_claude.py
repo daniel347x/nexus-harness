@@ -266,11 +266,23 @@ def test_an_older_live_opencode_row_is_never_steered_instead(steer_env):
     assert target["id"] == eid and row is None                                        # --sid cc- + 8 hex: exact router
 
 
-def test_opencode_down_still_reaches_a_claude_newest_row_but_never_past_an_opencode_one(steer_env):
+OPEN_OPENCODE_ROW = ('    - number: 3\n      opencode_session_id: "ses_new3"\n      entry_action: resume\n'
+                     '      human_present: false\n      authority: "[ap:AUTH01]"\n      state: running\n'
+                     '      report: null\n      briefs: []\n')
+
+
+def newer_open_opencode_row(env):
+    """An open OpenCode row (-003) newer than the Claude Conductor (-002): R9 reads an open row only (a closed one is
+    history, whatever its backend)."""
+    env.wf.note = env.wf.note.replace("  sessions:\n", "  sessions:\n" + OPEN_OPENCODE_ROW, 1)
+
+
+def test_opencode_down_still_reaches_a_claude_newest_row_but_never_past_an_opencode_one(steer_env, monkeypatch):
     eid, _ = conductor(steer_env)
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(steer_env, silent=("opencode",)))   # down for Meta too
     target, *_ = asyncio.run(oc_steer.resolve_conductor(PROG, None, None, "connection refused"))
     assert target["id"] == eid
-    steer_env.wf.note = steer_env.wf.note.replace("    - number: 2", "    - number: 0")   # the OpenCode row is newest
+    newer_open_opencode_row(steer_env)                                         # an open OpenCode row is newest
     with pytest.raises(SystemExit) as e:
         asyncio.run(oc_steer.resolve_conductor(PROG, None, None, "connection refused"))
     assert "OpenCode unavailable" in str(e.value.code)
@@ -776,11 +788,11 @@ def test_the_preflights_prior_conductor_is_metas_answer_and_unknown_past_an_unre
     r, out = prior(steer_env, [old])
     assert r.fail == 0, out
     assert f"prior conductor -002 {eid} (Claude Code)" in out
-    steer_env.wf.note = steer_env.wf.note.replace("    - number: 2", "    - number: 0")   # the OpenCode row is newest
+    newer_open_opencode_row(steer_env)                                         # an open OpenCode row is newest
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(steer_env, silent=("opencode",)))
     r, out = prior(steer_env, [old])
-    assert r.fail >= 1 and "prior conductor session" in out and "UNKNOWN: row -001 (ses_old1)" in out, out
-    assert f"prior conductor -000 {eid}" not in out
+    assert r.fail >= 1 and "prior conductor session" in out and "UNKNOWN: row -003 (ses_new3)" in out, out
+    assert f"prior conductor -002 {eid}" not in out
 
 
 def test_a_claude_cast_row_must_name_its_level_and_be_admitted(monkeypatch):
