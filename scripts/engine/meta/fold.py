@@ -1,0 +1,160 @@
+"""A program's shape (spec [ap:VXED27] §8): ``shape = fold(events)``, one pure ``step(shape, fact)`` over the
+program's observations and decisions: its lines and their legs, its Conductors' tenures, its support sessions and its
+markers, each with its interval. Order-insensitive: the facts are folded in event-time order whatever order they
+arrive in. ``SHAPE_VERSION`` versions the JSON schema; ``render.svg`` and ``render.mermaid`` draw it.
+
+Its facts are the shape's own words (the host redesign's sample, ``scripts/fixtures/meta/``, is written in them):
+``program.opened · program.promoted · decision.recorded · conductor.seated · leg.dispatched · leg.started ·
+leg.landed · support.started · support.ended``. A journal event (spec §7) is translated into them by ``facts_of``:
+``leg.changed`` into a leg's dispatch, start or landing; ``seat.started`` into a leg's session when its socket is a
+leg, else a support session; ``seat.ended`` (gone or done) into a support session's end; ``conductor.seated`` as it
+is. Every other kind shapes nothing.
+"""
+from __future__ import annotations
+
+import json
+
+SHAPE_VERSION = 1
+FACTS = ("program.opened", "program.promoted", "decision.recorded", "conductor.seated", "leg.dispatched",
+         "leg.started", "leg.landed", "support.started", "support.ended")
+LANDED = ("done", "continues", "partial", "failed", "superseded")
+
+
+def empty() -> dict:
+    return {"program": None, "name": None, "kind": None, "promoted": None, "tenures": [], "lanes": [], "support": [],
+            "markers": [], "as_of": None}
+
+
+def facts_of(event: dict) -> list[dict]:
+    """One diary line or journal event as the shape's facts (``t``, ``k`` and its fields); [] when it shapes nothing."""
+    if "k" in event:                                   # a diary line or a fact (its kind is ``k``, its time ``t``)
+        k, t = event["k"], event.get("t")
+        if k in FACTS and (k != "conductor.seated" or "n" in event):
+            return [dict(event)]
+    else:                                              # a journal event as the store reads it back
+        k, t = event.get("kind"), event.get("at")
+    if k == "conductor.seated":
+        return [{"t": t, "k": k, "n": event.get("number"), "sid": event.get("session"), "model": event.get("model")}]
+    if k == "leg.changed":
+        status, socket = event.get("status"), _short(event.get("subject") or event.get("socket"))
+        if status == "dispatched":
+            return [{"t": t, "k": "leg.dispatched", "socket": socket, "line": event.get("line") or "(no line)",
+                     "leg": event.get("leg"), "agent": event.get("agent")}]
+        if status == "running" and event.get("session"):
+            return [{"t": t, "k": "leg.started", "socket": socket, "sid": event["session"], "role": event.get("role"),
+                     "model": event.get("model"), "resumed": False, "by": event.get("by")}]
+        if status in LANDED:
+            return [{"t": t, "k": "leg.landed", "socket": socket, "status": status}]
+        return []
+    if k == "seat.started":
+        return [{"t": t, "k": "leg.started", "socket": _short(event.get("subject")), "sid": event.get("session"),
+                 "role": event.get("role"), "model": event.get("model"), "resumed": False,
+                 "by": event.get("by"), "parent": event.get("parent")}]
+    if k == "seat.ended" and event.get("phase") in ("gone", "done"):
+        return [{"t": t, "k": "support.ended", "sid": event.get("session")}]
+    return []
+
+
+# @beacon[
+#   id=engine-meta@fold,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A program's shape (spec VXED27 §8): every event translated into the shape's facts (facts_of: leg.changed, seat.started, seat.ended, conductor.seated, or the sample's own words), sorted by event time so arrival order never matters, folded by the one pure step into lanes of legs, tenures, support and markers, with shape_version 1; as_of is the read's time, unplaced what a record-derived source could not place.,
+# ]
+def fold(events, *, as_of: float | None = None, unplaced=None) -> dict:
+    """The shape of a program from its events (diary lines, journal events or the sample's facts), in any order."""
+    facts = [f for e in events for f in facts_of(e)]
+    facts.sort(key=lambda f: (f.get("t") or 0, f["k"], json.dumps(f, sort_keys=True, default=str)))
+    shape = empty()
+    for f in facts:
+        step(shape, f)
+    if as_of is not None:
+        shape["as_of"] = as_of
+    shape["unplaced"] = list(unplaced or [])
+    shape["shape_version"] = SHAPE_VERSION
+    return public(shape)
+
+
+def step(shape: dict, f: dict) -> dict:
+    """One fact folded into the shape (the reducer: deterministic, no I/O; it updates and returns ``shape``)."""
+    k, t = f["k"], f.get("t")
+    lanes = shape.setdefault("_lanes", {})
+    legs = shape.setdefault("_legs", {})
+    if k == "program.opened":
+        shape.update(program=f.get("program"), name=f.get("name"), kind=f.get("kind"), t0=t)
+    elif k == "program.promoted":
+        shape["kind"] = "full"
+        shape["promoted"] = {"at": t, "by": f.get("by"), "ref": f.get("ref")}
+        shape["markers"].append({"kind": "promotion", "at": t, "title": f.get("title"), "ref": f.get("ref")})
+    elif k == "conductor.seated":
+        if shape["tenures"]:
+            shape["tenures"][-1]["to"] = t
+        shape["tenures"].append({"n": f.get("n"), "sid": f.get("sid"), "model": f.get("model"), "from": t, "to": None})
+    elif k == "leg.dispatched":
+        lane = lanes.get(f.get("line"))
+        if lane is None:
+            lane = lanes[f.get("line")] = {"name": f.get("line"), "legs": []}
+            shape["lanes"].append(lane)
+        leg = {"n": f.get("leg"), "socket": f.get("socket"), "agent": f.get("agent"), "dispatched": t,
+               "started": None, "landed": None, "status": "dispatched", "sessions": []}
+        if f.get("merge") is not None:
+            leg["merge"], leg["what"] = f["merge"], f.get("what")
+        lane["legs"].append(leg)
+        legs[f.get("socket")] = leg
+    elif k == "leg.started":
+        leg = legs.get(f.get("socket"))
+        if leg is None:            # a session on a socket that is no leg: a support session
+            if not any(x["sid"] == f.get("sid") for x in shape["support"]):
+                shape["support"].append({"sid": f.get("sid"), "role": f.get("role"), "socket": f.get("socket"),
+                                         "serves": f.get("serves"), "model": f.get("model"), "from": t, "to": None})
+            return shape
+        if leg["started"] is None:
+            leg["started"] = t
+        leg["status"] = "running"
+        leg["sessions"].append({"sid": f.get("sid"), "role": f.get("role"), "model": f.get("model"),
+                                "resumed": f.get("resumed"), "by": f.get("by"), "from": t})
+    elif k == "leg.landed":
+        leg = legs.get(f.get("socket"))
+        if leg is not None:
+            leg["landed"], leg["status"] = t, f.get("status")
+    elif k == "support.started":
+        shape["support"].append({"sid": f.get("sid"), "role": f.get("role"), "socket": f.get("socket"),
+                                 "serves": f.get("serves"), "model": f.get("model"), "from": t, "to": None})
+    elif k == "support.ended":
+        for x in shape["support"]:
+            if x["sid"] == f.get("sid"):
+                x["to"] = t
+    elif k == "decision.recorded":
+        shape["markers"].append({"kind": "decision", "at": t, "title": f.get("title"), "ref": f.get("ref")})
+    shape["as_of"] = t
+    return shape
+
+
+def public(shape: dict) -> dict:
+    """The shape without the fold's own lookups (what a route returns and a file holds)."""
+    return {k: v for k, v in shape.items() if not k.startswith("_")}
+
+
+def shape_of(meta, handle: str, *, row: dict | None = None) -> dict:
+    """``program(p, shape=True).shape``: the program's journal events folded, opened by what the index holds of its
+    root (its name, kind and promotion). Programs before unit 2 have no journal of their own: their shape is coarse,
+    and its ``coverage`` says so."""
+    events = meta.store.events(program=handle)
+    row = row or {}
+    first = min((e["at"] for e in events), default=None)
+    opened = [{"t": first or meta.clock(), "k": "program.opened", "program": handle, "name": row.get("name"),
+               "kind": "quick" if row.get("promoted") or row.get("kind") == "quick" else row.get("kind")}]
+    promoted = row.get("promoted") or {}
+    if promoted.get("at"):
+        opened.append({"t": promoted["at"], "k": "program.promoted", "by": promoted.get("by"),
+                       "ref": promoted.get("decision") or promoted.get("ref"), "title": "promote to the full procedure"})
+    shape = fold(opened + events, as_of=meta.clock())
+    shape["coverage"] = ("the store's journal (30 days)" if events else
+                         "no journal events for this program (before unit 2, or nothing seen since): its root only")
+    return shape
+
+
+def _short(value) -> str | None:
+    import re
+    m = re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(value or ""))
+    return m.group(1).upper() if m else (str(value) if value else None)

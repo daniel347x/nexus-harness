@@ -6,7 +6,6 @@ remain visible; root enrichment is optional, size/count/time bounded, and never 
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import os
 import re
@@ -14,7 +13,6 @@ import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 
 from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
@@ -27,10 +25,9 @@ WORKFLOWY_SECONDS = 2.5
 VERIFY_PROCESS_SECONDS = 3.5
 ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly (6-7 s seen), not never; UNKNOWN past this
 INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
-CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
-SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
-MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
-MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
+# The ownership ladder and its helpers live in Meta's rules (spec [ap:VXED27] §5 M1): re-exported here until their callers move (M1a).
+from engine.meta.rules import (CONDUCTOR_RE, MANAGER_AGENTS, MANAGER_RE, SEAT_RE, Owner, RunningOwners,  # noqa: E402,F401
+                               brief, metadata, program_handle, title_program)
 
 # @beacon[
 #   id=oc-running@is_manager_session,
@@ -58,197 +55,6 @@ def is_manager_session(session) -> bool:
     return not any(md.get(key) for key in (
         "quick", "program", "socket", "parent_seat", "seat_base", "warm_sid", "fork", "forked_from",
         "conductor_sid", "conductor", "conductor_n", "seat_role"))
-
-
-def brief(value, width=90):
-    text = " ".join(html.unescape(str(value or "")).split())
-    # Keep session-controlled text from injecting terminal controls or extra records.
-    text = "".join(c for c in text if c.isprintable())
-    return text if len(text) <= width else text[:width - 1] + "…"
-
-
-def metadata(session):
-    md = session.get("metadata")
-    return md if isinstance(md, dict) else {}
-
-
-def program_handle(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if re.fullmatch(r"\[ap:[A-Z0-9]+\]", value, re.I):
-        return value.upper().replace("[AP:", "[ap:")
-    if re.fullmatch(r"[A-Z0-9]{6}", value, re.I):
-        return f"[ap:{value.upper()}]"
-    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f-]{27})?", value, re.I):
-        return value.lower()
-    return None
-
-
-def title_program(session):
-    if session.get("parentID"):
-        return None
-    m = SEAT_RE.match(str(session.get("title") or "")) or CONDUCTOR_RE.match(str(session.get("title") or ""))
-    return program_handle(m.group(1)) if m else None
-
-
-@dataclass(frozen=True)
-class Owner:
-    kind: str = "unknown"
-    identity: str = ""
-    evidence: str = ""
-    problem: str = ""
-
-
-# @beacon[
-#   id=oc-running@RunningOwners,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Resolve program or Manager ownership from registry, metadata and native/helper links; preserve Manager sub-session suffixes in labels and source-less provenance; never derive ownership from directories or arbitrary socket handles.,
-# ]
-class RunningOwners:
-    def __init__(self, sessions, roots=None):
-        self.by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and s.get("id")}
-        self.aliases = {handle: facts.get("canonical", handle) for handle, facts in (roots or {}).items()}
-        self.roots = {self.aliases[handle]: facts for handle, facts in (roots or {}).items()}
-        self.program_names = {}
-        for s in self.by_id.values():
-            title = str(s.get("title") or "")
-            m = CONDUCTOR_RE.match(title) if not s.get("parentID") else None
-            if m:
-                handle = program_handle(m.group(1))
-                self.program_names.setdefault(self.aliases.get(handle, handle), title[m.end():].lstrip(" ·"))
-        self.bindings = {}
-        for handle, facts in self.roots.items():
-            for sid in facts.get("registry", []):
-                self.bindings.setdefault(sid, set()).add(handle)
-        self.cache = {}
-
-    def owner(self, sid, path=()):
-        if sid in path or len(path) >= 64:
-            return Owner(problem="ownership cycle/depth limit")
-        if sid in self.cache:
-            return self.cache[sid]
-        s = self.by_id.get(sid)
-        if s is None:
-            return Owner(problem="session/parent absent")
-        md = metadata(s)
-        candidates = self.bindings.get(sid, set())
-        explicit = program_handle(md.get("program"))
-        explicit = self.aliases.get(explicit, explicit)
-        hint = title_program(s)
-        hint = self.aliases.get(hint, hint)
-        problems = []
-        if s.get("metadata") is not None and not isinstance(s.get("metadata"), dict):
-            problems.append("malformed metadata")
-        if md.get("program") and not explicit:
-            problems.append("invalid program metadata")
-        if len(candidates) > 1:
-            result = Owner(problem="conflicting registry bindings")
-        else:
-            registered = next(iter(candidates), None)
-            if registered:
-                result = Owner("program", registered, "registry")
-                if explicit and explicit != registered:
-                    problems.append("registry/metadata conflict")
-            elif explicit:
-                result = Owner("program", explicit, "metadata")
-            else:
-                result = Owner()
-            # Native ancestry and helper linkage establish ownership even for top-level
-            # helpers whose lead is a Manager-native subagent with no program metadata.
-            linked = []
-            for parent in dict.fromkeys(p for p in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"),
-                                                   md.get("conductor")) if isinstance(p, str) and p):
-                inherited = self.owner(parent, (*path, sid))
-                if inherited.kind != "unknown":
-                    linked.append(inherited)
-                    if inherited.problem:
-                        problems.append(inherited.problem)
-                elif inherited.problem:
-                    problems.append(inherited.problem)
-            identities = {(o.kind, o.identity) for o in linked}
-            if len(identities) > 1:
-                problems.append("parent ownership conflict")
-            if result.kind != "unknown":
-                if any((o.kind, o.identity) != (result.kind, result.identity) for o in linked):
-                    problems.append("program/parent conflict")
-            elif len(identities) == 1:
-                o = linked[0]
-                result = Owner(o.kind, o.identity, o.evidence)
-            elif not identities:
-                manager = MANAGER_RE.match(str(s.get("title") or ""))
-                # A Manager title on a quick fork is just a label; its explicit source
-                # is considered below. Native Manager sessions are keyed by their SID.
-                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or manager):
-                    result = Owner("manager", sid, "parent")
-                elif hint:
-                    result = Owner("program", hint, "title")
-                elif md.get("quick") and isinstance(md.get("forked_from"), str):
-                    source = self.owner(md["forked_from"], (*path, sid))
-                    if source.kind == "manager":
-                        result = Owner("manager", source.identity, "fork source")
-                if result.kind == "unknown" and re.fullmatch(r"\d+(?:-[a-z])?", str(md.get("manager_session") or "")):
-                    result = Owner("manager-label", str(md["manager_session"]).zfill(3), "metadata stamp")
-            if hint and result.kind == "program" and hint != result.identity:
-                problems.append("title/program conflict")
-        result = Owner(result.kind, result.identity, result.evidence,
-                       "; ".join(dict.fromkeys([result.problem, *problems])).strip("; "))
-        self.cache[sid] = result
-        return result
-
-    def is_manager_conversation(self, sid):
-        owner = self.owner(sid)
-        return owner.kind == "manager" and owner.identity == sid and not owner.problem
-
-    def candidates(self, active):
-        involved = set()
-        pending = list(active)
-        while pending:
-            sid = pending.pop()
-            if sid in involved:
-                continue
-            involved.add(sid)
-            s = self.by_id.get(sid, {})
-            md = metadata(s)
-            pending.extend(p for p in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"),
-                                      md.get("conductor")) if isinstance(p, str) and p)
-        handles = {self.owner(sid).identity for sid in involved if self.owner(sid).kind == "program"}
-        # A renamed active conductor may still be named by an idle seat's metadata.
-        for s in self.by_id.values():
-            md = metadata(s)
-            if any(isinstance(md.get(k), str) and md[k] in involved for k in ("conductor_sid", "conductor")):
-                handle = program_handle(md.get("program"))
-                if handle:
-                    handles.add(handle)
-        return sorted(handles)
-
-    def label(self, owner):
-        """The one shared program header: `Program|Group <handle> · <name> (<evidence>)` at 110 columns.
-
-        Running, recent and named views all render through this, retaining Manager sub-session suffixes;
-        the evidence suffix never claims
-        more than it has: registry verified · metadata ownership; name unverified · title-derived, unverified.
-        """
-        if owner.kind == "program":
-            facts = self.roots.get(owner.identity, {})
-            validated = bool(facts.get("validated"))
-            evidenced = owner.evidence in ("registry", "metadata")
-            prefix = "Program" if validated or evidenced else "Group"
-            name = facts.get("name") or self.program_names.get(owner.identity)
-            text = f"{prefix} {owner.identity} · " + (brief(name, 110) if name else "name unavailable")
-            if validated:
-                return text + " (registry verified)"
-            if owner.evidence == "selector":
-                return text + " (explicit selector; ownership unverified)"
-            return text + (" (metadata ownership; name unverified)" if evidenced else " (title-derived, unverified)")
-        if owner.kind == "manager":
-            s = self.by_id.get(owner.identity, {})
-            m = MANAGER_RE.match(str(s.get("title") or ""))
-            return f"Manager-Session-{m.group(1).zfill(3)}" if m else f"Manager {owner.identity}"
-        if owner.kind == "manager-label":
-            return f"Manager-Session-{owner.identity} (metadata stamp)"
-        return "Unknown ownership"
 
 
 # @beacon[

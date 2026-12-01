@@ -75,10 +75,19 @@ ENGINE_SCHEMA: tuple = (
      "CREATE INDEX engine_events_at ON engine_events(at)",
      "CREATE INDEX engine_events_program ON engine_events(program, at)"),
 )
-# The journal's closed list of event kinds (P7, §21): unit 1's. Unit 2 appends its own (seat.started, seat.asked,
-# conductor.turn_ended, conductor.gone, conductor.seated, timer.fired); an unknown kind is refused.
-EVENT_KINDS: tuple = ("steer.arrived", "socket.landed", "seat.halted", "seat.gone", "seat.rested", "seat.stalled",
-                      "seat.waiting", "seat.ended")
+# The journal's closed list of event kinds (P7; unit 2's spec [ap:VXED27] §7): one writer and one meaning per kind.
+# An unknown kind is refused, and so is a kind recorded by a module that is not its writer (the guard §9).
+# Meta's observations: what a feed showed it.
+META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone")
+# The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged), a rule's timer,
+# a commitment's change and an action's outcome.
+SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.rested", "seat.stalled", "seat.waiting",
+                   "timer.fired", "commitment.changed", "action.done")
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS
+# kind → the module(s) that may record it. steer.arrived is Meta's (§7); unit 1's watches still record it for the
+# sessions they watch until S0 deletes that write (§19), so "sb" stays beside "meta" for that one kind until then.
+WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
+                 "steer.arrived": ("meta", "sb")}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -213,6 +222,27 @@ class Store:
             raise
 
     @classmethod
+    def reader(cls, path: str | os.PathLike | None = None) -> "Store":
+        """A read-only view of a store file (``oc.sh meta``, ``meta compare``): SQLite's ``mode=ro``, every statement
+        under the read rule, no schema step and no transaction. A module's ``schema()`` on it is a no-op when the file
+        already holds that version, and refused otherwise; any write is refused. A missing file raises."""
+        path = Path(path) if path else default_path()
+        resolved = path.expanduser().resolve()
+        if not resolved.exists():
+            raise StoreError(f"no engine store at {resolved}")
+        db = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=BUSY_SECONDS,
+                             cached_statements=0, check_same_thread=False)   # any thread, under the store's lock
+        store = cls.__new__(cls)
+        store._lock = threading.RLock()   # as __init__: the one lock (``_held``), which a reader needs too
+        store.db, store.path = db, resolved
+        db.row_factory = sqlite3.Row
+        store._mode, store._denied, store._tx = _READ_ONLY, None, None
+        store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
+        db.set_authorizer(_authorizer(weakref.ref(store)))
+        store.read_only = True
+        return store
+
+    @classmethod
     def memory(cls) -> "Store":
         """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
         return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False),
@@ -273,6 +303,8 @@ class Store:
         thread's write waits for it (as another process's does) instead of nesting into it or being refused."""
         if module not in MODULES:
             raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
+        if getattr(self, "read_only", False):
+            raise WriteRefused(f"a {module} write on a read-only store (Store.reader): nothing was written")
         with self._held():
             if self._tx is not None:   # this thread's own open transaction: no other thread holds the lock now
                 if self._tx.module != module:
@@ -495,6 +527,9 @@ class Tx:
             self._open()
             if kind not in EVENT_KINDS:
                 raise StoreError(f"{kind!r} is not an event kind (the closed list: {', '.join(EVENT_KINDS)})")
+            if self.module not in WRITERS[kind]:
+                raise WriteRefused(f"{kind} is recorded by {' or '.join(WRITERS[kind])}, never by {self.module} "
+                                   "(one writer per kind)")
             cursor = self.store._run(
                 "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
                 (time.time() if at is None else float(at), kind, self.module, program, session, subject, _dump(fields)))

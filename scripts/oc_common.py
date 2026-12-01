@@ -416,26 +416,9 @@ def policy_maps(policy: dict) -> list[str]:
     return maps
 
 
-# @beacon[
-#   id=auto-beacon@newest_live_row-5nct,
-#   role=newest_live_row,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def newest_live_row(rows: list[dict], by_id: dict[str, dict], claude_live=None) -> dict | None:
-    """The newest registry row (highest number) whose bound session is live: an OpenCode id that is on the server
-    (by_id), or a Claude id that claude_live(id) confirms (claude_live_checker()). Without claude_live, Claude rows are
-    skipped: the caller reads OpenCode sessions only and must say so rather than act on an older row."""
-    for row in sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True):
-        b = row_binding(row)
-        if not b:
-            continue
-        backend, sid = b
-        if backend == "opencode" and sid in by_id:
-            return row
-        if backend == "claude" and claude_live is not None and claude_live(sid):
-            return row
-    return None
+# The current-Conductor rule lives in Meta's rules (spec [ap:VXED27] §5 C1): newest_live_row and current_conductor
+# are re-exported here until their callers move (M1a).
+from engine.meta.rules import current_conductor, newest_live_row  # noqa: E402,F401
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
@@ -958,19 +941,6 @@ async def cached_note(wf: Workflowy, handle: str) -> tuple[str, str]:
     if not j or j.get("error") or j.get("success") is False or not isinstance(root, dict) or not root.get("id"):
         raise RuntimeError(f"cache note read of {handle} failed: {txt[:200]}")
     return root.get("name") or "", root.get("note") or ""
-
-
-async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """(id, number) of the program's CURRENT conductor session: the newest registry row whose session is live
-    (an OpenCode `ses_…` on the server, or a Claude `cc-…` the host knows; the rule oc_steer and oc_self_resume use).
-    Lets a seat be stamped with the conductor that started it without the conductor knowing its own id ([ap:HXRRRB]).
-    None when no row is live. `workflowy` is the client class: the stdlib-only Claude host passes WorkflowyHTTP."""
-    async with (workflowy or Workflowy)() as wf:
-        _, note = await wf.read_note(program)
-    row = newest_live_row(registry_rows(note), sessions_by_id(), claude_live=claude_live_checker())
-    if not row:
-        return None
-    return str(row_session_id(row)), int(row.get("number") or 0)
 
 
 def note_json(txt: str) -> dict | None:

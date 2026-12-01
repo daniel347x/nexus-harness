@@ -18,9 +18,17 @@ M = 60.0
 P = "cc-pppppppp-0000-0000-0000-000000000009"
 
 
+def memory_feeds() -> dict:
+    """Meta's feeds, in memory: no keeper test reads the live Catalog, OpenCode's list or the write journal."""
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    return {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
+            "records": MemoryRecords()}
+
+
 def keeper(s, **world) -> Keeper:
     """A keeper whose world is fake: ready at once, every session alive and no family at its wall unless a test says
     otherwise (no test reads the live host, OpenCode or the posture)."""
+    world.setdefault("meta", {"feeds": memory_feeds()})
     world.setdefault("ready", lambda: None)
     world.setdefault("gone", lambda session: False)
     seats = world.setdefault("seats", {})
@@ -45,20 +53,23 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     monkeypatch.setattr(Switchboard, "step", lambda self, now=None, world=None: seen.append("switchboard") or
                         {"did": [], "errors": []})
     monkeypatch.setattr(Switchboard, "housekeeping", lambda self, now=None: "")
+    from engine.meta import Meta
+    real_meta = Meta.step
+    monkeypatch.setattr(Meta, "step", lambda self, now=None: seen.append("meta") or real_meta(self, now))
     k = keeper(s)
     first = k.run_pass(T0)
     beat = k.heartbeat()
-    assert seen == ["intents", "switchboard", "seats", "housekeeping"] and first["pass"] == 1   # §5's order
+    assert seen == ["intents", "meta", "switchboard", "seats", "housekeeping"] and first["pass"] == 1   # Meta first
     assert (beat["pass"], beat["started_at"]) == (1, T0) and beat["ended_at"] >= T0
     k.run_pass(T0 + 5)
-    assert seen[-3:] == ["intents", "switchboard", "seats"] and k.heartbeat()["pass"] == 2   # housekeeping is hourly
+    assert seen[-4:] == ["intents", "meta", "switchboard", "seats"] and k.heartbeat()["pass"] == 2   # hourly upkeep
     monkeypatch.setattr(clock, "nudge", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("queue unreadable")))
     s.hand_over("inbox", to=A, now=T0)
     s.hand_over("allocator", to=B, now=T0)
     report = k.run_pass(T0 + 60 * M)
     assert report["errors"]["seats"] == ["inbox:undisposed: RuntimeError: queue unreadable"]
     assert any("allocator:wake" in line for line in report["steps"]["seats"])   # the other roles ran
-    assert Keeper(s.store, s, boot_at=None).number == 3                        # a restarted keeper counts on
+    assert Keeper(s.store, s, boot_at=None, world={"meta": {"feeds": memory_feeds()}}).number == 3   # counts on
 
 
 def test_a_keeper_silent_five_minutes_makes_every_role_unknown_and_programs_reach_the_primary():
@@ -214,6 +225,21 @@ def test_the_installer_writes_a_system_unit_that_runs_the_keeper_and_restarts_it
     assert not any("start" in c or "--now" in c for c in keeper)
     import oc_tripwire
     assert "oc-engine" in oc_tripwire.DEFAULT_TIMERS["system"]               # a tripwire halt freezes it
+
+
+def test_meta_looks_first_and_records_what_it_sees_in_the_one_journal():
+    s, _ = wired()
+    feeds = memory_feeds()
+    sid = "cc-55555555-0000-0000-0000-000000000005"
+    feeds["claude"].put({"id": sid, "title": "[ap:PROG01]-001 · Demo", "program": "[ap:PROG01]", "busy": True,
+                         "created": T0, "labels": {}, "role": "seat"})
+    k = keeper(s, meta={"feeds": feeds})
+    report = k.run_pass(T0)
+    assert report["steps"]["meta"] == ["observed 1 seat.started"] and "meta" not in report["errors"]
+    assert [(e["kind"], e["module"], e["session"]) for e in s.store.events()] == [("seat.started", "meta", sid)]
+    feeds["claude"].changes = lambda *a: (_ for _ in ()).throw(ConnectionError("down"))
+    report = k.run_pass(T0 + 5)                                               # a silent feed: reported, the pass goes on
+    assert report["errors"]["meta"][0].startswith("claude: ConnectionError") and "seats" not in report["errors"]
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):

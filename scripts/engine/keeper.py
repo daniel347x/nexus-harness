@@ -10,9 +10,13 @@ simply run again:
 1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
    reconciled through the Door by its exact message id; released only when its session is proved gone and holds no
    trace of it (``Door.settle``).
-2. **The Switchboard** (``Switchboard.step``): the Manager on duty's watches (§15): each live watch's target looked at,
-   a new input journalled with its cause, a turn end rung only on a change of state. *(Unit 2: Meta looks first; the
-   Switchboard then also matches and acts.)*
+2. **Meta** (``Meta.step``, unit 2's spec [ap:VXED27] §6): the engine's one look at the three change feeds (the
+   Claude Catalog's cards, OpenCode's session list, the NEXUS write journal) from their cursors; what it sees goes
+   into its index and the journal (seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated ·
+   conductor.gone), within its 1 s budget.
+2b. **The Switchboard** (``Switchboard.step``): the Manager on duty's watches (§15): each live watch's target looked
+   at, a new input journalled with its cause, a turn end rung only on a change of state. *(Unit 2's S0: it then reads
+   Meta's events instead of looking, and also matches and acts.)*
 3. **Seats** (``Seats.step``): recovery of a standing seat proved dead (once a minute, after the first readiness at
    boot: OpenCode, the Claude host and a Workflowy tab answer), every declared duty on the role's holder now (wake,
    nudge, the inbox's batch), the watch's coverage notice.
@@ -29,9 +33,10 @@ import json
 import os
 import time
 
+from .meta import Meta
 from .seats import Seats
 from .store import Store
-from .switchboard import Switchboard
+from .switchboard import Switchboard, watches
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
 JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
@@ -64,7 +69,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs the Switchboard's step (the Manager on duty's watches: a turn end rings only on a change of state, §15), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (the Manager on duty's watches: a turn end rings only on a change of state, §15), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -76,6 +81,9 @@ class Keeper:
         self.seats = seats if seats is not None else Seats(store)
         self.switchboard = Switchboard(store, self.seats)
         self.world = dict(world or {})
+        # Meta reads the Switchboard's watches only through these two, so it never names an sb_* table (§9).
+        self.meta = Meta(store, self.seats, **{"watched": lambda: _watched(store), "open_work": lambda program:
+                                                 _open_work(store, program), **(self.world.get("meta") or {})})
         self.clock = clock
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
@@ -93,7 +101,7 @@ class Keeper:
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._beat(now, None, report)
         self._step(report, "intents", lambda: self._settle(now))
-        # (unit 2: Meta looks at the change feeds first; the Switchboard then matches, checks and acts)
+        self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
         self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
         recover = self._is_ready(now) and now >= self.next_recovery
         if recover:
@@ -157,7 +165,7 @@ class Keeper:
         return self.ready
 
     def _housekeeping(self, now: float) -> list[str]:
-        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now)]
+        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now), self.meta.housekeeping(now)]
         old = now - 7 * 86400
         with self.store.write("engine") as tx:
             done = tx.execute("DELETE FROM engine_once WHERE outcome IS NOT NULL AND outcome_at < ?", (old,)).rowcount
@@ -204,6 +212,17 @@ def line(report: dict) -> str:
     for name, errors in (report.get("errors") or {}).items():
         bits.append(f"⚠️ {name}: " + "; ".join(errors))
     return " · ".join(bits)
+
+
+def _watched(store) -> set:
+    """The sessions the Switchboard's live watches target (Meta tracks them: §6)."""
+    return {w["target"] for w in watches.live(store) if w.get("target")}
+
+
+def _open_work(store, program: str) -> bool:
+    """Whether a program has an open watch (S0 adds its armed commitments): ``conductor.gone`` asks it (§6, §20)."""
+    core = watches._core(program)
+    return any(core and watches._core(w.get("program")) == core for w in watches.live(store))
 
 
 def _quiet(read):

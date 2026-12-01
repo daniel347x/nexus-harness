@@ -1,0 +1,193 @@
+"""Meta's index (spec [ap:VXED27] §6): its own ``meta_*`` tables in the one store, derived from the feeds and the
+records, droppable (``drop``; the next pass rebuilds), additive steps only. Nobody reads them but Meta (guard §9): the
+five questions are the only way in. Only the step creates them (``ensure``); every read works on a store without
+them (an empty index), so a read-only view of a store the keeper's Meta step never ran on is never written.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+SCHEMA_NAME = "meta.index"
+SCHEMA = (
+    ("CREATE TABLE meta_cursors(feed TEXT PRIMARY KEY, cursor TEXT, store_identity TEXT, at REAL, state TEXT, "
+     "since REAL, why TEXT)",
+     "CREATE TABLE meta_sessions(id TEXT PRIMARY KEY, backend TEXT, program TEXT, socket TEXT, parent TEXT, "
+     "conductor TEXT, launched_by TEXT, kind TEXT, role TEXT, place TEXT, line TEXT, leg INTEGER, title TEXT, "
+     "created REAL, last_input TEXT, last_input_at REAL, recency REAL, phase TEXT, phase_at REAL, archived INTEGER, "
+     "busy INTEGER, tracked INTEGER, problems TEXT, facts TEXT, updated_at REAL)",
+     "CREATE INDEX meta_sessions_program ON meta_sessions(program)",
+     "CREATE INDEX meta_sessions_socket ON meta_sessions(socket)",
+     "CREATE TABLE meta_programs(handle TEXT PRIMARY KEY, core TEXT, root_id TEXT, name TEXT, kind TEXT, "
+     "promoted TEXT, status TEXT, registry TEXT, conductor TEXT, conductor_n INTEGER, launched_by TEXT, "
+     "read_at REAL, version INTEGER NOT NULL DEFAULT 0, updated_at REAL)",
+     "CREATE TABLE meta_legs(socket TEXT PRIMARY KEY, program TEXT, line TEXT, leg INTEGER, title TEXT, status TEXT, "
+     "heading TEXT, result TEXT, dispatched_at REAL, started_at REAL, landed_at REAL, worker TEXT, read_at REAL, "
+     "node TEXT)",
+     "CREATE INDEX meta_legs_program ON meta_legs(program)",
+     "CREATE TABLE meta_tenures(program TEXT NOT NULL, number INTEGER NOT NULL, session TEXT, state TEXT, since REAL, "
+     "until REAL, PRIMARY KEY (program, number))"),
+)
+TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
+SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
+                   "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
+                   "archived", "busy", "tracked", "problems", "facts", "updated_at")
+PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
+                   "conductor_n", "launched_by", "read_at", "version", "updated_at")
+LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
+               "started_at", "landed_at", "worker", "read_at", "node")
+_JSON = {"facts", "problems", "promoted", "registry"}
+
+
+def ensure(store) -> None:
+    store.schema(SCHEMA_NAME, SCHEMA)
+
+
+def present(store) -> bool:
+    """Whether the index's tables exist on this store (the keeper's Meta step has run on it)."""
+    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_sessions'"))
+
+
+def _read(store, sql: str, args=()) -> list:
+    return store.read(sql, args) if present(store) else []
+
+
+def dump(value) -> str | None:
+    return None if value is None else json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _row(row) -> dict:
+    out = dict(row)
+    for k in _JSON & set(out):
+        out[k] = json.loads(out[k]) if out[k] else None
+    return out
+
+
+# ------------------------------------------------------------------ cursors and coverage
+
+def cursors(store) -> dict[str, dict]:
+    return {r["feed"]: dict(r) for r in _read(store, "SELECT * FROM meta_cursors")}
+
+
+def set_cursor(tx, feed: str, cursor, *, store_identity=None, state="ok", why=None, now=None) -> None:
+    """Advance one feed's cursor and say it was read (state ``ok``)."""
+    now = time.time() if now is None else now
+    tx.execute("INSERT INTO meta_cursors(feed, cursor, store_identity, at, state, since, why) VALUES (?,?,?,?,?,?,?) "
+               "ON CONFLICT(feed) DO UPDATE SET cursor=excluded.cursor, store_identity=excluded.store_identity, "
+               "at=excluded.at, state=excluded.state, since=NULL, why=NULL",
+               (feed, None if cursor is None else str(cursor), store_identity, now, state, None, why))
+
+
+def set_silent(tx, feed: str, why: str, *, now=None) -> None:
+    """A feed that could not be read: its coverage reads ``silent`` from the first failure; its cursor is kept."""
+    now = time.time() if now is None else now
+    tx.execute("INSERT INTO meta_cursors(feed, at, state, since, why) VALUES (?,?,?,?,?) ON CONFLICT(feed) DO UPDATE "
+               "SET state='silent', since=COALESCE(meta_cursors.since, excluded.since), why=excluded.why",
+               (feed, None, "silent", now, why))
+
+
+# ------------------------------------------------------------------ sessions
+
+def session(store, sid: str) -> dict | None:
+    rows = _read(store, "SELECT * FROM meta_sessions WHERE id=?", (sid,))
+    return _row(rows[0]) if rows else None
+
+
+def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None) -> list[dict]:
+    where, args = [], []
+    if ids is not None:
+        ids = list(ids)
+        if not ids:
+            return []
+        where.append(f"id IN ({','.join('?' * len(ids))})")
+        args.extend(ids)
+    if program is not None:
+        where.append("program=?")
+        args.append(program)
+    if socket is not None:
+        where.append("socket=?")
+        args.append(socket)
+    if tracked is not None:
+        where.append("tracked=?")
+        args.append(1 if tracked else 0)
+    if busy is not None:
+        where.append("busy=?")
+        args.append(1 if busy else 0)
+    sql = "SELECT * FROM meta_sessions" + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY created DESC, id"
+    return [_row(r) for r in _read(store, sql, args)]
+
+
+def put_sessions(tx, rows: list[dict]) -> None:
+    """Upsert whole session rows (one statement for the batch)."""
+    if not rows:
+        return
+    cols = ",".join(SESSION_COLUMNS)
+    tx.executemany(f"INSERT OR REPLACE INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
+                   [tuple(dump(r.get(c)) if c in _JSON else r.get(c) for c in SESSION_COLUMNS) for r in rows])
+
+
+# ------------------------------------------------------------------ programs, legs, tenures
+
+def program(store, handle: str) -> dict | None:
+    rows = _read(store, "SELECT * FROM meta_programs WHERE handle=?", (handle,))
+    return _row(rows[0]) if rows else None
+
+
+def programs(store) -> list[dict]:
+    return [_row(r) for r in _read(store, "SELECT * FROM meta_programs ORDER BY handle")]
+
+
+def put_program(tx, row: dict) -> None:
+    cols = ",".join(PROGRAM_COLUMNS)
+    tx.execute(f"INSERT OR REPLACE INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_COLUMNS))})",
+               tuple(dump(row.get(c)) if c in _JSON else row.get(c) for c in PROGRAM_COLUMNS))
+
+
+def bump(tx, handle: str, now: float) -> None:
+    """A program's answer changed: its version moves (``Changes`` and the overview's cards carry it)."""
+    tx.execute("UPDATE meta_programs SET version=version+1, updated_at=? WHERE handle=?", (now, handle))
+
+
+def leg(store, socket: str) -> dict | None:
+    rows = _read(store, "SELECT * FROM meta_legs WHERE socket=?", (socket,))
+    return _row(rows[0]) if rows else None
+
+
+def legs(store, program: str) -> list[dict]:
+    return [_row(r) for r in _read(store, "SELECT * FROM meta_legs WHERE program=? ORDER BY dispatched_at, socket",
+                                   (program,))]
+
+
+def put_leg(tx, row: dict) -> None:
+    cols = ",".join(LEG_COLUMNS)
+    tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
+               tuple(row.get(c) for c in LEG_COLUMNS))
+
+
+def tenures(store, program: str) -> list[dict]:
+    return [dict(r) for r in _read(store, "SELECT * FROM meta_tenures WHERE program=? ORDER BY number", (program,))]
+
+
+def put_tenures(tx, program: str, rows: list[dict]) -> None:
+    tx.execute("DELETE FROM meta_tenures WHERE program=?", (program,))
+    tx.executemany("INSERT INTO meta_tenures(program, number, session, state, since, until) VALUES (?,?,?,?,?,?)",
+                   [(program, r["number"], r.get("session"), r.get("state"), r.get("since"), r.get("until"))
+                    for r in rows])
+
+
+# ------------------------------------------------------------------ rebuild and housekeeping
+
+def drop(store) -> int:
+    """Empty every ``meta_*`` table (``oc.sh meta rebuild``): the next pass starts the feeds afresh (§6 cold start)."""
+    ensure(store)
+    with store.write("meta") as tx:
+        return sum(tx.execute(f"DELETE FROM {table}").rowcount for table in TABLES)
+
+
+def prune(store, now: float, *, days: float = 30) -> int:
+    """Sessions archived or ended more than ``days`` ago that belong to no live program leave the index (§6)."""
+    old = now - days * 86400
+    with store.write("meta") as tx:
+        return tx.execute("DELETE FROM meta_sessions WHERE COALESCE(recency, created, 0) < ? AND busy=0 AND "
+                          "(program IS NULL OR program NOT IN (SELECT handle FROM meta_programs WHERE status IN "
+                          "('running','halted')))", (old,)).rowcount

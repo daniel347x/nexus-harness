@@ -57,33 +57,8 @@ def _ms(epoch) -> int:
 
 # ------------------------------------------------------------------------------------ sessions and status
 
-def session_of(record: dict) -> dict:
-    """One host record → an OpenCode-shaped session dict, including the Conductor's program kind stamp."""
-    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
-    role = record.get("role")
-    program = record.get("program") or (f"[ap:{labels['program_core']}]" if labels.get("program_core") else None)
-    md = {
-        "backend": "claude", "program": program, "socket": record.get("socket"),
-        "kind": labels.get("kind") or (role if role in ("helper", "base") else None), "quick": labels.get("quick"),
-        "quick_program": labels.get("quick_program"),
-        "parent_seat": record.get("parent") or labels.get("parent_seat"),
-        "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
-        "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),
-        "seat_role": labels.get("seat_role"), "variant": record.get("requested_effort"),
-        # A fork's base: a Manager's quick fork worker is grouped under that Manager (oc_running, "fork source").
-        "forked_from": record.get("forked_from"),
-    }
-    created = _ms(record.get("first_launched_at") or record.get("context_generation_started_at"))
-    model = {"providerID": "anthropic", "id": record.get("requested_model") or "?"}
-    if record.get("requested_effort"):
-        model["variant"] = record["requested_effort"]
-    return {
-        "id": record.get("execution_id"), "backend": "claude",
-        "title": labels.get("title") or ("Claude Manager conversation" if role == "Manager" else ""),
-        "agent": record.get("agent") or ("manager" if role == "Manager" else None), "model": model,
-        "time": {"created": created, "updated": _ms(record.get("last_activity_at")) or created},
-        "metadata": {k: v for k, v in md.items() if v not in (None, "")},
-    }
+# The Claude adapter lives in Meta's rules (spec [ap:VXED27] §5 M1): re-exported here until its callers move (M1a).
+from engine.meta.rules import session_of  # noqa: E402,F401
 
 
 def phase_of(record: dict) -> tuple[str, list[str]]:

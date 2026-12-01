@@ -1,0 +1,1832 @@
+{
+ "program": "[ap:RT86BM]",
+ "name": "Claude host architecture: designed from scratch, then built in parallel on one branch",
+ "kind": "full",
+ "promoted": {
+  "at": 1795860457,
+  "by": "-001",
+  "ref": "UFHC28"
+ },
+ "tenures": [
+  {
+   "n": 1,
+   "sid": "cc-aa42c91c",
+   "model": "claude-opus-5-5",
+   "from": 1795855437,
+   "to": 1795860887
+  },
+  {
+   "n": 2,
+   "sid": "cc-3d429b4f",
+   "model": "claude-opus-5-5",
+   "from": 1795860887,
+   "to": 1795866956
+  },
+  {
+   "n": 3,
+   "sid": "cc-8c1b99d6",
+   "model": "claude-opus-5-5",
+   "from": 1795866956,
+   "to": 1795873944
+  },
+  {
+   "n": 4,
+   "sid": "cc-67e1ccab",
+   "model": "claude-opus-5-5",
+   "from": 1795873944,
+   "to": 1795879840
+  },
+  {
+   "n": 5,
+   "sid": "cc-f181de11",
+   "model": "claude-opus-5-5",
+   "from": 1795879840,
+   "to": 1795895617
+  },
+  {
+   "n": 6,
+   "sid": "cc-6ccc1acc",
+   "model": "claude-opus-5-5",
+   "from": 1795895617,
+   "to": null
+  }
+ ],
+ "lanes": [
+  {
+   "name": "design (the quick job)",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "DLGX8Z",
+     "agent": null,
+     "dispatched": 1795855237,
+     "started": 1795855303,
+     "landed": 1795858823,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-bf2c1ec6",
+       "role": "quick worker",
+       "model": "claude-fable-5-2",
+       "resumed": false,
+       "by": "-001",
+       "from": 1795855303
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "contract",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "IDW2YD",
+     "agent": null,
+     "dispatched": 1795860526,
+     "started": 1795860611,
+     "landed": 1795861701,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-dc9c7402",
+       "role": "pre-pass fork",
+       "model": "claude-fable-5-2",
+       "resumed": false,
+       "by": "-001",
+       "from": 1795860611
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "F rig and guards",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "PZCUJU",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795860556,
+     "started": 1795860660,
+     "landed": 1795866277,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-1197f72d",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-001",
+       "from": 1795860660
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "N5ZVMG",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795866353,
+     "started": 1795866509,
+     "landed": 1795869621,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-017e6ba0",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795866509
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "8CWGYF",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795870726,
+     "started": 1795870812,
+     "landed": 1795871399,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-017e6ba0",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795870812
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "S1QHC2",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795874584,
+     "started": 1795874861,
+     "landed": 1795879295,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-f629b4dc",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795874861
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "socket": "4TPQTC",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795881232,
+     "started": 1795881271,
+     "landed": 1795883378,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-f629b4dc",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-004",
+       "from": 1795881271
+      }
+     ]
+    },
+    {
+     "n": 6,
+     "socket": "MBB3XH",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795887464,
+     "started": 1795888179,
+     "landed": 1795893070,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-b0c2a544",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795888179
+      }
+     ]
+    },
+    {
+     "n": 7,
+     "socket": "XC5M1Z",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795897338,
+     "started": 1795897399,
+     "landed": 1795903993,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-ce1c09e4",
+       "role": "implementer",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795897399
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "A store and cards",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "4YZP9T",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861721,
+     "started": 1795863570,
+     "landed": 1795866774,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-7ceb4413",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795863570
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "2TZF7C",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795867336,
+     "started": 1795867429,
+     "landed": 1795871071,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-1bd6877d",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795867429
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "WYPSXU",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795871544,
+     "started": 1795871656,
+     "landed": 1795872713,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-1bd6877d",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-003",
+       "from": 1795871656
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "B questions and Reader",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "KUXG1Z",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861724,
+     "started": 1795863985,
+     "landed": 1795869364,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-b33f89c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795863985
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "2YDXRA",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795871588,
+     "started": 1795871780,
+     "landed": 1795873947,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-f5e39447",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795871780
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "QPPU0E",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795904290,
+     "started": null,
+     "landed": null,
+     "status": "dispatched",
+     "sessions": []
+    }
+   ]
+  },
+  {
+   "name": "C1 seats",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "P8HB3H",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861726,
+     "started": 1795864034,
+     "landed": 1795866416,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-01e1a1c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795864034
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "USP9M4",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795871562,
+     "started": 1795871725,
+     "landed": 1795872119,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-01e1a1c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795871725
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "P2F4YC",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795874553,
+     "started": 1795874727,
+     "landed": 1795874929,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-01e1a1c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795874727
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "3BUWTM",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795875645,
+     "started": 1795875745,
+     "landed": 1795875864,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-01e1a1c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795875745
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "socket": "3XVWGD",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795875970,
+     "started": 1795876087,
+     "landed": 1795876419,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-01e1a1c3",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795876087
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "C2 views and tools",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "N2LA8W",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861728,
+     "started": 1795864082,
+     "landed": 1795866654,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-130f1cf8",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795864082
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "ZXH15U",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795866660,
+     "started": 1795866698,
+     "landed": 1795867083,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-130f1cf8",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795866698
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "CES698",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795871551,
+     "started": 1795871681,
+     "landed": 1795872157,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-130f1cf8",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795871681
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "C4SE1E",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795876490,
+     "started": 1795876579,
+     "landed": 1795877067,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-130f1cf8",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795876579
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "C3 History and usage",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "RTGGW2",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861731,
+     "started": 1795864132,
+     "landed": 1795866074,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-c4f327d5",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795864132
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "IRJWDK",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795874602,
+     "started": 1795874763,
+     "landed": 1795875498,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-c4f327d5",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795874763
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "D the App",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "SH2HD3",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795861733,
+     "started": 1795863680,
+     "landed": 1795865660,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-43f40e9d",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795863680
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "P0HLC0",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795874566,
+     "started": 1795874799,
+     "landed": 1795879237,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-43f40e9d",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-002",
+       "from": 1795874799
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "7WG8AM",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795879318,
+     "started": 1795879513,
+     "landed": 1795895036,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-d76d370b",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795879513
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "WSOD7F",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795895890,
+     "started": 1795896021,
+     "landed": 1795897481,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-7b7f036e",
+       "role": "implementer",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795896021
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "R1 row projection off the real-time path",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "Y2FXRG",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795866292,
+     "started": 1795868521,
+     "landed": 1795872403,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-9e224d76",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795868521
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "RU0YE3",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795872511,
+     "started": 1795872549,
+     "landed": 1795872957,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-9e224d76",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": true,
+       "by": "-003",
+       "from": 1795872549
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "SD2GS5",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795873057,
+     "started": 1795873113,
+     "landed": 1795877608,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-d42fc873",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795873113
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "merge",
+   "legs": [
+    {
+     "n": null,
+     "socket": "C0W1OC",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795866329,
+     "started": 1795866461,
+     "landed": 1795866494,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_dde047d",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-002",
+       "from": 1795866461
+      }
+     ],
+     "merge": 1,
+     "what": "line F onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "EXS564",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795869802,
+     "started": 1795869864,
+     "landed": 1795869920,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_dddd08f",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795869864
+      }
+     ],
+     "merge": 2,
+     "what": "line F leg 2 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "597VPD",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795871158,
+     "started": 1795871215,
+     "landed": 1795871427,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_dddbbf0",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795871215
+      }
+     ],
+     "merge": 3,
+     "what": "line A onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "8V6D68",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795872749,
+     "started": 1795872807,
+     "landed": 1795873031,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddda3a7",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795872807
+      }
+     ],
+     "merge": 4,
+     "what": "line A leg 3 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "QLY1P9",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795874154,
+     "started": 1795874218,
+     "landed": 1795874482,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd8e20",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795874218
+      }
+     ],
+     "merge": 5,
+     "what": "line B onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "1VGTF1",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795875113,
+     "started": 1795875176,
+     "landed": 1795875491,
+     "status": "partial",
+     "sessions": [
+      {
+       "sid": "ses_ddd7f7f",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795875176
+      }
+     ],
+     "merge": 6,
+     "what": "line C1 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "5T6HH4",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795875226,
+     "started": 1795876034,
+     "landed": 1795876305,
+     "status": "partial",
+     "sessions": [
+      {
+       "sid": "ses_ddd7268",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795876034
+      }
+     ],
+     "merge": 8,
+     "what": "line C2, rebased onto C1 and C3, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "00B2G2",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795875632,
+     "started": 1795875718,
+     "landed": 1795875865,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd773c",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795875718
+      }
+     ],
+     "merge": 7,
+     "what": "line C3 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "TLNEND",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795876477,
+     "started": 1795876542,
+     "landed": 1795876665,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd6aa8",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795876542
+      }
+     ],
+     "merge": 9,
+     "what": "line C1 legs 4–5 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "GNQ54J",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795877131,
+     "started": 1795877180,
+     "landed": 1795877320,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd60eb",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795877180
+      }
+     ],
+     "merge": 10,
+     "what": "line C2 onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "51EV0E",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795877695,
+     "started": 1795877758,
+     "landed": 1795877954,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd581a",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795877758
+      }
+     ],
+     "merge": 11,
+     "what": "line R1, rebased onto C, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "CAM6MZ",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795879437,
+     "started": 1795879552,
+     "landed": 1795879941,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd3cba",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795879552
+      }
+     ],
+     "merge": 12,
+     "what": "line F legs 3–4, then line E legs 1–2, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "P0O7TI",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795880193,
+     "started": 1795880254,
+     "landed": 1795880484,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddd3205",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795880254
+      }
+     ],
+     "merge": 13,
+     "what": "line C4, rebased onto merge 12, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "8DGCAV",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795883621,
+     "started": 1795883695,
+     "landed": 1795883876,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddcfd82",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795883695
+      }
+     ],
+     "merge": 14,
+     "what": "line D2, rebased onto merge 13, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "3VK4LL",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795884723,
+     "started": 1795884770,
+     "landed": 1795885051,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddced1c",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795884770
+      }
+     ],
+     "merge": 15,
+     "what": "line A2, rebased onto merge 14, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "SBMUTN",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795887194,
+     "started": 1795887381,
+     "landed": 1795887994,
+     "status": "partial",
+     "sessions": [
+      {
+       "sid": "ses_ddcc543",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795887381
+      }
+     ],
+     "merge": 16,
+     "what": "line R2 legs 1–3, rebased onto merge 15, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "W8A2BF",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795888894,
+     "started": 1795888948,
+     "landed": 1795889538,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddcad59",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795888948
+      }
+     ],
+     "merge": 17,
+     "what": "line R2 legs 1–3 and the seam-defaults fix, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "5G5QZX",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795892496,
+     "started": 1795892567,
+     "landed": 1795893389,
+     "status": "partial",
+     "sessions": [
+      {
+       "sid": "ses_ddc7623",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795892567
+      }
+     ],
+     "merge": 18,
+     "what": "line E leg 3 (slices 6–10), onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "XSDQ9I",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795895109,
+     "started": 1795895167,
+     "landed": 1795895473,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddc4e75",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795895167
+      }
+     ],
+     "merge": 19,
+     "what": "line D legs 1–3 (the App), onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "14HC1V",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795895855,
+     "started": 1795895978,
+     "landed": 1795896654,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddc4217",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795895978
+      }
+     ],
+     "merge": 20,
+     "what": "line E leg 3 and its diagnostic, rebased onto merge 19, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "37C25S",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795896761,
+     "started": 1795897060,
+     "landed": 1795897230,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddc3193",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795897060
+      }
+     ],
+     "merge": 21,
+     "what": "line F legs 5–6, rebased onto merge 20, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "RELZAV",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795897538,
+     "started": 1795897593,
+     "landed": 1795897978,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddc2973",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795897593
+      }
+     ],
+     "merge": 23,
+     "what": "line D leg 4 (the App says \"cannot say\"), onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "JDU5ZI",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795897923,
+     "started": 1795897968,
+     "landed": 1795898371,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddc23b8",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795897968
+      }
+     ],
+     "merge": 22,
+     "what": "line R2 leg 4 (group sync tuned) and its test hardening, onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "CPWR50",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795901226,
+     "started": 1795901283,
+     "landed": 1795901833,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "ses_ddbf121",
+       "role": "implementer",
+       "model": "deepseek-v4.1-flash",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795901283
+      }
+     ],
+     "merge": 24,
+     "what": "line R2 leg 5 (at-least-once proof, fewer loop hops), onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "9PU8FM",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795903992,
+     "started": null,
+     "landed": 1795904105,
+     "status": "done",
+     "sessions": [],
+     "merge": 25,
+     "what": "line E leg 4 (first-build wait, one frozen start heap), onto host-architecture"
+    },
+    {
+     "n": null,
+     "socket": "LMV2I7",
+     "agent": "quick-ds41ollama-flash",
+     "dispatched": 1795904326,
+     "started": null,
+     "landed": null,
+     "status": "dispatched",
+     "sessions": [],
+     "merge": 26,
+     "what": "line F leg 7 (the rig's reader mode, the cost harness uncached), rebased onto merge 25, onto host-architecture"
+    }
+   ]
+  },
+  {
+   "name": "R2 commit batching",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "OERAXN",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795870688,
+     "started": 1795870786,
+     "landed": 1795876588,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-d99792ee",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795870786
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "04IWW6",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795876771,
+     "started": 1795876842,
+     "landed": 1795881922,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-35f89e9b",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795876842
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "P36269",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795882767,
+     "started": 1795882877,
+     "landed": 1795887069,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-080baf6a",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795882877
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "ELEMMD",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795887428,
+     "started": 1795888136,
+     "landed": 1795895948,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-41951ae5",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795888136
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "socket": "ALFONU",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795896407,
+     "started": 1795896476,
+     "landed": 1795901327,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-d8649ba7",
+       "role": "implementer",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795896476
+      }
+     ]
+    },
+    {
+     "n": 6,
+     "socket": "JIDC6M",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795901375,
+     "started": 1795901441,
+     "landed": null,
+     "status": "running",
+     "sessions": [
+      {
+       "sid": "cc-4a2abadc",
+       "role": "implementer",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795901441
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "E core hygiene",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "R7EUTC",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795871590,
+     "started": 1795873731,
+     "landed": 1795876107,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-b84e34af",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-003",
+       "from": 1795873731
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "socket": "TZVK15",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795876196,
+     "started": 1795876259,
+     "landed": 1795879277,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-53d4cef4",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795876259
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "socket": "U62I8B",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795887256,
+     "started": 1795889613,
+     "landed": 1795892425,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-169f39e8",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795889613
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "socket": "C18IDU",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795892520,
+     "started": 1795892618,
+     "landed": 1795901961,
+     "status": "continues",
+     "sessions": [
+      {
+       "sid": "cc-f6a78fa9",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795892618
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "socket": "9S0B9J",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795903066,
+     "started": 1795903136,
+     "landed": null,
+     "status": "running",
+     "sessions": [
+      {
+       "sid": "cc-33eed54e",
+       "role": "implementer",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-006",
+       "from": 1795903136
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "C4 the last whole-inventory callers",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "UBT590",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795877422,
+     "started": 1795877483,
+     "landed": 1795879602,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-c69c1c5a",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795877483
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "D2 the browser's list walk",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "XLGTF3",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795878350,
+     "started": 1795878413,
+     "landed": 1795882906,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-e284c5e2",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-004",
+       "from": 1795878413
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "A2 a union of keys walks a plan",
+   "legs": [
+    {
+     "n": 1,
+     "socket": "9R5SSJ",
+     "agent": "quick-opus55-max",
+     "dispatched": 1795882801,
+     "started": 1795882930,
+     "landed": 1795884656,
+     "status": "done",
+     "sessions": [
+      {
+       "sid": "cc-70ac6228",
+       "role": "quick worker",
+       "model": "claude-opus-5-5",
+       "resumed": false,
+       "by": "-005",
+       "from": 1795882930
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "support": [
+  {
+   "sid": "cc-295c3577",
+   "role": "helper",
+   "socket": "6AS8CB",
+   "serves": null,
+   "model": "claude-fable-5-2",
+   "from": 1795855985,
+   "to": 1795858628
+  },
+  {
+   "sid": "cc-6d92c95c",
+   "role": "helper",
+   "socket": "MKJ2S5",
+   "serves": null,
+   "model": "claude-opus-5-5",
+   "from": 1795856031,
+   "to": 1795858425
+  },
+  {
+   "sid": "cc-8cae78f4",
+   "role": "prompt author",
+   "socket": "KD2892",
+   "serves": "A",
+   "model": "claude-fable-5-2",
+   "from": 1795861963,
+   "to": 1795863324
+  },
+  {
+   "sid": "cc-5e340d79",
+   "role": "prompt author",
+   "socket": "2G54WO",
+   "serves": "B",
+   "model": "claude-fable-5-2",
+   "from": 1795862007,
+   "to": 1795863607
+  },
+  {
+   "sid": "cc-1404333f",
+   "role": "prompt author",
+   "socket": "UO52FD",
+   "serves": "C1",
+   "model": "claude-fable-5-2",
+   "from": 1795862063,
+   "to": 1795863642
+  },
+  {
+   "sid": "cc-1dd900de",
+   "role": "prompt author",
+   "socket": "5REUF2",
+   "serves": "D",
+   "model": "claude-fable-5-2",
+   "from": 1795862121,
+   "to": 1795863509
+  },
+  {
+   "sid": "ses_dde2252",
+   "role": "helper",
+   "socket": "BBWS2W",
+   "serves": "C1",
+   "model": "deepseek-v4.1-flash",
+   "from": 1795864506,
+   "to": 1795864761
+  },
+  {
+   "sid": "cc-f66e3d03",
+   "role": "pre-pass fork",
+   "socket": "QC0SU7",
+   "serves": null,
+   "model": "claude-fable-5-2",
+   "from": 1795865857,
+   "to": 1795866804
+  },
+  {
+   "sid": "ses_dde0d13",
+   "role": "test analyst",
+   "socket": "8H7OGY",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795865898,
+   "to": 1795866157
+  },
+  {
+   "sid": "cc-579c00f0",
+   "role": "pre-pass fork",
+   "socket": "PFPYM7",
+   "serves": null,
+   "model": "claude-fable-5-2",
+   "from": 1795866526,
+   "to": 1795868287
+  },
+  {
+   "sid": "ses_dddf058",
+   "role": "helper",
+   "socket": "1III8J",
+   "serves": "A",
+   "model": "deepseek-v4.1-flash",
+   "from": 1795867781,
+   "to": 1795867879
+  },
+  {
+   "sid": "cc-56032ca3",
+   "role": "pre-pass fork",
+   "socket": "OS9PDP",
+   "serves": "F",
+   "model": "claude-fable-5-2",
+   "from": 1795868721,
+   "to": 1795870580
+  },
+  {
+   "sid": "ses_dddd659",
+   "role": "test analyst",
+   "socket": "8NB85E",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795869484,
+   "to": 1795870492
+  },
+  {
+   "sid": "cc-51447541",
+   "role": "prompt author",
+   "socket": "YHWZCK",
+   "serves": "E",
+   "model": "claude-fable-5-2",
+   "from": 1795871874,
+   "to": 1795873628
+  },
+  {
+   "sid": "ses_ddda0d5",
+   "role": "helper",
+   "socket": "ZWI0B7",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795872991,
+   "to": 1795873202
+  },
+  {
+   "sid": "ses_ddd83b9",
+   "role": "helper",
+   "socket": "MALCMX",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795874899,
+   "to": 1795876336
+  },
+  {
+   "sid": "ses_ddd83af",
+   "role": "test analyst",
+   "socket": "5ZJWWQ",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795874902,
+   "to": 1795875370
+  },
+  {
+   "sid": "ses_ddd578b",
+   "role": "RECON",
+   "socket": "GM7BK9",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795877795,
+   "to": 1795879340
+  },
+  {
+   "sid": "cc-075a6abe",
+   "role": "RECON",
+   "socket": "7TN4TZ",
+   "serves": null,
+   "model": "claude-opus-5-5",
+   "from": 1795879602,
+   "to": 1795882539
+  },
+  {
+   "sid": "ses_ddd2fae",
+   "role": "test analyst",
+   "socket": "2AFP5P",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795880407,
+   "to": 1795880680
+  },
+  {
+   "sid": "ses_ddd03d6",
+   "role": "helper",
+   "socket": "1GNNVJ",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795883280,
+   "to": 1795883434
+  },
+  {
+   "sid": "ses_ddc7037",
+   "role": "helper",
+   "socket": "IOX3SB",
+   "serves": "E",
+   "model": "deepseek-v4.1-flash",
+   "from": 1795892955,
+   "to": 1795893180
+  },
+  {
+   "sid": "ses_ddc3f81",
+   "role": "test analyst",
+   "socket": "5YT1PR",
+   "serves": null,
+   "model": "deepseek-v4.1-flash",
+   "from": 1795896147,
+   "to": 1795896620
+  }
+ ],
+ "markers": [
+  {
+   "kind": "promotion",
+   "at": 1795860457,
+   "title": "promote to the full procedure",
+   "ref": "UFHC28"
+  },
+  {
+   "kind": "decision",
+   "at": 1795861618,
+   "title": "contract locked",
+   "ref": "Q9WITW"
+  },
+  {
+   "kind": "decision",
+   "at": 1795866285,
+   "title": "R1 enters the build",
+   "ref": "2A6Y7Y"
+  },
+  {
+   "kind": "decision",
+   "at": 1795868417,
+   "title": "R1 contract locked",
+   "ref": "UEMJRH"
+  },
+  {
+   "kind": "decision",
+   "at": 1795870661,
+   "title": "R2 contract locked",
+   "ref": "IYPVIN"
+  },
+  {
+   "kind": "decision",
+   "at": 1795874453,
+   "title": "the oracle stays on the branch",
+   "ref": "YYB4CX"
+  },
+  {
+   "kind": "decision",
+   "at": 1795875340,
+   "title": "R2.13's second slice is built",
+   "ref": "EDEBZA"
+  },
+  {
+   "kind": "decision",
+   "at": 1795876738,
+   "title": "R2.4 revised: the log restarts and channel files sync on demand",
+   "ref": "L6JE0A"
+  },
+  {
+   "kind": "decision",
+   "at": 1795878156,
+   "title": "the App's mirror is built: held rows for the Programs list",
+   "ref": "VHLWIW"
+  },
+  {
+   "kind": "decision",
+   "at": 1795882703,
+   "title": "a union of keys walks a plan: a short fix leg on line A's v1.py (A2)",
+   "ref": "CV8PWD"
+  },
+  {
+   "kind": "decision",
+   "at": 1795904221,
+   "title": "§6 amended: the Reader's query workers never share an interpreter",
+   "ref": "SH1LT7"
+  }
+ ],
+ "as_of": 1795904366,
+ "t0": 1795855232,
+ "unplaced": [
+  "[ap:9PU8FM] merge 25: no session in the ledger yet (dispatched minutes before the read)",
+  "[ap:QPPU0E] B questions and Reader · Leg 3: no session found (the ledger had not caught up, or the follow-up was not matched)",
+  "[ap:LMV2I7] merge 26: no session in the ledger yet (dispatched minutes before the read)"
+ ]
+}

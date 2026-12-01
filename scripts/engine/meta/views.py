@@ -1,0 +1,139 @@
+"""Meta's answers (spec [ap:VXED27] §3): frozen dataclasses, JSON by ``asdict`` (``as_json``).
+
+Every view carries its ``coverage`` (per source: ``ok`` · ``stale since T`` · ``silent``) and its ``problems``:
+UNKNOWN is a value, a dead source is coverage, and two sources that disagree become a problem naming both, never a
+silent pick.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class Reading:
+    """A state read from a backend at a time: busy · waiting · idle · ended · UNKNOWN."""
+    value: str = UNKNOWN
+    at: float | None = None
+
+
+@dataclass(frozen=True)
+class SocketSession:
+    id: str
+    backend: str
+    kind: str | None
+    state: str
+    started: float | None
+
+
+@dataclass(frozen=True)
+class SessionView:
+    id: str
+    backend: str
+    place: str
+    role: str | None
+    program: str | None
+    conductor: str | None
+    started_by: str | None
+    socket: str | None
+    line: str | None
+    leg: int | None
+    state: Reading
+    started: float | None
+    launcher: str | None
+    holds: str | None
+    problems: tuple = ()
+    coverage: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SocketView:
+    handle: str
+    program: str | None
+    line: str | None
+    leg: int | None
+    status: str
+    heading: str | None
+    result: str | None
+    dispatched: float | None
+    started: float | None
+    landed: float | None
+    worker: str | None
+    sessions: tuple = ()          # SocketSession, newest first
+    problems: tuple = ()
+    coverage: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RunningLeg:
+    line: str | None
+    leg: int | None
+    socket: str
+    worker: str | None
+    since: float | None
+
+
+@dataclass(frozen=True)
+class ProgramView:
+    handle: str
+    name: str | None
+    kind: str
+    promoted: dict | None
+    status: str
+    launched_by: str | None
+    conductor: dict | None        # {session, number, state} | None
+    tenures: tuple = ()           # {number, session, state, live}
+    lines: tuple = ()             # {name, legs: [{socket, leg, status, worker, dispatched, started, landed}]}
+    running: tuple = ()           # RunningLeg: a list, never one guess (seven lines running give seven)
+    support: tuple = ()
+    members: tuple = ()           # session ids
+    shape: dict | None = None
+    problems: tuple = ()
+    coverage: dict = field(default_factory=dict)
+    version: int = 0
+
+
+@dataclass(frozen=True)
+class ProgramCard:
+    handle: str
+    name: str | None
+    kind: str
+    status: str
+    conductor: dict | None
+    running: tuple = ()
+    version: int = 0
+
+
+@dataclass(frozen=True)
+class Overview:
+    programs: tuple = ()
+    outside: dict = field(default_factory=dict)   # {managers, standing, jobs, unplaced}: session ids
+    coverage: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ChangeEvent:
+    id: int
+    kind: str
+    at: float
+    program: str | None
+    session: str | None
+    subject: str | None
+    facts: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Changes:
+    cursor: int
+    events: tuple = ()
+    touched: tuple = ()
+    reset: bool = False
+
+
+def as_json(view: Any) -> Any:
+    """A view (or a list of them) as plain JSON data."""
+    if isinstance(view, (list, tuple)):
+        return [as_json(v) for v in view]
+    return asdict(view)

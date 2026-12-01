@@ -27,6 +27,8 @@ from __future__ import annotations
 import json
 import time
 
+from ..meta.rules import (CAUSES, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS, RESUME_KINDS,  # noqa: F401
+                          cause)   # the wake cause is a reading rule: Meta's (spec VXED27 §6), re-exported
 from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
 from ..store import Store
 
@@ -49,47 +51,12 @@ KEEP_DAYS = 7                        # a watch quiet this long closes; a closed 
 # §15.2: the wake cause, from the send stamp (oc_stamp.SEND_KEYS · KINDS · SENDER_KINDS), read on real stamps of both
 # backends. A cause in LOG_ONLY never rings a turn end whose facts did not change; one in STALL rings it once when no
 # background wait runs; ``unknown`` (no stamp, an unreadable one, one no row reads) takes the ringing branch.
-CAUSES = ("relay", "ask", "dan", "manager", "resume", "notice", "peer", "unknown")
 LOG_ONLY = ("relay", "ask", "resume", "notice", "peer")
 STALL = ("dan", "manager", "unknown")
 STEERS = ("dan", "manager")          # a steer: after one, a program that had already finished only rests (§17, S-D)
-RESUME_KINDS = ("launch", "follow-up", "recovery", "restart")
-MANAGER_SENDERS = ("manager", "fork")                    # a Manager's fork acts as its Manager (oc_steer.voice)
-NOTICE_SENDERS = ("host", "script", "allocator", "runtime")
-PEER_SENDERS = ("conductor", "worker", "lead seat", "helper", "session")
 SAID = {"relay": "the inbox's relay of the primary's answer", "ask": "a question (oc.sh ask)",
         "dan": "Dan's ruling", "manager": "a Manager's steer", "resume": "a launch or resume",
         "notice": "a notice", "peer": "a message from its program", "unknown": "an input of unknown cause"}
-
-
-# @beacon[
-#   id=engine-sb@cause,
-#   slice_labels=opc-engine,
-#   kind=ast,
-#   comment=§15.2's wake cause from a send stamp (Claude: the receipt of the record's last_input_uuid; OpenCode: the newest user message's metadata.stamp): sender inbox → relay; launch/follow-up/recovery/restart → resume; any question → ask; a notice, quota, host/script/allocator/runtime sender → notice; a Manager or a Manager's fork → dan (a relay of Dan's ruling) or manager; a program's own conductor/worker/helper/lead seat → peer; no stamp or none of these → unknown (rings in doubt).,
-# ]
-def cause(stamp) -> str:
-    """The wake cause of one input, from its send stamp (a host receipt, an OpenCode message or the stamp itself)."""
-    import oc_stamp
-    read = oc_stamp.read_send_stamp(stamp) if stamp else None
-    if not read or not read.get("kind") or read["kind"] == "unknown":
-        return "unknown"
-    kind, sender = read["kind"], read.get("sender_kind")
-    if sender == "inbox":
-        return "relay"
-    if kind in RESUME_KINDS:
-        return "resume"
-    if kind == "question":
-        return "ask"
-    if kind in ("notice", "quota") or sender in NOTICE_SENDERS:
-        return "notice"
-    if kind == "human":
-        return "dan"
-    if sender in MANAGER_SENDERS:
-        return "dan" if kind == "relay" else "manager"
-    if sender in PEER_SENDERS:
-        return "peer"
-    return "unknown"
 
 
 # ---------------------------------------------------------------------------------------------- the rows

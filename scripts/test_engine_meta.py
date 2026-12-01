@@ -1,0 +1,245 @@
+"""Meta (spec [ap:VXED27] §3–§7, §25 M0): the five questions from one place through in-memory adapters; a silent,
+stale or contradictory source gives UNKNOWN and a named problem, never a pick; each authority row; ``running`` is a
+list; the questions never write; and the budgets (a pass over 5,000 cards within 1 s, a cold ``program()`` within
+3 s, an indexed one within 50 ms)."""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from engine.meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, index, rules
+from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+from engine.store import FILE_NAME, Store
+
+T0 = 1_800_000_000.0
+P = "[ap:PROG01]"
+C1, C2 = "cc-11111111-0000-0000-0000-000000000001", "cc-22222222-0000-0000-0000-000000000002"
+W1, H1 = "cc-33333333-0000-0000-0000-000000000003", "cc-44444444-0000-0000-0000-000000000004"
+QUICK_NOTE = "```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n```\n"
+
+
+def card(sid, *, program=P, socket=None, busy=False, title="", parent=None, labels=None, created=T0, **kw):
+    return {"id": sid, "title": title, "role": kw.pop("role", "seat"), "program": program, "socket": socket,
+            "parent": parent, "model": "claude-opus-5-5", "created": created, "busy": busy, "state": "ready",
+            "labels": {"title": title, **(labels or {})}, "archived": kw.pop("archived", False), "recency": created,
+            **kw}
+
+
+def socket_name(core, line, leg, status="", tag=True):
+    return (f"[ap:{core}] ⚖️ DISPATCHED · RESULT · Demo · {line} · Leg {leg}" + (f" · {status}" if status else "")
+            + (" #prog-result" if tag else ""))
+
+
+def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
+    store = Store.memory()
+    feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
+             "records": MemoryRecords()}
+    feeds["records"].roots[P] = {"name": f"{P} ⚡ QUICK · Demo program #prog", "note": note, "id": "root-uuid",
+                                 "registry": registry if registry is not None else
+                                 [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
+                                 "children": children or []}
+    clock = {"now": T0}
+    meta = Meta(store, None, feeds=feeds, clock=lambda: clock["now"], **meta_kw)
+    return meta, feeds, clock
+
+
+def kinds(meta, since=0):
+    return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
+
+
+def test_the_five_questions_answer_from_one_place():
+    children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
+    meta, f, clock = build(children=children)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True, labels={"row": "IMPL.primary",
+                                                                                   "launched_by": C1}))
+    report = meta.step(T0)
+    assert report["errors"] == [] and "observed" in report["did"][0]
+    program = meta.program(P)
+    assert program.kind == "quick" and program.conductor["session"] == C1 and program.conductor["number"] == 1
+    assert program.status == "running" and set(program.members) == {C1, W1}
+    assert [(r.socket, r.line, r.leg) for r in program.running] == [("[ap:SOCK01]", "build", 1)]
+    worker = meta.session(W1)
+    assert (worker.program, worker.socket, worker.line, worker.leg, worker.state.value, worker.place, worker.role) == (
+        P, "[ap:SOCK01]", "build", 1, "busy", "PROGRAM", "IMPL.primary")
+    assert worker.started_by == C1 and worker.coverage["claude"] == "ok"
+    sock = meta.socket("[ap:SOCK01]")
+    assert sock.program == P and [s.id for s in sock.sessions] == [W1] and sock.status == "dispatched"
+    overview = meta.overview()
+    assert [c.handle for c in overview.programs] == [P] and overview.programs[0].status == "running"
+    seen = kinds(meta)
+    assert ("seat.started", C1, None) in seen and ("seat.started", W1, "SOCK01") in seen
+    assert ("leg.changed", None, "[ap:SOCK01]") in seen
+    after = meta.changes().cursor
+    assert meta.changes(after).events == () and meta.changes(after).cursor == after
+
+
+def test_running_is_a_list_seven_lines_give_seven():
+    children = [{"id": f"s{i}", "name": socket_name(f"SOCK0{i}", f"line {i}", 1), "created": T0 + i} for i in range(7)]
+    meta, f, _ = build(children=children)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    meta.step(T0)
+    running = meta.program(P).running
+    assert isinstance(running, tuple) and len(running) == 7 and {r.line for r in running} == {f"line {i}"
+                                                                                             for i in range(7)}
+
+
+def test_a_silent_source_gives_unknown_and_decides_nothing():
+    meta, f, clock = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    meta.step(T0)
+    phases = []
+    f["claude"].phase = lambda sid: phases.append(sid) or ("done", [])
+
+    def down(*a, **k):
+        raise ConnectionError("the host is down")
+    f["claude"].changes = down
+    report = meta.step(T0 + 5)
+    assert report["errors"] and report["errors"][0].startswith("claude: ConnectionError")
+    view = meta.session(C1)
+    assert view.state.value == "UNKNOWN" and view.coverage["claude"].startswith("silent since")
+    assert meta.program(P).conductor["state"] == "UNKNOWN" and phases == []       # nothing decided
+
+
+def test_a_stale_keeper_makes_every_answer_stale():
+    meta, f, clock = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
+    meta.step(T0)
+    with meta.store.write("engine") as tx:
+        tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 9, ?, ?)", (T0, T0))
+    clock["now"] = T0 + 600
+    assert meta.session(C1).coverage["claude"].startswith("stale since")
+    assert meta.program(P).coverage["opencode"].startswith("stale since")
+
+
+def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
+    other = "[ap:OTHER1]"
+    meta, f, _ = build(registry=[{"number": 1, "execution": {"backend": "claude", "id": C1}}])
+    meta.feeds["records"].roots[other] = {"name": f"{other} Other #prog", "note": "", "id": "other-uuid",
+                                         "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}]}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
+    f["claude"].put(card(W1, program=other, socket="[ap:SOCKX1]"))
+    f["claude"].put(card(H1, program=P, socket="[ap:SOCKX1]"))
+    meta.step(T0)                                                 # both roots now indexed with their registries
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", recency=T0 + 2))
+    meta.step(T0 + 3)
+    assert "conflicting registry bindings" in " ".join(meta.session(C1).problems)
+    assert meta.session(C1).program is None                      # never a pick between the two
+    sock = meta.socket("[ap:SOCKX1]")
+    assert sock.program is None and "name different programs" in sock.problems[0]
+
+
+def test_the_authority_rows():
+    note_full = "```yaml\npolicy:\n  profile: full\n```\n"
+    meta, f, _ = build(note=note_full, registry=[{"number": 1, "execution": {"backend": "claude", "id": C1}},
+                                                 {"number": 2, "execution": {"backend": "claude", "id": C2}}])
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
+    f["claude"].put(card(C2, title=f"{P}-002 · Demo", archived=True))   # the newest row's session is gone
+    meta.step(T0)
+    view = meta.program(P)
+    assert view.kind == "full" and view.conductor["session"] == C1      # the newest LIVE row, never the newest row
+    assert [t["number"] for t in view.tenures] == [1, 2]
+    assert rules.program_of_row("[ap:STAMP1]", "[ap:ROOT01]") == "[ap:STAMP1]"
+    assert rules.program_of_row(None, "[ap:ROOT01]") == "[ap:ROOT01]" and rules.program_of_row(None, "x") is None
+    assert rules.role_group("IMPL.repair") == "doing" and rules.role_group("AUDIT_NEW.x") == "auditors"
+    assert rules.role_group("PROMPT_AUTHOR") == "authors" and rules.role_group("") == "other"
+    assert rules.leg_status("## Result\ndone") == ("done", "## Result")
+    assert rules.leg_status("## Result\n## Continuation\n")[0] == "dispatched"
+    assert rules.leg_status("x\n## PARTIAL\n", started=True) == ("partial", "## PARTIAL")
+    assert rules.leg_status("## Result", socket_name("S", "l", 2, "continues"))[0] == "continues"
+    assert rules.parse_title(f"{P}-007 · Demo")["number"] == 7
+
+
+def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
+    children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
+    meta, f, _ = build(children=children)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True))
+    meta.step(T0)
+    start = meta.changes().cursor
+    f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "note": "task\n## Result\nok"}
+    f["records"].roots[P]["registry"].append({"number": 2, "execution": {"backend": "claude", "id": C2}})
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
+    f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
+    f["claude"].put(card(C2, title=f"{P}-002 · Demo", busy=True))
+    reads = f["records"].reads
+    meta.step(T0 + 5)
+    seen = kinds(meta, start)
+    assert ("leg.changed", W1, "[ap:SOCK01]") in seen and ("conductor.seated", C2, "-002") in seen
+    assert f["records"].reads - reads == 3                          # one socket read, one root and one registry read
+    assert meta.socket("[ap:SOCK01]").status == "done" and meta.program(P).conductor["session"] == C2
+
+
+def test_a_turn_end_reads_the_phase_once_and_inputs_carry_their_cause():
+    meta, f, _ = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True, last_input_uuid="u1"))
+    meta.step(T0)
+    phases = []
+    f["claude"].phase = lambda sid: phases.append(sid) or ("done", [])
+    f["claude"].take_input(C1, "u2", {"v": 1, "kind": "steer", "sender": "Manager-Session-342",
+                                      "sender_kind": "manager"}, busy=True)
+    meta.step(T0 + 5)
+    f["claude"].put({**f["claude"].session(C1), "busy": False})
+    meta.step(T0 + 10)
+    meta.step(T0 + 15)                                              # nothing changed: no read
+    steers = [e for e in meta.changes().events if e.kind == "steer.arrived"]
+    assert [(e.facts["cause"], e.facts["input"]) for e in steers] == [("manager", "u2")]
+    ended = [e for e in meta.changes().events if e.kind == "seat.ended"]
+    assert phases == [C1] and [e.facts["phase"] for e in ended] == ["done"]
+
+
+def test_a_dead_conductor_with_open_work_is_noticed_once():
+    meta, f, _ = build(open_work=lambda program: True)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    meta.step(T0)
+    f["claude"].phase = lambda sid: ("gone", ["its Claude session is gone"])
+    f["claude"].put({**f["claude"].session(C1), "busy": False, "archived": True})
+    meta.step(T0 + 5)
+    meta.step(T0 + 10)
+    gone = [e for e in meta.changes().events if e.kind == "conductor.gone"]
+    assert len(gone) == 1 and gone[0].program == P and gone[0].session == C1
+
+
+def test_no_such_only_when_no_source_has_it_and_the_questions_never_write(tmp_path):
+    meta, f, _ = build()
+    with pytest.raises(NoSuchSession):
+        meta.session("cc-99999999-0000-0000-0000-000000000009")
+    with pytest.raises(NoSuchProgram):
+        meta.program("[ap:NOPE01]")
+    with pytest.raises(NoSuchSocket):
+        meta.socket("[ap:NOPE02]")
+    path = tmp_path / FILE_NAME
+    Store.open(path).close()                                       # unit 1's store, no meta tables
+    reader = Meta(Store.reader(path), None, feeds=meta.feeds, clock=meta.clock)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
+    assert reader.program(P).conductor["session"] == C1            # answered fresh from the sources
+    assert reader.session(C1).program == P and reader.overview().programs == ()
+    assert not index.present(Store.open(path))                     # nothing was created on the read-only path
+
+
+def test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program():
+    meta, f, _ = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    for i in range(4999):
+        f["claude"].put(card(f"cc-{i:08x}-0000-0000-0000-000000000000", program=P if i % 10 == 0 else None,
+                             socket=f"[ap:S{i % 50:05d}]", busy=i % 7 == 0, created=T0 + i))
+    meta.feeds["claude"].changes = _all_pages(meta.feeds["claude"])
+    began = time.monotonic()
+    meta.step(T0)
+    assert time.monotonic() - began < 1.0
+    cold_meta, cold, _ = build()
+    for i in range(500):
+        cold["claude"].put(card(f"cc-{i:08x}-0000-0000-0000-000000000000", created=T0 + i))
+    began = time.monotonic()
+    assert cold_meta.program(P, fresh=True).handle == P
+    assert time.monotonic() - began < 3.0
+    began = time.monotonic()
+    assert meta.program(P).conductor["session"] == C1
+    assert time.monotonic() - began < 0.05
+
+
+def _all_pages(port):
+    real = port.changes
+    return lambda since, limit: real(since, 5000)

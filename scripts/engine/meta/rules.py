@@ -1,0 +1,689 @@
+"""Meta's rules (spec [ap:VXED27] §4, §5): the one place each fact about a session or a program is decided.
+
+Contract: changing a rule here changes every caller's answer at once. Everything in this file is pure over the data it
+is handed (sessions, registry rows, a root note, a title), except ``current_conductor``, the one rule's reader of its
+own sources, kept for its callers.
+
+The authority table (§4), and the function that decides each row:
+
+| Fact | Decided by, in order | Here |
+|---|---|---|
+| a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
+| its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
+| its Conductor now | the registry rows by number; the newest row whose session its backend reports live | ``newest_live_row`` |
+| its Conductors in order | the registry rows (archive included) | ``tenures`` |
+| a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
+| who started it | the send stamp's sender, then the parent link | ``started_by`` |
+| its role | the launch stamp's codebook row, one map to display groups | ``ROLE_GROUPS``, ``role_group`` |
+| its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
+| its socket, line and leg | the launch stamp's socket; the line from the socket's title through one parser | ``parse_title`` |
+| a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
+| a usage-ledger row's program | the stamp first, then a real root | ``program_of_row`` |
+
+Moved in (M0, the deletion test's first half; each old name stays a one-line re-export until its callers move, M1):
+the ownership ladder (``oc_running.RunningOwners`` with its helpers, ``oc_view_entries.ViewEntries``), the Claude
+adapter (``oc_claude_view.session_of``) and the current-Conductor rule (``oc_common.newest_live_row`` and
+``current_conductor``). Their bodies are unchanged: every caller gets the same answer.
+
+Imports: the standard library and ``oc_binding`` (stdlib only, import-free) at the top; ``oc_common`` and
+``oc_running`` only inside the two functions that read through them, so the old modules can re-export from here
+without an import cycle. Nothing here writes, sends, starts or stops anything (spec §9).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import html
+import re
+
+from oc_binding import row_binding, row_session_id
+
+CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
+SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
+MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
+MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
+
+
+def brief(value, width=90):
+    text = " ".join(html.unescape(str(value or "")).split())
+    # Keep session-controlled text from injecting terminal controls or extra records.
+    text = "".join(c for c in text if c.isprintable())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def metadata(session):
+    md = session.get("metadata")
+    return md if isinstance(md, dict) else {}
+
+
+def program_handle(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if re.fullmatch(r"\[ap:[A-Z0-9]+\]", value, re.I):
+        return value.upper().replace("[AP:", "[ap:")
+    if re.fullmatch(r"[A-Z0-9]{6}", value, re.I):
+        return f"[ap:{value.upper()}]"
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f-]{27})?", value, re.I):
+        return value.lower()
+    return None
+
+
+def title_program(session):
+    if session.get("parentID"):
+        return None
+    m = SEAT_RE.match(str(session.get("title") or "")) or CONDUCTOR_RE.match(str(session.get("title") or ""))
+    return program_handle(m.group(1)) if m else None
+
+
+@dataclass(frozen=True)
+class Owner:
+    kind: str = "unknown"
+    identity: str = ""
+    evidence: str = ""
+    problem: str = ""
+
+
+# @beacon[
+#   id=engine-meta@RunningOwners,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running, which re-exports it): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager, the title (flagged), the fork source and the manager_session stamp; disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
+# ]
+class RunningOwners:
+    def __init__(self, sessions, roots=None):
+        self.by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and s.get("id")}
+        self.aliases = {handle: facts.get("canonical", handle) for handle, facts in (roots or {}).items()}
+        self.roots = {self.aliases[handle]: facts for handle, facts in (roots or {}).items()}
+        self.program_names = {}
+        for s in self.by_id.values():
+            title = str(s.get("title") or "")
+            m = CONDUCTOR_RE.match(title) if not s.get("parentID") else None
+            if m:
+                handle = program_handle(m.group(1))
+                self.program_names.setdefault(self.aliases.get(handle, handle), title[m.end():].lstrip(" ·"))
+        self.bindings = {}
+        for handle, facts in self.roots.items():
+            for sid in facts.get("registry", []):
+                self.bindings.setdefault(sid, set()).add(handle)
+        self.cache = {}
+
+    def owner(self, sid, path=()):
+        if sid in path or len(path) >= 64:
+            return Owner(problem="ownership cycle/depth limit")
+        if sid in self.cache:
+            return self.cache[sid]
+        s = self.by_id.get(sid)
+        if s is None:
+            return Owner(problem="session/parent absent")
+        md = metadata(s)
+        candidates = self.bindings.get(sid, set())
+        explicit = program_handle(md.get("program"))
+        explicit = self.aliases.get(explicit, explicit)
+        hint = title_program(s)
+        hint = self.aliases.get(hint, hint)
+        problems = []
+        if s.get("metadata") is not None and not isinstance(s.get("metadata"), dict):
+            problems.append("malformed metadata")
+        if md.get("program") and not explicit:
+            problems.append("invalid program metadata")
+        if len(candidates) > 1:
+            result = Owner(problem="conflicting registry bindings")
+        else:
+            registered = next(iter(candidates), None)
+            if registered:
+                result = Owner("program", registered, "registry")
+                if explicit and explicit != registered:
+                    problems.append("registry/metadata conflict")
+            elif explicit:
+                result = Owner("program", explicit, "metadata")
+            else:
+                result = Owner()
+            # Native ancestry and helper linkage establish ownership even for top-level
+            # helpers whose lead is a Manager-native subagent with no program metadata.
+            linked = []
+            for parent in dict.fromkeys(p for p in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"),
+                                                   md.get("conductor")) if isinstance(p, str) and p):
+                inherited = self.owner(parent, (*path, sid))
+                if inherited.kind != "unknown":
+                    linked.append(inherited)
+                    if inherited.problem:
+                        problems.append(inherited.problem)
+                elif inherited.problem:
+                    problems.append(inherited.problem)
+            identities = {(o.kind, o.identity) for o in linked}
+            if len(identities) > 1:
+                problems.append("parent ownership conflict")
+            if result.kind != "unknown":
+                if any((o.kind, o.identity) != (result.kind, result.identity) for o in linked):
+                    problems.append("program/parent conflict")
+            elif len(identities) == 1:
+                o = linked[0]
+                result = Owner(o.kind, o.identity, o.evidence)
+            elif not identities:
+                manager = MANAGER_RE.match(str(s.get("title") or ""))
+                # A Manager title on a quick fork is just a label; its explicit source
+                # is considered below. Native Manager sessions are keyed by their SID.
+                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or manager):
+                    result = Owner("manager", sid, "parent")
+                elif hint:
+                    result = Owner("program", hint, "title")
+                elif md.get("quick") and isinstance(md.get("forked_from"), str):
+                    source = self.owner(md["forked_from"], (*path, sid))
+                    if source.kind == "manager":
+                        result = Owner("manager", source.identity, "fork source")
+                if result.kind == "unknown" and re.fullmatch(r"\d+(?:-[a-z])?", str(md.get("manager_session") or "")):
+                    result = Owner("manager-label", str(md["manager_session"]).zfill(3), "metadata stamp")
+            if hint and result.kind == "program" and hint != result.identity:
+                problems.append("title/program conflict")
+        result = Owner(result.kind, result.identity, result.evidence,
+                       "; ".join(dict.fromkeys([result.problem, *problems])).strip("; "))
+        self.cache[sid] = result
+        return result
+
+    def is_manager_conversation(self, sid):
+        owner = self.owner(sid)
+        return owner.kind == "manager" and owner.identity == sid and not owner.problem
+
+    def candidates(self, active):
+        involved = set()
+        pending = list(active)
+        while pending:
+            sid = pending.pop()
+            if sid in involved:
+                continue
+            involved.add(sid)
+            s = self.by_id.get(sid, {})
+            md = metadata(s)
+            pending.extend(p for p in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"),
+                                      md.get("conductor")) if isinstance(p, str) and p)
+        handles = {self.owner(sid).identity for sid in involved if self.owner(sid).kind == "program"}
+        # A renamed active conductor may still be named by an idle seat's metadata.
+        for s in self.by_id.values():
+            md = metadata(s)
+            if any(isinstance(md.get(k), str) and md[k] in involved for k in ("conductor_sid", "conductor")):
+                handle = program_handle(md.get("program"))
+                if handle:
+                    handles.add(handle)
+        return sorted(handles)
+
+    def label(self, owner):
+        """The one shared program header: `Program|Group <handle> · <name> (<evidence>)` at 110 columns.
+
+        Running, recent and named views all render through this, retaining Manager sub-session suffixes;
+        the evidence suffix never claims
+        more than it has: registry verified · metadata ownership; name unverified · title-derived, unverified.
+        """
+        if owner.kind == "program":
+            facts = self.roots.get(owner.identity, {})
+            validated = bool(facts.get("validated"))
+            evidenced = owner.evidence in ("registry", "metadata")
+            prefix = "Program" if validated or evidenced else "Group"
+            name = facts.get("name") or self.program_names.get(owner.identity)
+            text = f"{prefix} {owner.identity} · " + (brief(name, 110) if name else "name unavailable")
+            if validated:
+                return text + " (registry verified)"
+            if owner.evidence == "selector":
+                return text + " (explicit selector; ownership unverified)"
+            return text + (" (metadata ownership; name unverified)" if evidenced else " (title-derived, unverified)")
+        if owner.kind == "manager":
+            s = self.by_id.get(owner.identity, {})
+            m = MANAGER_RE.match(str(s.get("title") or ""))
+            return f"Manager-Session-{m.group(1).zfill(3)}" if m else f"Manager {owner.identity}"
+        if owner.kind == "manager-label":
+            return f"Manager-Session-{owner.identity} (metadata stamp)"
+        return "Unknown ownership"
+
+
+# ------------------------------------------------------------------------------ jobs and groups (moved: oc_view_entries)
+
+def activity(session):
+    value = (session.get("time") or {}).get("updated") or 0
+    return value if isinstance(value, (int, float)) else 0
+
+
+def links(session):
+    md = metadata(session)
+    return list(dict.fromkeys(p for p in (session.get("parentID"), md.get("parent_seat"),
+                                         md.get("conductor_sid"), md.get("conductor"))
+                              if isinstance(p, str) and p))
+
+
+@dataclass
+class Entry:
+    key: tuple
+    members: list = field(default_factory=list)
+    leads: list = field(default_factory=list)
+    conductors: list = field(default_factory=list)
+    numbers: dict = field(default_factory=dict)
+    label: str = ""
+    updated: float = 0
+
+
+# @beacon[
+#   id=engine-meta@ViewEntries,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The ownership ladder's grouping (moved in from oc_view_entries, which re-exports it): every observed session keyed to its program, Manager job, Manager conversation or lone session before any recent limit; a program's Conductors by registry binding or title; identified Manager conversations left out of the default recent jobs but kept for explicit selection.,
+# ]
+class ViewEntries:
+    def __init__(self, sessions, roots=None):
+        # Deterministic deduplication even if an inventory page repeats a SID.
+        self.by_id = {}
+        for s in sorted((s for s in sessions if isinstance(s, dict) and s.get("id")),
+                        key=lambda s: (activity(s), repr(sorted(s.items())))):
+            self.by_id[s["id"]] = s
+        roots = {h: dict(f) for h, f in (roots or {}).items()}
+        for s in self.by_id.values():
+            md = metadata(s)
+            handle = program_handle(md.get("program"))
+            if handle:
+                for p in (md.get("conductor_sid"), md.get("conductor")):
+                    if isinstance(p, str) and p in self.by_id:
+                        f = roots.setdefault(handle, {})
+                        f["registry"] = list(dict.fromkeys([*f.get("registry", []), p]))
+        self.owners = RunningOwners(list(self.by_id.values()), roots)
+        self.keys = {}
+        self.problems = {}
+        self.groups = {}
+        for sid in sorted(self.by_id):
+            key = self.key(sid)
+            if metadata(self.by_id[sid]).get("kind") == "warm":
+                continue  # Known parked material is not a job; exact --sid remains available.
+            e = self.groups.setdefault(key, Entry(key))
+            e.members.append(self.by_id[sid])
+        for e in self.groups.values():
+            self.finish(e)
+        self.recent = sorted(self.groups.values(), key=lambda e: (-e.updated, e.key))
+        self.job_recent = [e for e in self.recent if not (
+            e.key[0] == "manager" and self.owners.is_manager_conversation(e.key[1]))]
+
+    def key(self, sid, path=()):
+        if sid in path or len(path) >= 64:
+            return ("session", sid)
+        if sid in self.keys:
+            return self.keys[sid]
+        s = self.by_id.get(sid)
+        if not s:
+            return ("session", sid)
+        owner = self.owners.owner(sid)
+        md = metadata(s)
+        if owner.kind == "program":
+            key = ("program", owner.identity)
+        else:
+            parents = links(s)
+            inherited = {self.key(p, (*path, sid)) for p in parents if p in self.by_id}
+            if len(inherited) > 1:
+                self.problems[sid] = "conflicting job/family links"
+            direct_manager = owner.kind == "manager" and owner.identity in parents
+            # Native Manager subagents are jobs, regardless of the agent's name.
+            # Explicit helpers, recursive descendants and conflicting links aren't.
+            direct = direct_manager and all(p == owner.identity for p in parents)
+            fresh = not parents and owner.kind in ("manager", "manager-label") and bool(md.get("quick"))
+            if (direct or fresh) and md.get("kind") != "helper" and not owner.problem:
+                socket = program_handle(md.get("socket"))
+                # A metadata stamp is not proof it denotes a particular native Manager SID.
+                key = ("job", owner.kind, owner.identity, socket or sid)
+            elif len(inherited) == 1 and not owner.problem:
+                inherited_key = next(iter(inherited))
+                # A helper linked only to the conversation has no identified job lead.
+                # Keep it visible rather than hiding it with that conversation.
+                key = ("session", sid) if inherited_key[0] == "manager" else inherited_key
+            elif owner.kind == "manager" and sid == owner.identity:
+                key = ("manager", sid)
+            else:
+                key = ("session", sid)
+        self.keys[sid] = key
+        return key
+
+    def finish(self, e):
+        e.updated = max(activity(s) for s in e.members)
+        e.members.sort(key=lambda s: (-activity(s), s["id"]))
+        if e.key[0] == "program":
+            handle = e.key[1]
+            facts = self.owners.roots.get(handle, {})
+            rows = facts.get("registry_rows", [])
+            numbered = {row_session_id(r): r.get("number") for r in rows if isinstance(r, dict)}
+            bindings = set(facts.get("registry", []))
+            # Explicit conductor linkage identifies renamed conductors without a history read.
+            for s in e.members:
+                for p in (metadata(s).get("conductor_sid"), metadata(s).get("conductor")):
+                    if isinstance(p, str) and p in self.by_id and self.keys.get(p) == e.key:
+                        bindings.add(p)
+                        numbered.setdefault(p, metadata(s).get("conductor_n"))
+            for s in e.members:
+                md = metadata(s)
+                match = CONDUCTOR_RE.match(str(s.get("title") or "")) if not s.get("parentID") else None
+                # The label first: a Conductor's fork (kind fork) keeps its base's agent, never its role.
+                if s["id"] in bindings or (not s.get("parentID") and md.get("kind") not in ("seat", "helper", "warm", "fork")
+                                           and (match or s.get("agent") == "conductor")):
+                    e.conductors.append(s)
+                    n = numbered.get(s["id"]) or (match.group(2) if match else None)
+                    try:
+                        e.numbers[s["id"]] = int(n)
+                    except (TypeError, ValueError):
+                        e.numbers[s["id"]] = None
+            e.conductors.sort(key=lambda s: (e.numbers[s["id"]] is None, e.numbers[s["id"]] or activity(s), s["id"]))
+            # One shared header: RunningOwners.label owns the Program/Group grammar and the honesty
+            # suffix, fed with the aggregate evidence (registry/metadata preferred to title).
+            evidences = {self.owners.owner(s["id"]).evidence for s in e.members
+                         if self.owners.owner(s["id"]).kind == "program" and self.owners.owner(s["id"]).identity == handle}
+            evidence = "registry" if facts.get("validated") or "registry" in evidences else ("metadata" if "metadata" in evidences else "title")
+            e.label = self.owners.label(Owner("program", handle, evidence))
+        elif e.key[0] == "job":
+            # Only direct roots are candidates for the job's own message summary.
+            e.leads = [s for s in e.members if not any(self.keys.get(p) == e.key for p in links(s))]
+            lead = (e.leads or e.members)[0]
+            owner = self.owners.owner(lead["id"])
+            e.label = "Quick job · " + brief(lead.get("title") or "untitled", 110)
+            e.label += " · under " + self.owners.label(owner)
+            if program_handle(metadata(lead).get("socket")):
+                e.label += " · socket " + program_handle(metadata(lead)["socket"])
+        elif e.key[0] == "manager":
+            e.leads = [self.by_id[e.key[1]]]
+            e.label = self.owners.label(self.owners.owner(e.key[1])) + " · conversation"
+        else:
+            e.leads = [self.by_id[e.key[1]]]
+            owner = self.owners.owner(e.key[1])
+            e.label = "Session · " + brief(e.leads[0].get("title") or "untitled", 110) + " (unclassified ownership)"
+            if self.problems.get(e.key[1]):
+                e.label += " · ! " + self.problems[e.key[1]]
+            if metadata(e.leads[0]).get("kind") == "helper":
+                e.label += " · helper, not an independent program"
+
+    def workers(self, e, conductor=None):
+        excluded = {s["id"] for s in e.conductors + e.leads}
+        rows = [s for s in e.members if s["id"] not in excluded and metadata(s).get("kind") != "warm"]
+        if conductor is None:
+            return rows
+        def beneath(s, path=()):
+            if s["id"] in path or len(path) >= 64:
+                return False
+            parents = links(s)
+            return conductor in parents or any(beneath(self.by_id[p], (*path, s["id"])) for p in parents if p in self.by_id)
+        return [s for s in rows if beneath(s)]
+
+
+# ------------------------------------------------------------------------------ the Claude adapter (moved: oc_claude_view)
+
+def _ms(epoch) -> int:
+    return int(epoch * 1000) if isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch > 0 else 0
+
+
+# @beacon[
+#   id=engine-meta@session_of,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The Claude adapter (moved in from oc_claude_view, which re-exports it): one host record as an OpenCode-shaped session (program from the record or its program_core label, socket, kind, quick, parent seat, conductor id and number, manager_session, seat role, fork source, model and effort, created and updated in ms), so the ownership ladder reads both backends one way; card_session maps a Catalog card onto it.,
+# ]
+def session_of(record: dict) -> dict:
+    """One host record → an OpenCode-shaped session dict, including the Conductor's program kind stamp."""
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    role = record.get("role")
+    program = record.get("program") or (f"[ap:{labels['program_core']}]" if labels.get("program_core") else None)
+    md = {
+        "backend": "claude", "program": program, "socket": record.get("socket"),
+        "kind": labels.get("kind") or (role if role in ("helper", "base") else None), "quick": labels.get("quick"),
+        "quick_program": labels.get("quick_program"),
+        "parent_seat": record.get("parent") or labels.get("parent_seat"),
+        "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
+        "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),
+        "seat_role": labels.get("seat_role"), "variant": record.get("requested_effort"),
+        # A fork's base: a Manager's quick fork worker is grouped under that Manager (oc_running, "fork source").
+        "forked_from": record.get("forked_from"),
+    }
+    created = _ms(record.get("first_launched_at") or record.get("context_generation_started_at"))
+    model = {"providerID": "anthropic", "id": record.get("requested_model") or "?"}
+    if record.get("requested_effort"):
+        model["variant"] = record["requested_effort"]
+    return {
+        "id": record.get("execution_id"), "backend": "claude",
+        "title": labels.get("title") or ("Claude Manager conversation" if role == "Manager" else ""),
+        "agent": record.get("agent") or ("manager" if role == "Manager" else None), "model": model,
+        "time": {"created": created, "updated": _ms(record.get("last_activity_at")) or created},
+        "metadata": {k: v for k, v in md.items() if v not in (None, "")},
+    }
+
+
+def card_session(card: dict) -> dict:
+    """A Catalog card (``client.ask_changes(fields='card')``) through the one Claude adapter: the card's keys are the
+    host record's under the card's names (``id`` · ``model`` · ``effort`` · ``created`` · ``recency``)."""
+    return session_of({"execution_id": card.get("id"), "labels": card.get("labels"), "role": card.get("role"),
+                       "program": card.get("program"), "socket": card.get("socket"), "parent": card.get("parent"),
+                       "agent": card.get("agent"), "requested_model": card.get("model"),
+                       "requested_effort": card.get("effort"), "first_launched_at": card.get("created"),
+                       "last_activity_at": card.get("recency")})
+
+
+# ------------------------------------------------------------------------------ the current-Conductor rule (moved: oc_common)
+
+# @beacon[
+#   id=engine-meta@newest_live_row,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one current-Conductor rule (moved in from oc_common, which re-exports it): the newest registry row (highest number) whose bound session is live, an OpenCode id on the server or a Claude id claude_live confirms; without claude_live, Claude rows are skipped and the caller says so.,
+# ]
+def newest_live_row(rows: list[dict], by_id: dict[str, dict], claude_live=None) -> dict | None:
+    """The newest registry row (highest number) whose bound session is live: an OpenCode id that is on the server
+    (by_id), or a Claude id that claude_live(id) confirms (claude_live_checker()). Without claude_live, Claude rows are
+    skipped: the caller reads OpenCode sessions only and must say so rather than act on an older row."""
+    for row in sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True):
+        b = row_binding(row)
+        if not b:
+            continue
+        backend, sid = b
+        if backend == "opencode" and sid in by_id:
+            return row
+        if backend == "claude" and claude_live is not None and claude_live(sid):
+            return row
+    return None
+
+
+async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
+    """(id, number) of the program's CURRENT conductor session: the newest registry row whose session is live
+    (an OpenCode `ses_…` on the server, or a Claude `cc-…` the host knows; the rule oc_steer and oc_self_resume use).
+    Lets a seat be stamped with the conductor that started it without the conductor knowing its own id ([ap:HXRRRB]).
+    None when no row is live. `workflowy` is the client class: the stdlib-only Claude host passes WorkflowyHTTP.
+    Its sources are read through ``oc_common`` at call time (its Workflowy client, registry reader and the two
+    backends' session readers), exactly as before the move, so every caller and every test double sees one reader."""
+    import oc_common
+    async with (workflowy or oc_common.Workflowy)() as wf:
+        _, note = await wf.read_note(program)
+    row = newest_live_row(oc_common.registry_rows(note), oc_common.sessions_by_id(),
+                          claude_live=oc_common.claude_live_checker())
+    if not row:
+        return None
+    return str(row_session_id(row)), int(row.get("number") or 0)
+
+
+def tenures(rows: list[dict], live=None) -> list[dict]:
+    """A program's Conductors in order (the registry rows, archive included), each ``{number, session, state}``;
+    ``live(session) → bool | None`` (None: its backend cannot say) adds ``live``."""
+    out = []
+    for row in sorted((r for r in rows if isinstance(r, dict)), key=lambda r: int(r.get("number") or 0)):
+        session = row_session_id(row)
+        item = {"number": int(row.get("number") or 0), "session": session, "state": row.get("state")}
+        if live is not None and session:
+            item["live"] = live(session)
+        out.append(item)
+    return out
+
+
+# ------------------------------------------------------------------------------ an input's cause (moved: the watches)
+
+# §15.2 of D0GOY0: the wake cause, from the send stamp (oc_stamp.SEND_KEYS · KINDS · SENDER_KINDS), read on real stamps
+# of both backends. Moved in from engine.switchboard.watches (which re-exports it): Meta records each input with its
+# cause (steer.arrived, spec VXED27 §6), and the Switchboard reads the cause from Meta's events.
+CAUSES = ("relay", "ask", "dan", "manager", "resume", "notice", "peer", "unknown")
+RESUME_KINDS = ("launch", "follow-up", "recovery", "restart")
+MANAGER_SENDERS = ("manager", "fork")                    # a Manager's fork acts as its Manager (oc_steer.voice)
+NOTICE_SENDERS = ("host", "script", "allocator", "runtime")
+PEER_SENDERS = ("conductor", "worker", "lead seat", "helper", "session")
+
+
+# @beacon[
+#   id=engine-meta@cause,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=An input's wake cause from its send stamp (moved in from the Switchboard's watches, which re-export it; D0GOY0 §15.2): sender inbox → relay; launch/follow-up/recovery/restart → resume; any question → ask; a notice, quota, host/script/allocator/runtime sender → notice; a Manager or a Manager's fork → dan (a relay of Dan's ruling) or manager; a program's own conductor/worker/helper/lead seat → peer; no stamp or none of these → unknown (rings in doubt).,
+# ]
+def cause(stamp) -> str:
+    """The wake cause of one input, from its send stamp (a host receipt, an OpenCode message or the stamp itself)."""
+    import oc_stamp
+    read = oc_stamp.read_send_stamp(stamp) if stamp else None
+    if not read or not read.get("kind") or read["kind"] == "unknown":
+        return "unknown"
+    kind, sender = read["kind"], read.get("sender_kind")
+    if sender == "inbox":
+        return "relay"
+    if kind in RESUME_KINDS:
+        return "resume"
+    if kind == "question":
+        return "ask"
+    if kind in ("notice", "quota") or sender in NOTICE_SENDERS:
+        return "notice"
+    if kind == "human":
+        return "dan"
+    if sender in MANAGER_SENDERS:
+        return "dan" if kind == "relay" else "manager"
+    if sender in PEER_SENDERS:
+        return "peer"
+    return "unknown"
+
+
+def stamp_who(stamp) -> dict:
+    """The send stamp's kind and sender, for an input's event (empty when there is no readable stamp)."""
+    import oc_stamp
+    read = oc_stamp.read_send_stamp(stamp) if stamp else None
+    return {"stamp_kind": read.get("kind"), "sender": read.get("sender"), "sender_kind": read.get("sender_kind")} \
+        if read else {}
+
+
+# ------------------------------------------------------------------------------ the other duplicated questions (§5)
+
+# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group. The one table the
+# ledger's seat_role, posture's five groups, the allocator's blocks, telemetry's words and the App's badges move onto
+# (M1a); posture's row branch (oc_posture.role_group) is its reading today.
+ROLE_GROUPS: dict[str, str] = {
+    "CONDUCTOR": "conductor", "MANAGER": "manager",
+    "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
+    "AUDIT_IMPL": "auditors", "AUDIT_REMED": "auditors", "AUDIT_SPEC": "auditors", "AUDIT_WAVE": "auditors",
+    "AUDIT_CONSOL": "auditors", "AUDIT_OTHER": "auditors",
+    "IMPL": "doing",
+}
+
+
+def role_group(row) -> str:
+    """The display group of one codebook row (``IMPL.primary`` → ``doing``); a row no family names → ``other``.
+    An ``AUDIT…`` family the table does not list yet is still an auditor (posture's prefix rule)."""
+    code = str(row or "").strip().upper()
+    if not code:
+        return "other"
+    family = code.split(".", 1)[0]
+    if family in ROLE_GROUPS:
+        return ROLE_GROUPS[family]
+    return "auditors" if family.startswith("AUDIT") else "other"
+
+
+def program_of_row(stamp_program, root, kind=None) -> str | None:
+    """The program one usage-ledger row belongs to (§5 M10–M12): its launch stamp's program first, then its root
+    when that root is a real program (``kind == 'program'`` or an ``[ap:…]`` handle); else None."""
+    if stamp_program:
+        return str(stamp_program)
+    if root and (kind == "program" or str(root).startswith("[ap:")):
+        return str(root)
+    return None
+
+
+_TITLE_LEG = re.compile(r"·\s*Leg\s+(\d+)\b", re.I)
+_TITLE_STATUS = re.compile(r"·\s*(done|continues|partial|failed|superseded|running|dispatched)\s*(?:·|$|#)", re.I)
+_TITLE_HEAD = re.compile(r"^\s*(?:\S*\s*)?(?:DISPATCHED\s*·\s*)?(?:RESULT\s*·\s*)?(?:⚡\s*)?(?:QUICK\s*·\s*)?", re.I)
+
+
+def parse_title(title: str | None) -> dict:
+    """One title read one way (§4 *its socket, line and leg*; the parser four regex copies become in M1a):
+    ``{program, number, seat, line, leg, status}``: a Conductor's ``[ap:P]-NNN`` (program, number), a seat's
+    ``[ap:P] ▸`` (program, seat), a socket's ``· Leg N ·`` with the line its words before it name, and the status word
+    a socket's title carries (``done · continues · partial · failed · superseded``)."""
+    text = " ".join(str(title or "").split())
+    out = {"program": None, "number": None, "seat": False, "line": None, "leg": None, "status": None}
+    m = CONDUCTOR_RE.match(text)
+    if m:
+        out["program"], out["number"] = program_handle(m.group(1)), int(m.group(2))
+    else:
+        m = SEAT_RE.match(text)
+        if m:
+            out["program"], out["seat"] = program_handle(m.group(1)), True
+    leg = _TITLE_LEG.search(text)
+    if leg:
+        out["leg"] = int(leg.group(1))
+        parts = [p.strip() for p in re.sub(r"\[ap:[A-Z0-9]+\]", "", text[:leg.start()], flags=re.I).split("·")]
+        words = [p for p in parts if p and not re.fullmatch(r"(?:\W+\s*)?(?:DISPATCHED|RESULT|QUICK)?", p, re.I)]
+        out["line"] = words[-1] if words else None
+    status = _TITLE_STATUS.search(text)
+    if status:
+        out["status"] = status.group(1).lower()
+    return out
+
+
+LEG_STATES = ("dispatched", "running", "done", "continues", "partial", "failed", "superseded")
+
+
+def leg_status(note: str | None, title: str | None = None, *, started: bool = False) -> tuple[str, str | None]:
+    """A leg's status and its newest marker heading (§4): a socket whose newest marker heading is a ``## Result`` is
+    done (``continues`` when its title says so), a ``## PARTIAL`` partial, a later ``## Continuation`` cancels a landing
+    (oc_socket_wait.landed's rule, read through it); else ``running`` once a session started, ``dispatched`` before.
+    → (status, heading)."""
+    from oc_socket_wait import landed
+    found = landed(note or "")
+    words = parse_title(title).get("status")
+    if found:
+        kind, index = found
+        heading = (note or "").splitlines()[index].strip()
+        if kind == "PARTIAL":
+            return "partial", heading
+        if words in ("continues", "failed", "superseded"):
+            return words, heading
+        return "done", heading
+    if words == "superseded":
+        return "superseded", None
+    return ("running" if started else "dispatched"), None
+
+
+def program_kind(root_note: str | None) -> str:
+    """quick · full, from the root note's ``policy.profile`` (``oc_common.quick_policy``, the one test kept)."""
+    from oc_common import quick_policy
+    return "quick" if quick_policy(root_note or "") else "full"
+
+
+def is_manager(session: dict) -> bool:
+    """The one Manager test (``oc_running.is_manager_session``, kept as the authority behind ``place``)."""
+    from oc_running import is_manager_session
+    return is_manager_session(session)
+
+
+PLACES = ("PROGRAM", "MANAGER", "SUB_SESSION", "FORK", "FORKLIFT", "QUICK_JOB", "INBOX", "ALLOCATOR", "BOOM", "WARM",
+          "UNPLACED")
+
+
+def place(session: dict, owner: Owner, holds: str | None = None) -> str:
+    """Where a session sits (§3 ``place``): a standing tenure first (INBOX · ALLOCATOR, from ``seats.holder()``), a
+    genuine Manager, a warm base, a program's member, a Manager's fork, forklift or sub-session, its quick job, else
+    UNPLACED. Pure over the session, its owner (the ladder's) and the role it holds."""
+    md = metadata(session)
+    if holds in ("inbox", "allocator"):
+        return holds.upper()
+    if is_manager(session):
+        return "MANAGER"
+    if md.get("kind") == "warm":
+        return "WARM"
+    if owner.kind == "program":
+        return "PROGRAM"
+    if owner.kind in ("manager", "manager-label"):
+        if md.get("kind") == "fork" or md.get("fork") or md.get("forked_from"):
+            return "FORKLIFT" if md.get("quick") else "FORK"
+        if session.get("parentID"):
+            return "SUB_SESSION"
+        return "QUICK_JOB"
+    if md.get("kind") == "boom" or str(session.get("title") or "").lower().startswith("boom"):
+        return "BOOM"
+    return "UNPLACED"

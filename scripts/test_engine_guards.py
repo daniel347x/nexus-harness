@@ -6,7 +6,13 @@ to pass on the repository as it is:
 2. Seats importing Meta or the Switchboard fails;
 3. a caller outside ``scripts/engine/`` opening the store's file directly fails.
 
-Unit 2 adds the fourth, Meta importing control code.
+Unit 2's Meta (spec [ap:VXED27] §9) adds four more, each planted and shown to bite:
+
+4. Meta importing control code (the Switchboard, the Door, the keeper, Seats, or a module that sends, starts or
+   stops a session; ``oc_seat`` only for its reads);
+5. Meta writing Workflowy (a write verb called, or a writer named, from ``engine/meta/``);
+6. Meta writing anything but ``meta_*`` tables and Meta's journal kinds (refused at run time, and the code scan of 1);
+7. a file outside ``engine/meta/`` naming a ``meta_*`` table (the index is read only through the five questions).
 """
 from __future__ import annotations
 
@@ -195,3 +201,131 @@ def test_the_switchboard_imports_only_what_section_9_allows(planted, line):
     (engine / "switchboard" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     assert [v.split(" imports ")[0] for v in engine_imports_beyond(engine, "switchboard")] == ["switchboard/planted.py:1"]
     assert engine_imports_beyond(ENGINE, "switchboard") == []   # the repository as it is
+
+
+# ------------------------------------------------------------------ Meta's guards (spec VXED27 §9)
+
+META_BANNED = ("engine.switchboard", "engine.door", "engine.keeper", "engine.seats", "oc_steer", "oc_launch",
+               "oc_quick", "oc_relay", "oc_ask", "oc_seal", "oc_standing", "oc_inbox_agent", "oc_allocator_agent",
+               "oc_timer", "oc_manager_fork", "oc_doorbell", "oc_send", "oc_pack")
+META_READS = {"oc_seat": {"wait_phase", "socket_rows", "title_role"}}   # oc_seat: its reads only, never a start path
+WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
+               "uncomplete", "freeze", "unfreeze", "prompt", "send", "steer", "launch", "follow_up", "close",
+               "interrupt", "resume", "fork", "start", "stop", "archive", "forget", "tag.batch", "add", "remove"}
+WRITERS_BY_NAME = {"record_steer", "WorkflowyHTTP", "edit_note", "write_note", "oc_prompt", "oc_create_session",
+                   "oc_delete", "oc_fork", "oc_interrupt"}
+META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
+
+
+def meta_imports_control(engine: Path) -> list[str]:
+    """Meta's code importing a module that acts (absolute or relative), or ``oc_seat`` beyond its reads."""
+    found = []
+    for path in python_files(engine / "meta"):
+        here = ["engine", *path.relative_to(engine).parts[:-1]]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                pairs = [(alias.name, None) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = ".".join((here[:len(here) - node.level + 1] if node.level else []) + ([node.module] if node.module
+                                                                                         else []))
+                pairs = [(base, alias.name) for alias in node.names] + [(f"{base}.{a.name}", None) for a in node.names]
+            else:
+                continue
+            for module, name in pairs:
+                bad = any(module == b or module.startswith(b + ".") for b in META_BANNED)
+                if module in META_READS and name is not None and name not in META_READS[module]:
+                    bad = True
+                if module in META_READS and name is None and not isinstance(node, ast.ImportFrom):
+                    bad = True
+                if bad:
+                    found.append(f"{path.relative_to(engine)}:{node.lineno} imports {module}"
+                                 + (f".{name}" if name else ""))
+    return sorted(set(found))
+
+
+def meta_writes_workflowy(engine: Path) -> list[str]:
+    """A write verb called (``wf.call("node", "edit", …)``, ``host("prompt", …)``) or a writer named in Meta's code."""
+    found = []
+    for path in python_files(engine / "meta"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            caller = (isinstance(node, ast.Call) and (isinstance(node.func, ast.Call)   # self._host()("prompt", …)
+                      or (isinstance(node.func, ast.Attribute) and node.func.attr == "call")   # wf.call("node", "edit")
+                      or (isinstance(node.func, ast.Name) and node.func.id in ("call", "host"))))
+            if caller:
+                verbs = [a.value for a in node.args[:2] if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+                if any(v in WRITE_VERBS for v in verbs):
+                    found.append(f"{path.relative_to(engine)}:{node.lineno} calls the write verb "
+                                 f"{next(v for v in verbs if v in WRITE_VERBS)!r}")
+            names = ([a.name for a in node.names] if isinstance(node, (ast.Import, ast.ImportFrom)) else
+                     [node.attr] if isinstance(node, ast.Attribute) else [node.id] if isinstance(node, ast.Name) else [])
+            name = next((n for n in names if n in WRITERS_BY_NAME), None)
+            if name in WRITERS_BY_NAME:
+                found.append(f"{path.relative_to(engine)}:{node.lineno} names the writer {name}")
+    return sorted(set(found))
+
+
+def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] = ()) -> list[str]:
+    found = []
+    for path in python_files(repo):
+        if (engine / "meta") in path.parents or path in besides:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for table in META_TABLES:
+            if table in text:
+                found.append(f"{path.relative_to(repo)} names {table}")
+                break
+    return found
+
+
+@pytest.mark.parametrize("line", ["from ..switchboard import watches", "import engine.door", "from ..keeper import Keeper",
+                                  "from ..seats import Seats", "import oc_steer", "from oc_seat import start_quick",
+                                  "import oc_seat", "from oc_launch import compose_ignition"])
+def test_meta_imports_no_control_code(planted, line):
+    engine = planted / "scripts" / "engine"
+    assert meta_imports_control(engine) == []
+    (engine / "meta" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
+    assert [v.split(" imports ")[0] for v in meta_imports_control(engine)][:1] == ["meta/planted.py:1"]
+    assert meta_imports_control(ENGINE) == []   # the repository as it is
+
+
+@pytest.mark.parametrize("code", ["async def f(wf):\n    await wf.call('node', 'edit', {})\n",
+                                  "def f(host):\n    host.call('prompt', execution_id='x')\n",
+                                  "def f(call):\n    call('point.capture', parent='x')\n",
+                                  "from oc_common import WorkflowyHTTP\n",
+                                  "def f():\n    import oc_steer\n    oc_steer.record_steer()\n"])
+def test_meta_never_writes_workflowy_or_a_session(planted, code):
+    engine = planted / "scripts" / "engine"
+    assert meta_writes_workflowy(engine) == []
+    (engine / "meta" / "planted.py").write_text(code, encoding="utf-8")
+    assert meta_writes_workflowy(engine) and meta_writes_workflowy(engine)[0].startswith("meta/planted.py:")
+    assert meta_writes_workflowy(ENGINE) == []   # the repository as it is
+
+
+def test_meta_writes_only_meta_tables_and_its_own_journal_kinds(planted):
+    store = Store.memory()
+    store.schema("sb.planted", ["CREATE TABLE sb_planted(v TEXT)"])
+    with pytest.raises(WriteRefused, match="module 'meta' may write only meta_\\* tables, not sb_planted"):
+        with store.write("meta") as tx:
+            tx.execute("INSERT INTO sb_planted(v) VALUES ('not yours')")
+    with pytest.raises(WriteRefused, match="socket.landed is recorded by sb, never by meta"):
+        store.event("meta", "socket.landed")                       # a Switchboard verdict, never Meta's
+    with pytest.raises(WriteRefused, match="seat.started is recorded by meta, never by sb"):
+        store.event("sb", "seat.started")                           # Meta's observation, never the Switchboard's
+    assert store.event("meta", "seat.started") > 0 and store.event("sb", "steer.arrived") > 0   # until S0 (§19)
+    engine = planted / "scripts" / "engine"
+    (engine / "meta" / "planted.py").write_text(
+        "def steal(store):\n    with store.write('sb') as tx:\n        tx.execute('DELETE FROM sb_watches')\n",
+        encoding="utf-8")
+    assert foreign_writes(engine) == ["meta/planted.py:2 meta code writes as 'sb'"]
+    assert foreign_writes(ENGINE) == []   # the repository as it is
+
+
+def test_no_file_outside_meta_names_a_meta_table(planted):
+    scripts = planted / "scripts"
+    engine = scripts / "engine"
+    assert meta_tables_outside(planted, engine) == []
+    (scripts / "oc_planted.py").write_text("ROWS = 'SELECT * FROM meta_sessions'\n", encoding="utf-8")
+    (engine / "switchboard" / "planted.py").write_text("SQL = 'SELECT program FROM meta_programs'\n", encoding="utf-8")
+    assert sorted(meta_tables_outside(planted, engine)) == ["scripts/engine/switchboard/planted.py names meta_programs",
+                                                            "scripts/oc_planted.py names meta_sessions"]
+    assert meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is

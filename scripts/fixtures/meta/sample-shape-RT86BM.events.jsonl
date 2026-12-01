@@ -1,0 +1,276 @@
+{"t":1795855232,"k":"program.opened","program":"[ap:RT86BM]","kind":"quick","name":"Claude host architecture: designed from scratch, then built in parallel on one branch"}
+{"t":1795855237,"k":"leg.dispatched","socket":"DLGX8Z","line":"design (the quick job)","leg":1,"agent":null}
+{"t":1795855303,"k":"leg.started","socket":"DLGX8Z","sid":"cc-bf2c1ec6","role":"quick worker","model":"claude-fable-5-2","resumed":false,"by":"-001"}
+{"t":1795855437,"k":"conductor.seated","n":1,"sid":"cc-aa42c91c","model":"claude-opus-5-5","last":1795860930}
+{"t":1795855985,"k":"support.started","sid":"cc-295c3577","role":"helper","socket":"6AS8CB","model":"claude-fable-5-2","serves":null,"parent":"cc-bf2c1ec6"}
+{"t":1795856031,"k":"support.started","sid":"cc-6d92c95c","role":"helper","socket":"MKJ2S5","model":"claude-opus-5-5","serves":null,"parent":"cc-bf2c1ec6"}
+{"t":1795858425,"k":"support.ended","sid":"cc-6d92c95c"}
+{"t":1795858628,"k":"support.ended","sid":"cc-295c3577"}
+{"t":1795858823,"k":"leg.landed","socket":"DLGX8Z","status":"continues"}
+{"t":1795860457,"k":"program.promoted","ref":"UFHC28","by":"-001","title":"promote to the full procedure"}
+{"t":1795860526,"k":"leg.dispatched","socket":"IDW2YD","line":"contract","leg":1,"agent":null}
+{"t":1795860556,"k":"leg.dispatched","socket":"PZCUJU","line":"F rig and guards","leg":1,"agent":"quick-opus55-max"}
+{"t":1795860611,"k":"leg.started","socket":"IDW2YD","sid":"cc-dc9c7402","role":"pre-pass fork","model":"claude-fable-5-2","resumed":false,"by":"-001"}
+{"t":1795860660,"k":"leg.started","socket":"PZCUJU","sid":"cc-1197f72d","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-001"}
+{"t":1795860887,"k":"conductor.seated","n":2,"sid":"cc-3d429b4f","model":"claude-opus-5-5","last":1795869586}
+{"t":1795861618,"k":"decision.recorded","ref":"Q9WITW","title":"contract locked"}
+{"t":1795861701,"k":"leg.landed","socket":"IDW2YD","status":"done"}
+{"t":1795861721,"k":"leg.dispatched","socket":"4YZP9T","line":"A store and cards","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861724,"k":"leg.dispatched","socket":"KUXG1Z","line":"B questions and Reader","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861726,"k":"leg.dispatched","socket":"P8HB3H","line":"C1 seats","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861728,"k":"leg.dispatched","socket":"N2LA8W","line":"C2 views and tools","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861731,"k":"leg.dispatched","socket":"RTGGW2","line":"C3 History and usage","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861733,"k":"leg.dispatched","socket":"SH2HD3","line":"D the App","leg":1,"agent":"quick-opus55-max"}
+{"t":1795861963,"k":"support.started","sid":"cc-8cae78f4","role":"prompt author","socket":"KD2892","model":"claude-fable-5-2","serves":"A","parent":"cc-3d429b4f"}
+{"t":1795862007,"k":"support.started","sid":"cc-5e340d79","role":"prompt author","socket":"2G54WO","model":"claude-fable-5-2","serves":"B","parent":"cc-3d429b4f"}
+{"t":1795862063,"k":"support.started","sid":"cc-1404333f","role":"prompt author","socket":"UO52FD","model":"claude-fable-5-2","serves":"C1","parent":"cc-3d429b4f"}
+{"t":1795862121,"k":"support.started","sid":"cc-1dd900de","role":"prompt author","socket":"5REUF2","model":"claude-fable-5-2","serves":"D","parent":"cc-3d429b4f"}
+{"t":1795863324,"k":"support.ended","sid":"cc-8cae78f4"}
+{"t":1795863509,"k":"support.ended","sid":"cc-1dd900de"}
+{"t":1795863570,"k":"leg.started","socket":"4YZP9T","sid":"cc-7ceb4413","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795863607,"k":"support.ended","sid":"cc-5e340d79"}
+{"t":1795863642,"k":"support.ended","sid":"cc-1404333f"}
+{"t":1795863680,"k":"leg.started","socket":"SH2HD3","sid":"cc-43f40e9d","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795863985,"k":"leg.started","socket":"KUXG1Z","sid":"cc-b33f89c3","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795864034,"k":"leg.started","socket":"P8HB3H","sid":"cc-01e1a1c3","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795864082,"k":"leg.started","socket":"N2LA8W","sid":"cc-130f1cf8","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795864132,"k":"leg.started","socket":"RTGGW2","sid":"cc-c4f327d5","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795864506,"k":"support.started","sid":"ses_dde2252","role":"helper","socket":"BBWS2W","model":"deepseek-v4.1-flash","serves":"C1","parent":"cc-01e1a1c3"}
+{"t":1795864761,"k":"support.ended","sid":"ses_dde2252"}
+{"t":1795865660,"k":"leg.landed","socket":"SH2HD3","status":"continues"}
+{"t":1795865857,"k":"support.started","sid":"cc-f66e3d03","role":"pre-pass fork","socket":"QC0SU7","model":"claude-fable-5-2","serves":null,"parent":"cc-3d429b4f"}
+{"t":1795865898,"k":"support.started","sid":"ses_dde0d13","role":"test analyst","socket":"8H7OGY","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-3d429b4f"}
+{"t":1795866074,"k":"leg.landed","socket":"RTGGW2","status":"done"}
+{"t":1795866157,"k":"support.ended","sid":"ses_dde0d13"}
+{"t":1795866277,"k":"leg.landed","socket":"PZCUJU","status":"continues"}
+{"t":1795866285,"k":"decision.recorded","ref":"2A6Y7Y","title":"R1 enters the build"}
+{"t":1795866292,"k":"leg.dispatched","socket":"Y2FXRG","line":"R1 row projection off the real-time path","leg":1,"agent":"quick-opus55-max"}
+{"t":1795866329,"k":"leg.dispatched","socket":"C0W1OC","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":1,"what":"line F onto host-architecture"}
+{"t":1795866353,"k":"leg.dispatched","socket":"N5ZVMG","line":"F rig and guards","leg":2,"agent":"quick-opus55-max"}
+{"t":1795866416,"k":"leg.landed","socket":"P8HB3H","status":"continues"}
+{"t":1795866461,"k":"leg.started","socket":"C0W1OC","sid":"ses_dde047d","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-002"}
+{"t":1795866494,"k":"leg.landed","socket":"C0W1OC","status":"done"}
+{"t":1795866509,"k":"leg.started","socket":"N5ZVMG","sid":"cc-017e6ba0","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-002"}
+{"t":1795866526,"k":"support.started","sid":"cc-579c00f0","role":"pre-pass fork","socket":"PFPYM7","model":"claude-fable-5-2","serves":null,"parent":"cc-3d429b4f"}
+{"t":1795866654,"k":"leg.landed","socket":"N2LA8W","status":"continues"}
+{"t":1795866660,"k":"leg.dispatched","socket":"ZXH15U","line":"C2 views and tools","leg":2,"agent":"quick-opus55-max"}
+{"t":1795866698,"k":"leg.started","socket":"ZXH15U","sid":"cc-130f1cf8","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795866774,"k":"leg.landed","socket":"4YZP9T","status":"continues"}
+{"t":1795866804,"k":"support.ended","sid":"cc-f66e3d03"}
+{"t":1795866956,"k":"conductor.seated","n":3,"sid":"cc-8c1b99d6","model":"claude-opus-5-5","last":1795876222}
+{"t":1795867083,"k":"leg.landed","socket":"ZXH15U","status":"continues"}
+{"t":1795867336,"k":"leg.dispatched","socket":"2TZF7C","line":"A store and cards","leg":2,"agent":"quick-opus55-max"}
+{"t":1795867429,"k":"leg.started","socket":"2TZF7C","sid":"cc-1bd6877d","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795867781,"k":"support.started","sid":"ses_dddf058","role":"helper","socket":"1III8J","model":"deepseek-v4.1-flash","serves":"A","parent":"cc-1bd6877d"}
+{"t":1795867879,"k":"support.ended","sid":"ses_dddf058"}
+{"t":1795868287,"k":"support.ended","sid":"cc-579c00f0"}
+{"t":1795868417,"k":"decision.recorded","ref":"UEMJRH","title":"R1 contract locked"}
+{"t":1795868521,"k":"leg.started","socket":"Y2FXRG","sid":"cc-9e224d76","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795868721,"k":"support.started","sid":"cc-56032ca3","role":"pre-pass fork","socket":"OS9PDP","model":"claude-fable-5-2","serves":"F","parent":"cc-8c1b99d6"}
+{"t":1795869364,"k":"leg.landed","socket":"KUXG1Z","status":"continues"}
+{"t":1795869484,"k":"support.started","sid":"ses_dddd659","role":"test analyst","socket":"8NB85E","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-8c1b99d6"}
+{"t":1795869621,"k":"leg.landed","socket":"N5ZVMG","status":"continues"}
+{"t":1795869802,"k":"leg.dispatched","socket":"EXS564","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":2,"what":"line F leg 2 onto host-architecture"}
+{"t":1795869864,"k":"leg.started","socket":"EXS564","sid":"ses_dddd08f","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-003"}
+{"t":1795869920,"k":"leg.landed","socket":"EXS564","status":"done"}
+{"t":1795870492,"k":"support.ended","sid":"ses_dddd659"}
+{"t":1795870580,"k":"support.ended","sid":"cc-56032ca3"}
+{"t":1795870661,"k":"decision.recorded","ref":"IYPVIN","title":"R2 contract locked"}
+{"t":1795870688,"k":"leg.dispatched","socket":"OERAXN","line":"R2 commit batching","leg":1,"agent":"quick-opus55-max"}
+{"t":1795870726,"k":"leg.dispatched","socket":"8CWGYF","line":"F rig and guards","leg":3,"agent":"quick-opus55-max"}
+{"t":1795870786,"k":"leg.started","socket":"OERAXN","sid":"cc-d99792ee","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795870812,"k":"leg.started","socket":"8CWGYF","sid":"cc-017e6ba0","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795871071,"k":"leg.landed","socket":"2TZF7C","status":"done"}
+{"t":1795871158,"k":"leg.dispatched","socket":"597VPD","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":3,"what":"line A onto host-architecture"}
+{"t":1795871215,"k":"leg.started","socket":"597VPD","sid":"ses_dddbbf0","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-003"}
+{"t":1795871399,"k":"leg.landed","socket":"8CWGYF","status":"continues"}
+{"t":1795871427,"k":"leg.landed","socket":"597VPD","status":"done"}
+{"t":1795871544,"k":"leg.dispatched","socket":"WYPSXU","line":"A store and cards","leg":3,"agent":"quick-opus55-max"}
+{"t":1795871551,"k":"leg.dispatched","socket":"CES698","line":"C2 views and tools","leg":3,"agent":"quick-opus55-max"}
+{"t":1795871562,"k":"leg.dispatched","socket":"USP9M4","line":"C1 seats","leg":2,"agent":"quick-opus55-max"}
+{"t":1795871588,"k":"leg.dispatched","socket":"2YDXRA","line":"B questions and Reader","leg":2,"agent":"quick-opus55-max"}
+{"t":1795871590,"k":"leg.dispatched","socket":"R7EUTC","line":"E core hygiene","leg":1,"agent":"quick-opus55-max"}
+{"t":1795871656,"k":"leg.started","socket":"WYPSXU","sid":"cc-1bd6877d","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-003"}
+{"t":1795871681,"k":"leg.started","socket":"CES698","sid":"cc-130f1cf8","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795871725,"k":"leg.started","socket":"USP9M4","sid":"cc-01e1a1c3","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795871780,"k":"leg.started","socket":"2YDXRA","sid":"cc-f5e39447","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795871874,"k":"support.started","sid":"cc-51447541","role":"prompt author","socket":"YHWZCK","model":"claude-fable-5-2","serves":"E","parent":"cc-8c1b99d6"}
+{"t":1795872119,"k":"leg.landed","socket":"USP9M4","status":"continues"}
+{"t":1795872157,"k":"leg.landed","socket":"CES698","status":"done"}
+{"t":1795872403,"k":"leg.landed","socket":"Y2FXRG","status":"continues"}
+{"t":1795872511,"k":"leg.dispatched","socket":"RU0YE3","line":"R1 row projection off the real-time path","leg":2,"agent":"quick-opus55-max"}
+{"t":1795872549,"k":"leg.started","socket":"RU0YE3","sid":"cc-9e224d76","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-003"}
+{"t":1795872713,"k":"leg.landed","socket":"WYPSXU","status":"done"}
+{"t":1795872749,"k":"leg.dispatched","socket":"8V6D68","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":4,"what":"line A leg 3 onto host-architecture"}
+{"t":1795872807,"k":"leg.started","socket":"8V6D68","sid":"ses_ddda3a7","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-003"}
+{"t":1795872957,"k":"leg.landed","socket":"RU0YE3","status":"continues"}
+{"t":1795872991,"k":"support.started","sid":"ses_ddda0d5","role":"helper","socket":"ZWI0B7","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-d99792ee"}
+{"t":1795873031,"k":"leg.landed","socket":"8V6D68","status":"done"}
+{"t":1795873057,"k":"leg.dispatched","socket":"SD2GS5","line":"R1 row projection off the real-time path","leg":3,"agent":"quick-opus55-max"}
+{"t":1795873113,"k":"leg.started","socket":"SD2GS5","sid":"cc-d42fc873","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795873202,"k":"support.ended","sid":"ses_ddda0d5"}
+{"t":1795873628,"k":"support.ended","sid":"cc-51447541"}
+{"t":1795873731,"k":"leg.started","socket":"R7EUTC","sid":"cc-b84e34af","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-003"}
+{"t":1795873944,"k":"conductor.seated","n":4,"sid":"cc-67e1ccab","model":"claude-opus-5-5","last":1795882715}
+{"t":1795873947,"k":"leg.landed","socket":"2YDXRA","status":"done"}
+{"t":1795874154,"k":"leg.dispatched","socket":"QLY1P9","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":5,"what":"line B onto host-architecture"}
+{"t":1795874218,"k":"leg.started","socket":"QLY1P9","sid":"ses_ddd8e20","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795874453,"k":"decision.recorded","ref":"YYB4CX","title":"the oracle stays on the branch"}
+{"t":1795874482,"k":"leg.landed","socket":"QLY1P9","status":"done"}
+{"t":1795874553,"k":"leg.dispatched","socket":"P2F4YC","line":"C1 seats","leg":3,"agent":"quick-opus55-max"}
+{"t":1795874566,"k":"leg.dispatched","socket":"P0HLC0","line":"D the App","leg":2,"agent":"quick-opus55-max"}
+{"t":1795874584,"k":"leg.dispatched","socket":"S1QHC2","line":"F rig and guards","leg":4,"agent":"quick-opus55-max"}
+{"t":1795874602,"k":"leg.dispatched","socket":"IRJWDK","line":"C3 History and usage","leg":2,"agent":"quick-opus55-max"}
+{"t":1795874727,"k":"leg.started","socket":"P2F4YC","sid":"cc-01e1a1c3","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795874763,"k":"leg.started","socket":"IRJWDK","sid":"cc-c4f327d5","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795874799,"k":"leg.started","socket":"P0HLC0","sid":"cc-43f40e9d","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795874861,"k":"leg.started","socket":"S1QHC2","sid":"cc-f629b4dc","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795874899,"k":"support.started","sid":"ses_ddd83b9","role":"helper","socket":"MALCMX","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-d99792ee"}
+{"t":1795874902,"k":"support.started","sid":"ses_ddd83af","role":"test analyst","socket":"5ZJWWQ","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-67e1ccab"}
+{"t":1795874929,"k":"leg.landed","socket":"P2F4YC","status":"done"}
+{"t":1795875113,"k":"leg.dispatched","socket":"1VGTF1","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":6,"what":"line C1 onto host-architecture"}
+{"t":1795875176,"k":"leg.started","socket":"1VGTF1","sid":"ses_ddd7f7f","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795875226,"k":"leg.dispatched","socket":"5T6HH4","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":8,"what":"line C2, rebased onto C1 and C3, onto host-architecture"}
+{"t":1795875340,"k":"decision.recorded","ref":"EDEBZA","title":"R2.13's second slice is built"}
+{"t":1795875370,"k":"support.ended","sid":"ses_ddd83af"}
+{"t":1795875491,"k":"leg.landed","socket":"1VGTF1","status":"partial"}
+{"t":1795875498,"k":"leg.landed","socket":"IRJWDK","status":"done"}
+{"t":1795875632,"k":"leg.dispatched","socket":"00B2G2","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":7,"what":"line C3 onto host-architecture"}
+{"t":1795875645,"k":"leg.dispatched","socket":"3BUWTM","line":"C1 seats","leg":4,"agent":"quick-opus55-max"}
+{"t":1795875718,"k":"leg.started","socket":"00B2G2","sid":"ses_ddd773c","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795875745,"k":"leg.started","socket":"3BUWTM","sid":"cc-01e1a1c3","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795875864,"k":"leg.landed","socket":"3BUWTM","status":"done"}
+{"t":1795875865,"k":"leg.landed","socket":"00B2G2","status":"done"}
+{"t":1795875970,"k":"leg.dispatched","socket":"3XVWGD","line":"C1 seats","leg":5,"agent":"quick-opus55-max"}
+{"t":1795876034,"k":"leg.started","socket":"5T6HH4","sid":"ses_ddd7268","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795876087,"k":"leg.started","socket":"3XVWGD","sid":"cc-01e1a1c3","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795876107,"k":"leg.landed","socket":"R7EUTC","status":"continues"}
+{"t":1795876196,"k":"leg.dispatched","socket":"TZVK15","line":"E core hygiene","leg":2,"agent":"quick-opus55-max"}
+{"t":1795876259,"k":"leg.started","socket":"TZVK15","sid":"cc-53d4cef4","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795876305,"k":"leg.landed","socket":"5T6HH4","status":"partial"}
+{"t":1795876336,"k":"support.ended","sid":"ses_ddd83b9"}
+{"t":1795876419,"k":"leg.landed","socket":"3XVWGD","status":"done"}
+{"t":1795876477,"k":"leg.dispatched","socket":"TLNEND","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":9,"what":"line C1 legs 4–5 onto host-architecture"}
+{"t":1795876490,"k":"leg.dispatched","socket":"C4SE1E","line":"C2 views and tools","leg":4,"agent":"quick-opus55-max"}
+{"t":1795876542,"k":"leg.started","socket":"TLNEND","sid":"ses_ddd6aa8","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795876579,"k":"leg.started","socket":"C4SE1E","sid":"cc-130f1cf8","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-002"}
+{"t":1795876588,"k":"leg.landed","socket":"OERAXN","status":"continues"}
+{"t":1795876665,"k":"leg.landed","socket":"TLNEND","status":"done"}
+{"t":1795876738,"k":"decision.recorded","ref":"L6JE0A","title":"R2.4 revised: the log restarts and channel files sync on demand"}
+{"t":1795876771,"k":"leg.dispatched","socket":"04IWW6","line":"R2 commit batching","leg":2,"agent":"quick-opus55-max"}
+{"t":1795876842,"k":"leg.started","socket":"04IWW6","sid":"cc-35f89e9b","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795877067,"k":"leg.landed","socket":"C4SE1E","status":"done"}
+{"t":1795877131,"k":"leg.dispatched","socket":"GNQ54J","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":10,"what":"line C2 onto host-architecture"}
+{"t":1795877180,"k":"leg.started","socket":"GNQ54J","sid":"ses_ddd60eb","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795877320,"k":"leg.landed","socket":"GNQ54J","status":"done"}
+{"t":1795877422,"k":"leg.dispatched","socket":"UBT590","line":"C4 the last whole-inventory callers","leg":1,"agent":"quick-opus55-max"}
+{"t":1795877483,"k":"leg.started","socket":"UBT590","sid":"cc-c69c1c5a","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795877608,"k":"leg.landed","socket":"SD2GS5","status":"done"}
+{"t":1795877695,"k":"leg.dispatched","socket":"51EV0E","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":11,"what":"line R1, rebased onto C, onto host-architecture"}
+{"t":1795877758,"k":"leg.started","socket":"51EV0E","sid":"ses_ddd581a","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795877795,"k":"support.started","sid":"ses_ddd578b","role":"RECON","socket":"GM7BK9","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-67e1ccab"}
+{"t":1795877954,"k":"leg.landed","socket":"51EV0E","status":"done"}
+{"t":1795878156,"k":"decision.recorded","ref":"VHLWIW","title":"the App's mirror is built: held rows for the Programs list"}
+{"t":1795878350,"k":"leg.dispatched","socket":"XLGTF3","line":"D2 the browser's list walk","leg":1,"agent":"quick-opus55-max"}
+{"t":1795878413,"k":"leg.started","socket":"XLGTF3","sid":"cc-e284c5e2","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795879237,"k":"leg.landed","socket":"P0HLC0","status":"continues"}
+{"t":1795879277,"k":"leg.landed","socket":"TZVK15","status":"continues"}
+{"t":1795879295,"k":"leg.landed","socket":"S1QHC2","status":"continues"}
+{"t":1795879318,"k":"leg.dispatched","socket":"7WG8AM","line":"D the App","leg":3,"agent":"quick-opus55-max"}
+{"t":1795879340,"k":"support.ended","sid":"ses_ddd578b"}
+{"t":1795879437,"k":"leg.dispatched","socket":"CAM6MZ","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":12,"what":"line F legs 3–4, then line E legs 1–2, onto host-architecture"}
+{"t":1795879513,"k":"leg.started","socket":"7WG8AM","sid":"cc-d76d370b","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-004"}
+{"t":1795879552,"k":"leg.started","socket":"CAM6MZ","sid":"ses_ddd3cba","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-004"}
+{"t":1795879602,"k":"leg.landed","socket":"UBT590","status":"done"}
+{"t":1795879602,"k":"support.started","sid":"cc-075a6abe","role":"RECON","socket":"7TN4TZ","model":"claude-opus-5-5","serves":null,"parent":"cc-67e1ccab"}
+{"t":1795879840,"k":"conductor.seated","n":5,"sid":"cc-f181de11","model":"claude-opus-5-5","last":1795896317}
+{"t":1795879941,"k":"leg.landed","socket":"CAM6MZ","status":"done"}
+{"t":1795880193,"k":"leg.dispatched","socket":"P0O7TI","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":13,"what":"line C4, rebased onto merge 12, onto host-architecture"}
+{"t":1795880254,"k":"leg.started","socket":"P0O7TI","sid":"ses_ddd3205","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795880407,"k":"support.started","sid":"ses_ddd2fae","role":"test analyst","socket":"2AFP5P","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-f181de11"}
+{"t":1795880484,"k":"leg.landed","socket":"P0O7TI","status":"done"}
+{"t":1795880680,"k":"support.ended","sid":"ses_ddd2fae"}
+{"t":1795881232,"k":"leg.dispatched","socket":"4TPQTC","line":"F rig and guards","leg":5,"agent":"quick-opus55-max"}
+{"t":1795881271,"k":"leg.started","socket":"4TPQTC","sid":"cc-f629b4dc","role":"quick worker","model":"claude-opus-5-5","resumed":true,"by":"-004"}
+{"t":1795881922,"k":"leg.landed","socket":"04IWW6","status":"continues"}
+{"t":1795882539,"k":"support.ended","sid":"cc-075a6abe"}
+{"t":1795882703,"k":"decision.recorded","ref":"CV8PWD","title":"a union of keys walks a plan: a short fix leg on line A's v1.py (A2)"}
+{"t":1795882767,"k":"leg.dispatched","socket":"P36269","line":"R2 commit batching","leg":3,"agent":"quick-opus55-max"}
+{"t":1795882801,"k":"leg.dispatched","socket":"9R5SSJ","line":"A2 a union of keys walks a plan","leg":1,"agent":"quick-opus55-max"}
+{"t":1795882877,"k":"leg.started","socket":"P36269","sid":"cc-080baf6a","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795882906,"k":"leg.landed","socket":"XLGTF3","status":"done"}
+{"t":1795882930,"k":"leg.started","socket":"9R5SSJ","sid":"cc-70ac6228","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795883280,"k":"support.started","sid":"ses_ddd03d6","role":"helper","socket":"1GNNVJ","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-080baf6a"}
+{"t":1795883378,"k":"leg.landed","socket":"4TPQTC","status":"continues"}
+{"t":1795883434,"k":"support.ended","sid":"ses_ddd03d6"}
+{"t":1795883621,"k":"leg.dispatched","socket":"8DGCAV","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":14,"what":"line D2, rebased onto merge 13, onto host-architecture"}
+{"t":1795883695,"k":"leg.started","socket":"8DGCAV","sid":"ses_ddcfd82","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795883876,"k":"leg.landed","socket":"8DGCAV","status":"done"}
+{"t":1795884656,"k":"leg.landed","socket":"9R5SSJ","status":"done"}
+{"t":1795884723,"k":"leg.dispatched","socket":"3VK4LL","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":15,"what":"line A2, rebased onto merge 14, onto host-architecture"}
+{"t":1795884770,"k":"leg.started","socket":"3VK4LL","sid":"ses_ddced1c","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795885051,"k":"leg.landed","socket":"3VK4LL","status":"done"}
+{"t":1795887069,"k":"leg.landed","socket":"P36269","status":"continues"}
+{"t":1795887194,"k":"leg.dispatched","socket":"SBMUTN","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":16,"what":"line R2 legs 1–3, rebased onto merge 15, onto host-architecture"}
+{"t":1795887256,"k":"leg.dispatched","socket":"U62I8B","line":"E core hygiene","leg":3,"agent":"quick-opus55-max"}
+{"t":1795887381,"k":"leg.started","socket":"SBMUTN","sid":"ses_ddcc543","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795887428,"k":"leg.dispatched","socket":"ELEMMD","line":"R2 commit batching","leg":4,"agent":"quick-opus55-max"}
+{"t":1795887464,"k":"leg.dispatched","socket":"MBB3XH","line":"F rig and guards","leg":6,"agent":"quick-opus55-max"}
+{"t":1795887994,"k":"leg.landed","socket":"SBMUTN","status":"partial"}
+{"t":1795888136,"k":"leg.started","socket":"ELEMMD","sid":"cc-41951ae5","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795888179,"k":"leg.started","socket":"MBB3XH","sid":"cc-b0c2a544","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795888894,"k":"leg.dispatched","socket":"W8A2BF","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":17,"what":"line R2 legs 1–3 and the seam-defaults fix, onto host-architecture"}
+{"t":1795888948,"k":"leg.started","socket":"W8A2BF","sid":"ses_ddcad59","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795889538,"k":"leg.landed","socket":"W8A2BF","status":"done"}
+{"t":1795889613,"k":"leg.started","socket":"U62I8B","sid":"cc-169f39e8","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795892425,"k":"leg.landed","socket":"U62I8B","status":"continues"}
+{"t":1795892496,"k":"leg.dispatched","socket":"5G5QZX","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":18,"what":"line E leg 3 (slices 6–10), onto host-architecture"}
+{"t":1795892520,"k":"leg.dispatched","socket":"C18IDU","line":"E core hygiene","leg":4,"agent":"quick-opus55-max"}
+{"t":1795892567,"k":"leg.started","socket":"5G5QZX","sid":"ses_ddc7623","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795892618,"k":"leg.started","socket":"C18IDU","sid":"cc-f6a78fa9","role":"quick worker","model":"claude-opus-5-5","resumed":false,"by":"-005"}
+{"t":1795892955,"k":"support.started","sid":"ses_ddc7037","role":"helper","socket":"IOX3SB","model":"deepseek-v4.1-flash","serves":"E","parent":"cc-f6a78fa9"}
+{"t":1795893070,"k":"leg.landed","socket":"MBB3XH","status":"continues"}
+{"t":1795893180,"k":"support.ended","sid":"ses_ddc7037"}
+{"t":1795893389,"k":"leg.landed","socket":"5G5QZX","status":"partial"}
+{"t":1795895036,"k":"leg.landed","socket":"7WG8AM","status":"done"}
+{"t":1795895109,"k":"leg.dispatched","socket":"XSDQ9I","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":19,"what":"line D legs 1–3 (the App), onto host-architecture"}
+{"t":1795895167,"k":"leg.started","socket":"XSDQ9I","sid":"ses_ddc4e75","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-005"}
+{"t":1795895473,"k":"leg.landed","socket":"XSDQ9I","status":"done"}
+{"t":1795895617,"k":"conductor.seated","n":6,"sid":"cc-6ccc1acc","model":"claude-opus-5-5","last":1795903515}
+{"t":1795895855,"k":"leg.dispatched","socket":"14HC1V","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":20,"what":"line E leg 3 and its diagnostic, rebased onto merge 19, onto host-architecture"}
+{"t":1795895890,"k":"leg.dispatched","socket":"WSOD7F","line":"D the App","leg":4,"agent":"quick-opus55-max"}
+{"t":1795895948,"k":"leg.landed","socket":"ELEMMD","status":"continues"}
+{"t":1795895978,"k":"leg.started","socket":"14HC1V","sid":"ses_ddc4217","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-006"}
+{"t":1795896021,"k":"leg.started","socket":"WSOD7F","sid":"cc-7b7f036e","role":"implementer","model":"claude-opus-5-5","resumed":false,"by":"-006"}
+{"t":1795896147,"k":"support.started","sid":"ses_ddc3f81","role":"test analyst","socket":"5YT1PR","model":"deepseek-v4.1-flash","serves":null,"parent":"cc-6ccc1acc"}
+{"t":1795896407,"k":"leg.dispatched","socket":"ALFONU","line":"R2 commit batching","leg":5,"agent":"quick-opus55-max"}
+{"t":1795896476,"k":"leg.started","socket":"ALFONU","sid":"cc-d8649ba7","role":"implementer","model":"claude-opus-5-5","resumed":false,"by":"-006"}
+{"t":1795896620,"k":"support.ended","sid":"ses_ddc3f81"}
+{"t":1795896654,"k":"leg.landed","socket":"14HC1V","status":"done"}
+{"t":1795896761,"k":"leg.dispatched","socket":"37C25S","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":21,"what":"line F legs 5–6, rebased onto merge 20, onto host-architecture"}
+{"t":1795897060,"k":"leg.started","socket":"37C25S","sid":"ses_ddc3193","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-006"}
+{"t":1795897230,"k":"leg.landed","socket":"37C25S","status":"done"}
+{"t":1795897338,"k":"leg.dispatched","socket":"XC5M1Z","line":"F rig and guards","leg":7,"agent":"quick-opus55-max"}
+{"t":1795897399,"k":"leg.started","socket":"XC5M1Z","sid":"cc-ce1c09e4","role":"implementer","model":"claude-opus-5-5","resumed":false,"by":"-006"}
+{"t":1795897481,"k":"leg.landed","socket":"WSOD7F","status":"done"}
+{"t":1795897538,"k":"leg.dispatched","socket":"RELZAV","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":23,"what":"line D leg 4 (the App says \"cannot say\"), onto host-architecture"}
+{"t":1795897593,"k":"leg.started","socket":"RELZAV","sid":"ses_ddc2973","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-006"}
+{"t":1795897923,"k":"leg.dispatched","socket":"JDU5ZI","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":22,"what":"line R2 leg 4 (group sync tuned) and its test hardening, onto host-architecture"}
+{"t":1795897968,"k":"leg.started","socket":"JDU5ZI","sid":"ses_ddc23b8","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-006"}
+{"t":1795897978,"k":"leg.landed","socket":"RELZAV","status":"done"}
+{"t":1795898371,"k":"leg.landed","socket":"JDU5ZI","status":"done"}
+{"t":1795901226,"k":"leg.dispatched","socket":"CPWR50","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":24,"what":"line R2 leg 5 (at-least-once proof, fewer loop hops), onto host-architecture"}
+{"t":1795901283,"k":"leg.started","socket":"CPWR50","sid":"ses_ddbf121","role":"implementer","model":"deepseek-v4.1-flash","resumed":false,"by":"-006"}
+{"t":1795901327,"k":"leg.landed","socket":"ALFONU","status":"continues"}
+{"t":1795901375,"k":"leg.dispatched","socket":"JIDC6M","line":"R2 commit batching","leg":6,"agent":"quick-opus55-max"}
+{"t":1795901441,"k":"leg.started","socket":"JIDC6M","sid":"cc-4a2abadc","role":"implementer","model":"claude-opus-5-5","resumed":false,"by":"-006"}
+{"t":1795901833,"k":"leg.landed","socket":"CPWR50","status":"done"}
+{"t":1795901961,"k":"leg.landed","socket":"C18IDU","status":"continues"}
+{"t":1795903066,"k":"leg.dispatched","socket":"9S0B9J","line":"E core hygiene","leg":5,"agent":"quick-opus55-max"}
+{"t":1795903136,"k":"leg.started","socket":"9S0B9J","sid":"cc-33eed54e","role":"implementer","model":"claude-opus-5-5","resumed":false,"by":"-006"}
+{"t":1795903992,"k":"leg.dispatched","socket":"9PU8FM","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":25,"what":"line E leg 4 (first-build wait, one frozen start heap), onto host-architecture"}
+{"t":1795903993,"k":"leg.landed","socket":"XC5M1Z","status":"done"}
+{"t":1795904105,"k":"leg.landed","socket":"9PU8FM","status":"done"}
+{"t":1795904221,"k":"decision.recorded","ref":"SH1LT7","title":"§6 amended: the Reader's query workers never share an interpreter"}
+{"t":1795904290,"k":"leg.dispatched","socket":"QPPU0E","line":"B questions and Reader","leg":3,"agent":"quick-opus55-max"}
+{"t":1795904326,"k":"leg.dispatched","socket":"LMV2I7","line":"merge","leg":null,"agent":"quick-ds41ollama-flash","merge":26,"what":"line F leg 7 (the rig's reader mode, the cost harness uncached), rebased onto merge 25, onto host-architecture"}
