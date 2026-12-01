@@ -2645,14 +2645,8 @@ async def _start_job(journal, job, *, runtime):
             raise BookkeepingError(receipt.get("error") or "The native start needs reconciliation; no replacement was launched.",
                                    step="start " + key, code="native_start", outcome="unknown" if receipt["status"] != "failed" else "failed")
     await _record_start_id(journal, job, receipt, runtime=runtime)
-    receipt = journal.data["starts"][key]
-    # A lost reply is surfaced once even if immediate readback proves the accepted input.
-    if receipt.get("error") and not receipt.get("reported"):
-        receipt["reported"] = True
-        journal.save()
-        raise BookkeepingError(receipt["error"], step="start " + key, code="native_start", outcome="unknown")
     journal.recovered("start " + key)
-    return receipt
+    return journal.data["starts"][key]
 
 
 # @beacon[

@@ -26,6 +26,7 @@ class StepRuntime(EffectRuntime):
         self.started, self.waited, self.cards, self.checked = [], [], [], []
         self.native, self.fail_start, self.fail_card, self.fail_check = {}, None, False, False
         self.wait_code, self.wait_delay, self.events = 0, {}, []
+        self.uncertain_readbacks = set()
         self.notes["[ap:MANUAL]"] = "[ap:MANUAL] Implementer manual", "The role instructions."
         self.notes["[ap:RECIPE]"] = "[ap:RECIPE] Block · RESULT", "An ordinary socket."
 
@@ -55,6 +56,10 @@ class StepRuntime(EffectRuntime):
         return result
 
     async def reconcile_start(self, compiled, *, journal, job, receipt):
+        if self.fail_start == job["key"] and job["key"] not in self.uncertain_readbacks:
+            self.uncertain_readbacks.add(job["key"])
+            return {"status": "unknown", "target": self.native[job["key"]]["target"],
+                    "kind": compiled["owner"], "evidence": "Creation is proved; the first send is still unknown."}
         return copy.deepcopy(self.native.get(job["key"]))
 
     async def wait(self, target, *, kind, max_s, start):
