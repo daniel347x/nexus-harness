@@ -400,3 +400,40 @@ def test_launcher_routes_the_public_step_command_and_cli_outcomes(monkeypatch, c
         "next": "Read the receipt."})
     assert oc_step.main(["[ap:PAGE]", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "completed"
+
+
+def test_untouched_assignment_row_comments_survive_every_step_phase(tmp_path):
+    runtime = StepRuntime(tmp_path)
+    name, note = runtime.notes["[ap:STATE]"]
+    exact = ("  - socket: '[ap:OTHER]'\n"
+             "    session_id: cc-other\n"
+             "    status: running # The only home of this unrelated assignment fact.\n")
+    runtime.notes["[ap:STATE]"] = name, note.replace("  next_step:", exact + "  next_step:")
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    assert exact in runtime.notes["[ap:STATE]"][1]
+    assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"][0]["socket"] == "[ap:OTHER]"
+
+
+@pytest.mark.parametrize("rows", [
+    "  in_flight:\n  - socket: '[ap:A]'\n    status: running # Keep the first comment.\n"
+    "  - socket: '[ap:B]'\n    status: running # Keep the other comment.\n",
+    "  in_flight:\n  - {socket: '[ap:A]', status: running} # Keep the first comment.\n"
+    "  - {socket: '[ap:B]', status: running} # Keep the other comment.\n",
+    "  in_flight: [{socket: '[ap:A]', status: running}, {socket: '[ap:B]', status: running}] # Keep both comments.\n",
+])
+def test_assignment_scalar_updates_and_additions_preserve_block_and_flow_comments(rows):
+    note = "```yaml\nconductor_state:\n  version: 1\n" + rows + "  next_step: Keep this field.\n```\n"
+    desired = [{"socket": "[ap:A]", "status": "starting", "session_id": "cc-a"},
+               {"socket": "[ap:B]", "status": "running"},
+               {"socket": "[ap:C]", "status": "starting", "session_id": None}]
+    edits, after = B._flight_edits(note, "conductor_state", desired)
+    assert B._record(after, "conductor_state")["in_flight"] == desired
+    assert after.count("# Keep") == note.count("# Keep")
+    assert "  next_step: Keep this field.\n" in after
+    replay = note
+    for edit in edits:
+        assert replay.count(edit["search"]) == 1
+        replay = B._apply_edit(replay, edit)
+    assert replay == after

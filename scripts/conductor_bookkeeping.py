@@ -937,8 +937,16 @@ def _exact_edit(note, start, end, replacement):
     return {"search": note[left:right], "replace": note[left:start] + replacement + note[end:right]}
 
 
-def _field_edit(note, key, field, value, *, remove=False):
+def _field_edit(note, key, field, value, *, remove=False, row_socket=None):
+    """Edit one owned mapping field, optionally inside one exact assignment row."""
     body, offset, root_key, mapping = _document(note, key)
+    if row_socket is not None:
+        sequence = next((v for k, v in mapping.value if k.value == "in_flight"), None)
+        _require(isinstance(sequence, yaml.SequenceNode), "The assignment list is not a sequence.", code="state_invalid")
+        rows = [row for row in sequence.value if isinstance(row, yaml.MappingNode) and
+                any(k.value == "socket" and v.value == row_socket for k, v in row.value)]
+        _require(len(rows) == 1, "The assignment row is missing or ambiguous.", code="state_conflict")
+        mapping = rows[0]
     found = [(k, v) for k, v in mapping.value if k.value == field]
     if found:
         k, v = found[0]
@@ -980,6 +988,8 @@ def _field_edit(note, key, field, value, *, remove=False):
     else:
         at = mapping.end_mark.index
         indent = (mapping.value[0][0].start_mark.column if mapping.value else root_key.start_mark.column + 2)
+        if mapping.value and mapping.end_mark.column < indent:
+            at -= mapping.end_mark.column
         text = yaml.safe_dump({field: value}, allow_unicode=True, sort_keys=False)
         replacement = "".join(" " * indent + line + "\n" for line in text.rstrip("\n").splitlines())
         if at and body[at - 1] != "\n":
@@ -2347,6 +2357,94 @@ def _assignment_projection(plan, sockets, *, final):
     return state
 
 
+def _flight_sequence(note, key):
+    body, offset, _, mapping = _document(note, key)
+    sequence = next((v for k, v in mapping.value if k.value == "in_flight"), None)
+    _require(isinstance(sequence, yaml.SequenceNode), "The assignment list is not a sequence.", code="state_invalid")
+    return body, offset, sequence
+
+
+def _flight_edits(note, key, desired):
+    """Keep unrelated row bytes and comments while changing exact assignment fields."""
+    edits = []
+
+    def apply(edit):
+        nonlocal note
+        edits.append(edit)
+        note = _apply_edit(note, edit)
+
+    current = _record(note, key, required=True).get("in_flight", [])
+    _require(isinstance(current, list) and all(isinstance(row, dict) and row.get("socket") for row in current),
+             "Every live assignment needs its existing socket.", code="state_invalid")
+    _require(len({row["socket"] for row in current}) == len(current),
+             "The live assignment list has duplicate sockets.", code="state_invalid")
+    if not current or not desired:
+        apply(_field_edit(note, key, "in_flight", desired))
+        return edits, note
+    desired_by_socket = {row["socket"]: row for row in desired}
+    for row in current:
+        if row["socket"] in desired_by_socket:
+            continue
+        body, offset, sequence = _flight_sequence(note, key)
+        values = _record(note, key, required=True)["in_flight"]
+        index = next(i for i, value in enumerate(values) if value["socket"] == row["socket"])
+        node = sequence.value[index]
+        if sequence.flow_style:
+            start = node.start_mark.index if index == 0 else sequence.value[index - 1].end_mark.index
+            end = sequence.value[index + 1].start_mark.index if index == 0 and len(values) > 1 else node.end_mark.index
+        else:
+            start = body.rfind("\n", 0, node.start_mark.index) + 1
+            end = (body.rfind("\n", 0, sequence.value[index + 1].start_mark.index) + 1 if index + 1 < len(values)
+                   else sequence.end_mark.index - sequence.end_mark.column)
+        apply(_exact_edit(note, offset + start, offset + end, ""))
+    for row in desired:
+        values = _record(note, key, required=True).get("in_flight") or []
+        previous = next((value for value in values if value["socket"] == row["socket"]), None)
+        if previous is None:
+            if not values:
+                apply(_field_edit(note, key, "in_flight", [row]))
+                continue
+            body, offset, sequence = _flight_sequence(note, key)
+            if sequence.flow_style:
+                at = sequence.end_mark.index - 1
+                text = ", " + yaml.safe_dump(row, sort_keys=False, allow_unicode=True, default_flow_style=True).strip()
+            else:
+                at = sequence.end_mark.index - sequence.end_mark.column
+                dumped = yaml.safe_dump([row], sort_keys=False, allow_unicode=True)
+                text = "".join(" " * sequence.start_mark.column + line + "\n" for line in dumped.splitlines())
+                if at and body[at - 1] != "\n":
+                    text = "\n" + text
+            apply(_exact_edit(note, offset + at - 1, offset + at, body[at - 1:at] + text))
+            continue
+        for field, value in row.items():
+            if field not in previous or previous[field] != value:
+                apply(_field_edit(note, key, field, value, row_socket=row["socket"]))
+        for field in previous.keys() - row.keys():
+            apply(_field_edit(note, key, field, None, remove=True, row_socket=row["socket"]))
+    _require(_record(note, key, required=True).get("in_flight") == desired,
+             "The exact assignment edits did not produce the planned rows.", code="state_conflict")
+    return edits, note
+
+
+def _phase_state_edits(state, changes, removals):
+    """P3 preserves assignment-row source text instead of serializing the entire list."""
+    note, edits = state["note"], []
+    for field in [*changes, *removals]:
+        if field in changes and state["value"].get(field) == changes[field] and field in state["value"]:
+            continue
+        if field == "in_flight" and field in changes:
+            generated, after = _flight_edits(note, state["key"], changes[field])
+        else:
+            generated = [_field_edit(note, state["key"], field, changes.get(field), remove=field in removals)]
+            after = _apply_edit(note, generated[0])
+        for index, edit in enumerate(generated):
+            edit["field"] = field if index == 0 else f"{field} row {index + 1}"
+            edits.append(edit)
+        note = after
+    _record(note, state["key"], required=True)
+    return edits, note
+
+
 async def _state_phase(journal, phase, desired, *, runtime, baseline=None):
     """Persist exact phase edits before effects, preserving disjoint live fields on resume."""
     key = "state phase " + phase
@@ -2372,7 +2470,7 @@ async def _state_phase(journal, phase, desired, *, runtime, baseline=None):
                      f"The retired field {field} changed after planning.", code="state_conflict", step=phase, outcome="unknown")
         changes.update(version=int(live.get("version", 0)) + 1, updated=_clock(runtime))
         state = {**plan["state"], "name": name, "note": note, "value": live}
-        edits, after = _state_edits(state, changes, [f for f in removals if f in live])
+        edits, after = _phase_state_edits(state, changes, [f for f in removals if f in live])
         saved = journal.data[key] = {"edits": edits, "after_sha256": _digest(after), "completed": False}
         journal.save()
     for edit in saved["edits"]:
