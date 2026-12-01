@@ -585,6 +585,13 @@ def host_conductor_forks(host: HostConnection | None) -> bool:
     return bool(host is not None and (host.health or {}).get("conductor_fork"))
 
 
+def host_return_forks(host: HostConnection | None) -> bool:
+    """Whether the host's `launch` admits a return-triggered Conductor fork (health `return_fork`: oc_seat fork
+    --return-action, a worker on the engine's proved return action — spec [ap:1AJIEE] §6.3's additive capability);
+    an older host activates it at the guarded restart, and the door refuses with exit 8 before any launch."""
+    return bool(host is not None and (host.health or {}).get("return_fork"))
+
+
 FORK_HIT = 0.95
 """A fork's first call HITs the cache when it read at least this share of the base's last occupancy."""
 
@@ -1045,7 +1052,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer.,
+#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, the distinct return proof (fork_return_proof, never combined with fork_self_binding, health return_fork), preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1054,7 +1061,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
-          fork_self_binding: str | None = None, precheck: Callable[[HostConnection], None] | None = None,
+          fork_self_binding: str | None = None, fork_return_proof: dict | None = None,
+          precheck: Callable[[HostConnection], None] | None = None,
           stamp: dict | None = None, login: str | None = None, socket_guard: bool = False) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
@@ -1066,7 +1074,12 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
     conductor`) is left out of the seat cap, counted and refused alike (oc_backend.conductor_fork).
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
     Manager forks itself from inside its own turn (oc_seat quick --fork-self), or a Conductor does (oc_seat fork
-    --self, on a host whose health has `conductor_fork`, else exit 8); never logged or printed. `precheck`
+    --self, on a host whose health has `conductor_fork`, else exit 8); never logged or printed.
+    `fork_return_proof` (with fork_from = the armed return action's base) is the distinct proof of a
+    return-triggered Conductor fork (oc_seat fork --return-action, spec [ap:1AJIEE] §6.3: the engine's armed return
+    action's identity facts, validated by the host against its own base record; on a host whose health has
+    `return_fork`, else exit 8): never combined with fork_self_binding — a return fork is no self-call, the base is
+    idle — and never logged or printed. `precheck`
     (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
     where a burst cannot overrun it (oc_seat's live Manager forks and one fork per call); a precheck that raises
     leaves nothing launched. `prompt` may be a callable: it is called once, after the start lock, so that a first
@@ -1108,6 +1121,12 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
         if fork_self_binding is not None and conductor_fork(labels) and not host_conductor_forks(host):
             raise SeatError("❌ this Claude host predates Conductor forks (its health has no `conductor_fork`): they "
                             "activate at the next guarded host restart. Nothing started.", EXIT_NO_HOST)
+        if fork_return_proof is not None and fork_self_binding is not None:
+            raise SeatError("❌ fork_return_proof and fork_self_binding are distinct proofs (a return fork is no "
+                            "self-call): give one. Nothing started.")
+        if fork_return_proof is not None and not host_return_forks(host):
+            raise SeatError("❌ this Claude host predates return forks (its health has no `return_fork`): they "
+                            "activate at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
@@ -1133,6 +1152,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
                                  **({'admission_id': admission['admission_id']} if admission else {}),
                                  **({"fork_from": fork_from} if fork_from is not None else {}),
                                  **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}),
+                                 **({"fork_return_proof": fork_return_proof} if fork_return_proof is not None else {}),
                                  **({"preconditions": preconditions} if preconditions else {}))
             except SeatError as error:
                 if not preconditions or error.lost:

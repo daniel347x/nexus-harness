@@ -1930,8 +1930,26 @@ Opus). Its first message is §9.6's text (`conductor_fork_prompt`; the quick var
 `policy.profile`). Left out of the seat cap, counted and refused alike (`oc_backend.conductor_fork`, and the cards
 in `check_launch`); the quota applies. Refused in plain words: a Manager, worker, helper, base or fork; a Conductor
 the registry does not bind live; an unproved call; a host without `conductor_fork` (exit 8); an OpenCode Conductor
-until `CONDUCTOR_FORK_OPENCODE_RELEASED`. `oc_seat forks "[ap:ROOT]" [--live]` lists a program's Conductor forks;
+only while `CONDUCTOR_FORK_OPENCODE_RELEASED` is False (released with the return doors: U3 P2, spec [ap:1AJIEE]
+§6.3). `oc_seat forks "[ap:ROOT]" [--live]` lists a program's Conductor forks;
 `fork --base` still refuses a Conductor base.
+
+**A return-triggered Conductor fork (`oc_seat fork --return-action ‹id›`).** The internal launcher form of U3's
+return door (spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action, resolved read-only from the
+engine's store (`conductor_fork_return.resolve_return_action`; the arm lives in the watch's body, and the engine's
+`switchboard return-fork-proof` verb lands with P3's chain), launches one fork of the program's live bound Conductor
+whose turn is completed — a Claude base through `oc_claude.start`'s `fork_return_proof` (the distinct proof: never a
+`fork_self_binding`, verified by `Host.verify_return_proof` outside the launch lock and by `fork_base`'s third
+branch under it, health `return_fork`), an OpenCode base through `oc_manager_fork.start_conductor_return` (the
+settled history, the boundary/metadata readback, the action key in the existing claims). Labels add
+`fork_point: return`, `fork_action`, `fork_attempt`, `fork_creation_key` and `fork_return_ids` (the JSON-encoded
+episode-id list; the manual door's `returns` label stays its own); no fabricated `fork_call`. The first message is
+the common packet prompt (`conductor_fork_return.conductor_fork_return_prompt`): the action's stored packet
+verbatim, then read, judge, write U1's one return page and stop (`CONDUCTOR PAGE · [ap:PAGE]`). One action makes one
+fork: a replay adopts the fork carrying its action and attempt (a different candidate is an input conflict), a lost
+launch reply retains the id in the door's receipts (never a second fork), and a base whose turn is open leaves the
+action pending (exit 2, no attempt spent). The engine's detached action watches the fork; this call never waits and
+rings no doorbell.
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket

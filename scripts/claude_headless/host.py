@@ -3498,9 +3498,9 @@ class Host:
     #   id=opc@Host.fork_base,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A self-fork (a self_binding) only of a Manager, or of a Conductor (oc_seat fork --self): a worker fork, the binding of the base's live generation, its open turn admitted, its transcript on disk; a worker, helper, base or fork with a binding is refused (a fork never forks), and a Manager base never without one.,
+    #   comment=The base a fork starts from: a host-owned non-archived session in the fork's role and cwd with a completed turn, its own turn closed now (fork_blockers), its stored snapshot present. A tombstone names its History key before any path probe. A self-fork (a self_binding) only of a Manager, or of a Conductor (oc_seat fork --self): a worker fork, the binding of the base's live generation, its open turn admitted, its transcript on disk; a worker, helper, base or fork with a binding is refused (a fork never forks), and a Manager base never without one. A return fork (a return_proof, oc_seat fork --return-action) is the explicit third branch: a Conductor base whose proof names its exact source, registry number and current generation, forked into a worker with its completed turn still required — never a fabricated self-binding.,
     # ]
-    def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None):
+    def fork_base(self, fork_from, *, sid, cwd, role, self_binding=None, return_proof=None):
         """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal.
 
         A Manager is forked only by itself: ``self_binding`` is the context binding of the Manager's running
@@ -3509,7 +3509,11 @@ class Host:
         conversation being copied, so it is admitted, and its transcript on disk stands for a completed turn.
         A Conductor forks itself on the same proof (``oc_seat fork --self``: its Conductor fork, role ``worker``,
         never a second Conductor); without a binding a Conductor base keeps today's rule (a fork keeps its base's
-        role). A self-fork of anything else is refused: a fork never forks. A tombstone
+        role). A self-fork of anything else is refused: a fork never forks. A return proof is the third door
+        (``oc_seat fork --return-action``, spec [ap:1AJIEE] §6.3): a Conductor base whose turn is closed, forked
+        into a ``worker`` on the engine's proved return action — never a fabricated self-binding — so the proof's
+        base, number and generation must name this exact base, and the base's own completed turn (the ordinary
+        branch's evidence) is still required. A tombstone
         names its archive instead of probing the removed snapshot."""
         base_sid = native_id(fork_from)
         if base_sid == sid:
@@ -3535,6 +3539,22 @@ class Host:
             if not (live and binding_matches(base, self_binding)):
                 raise ValueError(f'a {who} conversation is forked only from inside its own running turn '
                                  f"({door}, proved by the context binding of the {who}'s live generation)")
+        elif return_proof is not None:
+            if base.get('role') != 'conductor':
+                raise ValueError(f"a return fork is of a Conductor (oc_seat fork --return-action): cc-{base_sid} is "
+                                 f"a {base.get('role')} session")
+            if role != 'worker':
+                raise ValueError(f"a Conductor's return fork is a worker (spec [ap:1AJIEE] §6.3), never a {role}")
+            expected = return_proof.get('base') if isinstance(return_proof, dict) else None
+            if not isinstance(expected, dict) or str(expected.get('id') or '') not in (fork_from, 'cc-' + base_sid):
+                raise ValueError(f"the return proof names base {expected.get('id') if isinstance(expected, dict) else None}, "
+                                 f'not cc-{base_sid}: wrong source')
+            if expected.get('number') != (base.get('labels') or {}).get('registry_n'):
+                raise ValueError(f"the return proof's Conductor number {expected.get('number')!r} does not match "
+                                 f"cc-{base_sid}'s registry number")
+            if expected.get('generation') != base.get('generation'):
+                raise ValueError(f"the return proof's base generation {expected.get('generation')!r} is stale: "
+                                 f"cc-{base_sid} is at generation {base.get('generation')}")
         elif role != base.get('role'):
             raise ValueError(f"a fork keeps its base's role ({base.get('role')}), not {role}")
         if cwd != base.get('cwd'):
@@ -3628,6 +3648,36 @@ class Host:
         else:
             account = capture_selection(root=self.root, for_launch=for_launch)
         return self.bind_account(sid, account, decision)
+
+    def verify_return_proof(self, fork_from, proof):
+        """A return fork's proof facts, verified against the store's base record before the launch lock
+        (spec [ap:1AJIEE] §6.3: Host.launch obtains/verifies the engine proof outside its synchronous launch-lock
+        section). Only the identity facts the host can check itself: the proof's shape, the base exists and is not
+        archived, is a Conductor, and carries the proof's registry number and current generation — a stale
+        generation, a wrong source or an archived base refuses with nothing registered. fork_base re-validates the
+        same facts under the lock; the proof itself is never persisted or logged."""
+        base_sid = native_id(fork_from)
+        if not isinstance(proof, dict) or proof.get('schema_version') != 1:
+            raise ValueError('fork_return_proof: a return proof (schema version 1)')
+        expected = proof.get('base')
+        if not isinstance(expected, dict) or not isinstance(expected.get('id'), str):
+            raise ValueError('fork_return_proof: the proof names its base')
+        stored = self.store.get('sessions', base_sid)
+        if not stored:
+            raise ValueError(f'fork_from cc-{base_sid}: no such host-owned session')
+        refuse_archived(stored)
+        base = self.sessions[base_sid].record if base_sid in self.sessions else stored
+        if expected.get('id') not in (fork_from, 'cc-' + base_sid):
+            raise ValueError(f"the return proof names base {expected.get('id')}, not cc-{base_sid}: wrong source")
+        if base.get('role') != 'conductor':
+            raise ValueError(f"a return fork is of a Conductor (oc_seat fork --return-action): cc-{base_sid} is "
+                             f"a {base.get('role')} session")
+        if expected.get('number') != (base.get('labels') or {}).get('registry_n'):
+            raise ValueError(f"the return proof's Conductor number {expected.get('number')!r} does not match "
+                             f"cc-{base_sid}'s registry number")
+        if expected.get('generation') != base.get('generation'):
+            raise ValueError(f"the return proof's base generation {expected.get('generation')!r} is stale: "
+                             f"cc-{base_sid} is at generation {base.get('generation')}")
 
     # @beacon[
     #   id=opc@Host.bind_account,
@@ -3724,19 +3774,25 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged. Under group sync (line R2) its journal is two deferred scopes, a barrier before the spawn and one before the answer, and its directories and files, its own and the builder's, are made with no sync on the core's thread and synced by the round the barrier before the spawn waits for (clarification 134(2)(ii), item 139); its parts are timed (134(2)(iii)).,
+    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged; a return fork's proof (fork_return_proof, spec [ap:1AJIEE] §6.3) is verified outside the lock and by fork_base's third branch under it, never persisted. Under group sync (line R2) its journal is two deferred scopes, a barrier before the spawn and one before the answer, and its directories and files, its own and the builder's, are made with no sync on the core's thread and synced by the round the barrier before the spawn waits for (clarification 134(2)(ii), item 139); its parts are timed (134(2)(iii)).,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
                      workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
-                     fork_from=None, fork_self_binding=None, admission_id=None, login=None, preconditions=None):
+                     fork_from=None, fork_self_binding=None, fork_return_proof=None, admission_id=None,
+                     login=None, preconditions=None):
         """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
         conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
         snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
         may then be omitted (the base's is used); given, it must be the base's. ``fork_self_binding`` (the
         caller's CC_CONTEXT_BINDING) is a Manager forking itself into a worker from inside its own turn
         (``oc_seat quick --fork-self``), or a Conductor doing the same (``oc_seat fork --self``; fork_base checks
-        both); the fork carries the base's stored agent definitions and request environment when its snapshot
+        both). ``fork_return_proof`` (spec [ap:1AJIEE] §6.3) is the distinct proof of a return-triggered
+        Conductor fork (``oc_seat fork --return-action``): the engine's armed return action's identity facts,
+        verified against the store's base record outside the launch-lock section
+        (:meth:`verify_return_proof`) and under the lock by fork_base's third branch — never combined with a
+        self-binding, never persisted or logged. The fork carries
+        the base's stored agent definitions and request environment when its snapshot
         recorded them (build_launch). Tombstones are refused before
         path probes and again after asynchronous auth, never resurrected by an in-flight resume.
         Each new process generation starts task-input coverage before its first stdout frame; old
@@ -3765,6 +3821,12 @@ class Host:
             raise ValueError('a fork is a new session: fork_from never resumes')
         if fork_self_binding is not None and fork_from is None:
             raise ValueError('fork_self_binding belongs to a self-fork (with fork_from)')
+        if fork_return_proof is not None:
+            if fork_from is None:
+                raise ValueError('fork_return_proof belongs to a return fork (with fork_from)')
+            if fork_self_binding is not None:
+                raise ValueError('fork_return_proof and fork_self_binding are distinct proofs '
+                                  '(a return fork is no self-call): give one')
         if system_prompt is None and fork_from is None:
             raise ValueError('system_prompt required')
         if admission_id is None:
@@ -3774,6 +3836,8 @@ class Host:
         if admitted is None or admitted[0] != sid:
             raise ValueError('account admission must name this exact launch UUID')
         account, fork_login, recovery_id, credential, monthly_expected, monthly_binding, warned = admitted[1:]
+        if fork_return_proof is not None:
+            self.verify_return_proof(fork_from, fork_return_proof)   # outside the launch lock (§6.3)
         async with self.launch_lock, launch_gate(self.root):
             catalog.check_launch(self, {'native_uuid': sid, 'role': role, 'socket_handle': socket_handle, 'resume': resume,
                                         'fork_from': fork_from, 'preconditions': preconditions})  # contract rev 1 §5
@@ -3792,7 +3856,8 @@ class Host:
                 raise RuntimeError('old PID/start witness still alive; ownership unknown')
             base = None
             if fork_from is not None:
-                base = self.fork_base(fork_from, sid=sid, cwd=cwd, role=role, self_binding=fork_self_binding)
+                base = self.fork_base(fork_from, sid=sid, cwd=cwd, role=role, self_binding=fork_self_binding,
+                                      return_proof=fork_return_proof)
                 base_prompt = (Path(base['run_dir']) / 'prompt.md').read_bytes()
                 if system_prompt is None:
                     system_prompt = base_prompt.decode('utf-8')
@@ -4906,6 +4971,10 @@ class Host:
                     # fork_self_binding also admits a Conductor's own fork (a worker, on the same proof); oc_seat
                     # fork --self refuses on a host without it (exit 8).
                     'conductor_fork': 1,
+                    # launch accepts fork_return_proof (the distinct proof of a return-triggered Conductor fork:
+                    # oc_seat fork --return-action, spec [ap:1AJIEE] §6.3, verified outside the launch lock and by
+                    # fork_base's third branch); the door refuses on a host without it (exit 8).
+                    'return_fork': 1,
                     # send/steer accept `stamp` (the sender's kind and identity, kept as receipt["stamp"]); scripts
                     # send one only to a host advertising this, since an older one refuses an unknown parameter.
                     'send_stamp': 1,

@@ -390,14 +390,16 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert all(S.ROLE_ROWS.get(k) == v for k, v in roles.items())
     assert "oc_relay" in S.LAUNCHERS
     # Frozen at fd254255, including dictionary order and every existing description. Later additive rows (the
-    # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch) are left out of the frozen hash the same way.
+    # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch; the return door's launcher) are left out of the
+    # frozen hash the same way.
     later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
         "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
-        "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in ("oc_relay", "oc_seat.fork_self_conductor")),
+        "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in
+                            ("oc_relay", "oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")),
                       "58ccd1abee9ebc3a069a9edbcc4c287cb08f6a2c9c414f54505929937f7e1460"),
         "T3_ROW_NAMES": (S.T3_ROW_NAMES, "99a486a3c7fa8587a8dd06a55cbd70f8d64e2b573e3a55d029000c4e0b385a0d"),
     }

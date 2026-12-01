@@ -1513,10 +1513,11 @@ def test_forks_lists_a_programs_opencode_conductor_forks_once_released(monkeypat
     monkeypatch.setattr(forks, "oc_status", lambda: (True, {"ses_live": "busy", "ses_elsewhere": "busy"}))
     monkeypatch.setattr(forks, "oc_inbox", lambda sid: [])
     day = lambda ms: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(ms / 1000))  # noqa: E731
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", False)   # re-darkened: the before-view
     oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=False))
     assert capsys.readouterr().out == f"🍴 cc-a · base cc-base (Conductor -006) · returns: {RET} · started " \
-                                      f"{day(NOW_MS - 900_000)} · exited\n"          # dark: Claude's only, as today
-    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", True)
+                                      f"{day(NOW_MS - 900_000)} · exited\n"          # dark: Claude's only, as then
+    monkeypatch.setattr(oc_seat, "CONDUCTOR_FORK_OPENCODE_RELEASED", True)    # released: P2's one line, now default
     oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=False))
     assert capsys.readouterr().out.splitlines() == [
         f"🍴 cc-a · base cc-base (Conductor -006) · returns: {RET} · started {day(NOW_MS - 900_000)} · exited",
@@ -1540,3 +1541,112 @@ def test_forks_says_so_when_opencode_does_not_answer(monkeypatch):
     with pytest.raises(SystemExit, match="forks: OpenCode does not answer \\(connection refused\\): the Conductor forks "
                                          "of \\[ap:PROGRM\\] are unknown"):
         oc_seat.cmd_forks(SimpleNamespace(root=PROG, live=True))
+
+
+# ------------------------------------------------------------------------ U3 P2: the return door's native transaction
+
+def test_conductor_return_action_native_transaction(conducting, monkeypatch, tmp_path, capsys):
+    """Spec [ap:1AJIEE] §9.1's P2 row (the named OpenCode transaction case): the engine's armed return-fork action
+    forks the live bound Conductor's settled history (allocate before None — the whole completed conversation), the
+    copied boundary/metadata is read back before the first message, the model/location is preserved with only the
+    action's stored variant applied, the new metadata carries the return identity (no fabricated fork_call), and the
+    first input is the action's stored packet through the common prompt. A lost native fork reply keeps the action's
+    claim starting and is never replayed; a replay adopts an existing fork; a busy base or a moved boundary leaves
+    the action pending, no attempt spent; the released Conductor path is reachable."""
+    import conductor_fork_return
+    from test_conductor_fork_return_door import arm
+    st = conducting
+    PACKET = "PACKET: the worker landed its Result [ap:RET001]; the contract's P2 rows are met."
+    arm(tmp_path, monkeypatch, action="rf_t01", candidate="cand-t01", variant="max",
+        base={"id": ME, "number": 7, "generation": None, "message": "msg_settled"}, packet=PACKET)
+    boundary = [{"id": "msg_settled"}]
+    monkeypatch.setattr(forks, "oc_recent_messages", lambda sid, n=20: list(boundary))
+    readbacks = []
+    real_get = st["api"].get
+
+    def get(path, timeout=60):
+        if path == f"/api/session/{NEW}":
+            readbacks.append(path)
+            return {"id": NEW, "fork": {"sessionID": ME},
+                    "metadata": {"kind": "fork", "fork_source": "conductor", "fork_action": "rf_t01",
+                                 "fork_attempt": 1, "fork_creation_key": "cand-t01"}}
+        return real_get(path, timeout)
+    monkeypatch.setattr(forks, "oc_get", get)
+
+    result = oc_seat.start_return_conductor_fork("rf_t01")
+    assert result["execution_id"] == NEW and result["adopted"] is False and result["backend"] == "opencode"
+    meta = {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
+            "launcher": "oc_seat.fork_return_conductor", "program": PROG,
+            "kind": "fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
+            "conductor_n": 7, "program_core": "PROGRM", "fork_point": "return", "fork_action": "rf_t01",
+            "fork_attempt": 1, "fork_creation_key": "cand-t01",
+            "fork_return_ids": json.dumps(["ep-22dd-1", "ep-22dd-2"]), "fork_mode": "background",
+            "variant": "max", "model_ref": "openrouter/deepseek-v4.1-flash-1017#max",
+            "context_target": oc_common.profile_target(oc_common.context_profile("deepseek-v4.1-flash-1017"),
+                                                       1_000_000, role="conductor"),
+            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None}
+    assert st["forks"] == [{"source": ME, "title": f"{PROG}-007 ▸ 🍴 Conductor fork · return ×2 (attempt 1)",
+                            "metadata": meta, "before": None}]          # the whole settled history
+    assert readbacks == [f"/api/session/{NEW}"]                          # the copied boundary/metadata, read back
+    assert st["models"] == [(NEW, {**MODEL, "variant": "max"})]          # only the stored variant, never the model
+    prompt = conductor_fork_return.conductor_fork_return_prompt(sid=NEW, base=ME, n=7, program=PROG, record={
+        "action": "rf_t01", "attempt": 1, "candidate": "cand-t01", "returns": ["ep-22dd-1", "ep-22dd-2"],
+        "packet": PACKET}, runtime="opencode")
+    assert st["sends"] == [{"sid": NEW, "stamp": oc_seat.send_stamp_for("launch", leg=1), "prompt": prompt}]
+    assert "PACKET: the worker landed its Result" in st["sends"][0]["prompt"]
+    assert "CONDUCTOR PAGE · [ap:PAGE]" in st["sends"][0]["prompt"]
+    assert st["api"].requests == [("PATCH", f"/api/session/{NEW}", {"metadata": {
+        **meta, "fork_launch_pending": False, "fork_prompt": FIRST}})]
+    claims = json.loads((tmp_path / "manager-forks" / f"{ME}.json").read_text())
+    assert claims["return:rf_t01:1"] == {"state": "sent", "id": NEW, "entry": None, "message": FIRST}
+    out = capsys.readouterr().out
+    assert (f"🍴 CONDUCTOR FORK {NEW} · fork of {ME} (Conductor -007 of {PROG}) · "
+            f"openrouter/deepseek-v4.1-flash-1017#max · return action rf_t01 (attempt 1, 2 return(s))\n") in out
+    assert "first message msg_first_input · boundary msg_settled" in out
+    assert oc_backend.conductor_fork(meta) and "fork_call" not in meta and "fork_entry" not in meta
+
+    # a lost native fork reply keeps the action's claim starting and is never replayed
+    arm(tmp_path, monkeypatch, action="rf_t02", candidate="cand-t02", variant=None,
+        base={"id": ME, "number": 7, "generation": None, "message": "msg_settled"})
+    st["fork_error"] = OSError("connection lost during fork POST")
+    with pytest.raises(OSError):
+        oc_seat.start_return_conductor_fork("rf_t02")
+    claims = json.loads((tmp_path / "manager-forks" / f"{ME}.json").read_text())
+    assert claims["return:rf_t02:1"]["state"] == "starting" and "id" not in claims["return:rf_t02:1"]
+    st["fork_error"] = None
+    n_forks = len(st["forks"])
+    with pytest.raises(SystemExit, match="already made a fork: outcome unknown \\(inspect this source/server\\)"):
+        oc_seat.start_return_conductor_fork("rf_t02")
+    assert len(st["forks"]) == n_forks                                  # never a second native fork
+
+    # a fork already carrying the action and attempt is adopted on replay (a different candidate is a conflict)
+    arm(tmp_path, monkeypatch, action="rf_t03", candidate="cand-t03", variant=None,
+        base={"id": ME, "number": 7, "generation": None, "message": "msg_settled"})
+    st["sessions"].append({"id": NEW, "metadata": {"kind": "fork", "fork_source": "conductor", "forked_from": ME,
+                                                   "fork_action": "rf_t03", "fork_attempt": 1,
+                                                   "fork_creation_key": "cand-t03"},
+                           "time": {"created": 1}})
+    adopted = oc_seat.start_return_conductor_fork("rf_t03")
+    assert adopted["execution_id"] == NEW and adopted["adopted"] is True and len(st["forks"]) == n_forks
+    arm(tmp_path, monkeypatch, action="rf_t04", candidate="cand-OTHER", variant=None,
+        base={"id": ME, "number": 7, "generation": None, "message": "msg_settled"})
+    st["sessions"].append({"id": "ses_fourth", "metadata": {"kind": "fork", "fork_source": "conductor",
+                                                            "forked_from": ME, "fork_action": "rf_t04",
+                                                            "fork_attempt": 1, "fork_creation_key": "cand-t04"},
+                           "time": {"created": 2}})
+    with pytest.raises(SystemExit, match="a different candidate \\(cand-t04\\) already forked"):
+        oc_seat.start_return_conductor_fork("rf_t04")
+
+    # a busy base or a boundary that moved leaves the action pending, no attempt spent
+    for pending_case, patch in (("still working", {"active": [ME]}),
+                                ("moved past the armed boundary", {"messages": [{"id": "msg_newer"}]})):
+        arm(tmp_path, monkeypatch, action=f"rf_p-{pending_case[:4]}", candidate="cand-p", variant=None,
+            base={"id": ME, "number": 7, "generation": None, "message": "msg_settled"})
+        saved_active, saved_messages = st["active"], list(boundary)
+        st["active"] = patch.get("active", [])
+        boundary[:] = patch.get("messages", saved_messages)
+        with pytest.raises(conductor_fork_return.Pending, match=pending_case):
+            oc_seat.start_return_conductor_fork(f"rf_p-{pending_case[:4]}")
+        st["active"], boundary[:] = saved_active, saved_messages
+    assert len(st["forks"]) == n_forks
+    assert oc_seat.CONDUCTOR_FORK_OPENCODE_RELEASED is True            # the released Conductor path is reachable
