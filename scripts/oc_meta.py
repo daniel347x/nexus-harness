@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search", "role", "bysocket")
+           "search", "role", "bysocket", "nowkind", "findkind")
 
 
 def _at(ts) -> str:
@@ -95,6 +95,27 @@ def on_sockets(handles, *, meta=None) -> tuple[set, list]:
     answer would cost a records read for no session)."""
     from engine.meta.rules import socket_core
     return _gather([h for h in handles if socket_core(h)], meta, "socket")
+
+
+# @beacon[
+#   id=oc-meta@kinds,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=Quick or full of the programs Meta holds, for a display reader whose 📇 card names no kind (ruling 72T3YU: oc_common.quick_policy is the one authority, and Meta's program(p).kind reads it): one read of Meta's index (overview(): no fresh read, no Workflowy call), asked only for the programs a reader could not answer itself. → {handle: quick|full}; a program Meta does not hold, or Meta unreadable, is absent (the reader shows it unknown, never a guess).,
+# ]
+def kinds(handles, *, meta=None) -> dict:
+    """{handle: ``quick`` | ``full``} for each of these programs Meta's index holds, from ``meta`` (default:
+    ``open_meta()``); none asked, none read. Never a fresh read: a program the index lacks is absent, as is every one
+    when Meta cannot be read."""
+    from engine.meta.rules import program_handle
+    wanted = {program_handle(h) or h for h in handles if h}
+    if not wanted:
+        return {}
+    try:
+        cards = (meta or open_meta()).overview().programs
+    except Exception:  # noqa: BLE001 — Meta unreadable: these kinds are unknown, never guessed
+        return {}
+    return {c.handle: c.kind for c in cards if c.handle in wanted and c.kind in ("quick", "full")}
 
 
 def _gather(handles, meta, question: str) -> tuple[set, list]:
@@ -241,6 +262,52 @@ def _search_read(archived_sessions, inventory, oc_search, closing) -> list[dict]
         live += [{"id": s["id"], "title": s.get("title")} for s in claude.get("sessions") or []]
         _SEARCH.extend(live + archived_sessions({s["id"] for s in live}))
     return _SEARCH
+
+
+_KIND: dict = {}
+
+
+def _kind_read(meta) -> dict:
+    """The quick-or-full compares' shared reads (once per process): NOW's program rows over its window (the sessions'
+    evidence the old rule read), every 📇 card, --find's cached root headings (their title-word kind, the old parse),
+    --find's index built now as ``build_index`` builds it from local reads (``program_index``), and Meta's index kinds
+    (``overview()``: the one authority's answer, where Meta holds the program)."""
+    if not _KIND:
+        import time
+        import oc_view_find
+        import oc_view_now
+        from program_cards import ProgramCards
+        window = oc_view_now.window_inventory((time.time() - oc_view_now.window_seconds(oc_view_now.WINDOW)) * 1000)
+        cards = ProgramCards()
+        every = cards.all()
+        roots = oc_view_find.cached_roots()
+        history, _ = oc_view_find.read_history()
+        live, _ = oc_view_find.live_programs()
+        _KIND.update(rows={r.handle: r for r in oc_view_now.program_rows(window, cards=cards) if r.kind == "program"},
+                     cards=every, roots=roots, held={c.handle: c.kind for c in meta.overview().programs},
+                     find={e["core"]: e for e in oc_view_find.program_index(history, every, live, roots)})
+    return _KIND
+
+
+def _old_kind(card, root, entry):
+    """``oc_view_now.program_kind`` before Leg 6: the card's kind, a cached root heading's (its title words), then the
+    sessions' evidence (a Conductor's ``quick_program`` stamp, its title's ⚡, a member's ``quick`` flag)."""
+    from oc_running import CONDUCTOR_RE, metadata
+    for source in (card, root):
+        if source and source.get("kind") in ("full", "quick"):
+            return source["kind"]
+    if not entry:
+        return None
+    for conductor in reversed(entry.conductors):
+        stamp = metadata(conductor).get("quick_program")
+        if isinstance(stamp, bool):
+            return "quick" if stamp else "full"
+    if entry.conductors:
+        title = entry.conductors[-1].get("title") or ""
+        prefix = CONDUCTOR_RE.match(title)
+        name = title[prefix.end():].lstrip(" ·:-–—") if prefix else title.strip()
+        return "quick" if name.startswith("⚡") else "full"
+    return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
 
 
 def _light_workflowy():
@@ -430,6 +497,33 @@ def compare(meta, reader: str, handle: str) -> dict:
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
                 "sockets": len(sockets), **({"unread": sorted(inv.unread)} if inv.unread else {})}
+    elif reader in ("nowkind", "findkind"):
+        # quick or full ([ap:72T3YU]: oc_common.quick_policy the one authority). nowkind: NOW's, posture's read_view's
+        # and oc_view's named program's reader before Leg 6 (_old_kind: the card, a root heading's title words, the
+        # sessions' evidence over NOW's window) beside oc_view_now.fill_kinds now (the card's recorded kind, else
+        # Meta's index); findkind: the same old rule beside --find's index entry now (oc_view_find.program_index: the
+        # card's kind, else UNKNOWN). "truth" triages a difference: the root note's quick_policy read now (nowkind),
+        # Meta's index kind where it holds the program (findkind; "not held" when it does not)
+        import types
+        import oc_view_now
+        from engine.meta.rules import program_handle
+        p = program_handle(handle) or handle
+        core, read = p[4:-1], _kind_read(meta)
+        row = read["rows"].get(p)
+        card = row.card if row else read["cards"].get(core)
+        old = _old_kind(card, read["roots"].get(core), row.entry if row else None)
+        if reader == "nowkind":
+            import oc_common
+            from engine.meta.feeds import WorkflowyRecords
+            shown = types.SimpleNamespace(kind="program", handle=p, card=card, program_kind=None)
+            oc_view_now.fill_kinds([shown])
+            new = shown.program_kind
+            root = WorkflowyRecords().root(p)
+            truth = ("quick" if oc_common.quick_policy(root.get("note") or "") else "full") if root else "unread"
+        else:
+            new = (read["find"].get(core) or {}).get("kind")
+            truth = read["held"].get(p, "not held")
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new, "truth": truth}
     elif reader == "doorbells":
         # the doorbell listing's program sessions (M9, Claude records): the host's own program column before M1a
         # (asked_rows by program) beside oc_doorbells.related_records now (Meta's members, asked of the host by id)
@@ -583,6 +677,8 @@ def main(argv=None) -> int:
                 differs += 0 if row["equal"] else 1
                 said = (f"\n  only old  {row['only_old']}\n  only meta {row['only_meta']}" if "only_old" in row
                         else f"\n  old  {row['old']}\n  meta {row['meta']}")
+                if "truth" in row:
+                    said += f"\n  truth {row['truth']}"
                 if "index_equal" in row:
                     said += (f"\n  index {'equal' if row['index_equal'] else 'DIFFERS'}: only index {row['only_index']}"
                              f" · not in index {row['not_in_index']}")

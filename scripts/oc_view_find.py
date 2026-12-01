@@ -397,7 +397,7 @@ def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
         created = [(s.get("time") or {}).get("created") for s in members]
         out[found.group(1).upper()] = {"group": row.group, "reason": row.reason, "updated": row.updated or None,
                              "first": min((c for c in created if c), default=None), "busy": len(row.busy),
-                             "title": row.title, "kind": program_kind(entry=row.entry)}
+                             "title": row.title, "kind": program_kind(row.card)}
     return out, list(window.notes)
 
 
@@ -441,7 +441,7 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind comes from the card, root heading or sessions; seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
+#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind comes from the card or the root heading; seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
@@ -473,7 +473,7 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
         entries.append({
             "core": core, "handle": f"[ap:{core}]",
             "title": (w or {}).get("title") or card.get("title") or (l or {}).get("title") or (h or {}).get("title") or "(untitled)",
-            "kind": program_kind(c, w) or (l or {}).get("kind"),
+            "kind": program_kind(c) or (w or {}).get("kind") or (l or {}).get("kind"),
             "ms": (h or {}).get("ms") or (w or {}).get("ms"),
             "first": first, "last": last, "group": display, "sealed": sealed, "sealedAt": sealed_at,
             "reason": (l.get("reason") or "") if l else verdict[1],

@@ -1550,7 +1550,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     if programs:
         from oc_view_now import activity_text, first_activity, history_sources, program_kind
         from program_cards import ProgramCards
-        history, cached_roots, _ = history_sources()
+        history, _, _ = history_sources()
         cards = ProgramCards()
     roots = {}
     for info in program_infos:
@@ -1769,10 +1769,12 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             ap = AP_RE.fullmatch(key[-1])
             core = ap[1].upper() if ap else None
             prior = history.get(core) or {}
-            if info and "quick" in info:
+            if info and "quick" in info:      # the root note read now: oc_common.quick_policy, the one test
                 kind = "quick" if info["quick"] else "full"
-            else:
-                kind = program_kind(cards.load(core) if core else None, cached_roots.get(core), e)
+            else:                             # its card's recorded kind, else Meta's, else unknown (never a title)
+                import oc_meta
+                kind = program_kind(cards.load(core) if core else None) or (
+                    program_kind(held=oc_meta.kinds([f"[ap:{core}]"]).get(f"[ap:{core}]")) if core else None)
             first = first_activity(e.members if e else (), prior.get("first"))
             last = (e.updated if e else None) or prior.get("last")
             print(f"  {kind + ' program' if kind else 'program kind unknown'} · {activity_text(first, last)}")

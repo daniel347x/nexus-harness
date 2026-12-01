@@ -148,12 +148,14 @@ def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkey
                                           "cc-gone", "cc-draining"]),
                             ("[ap:LIVE01]", ["ses_busy", "cc-waiting", "cc-unknown"])):
         rows.append(SimpleNamespace(kind="program", handle=handle, group="running", reason="Scratch row",
-                                    busy=members, sealed=None, program_kind="quick", title="Scratch program",
+                                    busy=members, sealed=None, card={"kind": "quick"}, program_kind=None,
+                                    title="Scratch program",
                                     entry=SimpleNamespace(members=[{"id": sid} for sid in members])))
     monkeypatch.setattr(boom, "program_rows", lambda observed: rows)
     states, error = posture.read_view()
     assert states["[ap:STALE1]"]["busy_sessions"] == []
     assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc-waiting"]
+    assert states["[ap:LIVE01]"]["kind"] == "quick"   # the card's recorded kind (oc_view_now.fill_kinds)
     assert "partial" in error  # Partial coverage does not erase concrete observations from another source.
 
 

@@ -1279,7 +1279,7 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
     assert entries["[ap:AAAAAA]"]["markers"] == [] and wire["status"] == "ok"
     assert set(delta) == {"kind", "handle", "title", "group", "reason", "updatedAt", "sealed", "owed", "markers",
                           "busyCount", "agentCount", "programKind", "firstAt", "lastAt", "firstAtEt", "lastAtEt", "lead", "card", "detail"}
-    assert delta["programKind"] == "quick" and delta["lastAt"] == delta["updatedAt"]
+    assert delta["programKind"] is None and delta["lastAt"] == delta["updatedAt"]   # no card, Meta lacks it: unknown
     assert (delta["firstAtEt"], delta["lastAtEt"]) == ("2027-01-04 03:00 ET", "2027-01-05 03:00 ET")
     assert wire["counts"]["finished"] == 14 and not world.writer_calls
     handles = [e["handle"] for e in wire["entries"]]
@@ -1561,7 +1561,10 @@ def test_entries_carry_the_programs_kind_agent_count_and_activity_in_both_projec
     assert "full program · 3 agents · 2027-01-10 22:00 → 01-15 02:00 ET" in "\n".join(N.render_now(snapshot))
 
 
-def test_kinds_use_available_local_evidence_without_reading_records(world):
+def test_kinds_are_the_cards_else_metas_never_a_title_stamp_or_root_heading_without_reading_records(world):
+    """Quick or full ([ap:72T3YU]): the 📇 card's recorded kind, else Meta's (this world's Meta holds no program index),
+    else unknown: a Conductor's ⚡ title, its quick_program stamp and a cached root heading's title words decide
+    nothing; a job's kind (forklift, quick worker) is its own."""
     world.roots = {"CACHED": {"kind": "full"}, "POLICY": {"kind": "quick"}}
     world.cards = {"POLICY": card(title="Promoted program")}
     world.sessions = [session("ses_stamp", "[ap:STAMPS]-001 · Renamed", NOW - HOUR, quick_program=True),
@@ -1581,8 +1584,8 @@ def test_kinds_use_available_local_evidence_without_reading_records(world):
     snapshot = build(all=True)
     entries = {e["handle"]: e for e in N.snapshot_wire(snapshot)["entries"]}
     assert {h: e["programKind"] for h, e in entries.items()} == {
-        "[ap:STAMPS]": "quick", "[ap:LEGACY]": "quick", "[ap:CACHED]": "full", "[ap:POLICY]": "full",
-        "[ap:LAUNCH]": "quick", "cc-fork": "forklift", "cc-lift": "quick worker",
+        "[ap:STAMPS]": None, "[ap:LEGACY]": None, "[ap:CACHED]": None, "[ap:POLICY]": "full",
+        "[ap:LAUNCH]": None, "cc-fork": "forklift", "cc-lift": "quick worker",
     }
     assert entries["cc-fork"]["kind"] == "job" and entries["cc-fork"]["agentCount"] is None
     assert entries["cc-lift"]["firstAtEt"] == "2027-01-14 23:00 ET"

@@ -38,7 +38,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type
-from oc_running import CONDUCTOR_RE, brief, metadata, program_handle
+from oc_running import brief, metadata, program_handle
 from opencode_parts import has_parts, message_parts, with_parts
 
 DB = Path.home() / ".local/share/opencode/opencode.db"
@@ -367,23 +367,33 @@ def first_activity(members, history_first=None) -> int | None:
     return min((t for t in (earliest, wire_time(history_first)) if t is not None), default=None)
 
 
-def program_kind(card=None, root=None, entry=None) -> str | None:
-    """Prefer the card's root-policy fact, then a cached root heading, then the pane's session evidence."""
-    for source in (card, root):
-        if source and source.get("kind") in ("full", "quick"):
-            return source["kind"]
-    if not entry:
-        return None
-    for conductor in reversed(entry.conductors):
-        stamp = metadata(conductor).get("quick_program")
-        if isinstance(stamp, bool):
-            return "quick" if stamp else "full"
-    if entry.conductors:
-        title = entry.conductors[-1].get("title") or ""
-        prefix = CONDUCTOR_RE.match(title)
-        name = title[prefix.end():].lstrip(" ·:-–—") if prefix else title.strip()
-        return "quick" if name.startswith("⚡") else "full"
-    return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
+def program_kind(card=None, held=None) -> str | None:
+    """Quick or full by the one authority, ``oc_common.quick_policy`` on the root note (spec [ap:VXED27] §5, ruling
+    [ap:72T3YU]): the 📇 card's recorded kind (that test's answer at the card's last write), else Meta's when it holds
+    the program (``held``: ``oc_meta.kinds``), else None: unknown, never a title's words or the sessions' evidence."""
+    if card and card.get("kind") in ("full", "quick"):
+        return card["kind"]
+    return held if held in ("full", "quick") else None
+
+
+# @beacon[
+#   id=oc-view-now@fill_kinds,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Every program row's quick or full by the one authority (program_kind: the card's recorded kind, else Meta's): one read of Meta's index (oc_meta.kinds), and only when some row's card names no kind; what neither holds stays None (shown unknown). NOW's program_reach and posture's read_view fill their rows through it.,
+# ]
+def fill_kinds(rows) -> None:
+    """Set ``program_kind`` on every program row: its card's, else Meta's for the rows no card names (one read of Meta's
+    index, only when such a row exists), else None."""
+    programs = [r for r in rows if r.kind == "program"]
+    for r in programs:
+        r.program_kind = program_kind(r.card)
+    missing = [r.handle for r in programs if r.program_kind is None]
+    if missing:
+        import oc_meta
+        held = oc_meta.kinds(missing)
+        for r in programs:
+            r.program_kind = r.program_kind or program_kind(held=held.get(r.handle))
 
 
 def launchers(sessions) -> set:
@@ -967,10 +977,10 @@ def history_sources() -> tuple[dict, dict, str | None]:
 #   id=oc-view-now@history_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=History's programs in the NOW list through --find's index (no Workflowy call): use the card or cached root's kind even without History, restore missing names and last activity, mark fully trimmed programs unless busy or resumed, and add otherwise unlisted fully trimmed rows active in the window. Unreadable History is one note.,
+#   comment=History's programs in the NOW list through --find's index (no Workflowy call): restore missing names and last activity, mark fully trimmed programs unless busy or resumed, and add otherwise unlisted fully trimmed rows active in the window. Unreadable History is one note.,
 # ]
 def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards=None) -> list[Row]:
-    """Fill locally cached kinds, then apply History's names, marks and trimmed programs in NOW order."""
+    """Apply History's names, marks and trimmed programs in NOW order."""
     from oc_pins import SessionPins
     from oc_view_find import program_index
     from program_cards import ProgramCards, core_of
@@ -980,8 +990,6 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
     if problem:
         window.notes.append(problem)
     listed = {core_of(r.handle): r for r in rows if r.kind == "program"}
-    for core, row in listed.items():
-        row.program_kind = program_kind(row.card, roots.get(core))
     if not history:
         return rows
     added = [core for core, h in history.items() if cut_ms is not None and core not in listed
@@ -1025,10 +1033,10 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
 #   id=oc-view-now@program_reach,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Each listed program's count and first activity from all-age sessions on both backends (parked seat bases excluded) and History, plus session-kind evidence when neither the card nor cached root supplied a kind. One all-age database read per hundred programs and no Workflowy call. Unreadable sources qualify the count as a lower bound (≥).,
+#   comment=Each listed program's count and first activity from all-age sessions on both backends (parked seat bases excluded) and History, and its quick or full (fill_kinds: the card's, else Meta's). One all-age database read per hundred programs and no Workflowy call. Unreadable sources qualify the count as a lower bound (≥).,
 # ]
 def program_reach(rows: list[Row], window: Window) -> None:
-    """Set count, count coverage and earliest activity; fill missing kinds from the same members."""
+    """Set count, count coverage and earliest activity, and each program's kind (``fill_kinds``)."""
     from oc_view_entries import ViewEntries
     from program_cards import core_of
     programs = [r for r in rows if r.kind == "program"]
@@ -1050,8 +1058,7 @@ def program_reach(rows: list[Row], window: Window) -> None:
         r.agents = max(len(members), h.get("conversations") or 0) or None
         r.first = first_activity(members, h.get("first"))
         r.agents_partial = partial and r.agents is not None
-        if r.program_kind is None:
-            r.program_kind = program_kind(r.card, entry=entry)
+    fill_kinds(programs)
     if partial:
         note = "agent counts are lower bounds (≥): " + ("OpenCode all-age program sessions unavailable" if failed
                                                          else "Claude sessions unavailable")

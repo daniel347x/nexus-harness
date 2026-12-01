@@ -544,20 +544,22 @@ def read_view() -> tuple[dict[str, dict], str | None]:
     shell. Claude also needs current host ownership: an exited process can retain
     a running phase from an unfinished receipt. Groups and counts prove neither.
     """
-    from oc_view_now import WINDOW, program_kind, program_rows, window_inventory, window_seconds
+    from oc_view_now import WINDOW, fill_kinds, program_rows, window_inventory, window_seconds
     from oc_claude_view import host_record
 
     try:
         window = window_inventory((time.time() - window_seconds(WINDOW)) * 1000)
         states = {}
-        for row in program_rows(window):
+        rows = program_rows(window)
+        fill_kinds(rows)          # quick or full: the card's, else Meta's (the one authority), else unknown
+        for row in rows:
             if row.kind == "program":
                 busy = [s["id"] for s in row.entry.members
                         if window.status.get(s["id"]) in ("busy", "bg-wait")
                         and (not s["id"].startswith("cc-") or (host_record(s["id"]) or {}).get("owner") == "host")]
                 states[row.handle] = {"group": row.group, "reason": row.reason or None,
                                       "in_flight": len(row.busy), "busy_sessions": busy, "sealed": row.sealed,
-                                      "kind": row.program_kind or program_kind(row.card, entry=row.entry),
+                                      "kind": row.program_kind,
                                       "words": row.title}
         return states, "; ".join(window.notes) or None
     except Exception as exc:  # an unreadable observation is unknown, never evidence of running

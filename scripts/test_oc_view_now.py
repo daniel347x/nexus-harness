@@ -392,6 +392,35 @@ def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger
     assert any("lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"
 
 
+def test_a_programs_kind_is_its_cards_else_metas_never_a_title_or_the_sessions_evidence(stores, monkeypatch):
+    """Quick or full ([ap:72T3YU]: oc_common.quick_policy the one authority), on NOW's own path (program_rows, then
+    program_reach) through the real Meta on in-memory adapters: a carded program keeps its card's kind, though its
+    Conductor's title says ⚡; a cardless one takes Meta's kind where Meta's index holds it (its root note's policy read
+    quick); one neither holds is unknown, though its title says ⚡ and its stamp quick_program (the old rule's evidence,
+    gone). Meta is asked once, for the cardless only."""
+    import oc_meta
+    from test_engine_meta import C1, P, build, card as claude_card
+    meta, feeds, _ = build()
+    feeds["claude"].put(claude_card(C1, title=f"{P}-001 · Demo"))
+    meta.step(NOW / 1000)
+    assert [(c.handle, c.kind) for c in meta.overview().programs] == [(P, "quick")]
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    asked, kinds = [], oc_meta.kinds
+    monkeypatch.setattr(oc_meta, "kinds", lambda handles, **kw: asked.append(sorted(handles)) or kinds(handles, **kw))
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: [])
+    sessions = [session("ses_a", "[ap:AAAAAA]-001 · ⚡ Carded", NOW - HOUR, program="[ap:AAAAAA]", quick_program=True),
+                session("ses_p", f"{P}-001 · PROGRAM · Held by Meta", NOW - HOUR, program=P),
+                session("ses_l", "[ap:LEGACY]-001 · ⚡ Old quick program", NOW - HOUR, program="[ap:LEGACY]",
+                        quick_program=True)]
+    w = window(sessions, {})
+    rows = N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW)
+    N.program_reach(rows, w)
+    assert {r.handle: r.program_kind for r in rows} == {"[ap:AAAAAA]": "full", P: "quick", "[ap:LEGACY]": None}
+    assert asked == [sorted([P, "[ap:LEGACY]"])]
+    legacy = next(r for r in rows if r.handle == "[ap:LEGACY]")
+    assert "program kind unknown" in N.row_line(legacy, w.status, NOW)
+
+
 def test_activity_stamps_match_eastern_dst_midnight_and_cross_years():
     def ms(iso):
         return datetime.fromisoformat(iso).timestamp() * 1000
