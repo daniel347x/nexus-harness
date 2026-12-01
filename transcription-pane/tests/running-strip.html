@@ -138,6 +138,39 @@
         }));
         check('Desktop gauge size and pixels are unchanged', rect(canvas).width === 48 && rect(canvas).height === 14 && pixels(canvas) === chartBytes);
         check('Desktop plain rows stay one line with no empty progress or note tracks', rect(plain).height <= 23);
+        // The same seal-line slot used by Programs remains outside the entry button, in both lists.
+        api.runningControls = (key, place) => {
+          if (place !== 'line' || !['p:FULLAA', 'p:ENDED'].includes(key)) return null;
+          const seal = d.createElement('div'); seal.className = 'program-seal-line';
+          const marker = d.createElement('span'); marker.className = 'program-seal-marker';
+          marker.textContent = '🔒 sealed Dec 1 · completed · trims from Dec 8';
+          const archived = d.createElement('span'); archived.className = 'program-seal-archived';
+          archived.textContent = '🗄️ record archived';
+          seal.append(marker, archived); return seal;
+        };
+        strip.tick(true);
+        for (const width of [1400, 1000]) {
+          frame.style.width = width + 'px'; await sleep(25);
+          for (const wider of [false, true]) {
+            // Change both left tracks to catch an offset that only matches today's gauge and age sizes.
+            root.style.setProperty('--rs-gauge-track', wider ? '90px' : '54px');
+            for (const node of all()) node.querySelector('.rs-span').style.width = wider ? '13ch' : '';
+            const sealed = ['p:FULLAA', 'p:ENDED'].map(row);
+            check('Desktop sealed rows align with their names and stay inside both entries at ' + width + ' px' + (wider ? ' with wider left tracks' : ''),
+              sealed.every(node => {
+                const entry = rect(node), name = rect(node.querySelector('.rs-name')),
+                  seal = node.querySelector('.rs-seal'), line = seal.querySelector('.program-seal-line'),
+                  at = rect(seal), marker = rect(line.firstElementChild);
+                return !seal.hidden && seal.parentElement === node && !node.querySelector('.rs-entry').contains(seal) &&
+                  Math.abs(at.left - name.left) < 1 && Math.abs(marker.left - name.left) < 1 &&
+                  at.left >= entry.left && at.right <= entry.right && at.bottom <= entry.bottom &&
+                  seal.scrollWidth <= seal.clientWidth + 1 && node.scrollWidth <= node.clientWidth + 1 &&
+                  at.top >= rect(node.querySelector('.rs-entry')).bottom - 1;
+              }));
+          }
+        }
+        for (const node of all()) node.querySelector('.rs-span').style.width = '';
+        frame.style.width = '1400px'; strip.tick(true); await sleep(25);
         row('p:FULLAA').querySelector('.rs-entry').dispatchEvent(new w.FocusEvent('focus')); await sleep(10);
         check('Desktop focus still opens the Programs details card', !card.hidden && card.textContent.includes('Fixture Programs details'));
         canvas.dispatchEvent(new w.PointerEvent('pointerenter')); await sleep(10);

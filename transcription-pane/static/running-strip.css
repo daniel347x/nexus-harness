@@ -46,6 +46,15 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-seal :is(.program-seal-progress, .program-seal-refusal) { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .rs-seal .program-seal-refusal { color: var(--red, #ff8080); }
 .rs-seal button { padding: 0 5px; color: var(--text); font: inherit; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); cursor: pointer; }
+/* Desktop: share the entry's gauge, activity span and name tracks with its sibling seal row.
+   The span sizes its own track, so the seal follows the name without duplicating its width or an offset.
+   Keep the existing button and sibling controls; the phone's separate layout is untouched. */
+.running-pane .rs-line { grid-template-columns: auto var(--rs-gauge-track, 0px) auto minmax(0, 1fr) auto auto; }
+.running-pane .rs-entry { grid-column: 2 / 5; grid-template-columns: subgrid; }
+.running-pane :is(.rs-progress, .rs-note) { grid-column: 3 / -1; }
+.running-pane .rs-row-marks { grid-column: 5; }
+.running-pane .rs-menu { grid-column: 6; }
+.running-pane .rs-seal { grid-column: 4 / -1; }
 /* These are Programs' actual selection controls, re-homed here, with their existing callbacks and one selection. */
 .rs-selection { flex: none; min-width: 0; max-height: 50%; overflow-y: auto; }
 .rs-selection:empty { display: none; }
