@@ -1196,6 +1196,8 @@ class Inventory:
     def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
         self.con = open_ro(oc_db)
         self.host_db = host_db
+        self.meta = None              # the Meta program() asks (None: oc_meta.members opens the live one)
+        self.unread: set[str] = set()   # programs whose members Meta could not answer whole: a lower bound
         self.host = {}
         if host_db.exists():
             try:
@@ -1232,11 +1234,23 @@ class Inventory:
                 "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
                 "record": r, "host_db": str(self.host_db)}
 
+    # @beacon[
+    #   id=oc-telemetry@Inventory.program,
+    #   slice_labels=opc-basic,opc-engine,
+    #   kind=ast,
+    #   comment=Every session of a program, both backends, any age (spec VXED27 §5 M6): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread), each read here by id from the local records (OpenCode's database, a hundred ids a read; the host's records); a program Meta could not answer whole is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
+    # ]
     def program(self, prog: str) -> list[dict]:
-        out = [s for s in self._oc("where instr(title, ?) > 0 or instr(metadata, ?) > 0", [prog, prog])
-               if s["program"] == prog or prog in s["title"]]
-        out += [self._cc(r) for r in self.host.values()
-                if r.get("program") == prog or prog in ((r.get("labels") or {}).get("title") or "")]
+        import oc_meta
+        found, unread = oc_meta.members([prog], meta=self.meta)
+        if unread:
+            self.unread.add(prog)
+        ids = sorted(s for s in found if not str(s).startswith("cc-"))
+        out = []
+        for start in range(0, len(ids), 100):
+            part = ids[start:start + 100]
+            out += self._oc(f"where id in ({','.join('?' * len(part))})", part)
+        out += [self._cc(self.host[sid]) for sid in sorted(found) if sid in self.host]
         return sorted(out, key=lambda s: (s["created"], s["sid"]))
 
     def resolve(self, handle: str) -> dict:
@@ -2544,6 +2558,13 @@ def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]
     return entries
 
 
+def unread_problem(inv: Inventory, prog: str) -> list[dict]:
+    """``[{sid, error}]`` naming a program whose members Meta could not answer whole (``Inventory.unread``), else []."""
+    if prog not in getattr(inv, "unread", ()):
+        return []
+    return [{"sid": prog, "error": "Meta could not read every source: this program's sessions are a lower bound"}]
+
+
 def program_signature(inv: Inventory, prog: str) -> tuple:
     """The program's sessions and each one's probe: an equal signature means nothing in the program changed."""
     return tuple(sorted((s["sid"], probe(inv, s)) for s in inv.program(prog)))
@@ -2553,7 +2574,7 @@ def program_signature(inv: Inventory, prog: str) -> tuple:
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The pane's program views, in-process: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly.,
+#   comment=The pane's program views, in-process: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); a program Meta could not answer whole opens problems with one lower-bound line.,
 # ]
 def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
     """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
@@ -2561,7 +2582,7 @@ def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict |
     memo = {} if memo is None else memo
     members = inv.program(prog)
     targets = [s for s in members if listed_role(s) in (None, *SUPPORTED)]
-    pre, problems = {}, []
+    pre, problems = {}, unread_problem(inv, prog)
     for s in targets:
         try:
             pre[s["sid"]] = load_steps(inv, s, use_cache)
@@ -3868,6 +3889,7 @@ def main(argv: list[str] | None = None) -> int:
             prog = f"[ap:{prog}]"
         targets, skipped = program_targets(inv, prog)
         res = run(inv, targets, not args.no_cache)
+        res["problems"] = unread_problem(inv, prog) + list(res.get("problems") or [])
         scope = {"sid": None, "program": prog, "role": role}
     res["unsupported"] = skipped + res["unsupported"]
     res["timing_ms"]["total"] = round(1000 * (time.perf_counter() - t0), 1)

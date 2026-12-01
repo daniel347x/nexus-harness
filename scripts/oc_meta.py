@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members")
+COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members", "telemetry")
 
 
 def _at(ts) -> str:
@@ -67,6 +67,44 @@ async def program_now(handle: str):
     """``open_meta().program(handle, fresh=True)`` from inside a running event loop (on a thread). Raises
     ``NoSuchProgram`` as the question does."""
     return await asyncio.to_thread(lambda: open_meta().program(handle, fresh=True))
+
+
+# @beacon[
+#   id=oc-meta@members,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=Which sessions belong to these programs, for a command-line reader that shows them (spec VXED27 §5 M3 NOW, M6 telemetry): Meta's program(p).members (its index as a display reader reads it, else its fresh read), always asked on a worker thread so a caller inside a running event loop is safe (Meta's records reads run loops of their own). → (member ids, the handles it could not answer whole: unreadable, or read with a backend silent: a lower bound, never none); a program no source has is none.,
+# ]
+def members(handles, *, meta=None) -> tuple[set, list]:
+    """(the member ids of these programs, ``[[handle], …]`` for each program Meta could not answer whole) from ``meta``
+    (default: ``open_meta()``), on a worker thread."""
+    handles = [h for h in dict.fromkeys(handles) if h]
+    if not handles:
+        return set(), []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:   # off any running loop: Meta's records reads run loops of their own
+        return pool.submit(_members, handles, meta).result()
+
+
+def _members(handles, meta) -> tuple[set, list]:
+    from engine.meta import NoSuchProgram
+    found, unread = set(), []
+    try:
+        meta = meta or open_meta()
+    except Exception:  # noqa: BLE001 — Meta could not be opened: every program's members unread
+        return found, [list(handles)]
+    for handle in handles:
+        try:
+            view = meta.program(handle)
+        except NoSuchProgram:   # every source answered and none has it (§3): no sessions
+            continue
+        except Exception:  # noqa: BLE001 — this program's members unread: said, never none
+            unread.append([handle])
+            continue
+        found.update(view.members)
+        if any(str((view.coverage or {}).get(b, "")).startswith("silent") for b in ("claude", "opencode")):
+            unread.append([handle])   # a backend Meta read silent: these members are a lower bound
+    return found, unread
 
 
 def _silent(coverage: dict) -> bool:
@@ -221,6 +259,26 @@ def compare(meta, reader: str, handle: str) -> dict:
         new = sorted(meta.program(p).members)
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
+    elif reader == "telemetry":
+        # telemetry's program sessions (M6): oc_telemetry.Inventory.program's own rule before M1a over its own local
+        # records (OpenCode's database and the host's records: the program in the metadata, or the handle in the
+        # title) beside what it reads now (Meta's members through oc_meta.members, each read by id from those records)
+        import oc_telemetry
+        inv = oc_telemetry.Inventory()
+        inv.meta = meta
+        try:
+            old = {s["sid"] for s in inv._oc("where instr(title, ?) > 0 or instr(metadata, ?) > 0", [handle, handle])
+                   if s["program"] == handle or handle in s["title"]}
+            old |= {sid for sid, r in inv.host.items()
+                    if r.get("program") == handle or handle in ((r.get("labels") or {}).get("title") or "")}
+            new = {s["sid"] for s in inv.program(handle)}
+        finally:
+            if inv.con is not None:
+                inv.con.close()
+        old, new = sorted(old), sorted(new)
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
+                **({"unread": True} if handle in inv.unread else {})}
     else:
         raise ValueError(f"no reader {reader!r} to compare (one of {', '.join(COMPARE)})")
     return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}

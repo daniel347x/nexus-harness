@@ -197,6 +197,36 @@ def test_record_keys_are_stable():
     assert roll["startup_tokens_fresh"]["median"] == 157_171 and roll["segments"] == 1
 
 
+def test_a_programs_sessions_are_metas_members_read_by_id(tmp_path):
+    """M6 (spec VXED27 §5): telemetry's program sessions are Meta's members (the real Meta, meta_over), each read by id
+    from the local records, an OpenCode member from its database and a Claude one from the host's records; a session
+    whose title names the program while its stamp names another is that other's; a member the local records lack is
+    left out; a program Meta could not answer whole is named in unread, and pane_program opens its problems with it."""
+    from test_engine_meta import card, meta_over
+    p = "[ap:AAAAAA]"
+    db = tmp_path / "opencode.db"
+    con = sqlite3.connect(db)
+    con.execute("create table session_v2 (id text, title text, agent text, metadata text, parent_id text, "
+                "time_created integer, time_updated integer, directory text)")
+    con.executemany("insert into session_v2 values (?,?,?,?,?,?,?,?)", [
+        ("ses_w1", "worker", "build", json.dumps({"program": p, "socket": "[ap:SOCK01]"}), None, 1, 2, "/w"),
+        ("ses_stray", f"{p}-009 · stray", "build", json.dumps({"program": "[ap:OTHER1]"}), None, 3, 4, "/w")])
+    con.commit()
+    con.close()
+    inv = T.Inventory(db, tmp_path / "no-host.db")
+    inv.host = {"cc-1": {"execution_id": "cc-1", "program": p, "labels": {"title": "a Claude worker"},
+                         "first_launched_at": 5}}
+    opencode = [{"id": "ses_w1", "title": "worker", "metadata": {"program": p}},
+                {"id": "ses_stray", "title": f"{p}-009 · stray", "metadata": {"program": "[ap:OTHER1]"}},
+                {"id": "ses_gone", "title": "w", "metadata": {"program": p}}]   # Meta knows it; the database does not
+    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=p)])
+    assert [s["sid"] for s in inv.program(p)] == ["ses_w1", "cc-1"] and inv.unread == set()
+    inv.meta = meta_over(opencode=opencode, claude=[card("cc-1", program=p)], silent=("opencode",))
+    assert [s["sid"] for s in inv.program(p)] == ["cc-1"] and inv.unread == {p}      # a lower bound, said
+    assert T.pane_program(inv, p, use_cache=False)["problems"][0] == {
+        "sid": p, "error": "Meta could not read every source: this program's sessions are a lower bound"}
+
+
 # ------------------------------------------------------------------------------------------------ the pane's rows
 
 
