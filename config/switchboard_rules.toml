@@ -4,7 +4,8 @@
 # a rule naming one that does not exist refuses to load, loudly (P7). Every text opens by saying it is from the
 # Switchboard and not from Dan; its blanks ‹…› are filled from the event.
 
-[rule.doorbell]                      # a watch owned by a Conductor seat or a session (stage 2 delivers; stage 1 mirrors)
+[rule.doorbell]                      # a watch owned by a Conductor seat or a session (stage 2 delivers, once, and closes
+                                     # it; stage 1 mirrors); never on a turn that ended waiting on its own background work
 when    = ["seat.ended"]
 watch   = true                       # fires only for a session some watch row targets
 do      = "wake"                     # the owner, resolved now
@@ -46,7 +47,7 @@ text = "‹time› ‹author› landed clear and I started ‹target› on ‹ag
 text = "‹author› ended. I did not start ‹target›, because ‹check›: ‹found›. Nothing else was changed."
 
 [text.suspended]
-text = "‹commitment› is suspended because a Manager's message arrived. Confirm it (oc.sh switchboard confirm ‹n›) or cancel it."
+text = "‹commitment› is suspended because ‹why›. Confirm it (oc.sh switchboard confirm ‹n›) or cancel it (oc.sh switchboard cancel ‹n› --why \"…\")."
 
 [text.nobody_home]
 text = "From the Switchboard, not Dan: ‹what› in ‹program› and no Conductor is live (‹cause›). In flight: ‹flight›. To seat one: ‹command›."

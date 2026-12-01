@@ -174,22 +174,23 @@ def register(store: Store, *, key: str, target: str | None, program: str | None,
 #   id=engine-sb@open_row,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One watch of an owner other than the Manager on duty (spec VXED27 §10, §18): a waiter's row (oc_seat's waits open one, mode mirror, and close it when they return) or the Switchboard's watch verb; one live row per owner and target, reused when it is already open. → the row.,
+#   comment=One watch of an owner other than the Manager on duty (spec VXED27 §10, §18): a waiter's row (oc_seat's waits open one, mode mirror, and close it when they return), the Switchboard's watch verb (rule doorbell: delivered in an opted-in program), or a commitment's own watch on its author (rule author_to_worker, never a doorbell); one live row per owner, target and rule, reused when it is already open. → the row.,
 # ]
 def open_row(store: Store, *, target: str, program: str | None, owner: str, mode: str = "mirror",
-             group: str | None = None, by: str | None = None, now: float | None = None) -> dict:
+             group: str | None = None, by: str | None = None, rule: str | None = None,
+             now: float | None = None) -> dict:
     if mode not in ("deliver", "mirror"):
         raise ValueError(f"a watch's mode is deliver or mirror, not {mode!r}")
     ensure(store)
     now = time.time() if now is None else now
-    key = f"{owner}>{target}"
+    key = f"{owner}>{target}" + (f">{rule}" if rule and rule != "doorbell" else "")
     with store.write("sb") as tx:
         found = tx.execute("SELECT * FROM sb_watches WHERE key=? AND state <> 'closed'", (key,)).fetchone()
         if found is not None:
             return view(found)
         rid = tx.execute("INSERT INTO sb_watches(key, program, target, owner, grp, opened_by, opened_at, state, body, "
-                         "mode) VALUES (?,?,?,?,?,?,?,?,?,?)", (key, program, target, owner, group, by, now, "open",
-                                                                _dump({}), mode)).lastrowid
+                         "mode, rule) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (key, program, target, owner, group, by, now, "open", _dump({}), mode, rule)).lastrowid
         return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (rid,)).fetchone())
 
 

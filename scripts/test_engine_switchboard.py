@@ -31,7 +31,8 @@ class Meta:
         return NS(handle=handle, conductor={"session": self.conductor, "number": 2} if self.conductor else None,
                   tenures=({"number": 1, "session": "cc-old", "state": None},
                            {"number": 2, "session": COND, "state": None}),
-                  running=(NS(socket=S, line="build", leg=1),), coverage={"claude": "silent" if self.silent else "ok"})
+                  running=(NS(socket=S, line="build", leg=1),), coverage={"claude": "silent" if self.silent else "ok"},
+                  records={"quick": None, "card": None, "why": []})
 
     def socket(self, handle):
         s = self.sockets.get(handle, {})
@@ -249,6 +250,9 @@ def test_the_fork_path_meets_the_same_guard(monkeypatch):
 def test_a_second_commitment_on_one_socket_is_refused():
     sb, store, meta, _ = board()
     meta.sessions[AUTHOR] = {"socket": A, "program": P, "place": "PROGRAM"}
+    with pytest.raises(SwitchboardError, match="not opted into stage 2"):   # stage 1 arms nothing (S1)
+        sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+    sb.on(by="test", why="a fixture program", program=P)
     first = sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
     assert first["label"] == "C-0001" and first["author_socket"] == A
     with pytest.raises(SwitchboardError, match="already armed by C-0001"):
@@ -376,16 +380,16 @@ def test_the_off_switch_stops_starts_and_conductor_wakes_never_the_managers_aler
     ended(store, AUTHOR, subject="AUTH01")
     sb.step(T0 + 1)
     assert runs == [] and ("action.done", "start_seat", "would", True) in kinds(store)
-    sb.on(by="Dan", why="back on")
-    with pytest.raises(SwitchboardError, match="S1 builds it"):
-        sb.on(by="Dan", why="opt in", program=P)
+    assert seats.door is not None and seats.delivered == []          # nobody woken while off ...
     c2 = commitments.get(store, c["id"])
-    assert c2["state"] == "armed"                                  # nothing fired while off
-    ended(store, AUTHOR, subject="AUTH01", at=T0 + 10)
+    assert c2["state"] == "suspended"                              # ... and the socket is not silently held armed:
+    assert "the Switchboard was off" in digest.queued(store, P)[0]["text"]   # the line waits for its next message
+    sb.on(by="Dan", why="back on")
+    sb.confirm(c["id"], by=COND, now=T0 + 10)                      # its Conductor confirms: the checks run now
     sb.step(T0 + 11)
     assert len(runs) == 1 and runs[0][1] == {"OC_SB_COMMITMENT": "C-0001"} and runs[0][0][:3] == [
         "quick", "--agent", "quick-opus55-max"]
-    assert commitments.get(store, c["id"])["state"] == "fired" and "started" in digest.queued(store, P)[0]["text"]
+    assert commitments.get(store, c["id"])["state"] == "fired" and "started" in digest.queued(store, P)[-1]["text"]
 
 
 def test_the_mirror_node_is_written_at_the_first_commitment_and_only_when_something_changes():
@@ -404,3 +408,224 @@ def test_the_mirror_node_is_written_at_the_first_commitment_and_only_when_someth
     actions.finish(store, row, "done", evidence={"why": "started ses_new"})
     mirror.write(store, P, door=door)
     assert calls[-1][0] == "rewrite" and "start_seat done" in calls[-1][2]
+
+
+# ================================================================== stage 2 (S1, spec VXED27 §18, §25 S1): a fixture
+# program only, opted in here; no live program is opted in (the switch defaults off, §30.6)
+
+from engine.switchboard import owned_watches  # noqa: E402
+
+SUCC = "cc-e0000000-0000-4000-8000-00000000000e"
+AUTHOR_NOTE = ("```yaml\ndispatch:\n  role: PROMPT_AUTHOR\n  agent: quick-opus55-xhigh\n  prompt_for:\n"
+               "    - socket: '[ap:WORK01]'\n      agent: quick-opus55-max\n      dispatch:\n        role: IMPLEMENTER\n"
+               "```\n")
+CLEAR = "\n## Result\nThe prompt is written.\nlaunch: clear"
+
+
+def opted(notes=None, runs=None, **world):
+    """A board whose fixture program PROG01 is opted into stage 2: the author's socket holds its prompt_for, the
+    worker's socket is still empty (the author writes it), and a start is recorded, never made."""
+    notes = notes if notes is not None else {A: AUTHOR_NOTE, S: ""}
+    runs = runs if runs is not None else []
+    sb, store, meta, seats = board(**{"note": lambda h: notes.get(h, ""), "admission": lambda c: (True, "1 of 3"),
+                                      "sessions_on": lambda s: [],
+                                      "runner": lambda argv, env: runs.append((argv, env)) or (0, "ses_worker"),
+                                      **world})
+    sb.on(by="test", why="a fixture program (S1)", program=P)
+    meta.sockets[A] = {"status": "done", "heading": "## Result"}
+    meta.sessions[AUTHOR] = {"socket": A, "program": P, "place": "PROGRAM"}
+    return sb, store, meta, seats, seats.door._adapters["claude"], notes, runs
+
+
+def test_the_use_case_the_author_lands_clear_the_worker_starts_once_unwoken_and_the_digest_rides_the_next_message():
+    sb, store, meta, seats, adapter, notes, runs = opted()
+    armed = sb.then_start(P, A, after=AUTHOR, by=COND, now=T0)            # --then-start: the author socket's prompt_for
+    assert [(c["label"], c["socket"], c["agent"]) for c in armed] == [("C-0001", "WORK01", "quick-opus55-max")]
+    assert owned_watches(COND, store=store, meta=meta) == 1               # the Conductor waits on the commitment's watch
+    notes[S] = "session_role: IMPLEMENTER\nBuild it."                     # the author writes the worker's prompt
+    notes[A] += CLEAR                                                     # and lands clear
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 60)
+    sb.step(T0 + 61)
+    assert len(runs) == 1 and runs[0][1] == {"OC_SB_COMMITMENT": "C-0001"} and runs[0][0][:5] == [
+        "quick", "--agent", "quick-opus55-max", "--socket", S]
+    assert adapter.sent == [] and seats.delivered == []                  # the Conductor is not woken
+    assert commitments.get(store, 1)["state"] == "fired"
+    assert owned_watches(COND, store=store, meta=meta) == 1               # it now owns the worker's doorbell
+    sb.step(T0 + 62)
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 63)                    # the author's later turn starts nothing more
+    sb.step(T0 + 64)
+    assert len(runs) == 1
+    meta.sockets[S] = {"status": "done", "heading": "## Result", "sessions": ["ses_worker"]}
+    ended(store, "ses_worker", subject="WORK01", at=T0 + 900)             # the worker lands
+    sb.step(T0 + 901)
+    assert [s for s, _ in adapter.sent] == [COND]                         # woken once, for the landing ...
+    woke = adapter.sent[0][1]
+    assert f"{S} landed: done: ## Result" in woke and digest.HEADER in woke   # ... with the digest on that message
+    assert f"{A} landed clear and I started {S} on quick-opus55-max, as you arranged (C-0001)" in woke
+    assert digest.queued(store, P) == [] and owned_watches(COND, store=store, meta=meta) == 0
+
+
+def test_each_failing_check_wakes_the_conductor_naming_it():
+    cases = {
+        "ended_normally": lambda sb, store, meta, notes: "attention",
+        "report_landed": lambda sb, store, meta, notes: meta.sockets.__setitem__(A, {"status": "running"}),
+        "report_says_clear": lambda sb, store, meta, notes: notes.__setitem__(A, AUTHOR_NOTE + "\nlaunch: hold · why"),
+        "target_prompt_present": lambda sb, store, meta, notes: notes.__setitem__(S, ""),
+        "socket_never_started": lambda sb, store, meta, notes: meta.sockets.__setitem__(S, {"sessions": ["ses_x"]}),
+        "no_manager_steer_since": lambda sb, store, meta, notes: store.event(
+            "meta", "steer.arrived", at=T0 + 30, program=P, session=COND, cause="manager", input="m9"),
+        "admission": None, "within_cap": None, "its start": None}
+    for check, setup in cases.items():
+        world = {"admission": lambda c: (False, "lines 1: 1 running")} if check == "admission" else {}
+        runs = []
+        if check == "its start":
+            world["runner"] = lambda argv, env: runs.append(argv) or (7, "❌ the seat cap is reached")
+        sb, store, meta, seats, adapter, notes, _ = opted(runs=runs, **world)
+        sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+        notes[S], notes[A] = "session_role: IMPLEMENTER\nBuild it.", AUTHOR_NOTE + CLEAR
+        if check == "within_cap":
+            for i in range(checks.CAP_PER_HOUR):
+                actions.intend(store, "start_seat", event=1000 + i, commitment=900 + i, program=P, now=T0)
+        phase = setup(sb, store, meta, notes) if setup else None
+        ended(store, AUTHOR, subject="AUTH01", phase=phase if isinstance(phase, str) else "done", at=T0 + 60)
+        sb.step(T0 + 61)
+        assert [s for s, _ in adapter.sent] == [COND], check                 # woken once, naming the check
+        said, state = adapter.sent[0][1], commitments.get(store, 1)["state"]
+        if check == "no_manager_steer_since":
+            assert state == "suspended" and "C-0001 is suspended because a Manager's word" in said, said
+        else:
+            assert f"I did not start {S}, because {check}:" in said, said
+            assert state == ("held" if check == "report_says_clear" else "failed"), (check, state)
+        assert runs == ([["quick", "--agent", "quick-opus55-max", "--socket", S, "--program", P, "--no-wait"]]
+                        if check == "its start" else []), check
+        assert owned_watches(COND, store=store, meta=meta) == 0, check       # nothing left that would wake it
+
+
+def test_a_managers_steer_and_a_relay_of_the_primarys_line_suspend_with_the_line_on_that_message():
+    import oc_stamp
+    for kind, sender, suspends in (("steer", "manager", True), ("relay", "inbox", True), ("notice", "script", False),
+                                   ("question", "conductor", False)):
+        sb, store, meta, seats, adapter, notes, runs = opted()
+        sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+        stamp, _ = oc_stamp.send_stamp(kind=kind, sender="someone", sender_kind=sender)
+        message, taken = digest.Digest(store, meta).attach(COND, "Carry on.", program=P, stamp=stamp)
+        state = commitments.get(store, 1)["state"]
+        if not suspends:
+            assert state == "armed" and message == "Carry on.", kind
+            continue
+        assert state == "suspended", kind
+        assert "C-0001 is suspended because a Manager's message" in message and digest.HEADER in message, kind
+        taken("delivered", f"steer-{kind}")
+        assert digest.queued(store, P) == []                              # it rode on that very message
+        notes[S], notes[A] = "session_role: IMPLEMENTER\nBuild it.", AUTHOR_NOTE + CLEAR
+        ended(store, AUTHOR, subject="AUTH01", at=T0 + 60)
+        sb.step(T0 + 61)
+        assert runs == [] and adapter.sent == []                          # suspended: nothing starts, nothing new said
+        sb.confirm(1, by=COND, now=T0 + 70)                               # its Conductor confirms: the checks run now
+        sb.step(T0 + 71)
+        assert len(runs) == 1 and commitments.get(store, 1)["state"] == "fired", kind
+
+
+def test_a_watch_outlives_its_conductor_and_a_successor_is_woken_in_its_place():
+    sb, store, meta, seats, adapter, notes, runs = opted()
+    w = sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0)
+    assert w["mode"] == "deliver" and owned_watches(COND, store=store, meta=meta) == 1
+    meta.conductor = SUCC                                                 # COND died; its successor is seated
+    assert owned_watches(COND, store=store, meta=meta) == 0 and owned_watches(SUCC, store=store, meta=meta) == 1
+    ended(store, "ses_worker", subject=None, at=T0 + 60)
+    sb.step(T0 + 61)
+    assert [s for s, _ in adapter.sent] == [SUCC] and "ses_worker" in adapter.sent[0][1]
+
+
+def test_the_context_watchdog_wakes_its_conductor_then_tells_the_manager_at_the_second_firing():
+    sb, store, meta, seats, adapter, notes, runs = opted(context=lambda s: (0.72, 0.70))
+    sb.step(T0 + 300)                                                     # due: five minutes since the first pass
+    assert [s for s, _ in adapter.sent] == [COND] and "you are at 72% of your window" in adapter.sent[0][1]
+    assert "your hand-off target is 70%" in adapter.sent[0][1] and seats.delivered == []
+    sb.step(T0 + 450)                                                     # not due yet
+    sb.step(T0 + 600)                                                     # the second consecutive firing: the Manager
+    assert len(adapter.sent) == 1 and [d[0] for d in seats.delivered] == ["manager"]
+    assert "has begun no hand-off" in seats.delivered[0][1] and seats.delivered[0][2]["label"] == "Switchboard"
+    sb.step(T0 + 900)                                                     # once each, per tenure
+    assert len(adapter.sent) == 1 and len(seats.delivered) == 1
+    assert len(store.events(kinds=["timer.fired"])) == 3
+    quiet = opted(context=lambda s: (0.40, 0.70))                         # below its target: nobody is woken
+    quiet[0].step(T0 + 300)
+    assert quiet[4].sent == [] and quiet[3].delivered == []
+    idle, *_ = board(context=lambda s: pytest.fail("no program is opted in: nothing is read"))
+    idle.step(T0 + 300)
+    assert idle.store.events(kinds=["timer.fired"]) == []
+
+
+def test_stage_2_is_off_until_a_program_is_opted_in_and_off_stops_its_wakes_naming_who_waits():
+    sb, store, meta, seats = board()
+    assert not sb.switch(P)["opted_in"] and not sb.live(P)                # the default: no program is opted in
+    assert sb.watch("ses_x", owner=f"conductor:{P}", program=P, now=T0)["mode"] == "mirror"
+    with pytest.raises(SwitchboardError, match="not opted into stage 2"):
+        sb.then_start(P, A, by=COND)
+    sb.on(by="Dan", why="the first program", program=P)
+    assert sb.live(P) and sb.watch("ses_y", owner=f"conductor:{P}", program=P, now=T0)["mode"] == "deliver"
+    got = sb.off(by="Dan", why="stop it", program=P)
+    assert got["off"] and [w["target"] for w in got["waiting"]] == ["ses_y"]
+    assert owned_watches(COND, store=store, meta=meta) == 0               # off: no watch counts as working
+    ended(store, "ses_y", at=T0 + 1)
+    sb.step(T0 + 2)
+    adapter = seats.door._adapters["claude"]
+    assert adapter.sent == [] and "ses_y ended its turn" not in str(seats.delivered)
+    assert "ses_y" in digest.queued(store, P)[0]["text"]                  # the landing waits for its next message
+    assert ("action.done", "wake", "would", True) in kinds(store)
+
+
+def test_then_start_is_checked_before_the_author_starts_and_armed_after(monkeypatch, capsys):
+    import engine.switchboard as switchboard
+    import oc_seat
+    notes = {A: AUTHOR_NOTE, S: ""}
+    sb, store, meta, seats = board(note=lambda h: notes.get(h, ""))
+    monkeypatch.setattr(switchboard.Switchboard, "open", classmethod(lambda cls, **kw: sb))
+    a = NS(then_start=True, socket=A)
+    with pytest.raises(SystemExit, match="not opted into stage 2.*Nothing started"):
+        oc_seat.then_start(a, P)
+    sb.on(by="test", why="a fixture program", program=P)
+    assert oc_seat.then_start(a, P) is None and commitments.live(store) == []   # checked: nothing armed yet
+    assert oc_seat.then_start(a, P, AUTHOR) == 0
+    assert "C-0001 armed: the Switchboard starts [ap:WORK01] on quick-opus55-max" in capsys.readouterr().out
+    assert commitments.armed_on(store, S)["after"] == AUTHOR
+    with pytest.raises(SystemExit, match="already armed by C-0001"):    # P9 before the start, too
+        oc_seat.then_start(a, P)
+    notes[A] = "A prompt with no dispatch."
+    with pytest.raises(SystemExit, match="holds no prompt_for"):
+        oc_seat.then_start(NS(then_start=True, socket=A), P)
+    assert oc_seat.then_start(NS(then_start=False), P) is None
+    for cmd in (["quick", "--agent", "quick-x"], ["dispatch", "--agent", "x", "--program", P], ["fork", "--base", "b"]):
+        assert oc_seat.parser().parse_args([*cmd, "--socket", A, "--then-start"]).then_start, cmd
+
+
+def test_a_conductor_owning_watches_reads_running_on_both_runtimes_and_the_managers_doorbell_waits(monkeypatch):
+    import oc_claude
+    import oc_seat
+    live = Store.open()                                       # conftest's private live store: read as production reads it
+    owner_sb = Switchboard(live, Seats(), Meta(), world={"note": lambda h: ""})
+    owner_sb.on(by="test", why="a fixture program", program=P)
+    claude, opencode = "cc-b0000000-0000-4000-8000-00000000000b", "ses_ocowner00000000000000000"
+    record = {"execution_id": claude, "owner": "host", "state": "ready", "native_session_state": "idle",
+              "last_input_uuid": "u1"}
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, **kw: {})
+    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
+    monkeypatch.setattr(oc_seat, "own_shells", lambda sid, session=None: [])
+    assert oc_claude._read_turn(claude, record=record).phase == "done"         # nothing owned: a clean stop
+    assert oc_seat._turn_end(opencode).phase == "done"
+    rows = [owner_sb.watch("ses_helper", owner=f"session:{s}", program=P, now=T0) for s in (claude, opencode)]
+    turn = oc_claude._read_turn(claude, record=record)
+    assert (turn.phase, turn.word) == ("waiting", "running") and turn.reasons == ("1 open Switchboard watch(es)",)
+    phase, _, why = oc_seat.wait_phase(opencode)
+    assert phase == "running" and "1 open Switchboard watch(es)" in why and oc_seat._turn_end(opencode).phase == "waiting"
+    for row in rows:
+        W.close_row(live, row["id"])
+    assert oc_claude._read_turn(claude, record=record).phase == "done" and oc_seat._turn_end(opencode).phase == "done"
+    # … and a Conductor's turn that ends waiting on its watches is logged by the Manager on duty's watch, never rung
+    sb, store, meta, seats = board()
+    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)
+    ended(store, COND, phase="waiting", at=T0)
+    sb.step(T0 + 60)                                          # board's ring fails the test if it rings
+    assert "seat.waiting" in [e["kind"] for e in store.events()]

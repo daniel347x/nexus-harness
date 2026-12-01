@@ -1551,6 +1551,7 @@ def cmd_fork(a) -> int:
         print(f"⚠️  seat base {a.base} was parked on {day:%Y-%m-%d}; OpenCode's system prompt carries today's date, so "
               "this fork's first turn will MISS the cache. For a hit, run `create` again today.")
     program = md.get("program")
+    then_start(a, program)   # --then-start's check, before anything starts
     cond = conductor_of(program)
     kind = "seat" if role == "lead" else "helper"
     facts: dict = {}
@@ -1598,6 +1599,8 @@ def cmd_fork(a) -> int:
         prompt = (fork_claude_prompt(sid=sid, base=base, base_socket=md.get("socket"), socket=a.socket, program=program)
                   if conversation else seat_prompt(sid=sid, base=base, role=role, program=program, socket=a.socket))
         send(sid, prompt, stamp=send_stamp_for("launch", leg=1, socket=a.socket))
+    if (armed := then_start(a, program, sid)) is not None:
+        return armed
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, do_wait(sid, a.timeout))
@@ -1669,6 +1672,7 @@ def fork_claude(a) -> int:
         print(f"   level {choice['effort']} (the base's is {base_effort}): a level change keeps the cache", flush=True)
     guard_socket(a.socket, a.force, claude=True)
     program, agent = record.get("program"), record.get("agent")
+    then_start(a, program)   # --then-start's check, before anything starts
     cond = conductor_of(program)
     facts: dict = {}
     full_title = f"{title_prefix(program, cond)} ▸ fork · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program), facts=facts)}".strip()
@@ -1699,6 +1703,8 @@ def fork_claude(a) -> int:
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
+    if (armed := then_start(a, program, eid)) is not None:
+        return armed
     if a.no_wait:
         return no_doorbell(eid)
     return rang(eid, wait_any(eid, a.timeout))
@@ -1918,6 +1924,36 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
     elif not known and not force:
         raise SystemExit("❌ could not read /api/session/active, so whether a session is already running on "
                          f"{socket} is unknown: nothing started (`--force` only if you are certain)")
+
+
+# @beacon[
+#   id=oc-seat@then_start,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=--then-start on quick, dispatch and fork (spec VXED27 §18, stage 2): before the author's start, the Switchboard checks the author socket's prompt_for (the program opted in, each target socket and quick agent named, none already armed) and refuses with nothing started; after it, one commitment per entry is armed on the author's session, and the call returns at once (the Switchboard starts the worker when the author lands clear, and wakes the Conductor only when a check fails or the worker lands).,
+# ]
+def then_start(a, program: str | None, sid: str | None = None) -> int | None:
+    """``--then-start``: with no ``sid`` the check made before the author starts (SystemExit on a refusal: nothing
+    started); with ``sid`` (the started author) each hand-off armed, its lines printed → 0. None when not asked for."""
+    if not getattr(a, "then_start", False):
+        return None
+    from engine.switchboard import Switchboard, SwitchboardError
+    by = os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID") or "terminal"
+    try:
+        got = Switchboard.open().then_start(program, a.socket, after=sid, by=by)
+    except SwitchboardError as refused:
+        if sid is None:
+            raise SystemExit(f"❌ --then-start refused: {refused}. Nothing started.") from None
+        print(f"⚠️  {sid} IS started, but its hand-off was not armed: {refused}. Watch it yourself "
+              f"(`{SEAT_HINT} wait {sid}`) and start the worker when it lands.", flush=True)
+        return 1
+    if sid is None:
+        return None
+    for c in got:
+        print(f"🔗 {c['label']} armed: the Switchboard starts [ap:{c['socket']}] on {c['agent']} when {sid} lands "
+              f"clear, and wakes you only if a check fails or once that worker lands. No wait of your own is needed: "
+              f"you own its watch (oc.sh switchboard status --program \"{program}\").", flush=True)
+    return 0
 
 
 # @beacon[
@@ -3885,7 +3921,7 @@ def conductor_fork_exit(run: Callable[[], int]) -> int:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18).,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
@@ -3896,20 +3932,22 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     final: list[str] = []
     lines: list[str] = []
     claude = oc_backend.is_claude_handle(fork)
-    if claude:
-        with claude_hints():
-            code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
-    else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
-        import contextlib
-        import io
-        held = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(held):
-                code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
-        except BaseException:
-            print(held.getvalue(), end="", flush=True)
-            raise
-        lines = held.getvalue().splitlines()
+    from engine.switchboard import waiting
+    with waiting(fork):   # stage 1's row for this wait too (spec VXED27 §18, [ap:E9JV6R] point 6), best-effort, quiet
+        if claude:
+            with claude_hints():
+                code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
+        else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
+            import contextlib
+            import io
+            held = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(held):
+                    code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
+            except BaseException:
+                print(held.getvalue(), end="", flush=True)
+                raise
+            lines = held.getvalue().splitlines()
     report = final[-1].strip() if final else ""
     if code == oc_backend.EXIT_DONE and report:
         print("── account ──", flush=True)
@@ -4331,6 +4369,7 @@ def cmd_quick(a) -> int:
             settle_packet(fork)
     if not fork_from and before:
         raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
+    then_start(a, program)   # --then-start's check, before anything starts
     row = checked_row(row, required=not (program or parent_seat or helper), where=(
         "`oc.sh seat quick --fork-from` with no --program, a Manager's fork worker" if fork_from else
         "`oc.sh seat quick` with no --program, --parent-seat or --helper, a Manager-direct quick worker"))
@@ -4384,6 +4423,8 @@ def cmd_quick(a) -> int:
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles, row=row,
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
+    if (armed := then_start(a, program, sid)) is not None:
+        return armed
     if no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, timeout))
@@ -4581,10 +4622,13 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 def cmd_dispatch(a) -> int:
     a.row = checked_row(getattr(a, "row", None))
     seal_warning(a.program)
+    then_start(a, a.program)   # --then-start's check, before anything starts
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
                          variant=a.variant, target=a.target, force=a.force,
                          pre_pass=getattr(a, "pre_pass", False), row=getattr(a, "row", None),
                          **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}))
+    if (armed := then_start(a, a.program, sid)) is not None:
+        return armed
     if a.no_wait:
         return no_doorbell(sid)
     return rang(sid, wait_any(sid, a.timeout))
@@ -4743,8 +4787,10 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
     """One lap of `wait` on an OpenCode session → (phase, messages, reason): `done` (oc_pack.run_ended: not running,
     inbox empty, the newest message the server's idle marker, and no background shell of its own still running) ·
     `running` (an idle owner of a running shell too: OpenCode resumes it when the shell ends, as the Claude host's
-    bg-wait) · `unknown` (the server could not be read: a restart, an outage) · `gone` (the server says the session does
-    not exist: deleted). Unreadable shells leave the idle marker to decide, with a note as the reason."""
+    bg-wait; likewise an idle owner of stage-2 Switchboard watches, engine.switchboard.owned_watches, which the
+    Switchboard wakes when a watched session ends, spec VXED27 §18) · `unknown` (the server could not be read: a
+    restart, an outage) · `gone` (the server says the session does not exist: deleted). Unreadable shells leave the idle
+    marker (and the watches) to decide, with a note as the reason."""
     try:
         active = oc_get("/api/session/active", timeout=20) or {}
         if sid in (active if isinstance(active, dict) else {}) or oc_inbox(sid):
@@ -4759,19 +4805,29 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
         return "unknown", [], f"the OpenCode server is unreachable ({why})"
     if not (msgs and msg_type(msgs[-1]) == "idle"):
         return "running", msgs, ""
+    note = ""
     try:
         shells = own_shells(sid)
     except Exception as e:  # noqa: BLE001 — never a new UNKNOWN: the idle marker decides, as before shells were read
         why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        return "done", msgs, f"(its background shells could not be read: {why}; done by its idle marker)"
-    return ("running", msgs, shell_reason(shells)) if shells else ("done", msgs, "")
+        shells, note = [], f"(its background shells could not be read: {why}; done by its idle marker)"
+    if shells:
+        return "running", msgs, shell_reason(shells)
+    try:
+        from engine.switchboard import owned_watches
+        watched = owned_watches(sid)
+    except Exception:  # noqa: BLE001 — without the engine nothing is owned
+        watched = 0
+    if watched:
+        return "running", msgs, f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it"
+    return "done", msgs, note
 
 
 # @beacon[
 #   id=oc-seat@_turn_end,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=seat_turn.turn_end for an OpenCode session (and do_wait's and the fork base's each lap): one wait_phase read → TurnEnd; idle at its marker with a background shell of its own running is waiting; a done turn that ended on an error its server recorded (_turn_error: the assistant message's, the idle marker's own, or its failed outcome) is attention, the error's line first, the category interrupted when OpenCode interrupted it. Never raises: an unreadable server is unknown, a 404 gone.,
+#   comment=seat_turn.turn_end for an OpenCode session (and do_wait's and the fork base's each lap): one wait_phase read → TurnEnd; idle at its marker with a background shell of its own running, or owning stage-2 Switchboard watches (spec VXED27 §18), is waiting; a done turn that ended on an error its server recorded (_turn_error: the assistant message's, the idle marker's own, or its failed outcome) is attention, the error's line first, the category interrupted when OpenCode interrupted it. Never raises: an unreadable server is unknown, a 404 gone.,
 # ]
 def _turn_end(sid: str):
     """``seat_turn.turn_end`` for an OpenCode session (see that module), from one ``wait_phase`` read (the messages it
@@ -5948,6 +6004,12 @@ def cmd_list(a) -> int:
 #   kind=ast,
 #   comment=Build the existing seat CLI without executing an owner; bookkeeping preflight reuses these exact options and defaults.,
 # ]
+THEN_START_HELP = ("stage 2, an opted-in program only (oc.sh switchboard on --program): the author started "
+                   "here has its socket's prompt_for armed as commitments, so the Switchboard starts each worker it "
+                   "wrote for when it lands clear, waking you only if a check fails or once that worker lands; the "
+                   "call returns at once (no wait of your own). Checked before the start: nothing starts on a refusal")
+
+
 def parser() -> argparse.ArgumentParser:
     """Construct the seat CLI without starting work or changing a registry."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -6004,6 +6066,7 @@ def parser() -> argparse.ArgumentParser:
                    "base's model (warns: the cache is per model, so its first call writes the base again)")
     f.add_argument("--row", help=ROW_HELP)
     f.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    f.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     f.set_defaults(fn=cmd_fork)
     fo = sub.add_parser("forks", help="a program's Conductor forks (fork --self): id, base, returns, started, state")
     fo.add_argument("root", help="the program root, \"[ap:ROOT]\"")
@@ -6077,6 +6140,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                     "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    q.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     q.set_defaults(fn=cmd_quick)
     r = sub.add_parser("report", help="save a Manager fork's human child and append its report, then print its final message")
     r.add_argument("--receipt", required=True, help="the AP-ID of the fork's existing receipt or Result")
@@ -6118,6 +6182,7 @@ def parser() -> argparse.ArgumentParser:
     d.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     d.add_argument("--row", help=ROW_HELP)
     d.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    d.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     d.set_defaults(fn=cmd_dispatch)
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)

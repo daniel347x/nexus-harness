@@ -6,15 +6,23 @@ What a caller learns (the same from Python and from ``oc.sh switchboard``, ``scr
     sb.watch(target, owner=None, program=None, group=None, by=None, mirror=False)   # a row that outlives its waiter
     with waiting(target, by=None): …              # one oc_seat.sh wait's own mirrored row (§18), best-effort, quiet
     sb.commit(program, after=, start=, agent=, command="quick", by=)  # a commitment armed on the watch of `after`
+    sb.then_start(program, author_socket, after=None, by=)   # --then-start: the author socket's prompt_for, armed
     sb.confirm(id, by=) · sb.cancel(id, by=, why=) · sb.resume(id, ruling=, by=)
     sb.status(program=None, since=None, mirror=False)
-    sb.off(by=, why=, program=None) · sb.on(by=, why=, program=None)  # P12's switch (opting a program in is S1's)
+    sb.off(by=, why=, program=None) · sb.on(by=, why=, program=None)  # P12's switch; on --program opts a program in
     sb.step(now) · sb.settle(key) · sb.housekeeping(now)               # the keeper's
+    owned_watches(session) → int                  # stage 2's "has open watches counts as working" (§18), read by
+                                                  # TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase)
+
+Stage 2 is opt-in and off by default: no program is delivered to, and no commitment is armed, until ``on --program``
+names it (§18, §30.6). Before that every watch is mirrored (stage 1) and ``commit`` refuses.
 
 What it hides: its tables (``sb_*``, one store), the journal cursor, the rules file and its closed lists (``rules``,
 ``checks``, ``actions``), the commitments' life, once-only actions, the digest, the mirror node, unit 1's Manager on
-duty's watches (``watches``) now fed by Meta's events, and the death signals (``death``). Owners are addresses, resolved
-when they are needed: ``conductor:[ap:P]`` through Meta, ``manager`` and ``role:…`` through Seats, ``session:‹id›``.
+duty's watches (``watches``) now fed by Meta's events, the death signals (``death``) and the timers (the context
+watchdog). Owners are addresses, resolved when they are needed: ``conductor:[ap:P]`` through Meta (a successor in a
+dead Conductor's place), ``manager`` and ``role:…`` through Seats, ``session:‹id›`` (its program's Conductor once it
+can take no input).
 
 Imports: the Store, the Door, Seats and Meta (§9), never the keeper.
 """
@@ -32,7 +40,7 @@ from . import rules as _rules
 from . import watches
 from .watches import cause
 
-__all__ = ["Switchboard", "cause", "SwitchboardError", "waiting"]
+__all__ = ["Switchboard", "cause", "SwitchboardError", "owned_watches", "waiting"]
 
 CURSOR_SCHEMA = ("sb.cursor", (("CREATE TABLE sb_cursor(name TEXT PRIMARY KEY, value TEXT, at REAL NOT NULL)",),))
 SWITCH_SCHEMA = ("sb.switch", (("CREATE TABLE sb_switch(scope TEXT PRIMARY KEY, off INTEGER NOT NULL DEFAULT 0, "
@@ -63,7 +71,7 @@ def ensure(store: Store) -> None:
 #   id=engine-sb@Switchboard,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Switchboard (spec VXED27 §10-§20): verbs watch, commit, confirm, cancel, resume, status and the off switch, the same from Python and oc.sh switchboard; step(now) is the keeper's pass after Meta's look: MATCH the journal events since its cursor against the watches (the Manager on duty's, fed by Meta's events; mirrored waits' would-have doorbells) and the rules (conductor_gone; a commitment's rule with its checks, acted once or would-have when the program is not opted in or the switch is off), the deferred turn ends, the hang check, then TELL (reconcile settled wakes, mirror nodes).,
+#   comment=The Switchboard (spec VXED27 §10-§20): verbs watch, commit, then_start, confirm, cancel, resume, status and the switch (on --program opts a program into stage 2; off stops its starts and Conductor wakes, never the Manager's alerts), the same from Python and oc.sh switchboard; step(now) is the keeper's pass after Meta's look: MATCH the journal events since its cursor against the rules (conductor_gone first), the watches (the Manager on duty's, fed by Meta's events; delivered doorbells wake their owner resolved now, mirrored ones record a would-have) and the commitments (author_to_worker: its checks, then the start, or the line that says why, on the author's turn end or when it is armed again), then TIMERS (the context watchdog), the hang check and TELL (reconcile settled wakes, mirror nodes).,
 # ]
 class Switchboard:
     """The acting module on one store. ``world`` (tests) replaces what it reaches outside the store: Meta's answers
@@ -99,28 +107,35 @@ class Switchboard:
 
     def watch(self, target: str, *, owner: str | None = None, program: str | None = None, group: str | None = None,
               by: str | None = None, mirror: bool = False, now: float | None = None) -> dict:
-        """'Wake my seat when this ends': a row that outlives its waiter. Stage 1 (a program not opted in) mirrors it:
-        the pass records what it would have done and wakes nobody. ``mirror``: a waiter's own row (``oc_seat.sh
-        wait``, §18; ``target`` a session or a socket ``[ap:S]``), mirrored in every stage: its waiter wakes itself."""
+        """'Wake my seat when this ends' (rule doorbell): a row that outlives its waiter. Delivered in a program opted
+        into stage 2: when the target's turn ends, its owner, resolved then, is woken once with the landing and the
+        digest (§18). Stage 1 (a program not opted in) mirrors it: the pass records what it would have done and wakes
+        nobody. ``mirror``: a waiter's own row (``oc_seat.sh wait``, §18; ``target`` a session or a socket ``[ap:S]``),
+        mirrored in every stage: its waiter wakes itself."""
         ensure(self.store)
         owner = owner or self.owner_of(by)
         program = program or self._program_of(target, by)
         mode = "mirror" if mirror or not self.opted_in(program) else "deliver"
         return watches.open_row(self.store, target=target, program=program, owner=owner, mode=mode, group=group,
-                                by=by, now=now)
+                                by=by, rule="doorbell", now=now)
 
     def unwatch(self, watch_id: int, *, now: float | None = None) -> dict | None:
         return watches.close_row(self.store, watch_id, now=now)
 
     def commit(self, program: str, *, after: str, start: str, agent: str, command: str = "quick",
                rule: str = "author_to_worker", by: str | None = None, now: float | None = None) -> dict:
-        """A commitment armed on the watch of ``after`` (the author's session): when it lands clear and every check
-        passes, ``start`` is started on ``agent``; refused while another live commitment targets that socket (P9)."""
+        """A commitment armed on its own watch of ``after`` (the author's session, owner the program's Conductor
+        seat): when it lands clear and every check passes, ``start`` is started on ``agent``. Refused while another live
+        commitment targets that socket (P9), and in a program not opted into stage 2 (§10: there no commitment fires,
+        and an armed one would only hold the socket against the Conductor's own start)."""
         ensure(self.store)
         if rule not in self.rules.rules or self.rules.rules[rule].needs != "commitment":
             raise SwitchboardError(f"{rule!r} is not a rule a commitment arms")
         if command not in ("quick", "dispatch"):
             raise SwitchboardError(f"--command is quick or dispatch, not {command!r}")
+        if not self.opted_in(program):
+            raise SwitchboardError(f"{program or 'no program'} is not opted into stage 2, so nothing there is started "
+                                   f"for its Conductor (oc.sh switchboard on --program \"{program}\" opts it in)")
         socket = f"[ap:{_core(start)}]"
         argv = [command, "--agent", agent, "--socket", socket, "--program", program, "--no-wait"]
         author = None
@@ -128,20 +143,74 @@ class Switchboard:
             author = self.meta.session(after).socket if self.meta is not None else None
         except Exception:  # noqa: BLE001 — unknown author socket: report_landed then fails, waking the Conductor
             author = None
-        w = self.watch(after, owner=f"conductor:{program}", program=program, by=by, now=now)
+        w = watches.open_row(self.store, target=after, program=program, owner=f"conductor:{program}", mode="deliver",
+                             by=by, rule=rule, now=now)
         try:
             c = commitments.make(self.store, program=program, socket=socket, watch=w["id"], agent=agent, command=argv,
                                  made_by=by, rule=rule, fingerprint=self._fingerprint(socket), now=now,
                                  body={"after": after, "author_socket": author})
         except commitments.CommitmentError as refused:
+            self._release({"id": None, "watch": w["id"]}, now)
             raise SwitchboardError(str(refused)) from None
         return c
+
+    # @beacon[
+    #   id=engine-sb@then_start,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=--then-start on oc_seat.sh quick, dispatch and fork (spec VXED27 §10, §18): the hand-offs a prompt author writes for, read from its socket's prompt_for (each entry's target socket and quick agent; command quick unless the entry says dispatch). Without after, a check made before the author starts (refused: the program not opted in, no prompt_for, an entry with no socket or agent, a target already armed); with after (the author's session), one commitment armed per entry on the author's watch.,
+    # ]
+    def then_start(self, program: str, author_socket: str, *, after: str | None = None, by: str | None = None,
+                   now: float | None = None) -> list[dict]:
+        """``--then-start`` (§18): the entries of ``author_socket``'s ``prompt_for`` (``{socket, agent, command}``),
+        checked; with ``after``, each armed as a commitment (``commit``) → the commitments. Raises SwitchboardError,
+        changing nothing, on any refusal."""
+        ensure(self.store)
+        if not self.opted_in(program):
+            raise SwitchboardError(f"{program or 'no program'} is not opted into stage 2: --then-start arms a hand-off "
+                                   f"only there (oc.sh switchboard on --program \"{program}\" opts it in)")
+        entries = self._prompt_for(author_socket)
+        for e in entries:
+            held = commitments.armed_on(self.store, e["socket"])
+            if held:
+                raise SwitchboardError(f"{e['socket']} is already armed by {held['label']} ({held['state']}): cancel it "
+                                       f"first (oc.sh switchboard cancel {held['id']} --why \"…\")")
+        if after is None:
+            return entries
+        return [self.commit(program, after=after, start=e["socket"], agent=e["agent"], command=e["command"], by=by,
+                            now=now) for e in entries]
+
+    def _prompt_for(self, socket: str) -> list[dict]:
+        """The author socket's ``prompt_for`` (the dispatch schema's: one entry per target, each its ``socket`` and the
+        quick ``agent`` started on it), through the one YAML block reader (``oc_common.extract_yaml_block``)."""
+        from oc_common import extract_yaml_block
+        note = checks._note(checks.Ctx(self.store, self.meta, 0, world=self.world), socket) or ""
+        dispatch = (extract_yaml_block(note, "dispatch") or {}).get("dispatch")
+        raw = dispatch.get("prompt_for") if isinstance(dispatch, dict) else None
+        if raw is None:
+            raw = (extract_yaml_block(note, "prompt_for") or {}).get("prompt_for")
+        entries = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
+        out = []
+        for n, e in enumerate(entries, 1):
+            target = _core((e or {}).get("socket")) if isinstance(e, dict) else None
+            agent = str((e or {}).get("agent") or "").strip() if isinstance(e, dict) else ""
+            command = str((e or {}).get("command") or "quick").strip() if isinstance(e, dict) else "quick"
+            if not target or not agent or command not in ("quick", "dispatch"):
+                raise SwitchboardError(f"{socket}'s prompt_for entry {n} needs its target socket and its quick agent "
+                                       f"(and a command quick or dispatch, if any): it reads {e!r}"[:300])
+            out.append({"socket": f"[ap:{target}]", "agent": agent, "command": command})
+        if not out:
+            raise SwitchboardError(f"{socket} holds no prompt_for: --then-start reads the target socket and its agent "
+                                   "from the author's dispatch (prompt_for: - socket: \"[ap:…]\" · agent: …)")
+        return out
 
     def confirm(self, cid, *, by: str | None = None, now: float | None = None) -> dict:
         return self._verb(commitments.confirm, cid, by=by, now=now)
 
     def cancel(self, cid, *, by: str | None = None, why: str | None = None, now: float | None = None) -> dict:
-        return self._verb(commitments.cancel, cid, by=by, why=why, now=now)
+        got = self._verb(commitments.cancel, cid, by=by, why=why, now=now)
+        self._release(got, now)
+        return got
 
     def resume(self, cid, *, ruling: str, by: str | None = None, now: float | None = None) -> dict:
         return self._verb(commitments.resume, cid, ruling=ruling, by=by, now=now)
@@ -159,13 +228,23 @@ class Switchboard:
             out["mirror"] = self._mirror_measure(c, since)
         return out
 
+    # @beacon[
+    #   id=engine-sb@switch,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=P12's switch (spec VXED27 §10, §18, §30.5-§30.6): on --program opts one program into stage 2 (its watches delivered, its commitments armed and fired; no program is opted in by default); off, for every program or one, stops the Switchboard's starts and Conductor wakes at once (looking and recording go on, a landing is queued for the Conductor's next message), never the Manager on duty's rings nor conductor_gone's alert; off names the Conductors that wait on a delivered watch nobody will now ring.,
+    # ]
     def off(self, *, by: str, why: str, program: str | None = None, now: float | None = None) -> dict:
-        return self._set_switch(program, off=1, by=by, why=why, now=now)
+        got = self._set_switch(program, off=1, by=by, why=why, now=now)
+        c = _core(program)
+        got["waiting"] = [{"owner": w.get("owner"), "target": w.get("target"), "program": w.get("program")}
+                          for w in watches.live(self.store) if w.get("mode") == "deliver" and not watches.on_duty(w)
+                          and (not c or _core(w.get("program")) == c)]
+        return got
 
     def on(self, *, by: str, why: str, program: str | None = None, now: float | None = None) -> dict:
-        if program is not None:   # opting one program into stage 2 is S1's (§18): refused until it is built
-            raise SwitchboardError("on --program (stage 2, opting a program in) is not built yet: S1 builds it")
-        return self._set_switch(program, off=0, by=by, why=why, now=now)
+        """The switch on: for every program (``program`` None), or ``program`` opted into stage 2 and on."""
+        return self._set_switch(program, off=0, opted_in=1 if program else None, by=by, why=why, now=now)
 
     def switch(self, program: str | None = None) -> dict:
         """The switch as it reads for a program: off globally or for it, and whether it is opted in."""
@@ -177,6 +256,13 @@ class Switchboard:
 
     def opted_in(self, program: str | None) -> bool:
         return bool(program) and self.switch(program)["opted_in"]
+
+    def live(self, program: str | None) -> bool:
+        """Stage 2 acts for this program now: it is opted in and the switch is on for it."""
+        if not program:
+            return False
+        sw = self.switch(program)
+        return sw["opted_in"] and not sw["off"]
 
     def owner_of(self, session: str | None) -> str:
         """The caller's address (§10): a program's current Conductor → conductor:[ap:P]; a Manager → manager; any
@@ -232,6 +318,7 @@ class Switchboard:
                 self._set_cursor("events", matched, now)
         elif last is not None:                             # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
+        part("timers", lambda: self._timers(now, world))
         part("hang", lambda: self._hang_check(now, world))
         part("tell", lambda: self._tell(now, world))
         return report
@@ -269,71 +356,159 @@ class Switchboard:
 
     def _match(self, e: dict, now: float, world: dict) -> list[str]:
         said = []
-        if e["kind"] == "seat.ended":
+        for rule in self.rules.for_kind(e["kind"]):   # first: a landing while nobody is home is held while its watch
+            if rule.name == "conductor_gone":         # is still open work
+                said += self._conductor_gone(rule, e, now, world)
+        if e["kind"] == "seat.ended" and e.get("phase") != "waiting":   # waiting: its own background work resumes it
             said += self._doorbells(e, now)
             said += self._commitments(e, now, world)
-        for rule in self.rules.for_kind(e["kind"]):
-            if rule.name == "conductor_gone":
-                said += self._conductor_gone(rule, e, now, world)
+        elif e["kind"] == "commitment.changed" and e.get("state") == "armed":
+            said += self._rearmed(e, now, world)
         return said
 
+    # @beacon[
+    #   id=engine-sb@doorbells,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=Rule doorbell (spec VXED27 §18): a watch on the session, or on the socket, whose turn just ended (never on a waiting end). Mirrored (stage 1, a waiter's own row): the wake it would have made is recorded. Delivered (stage 2): its owner, resolved now (a successor in a dead Conductor's place), is woken once with text.landed and the digest, and the watch closes; a group (watch --with … --all) wakes at its last member; while the switch is off the landing is queued for the Conductor's next message instead.,
+    # ]
     def _doorbells(self, e: dict, now: float) -> list[str]:
-        """Rule doorbell: a mirrored (or delivered) watch on this session. Stage 1 records the wake it would have
-        made; stage 2's delivery is S1's."""
+        """Rule doorbell (§18) for one turn end: see the beacon. A commitment's own watch is never a doorbell."""
         rule = self.rules.rules.get("doorbell")
         said = []
-        for w in watches.live(self.store):
-            if watches.on_duty(w) or rule is None or not _waits_on(w, e):
+        for w in watches.live(self.store) if rule is not None else ():
+            if watches.on_duty(w) or w.get("rule") not in (None, "doorbell") or not _waits_on(w, e):
                 continue
-            why = ("mirrored (stage 1)" if w.get("mode") == "mirror" else
-                   "switched off" if self.switch(w.get("program"))["off"] else "delivery is stage 2's (S1)")
-            done = actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=w.get("program"),
-                                 target=self._resolve(w.get("owner")), why=why, now=now)
-            if done:
-                said.append(f"{w.get('program') or w['target']}: would have woken {w.get('owner')} ({why})")
+            program = w.get("program")
+            if w.get("mode") == "mirror":
+                done = actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=program,
+                                     target=self._resolve(w.get("owner")), why="mirrored (stage 1)", now=now)
+                if done:
+                    said.append(f"{program or w['target']}: would have woken {w.get('owner')} (mirrored (stage 1))")
+                continue
+            watches.close_row(self.store, w["id"], now=now)
+            rest = [g for g in watches.live(self.store) if w.get("group") and g.get("group") == w["group"]]
+            if rest:
+                said.append(f"{program}: {w['target']} ended; {len(rest)} of its group still to end")
+                continue
+            blanks = self._ended(e)
+            if not self.live(program):
+                actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=program,
+                              target=self._resolve(w.get("owner")), why="switched off", now=now)
+                digest.add(self.store, program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
+                           now=now)
+                said.append(f"{program}: {w['target']} ended while switched off: told at its Conductor's next message")
+                continue
+            got = self._wake(w["owner"], self.rules.text(rule.text, **blanks), event=e["id"],
+                             rule=f"doorbell:{w['id']}", program=program, now=now)
+            said.append(f"{program}: {w['target']} ended: woke {w['owner']} "
+                        f"({(got or {}).get('state') or 'already woken for it'})")
         return said
+
+    def _ended(self, e: dict) -> dict:
+        """text.landed's blanks for one turn end: its socket (else its session), the report's status and heading, and
+        how the turn ended."""
+        sock, title = e.get("subject"), None
+        if sock:
+            try:
+                s = self.meta.socket(f"[ap:{_core(sock) or sock}]")
+                title = f"{s.status}{': ' + s.heading if s.heading else ''}"
+            except Exception:  # noqa: BLE001 — named by its turn end alone
+                title = None
+        return {"socket": f"[ap:{_core(sock) or sock}]" if sock else e.get("session"),
+                "title": title or "its turn ended",
+                "state": f"Its turn ended {e.get('phase') or '?'}" + (f" ({e.get('session')})" if sock else "")}
 
     def _commitments(self, e: dict, now: float, world: dict) -> list[str]:
         said = []
         for c in commitments.live(self.store):
-            if c["state"] != "armed" or c.get("after") != e.get("session"):
-                continue
-            rule = self.rules.rules.get(c["rule"])
-            ctx = checks.Ctx(self.store, self.meta, now, e, c, c["program"], world)
-            failed, check = checks.run(rule.require, ctx)
-            off = self.switch(c["program"])["off"]
-            if failed is None and (off or not self.opted_in(c["program"])):
-                why = "switched off" if off else "the program is not opted in (stage 1)"
-                actions.would(self.store, "start_seat", event=e["id"], commitment=c["id"], program=c["program"],
-                              target=f"[ap:{c['socket']}]", why=why, now=now)
-                said.append(f"{c['label']}: would have started [ap:{c['socket']}] ({why})")
-            elif failed is None:
-                row = actions.intend(self.store, "start_seat", event=e["id"], commitment=c["id"],
-                                     program=c["program"], target=f"[ap:{c['socket']}]", now=now)
-                if row:
-                    got = actions.start_seat(self.store, row, c, sessions_on=world.get("sessions_on"),
-                                             runner=world.get("runner"), now=now)
-                    state = "fired" if got["state"] == "done" else "failed"
-                    commitments.change(self.store, c["id"], state, reason=f"start {got['state']}", now=now)
-                    if got["state"] == "done":
-                        digest.add(self.store, c["program"], self.rules.text(
-                            rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=c.get("author_socket"),
-                            target=f"[ap:{c['socket']}]", agent=c.get("agent"), commitment=c["label"]), now=now)
-                    said.append(f"{c['label']}: start {got['state']}")
-            else:
-                commitments.change(self.store, c["id"], "held" if failed == "report_says_clear" else "failed",
-                                   reason=f"{failed}: {check.found}", now=now)
-                text = self.rules.text(rule.fail_text, author=c.get("author_socket") or c.get("after"),
-                                       target=f"[ap:{c['socket']}]", check=failed, found=check.found)
-                owner = f"conductor:{c['program']}"
-                if off or not self.opted_in(c["program"]):
-                    actions.would(self.store, "wake", event=e["id"], commitment=c["id"], program=c["program"],
-                                  target=self._resolve(owner), why=f"{failed} failed; not opted in or switched off",
-                                  now=now)
-                else:
-                    self._wake(owner, text, event=e["id"], commitment=c["id"], program=c["program"], now=now)
-                said.append(f"{c['label']}: {failed} failed ({check.found})")
+            if c["state"] == "armed" and c.get("after") == e.get("session"):
+                said += self._fire(c, e, e, now, world)
         return said
+
+    def _rearmed(self, e: dict, now: float, world: dict) -> list[str]:
+        """A commitment armed again (confirm, resume) after its author's turn had ended: its checks run now on that turn
+        end (§10), the arming its actions' cause, so each arming acts at most once."""
+        try:
+            c = commitments.get(self.store, e.get("subject"))
+        except commitments.CommitmentError:
+            return []
+        if not c or c["state"] != "armed":
+            return []
+        ended = [x for x in self.store.events(kinds=["seat.ended"], since=c["made_at"])
+                 if x.get("session") == c.get("after") and x.get("phase") != "waiting" and x["id"] < e["id"]]
+        return self._fire(c, ended[-1], e, now, world) if ended else []
+
+    # @beacon[
+    #   id=engine-sb@fire,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=One armed commitment on its author's turn end (spec VXED27 §13, §14, §18, §23.1): its rule's checks in order; all pass while the program is live → start_seat once (OC_SB_COMMITMENT), a doorbell watch on the worker's socket for the Conductor seat, the started_for_you line in the digest and no Conductor wake; a failed check → held (report_says_clear), suspended (no_manager_steer_since) or failed, and its Conductor woken naming the check and what it found; a failed start → failed and woken; while switched off → suspended, the line queued for its next message.,
+    # ]
+    def _fire(self, c: dict, ended: dict, cause: dict, now: float, world: dict) -> list[str]:
+        """``ended``: the author's turn end the checks read; ``cause``: the event its actions are once for."""
+        rule = self.rules.rules.get(c["rule"])
+        failed, check = checks.run(rule.require, checks.Ctx(self.store, self.meta, now, ended, c, c["program"], world))
+        target, author = f"[ap:{c['socket']}]", c.get("author_socket") or c.get("after")
+        if not self.live(c["program"]):   # switched off: nothing started, nobody woken; told at its next message
+            if failed is None:
+                actions.would(self.store, "start_seat", event=cause["id"], commitment=c["id"], program=c["program"],
+                              target=target, why="switched off", now=now)
+            why = f"the Switchboard was off when {author} landed"
+            return self._not_started(c, "suspended", why, self.rules.text("suspended", commitment=c["label"], n=c["id"],
+                                                                   why=why), cause, now, wake=False)
+        if failed is None:
+            row = actions.intend(self.store, "start_seat", event=cause["id"], commitment=c["id"], program=c["program"],
+                                 target=target, now=now)
+            if row is None:
+                return []
+            got = actions.start_seat(self.store, row, c, sessions_on=world.get("sessions_on"),
+                                     runner=world.get("runner"), now=now)
+            if got["state"] == "intended":   # its outcome unknown: settled by the socket's sessions, never a second
+                return [f"{c['label']}: its start's outcome is unknown; its socket's sessions settle it"]
+            if got["state"] != "done":
+                ev = got.get("evidence") or {}
+                tail = " ".join(str(ev.get("output") or ev.get("why") or "").split())[-240:]
+                return self._not_started(c, "failed", f"start {got['state']}", self.rules.text(
+                    rule.fail_text, author=author, target=target, check="its start",
+                    found=f"exit {ev.get('exit', '?')}: {tail or 'no output'}"), cause, now)
+            commitments.change(self.store, c["id"], "fired", reason="started" if not (got.get("evidence") or {}).get(
+                "adopted") else f"adopted {got['evidence']['adopted']}", now=now)
+            self._release(c, now)
+            watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
+                             mode="deliver", by=c["label"], rule="doorbell", now=now)
+            digest.add(self.store, c["program"], self.rules.text(
+                rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=author, target=target,
+                agent=c.get("agent"), commitment=c["label"]), now=now)
+            return [f"{c['label']}: started {target} on {c.get('agent')}; its Conductor is told at its next message"]
+        if failed == "no_manager_steer_since":
+            return self._not_started(c, "suspended", f"{failed}: {check.found}", self.rules.text(
+                "suspended", commitment=c["label"], n=c["id"], why=f"a Manager's word reached the program "
+                                                                    f"({check.found})"), cause, now)
+        return self._not_started(c, "held" if failed == "report_says_clear" else "failed", f"{failed}: {check.found}",
+                          self.rules.text(rule.fail_text, author=author, target=target, check=failed,
+                                          found=check.found), cause, now)
+
+    def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float, *,
+              wake: bool = True) -> list[str]:
+        """A commitment that did not start: its new state (held and suspended stay live, so P9 keeps the socket; failed
+        ends it) and the line that says why to its Conductor: a wake (on_fail wake_owner), or, with ``wake`` False
+        (switched off), the same line queued for its next message."""
+        commitments.change(self.store, c["id"], state, reason=reason, now=now)
+        if state in commitments.ENDED:
+            self._release(c, now)
+        if wake:
+            self._wake(f"conductor:{c['program']}", text, event=cause["id"], commitment=c["id"],
+                       program=c["program"], now=now)
+        else:
+            digest.add(self.store, c["program"], text, now=now)
+        return [f"{c['label']}: {state} ({reason})"]
+
+    def _release(self, c: dict | None, now: float | None) -> None:
+        """Close a commitment's own watch once no live commitment waits on it."""
+        w = (c or {}).get("watch")
+        if w and not any(o.get("watch") == w and o["id"] != (c or {}).get("id") for o in commitments.live(self.store)):
+            watches.close_row(self.store, int(w), now=now)
 
     # @beacon[
     #   id=engine-sb@conductor_gone,
@@ -408,13 +583,22 @@ class Switchboard:
         return got
 
     def _resolve(self, owner: str | None) -> str | None:
-        """An owner address → the session it names now (None: nobody)."""
+        """An owner address → the session it names now (None: nobody): ``conductor:[ap:P]`` the program's Conductor
+        now (a successor in a dead one's place), ``session:‹id›`` that session while it can take input, else its
+        program's Conductor (§10)."""
         owner = str(owner or "")
         try:
             if owner.startswith("conductor:"):
                 return (self.meta.program(owner.split(":", 1)[1]).conductor or {}).get("session")
             if owner.startswith("session:"):
-                return owner.split(":", 1)[1]
+                sid = owner.split(":", 1)[1]
+                try:
+                    view = self.meta.session(sid)
+                except Exception:  # noqa: BLE001 — unread: the session itself
+                    return sid
+                gone = str(getattr(view.state, "value", view.state) or "") == "ended"
+                return (self.meta.program(view.program).conductor or {}).get("session") if gone and view.program \
+                    else sid
             if owner == "manager" or owner.startswith("role:"):
                 held = self.seats.resolve(owner.split(":", 1)[-1] if owner.startswith("role:") else owner).holder
                 return held.session if held else None
@@ -422,7 +606,62 @@ class Switchboard:
             return None
         return None
 
-    # ------------------------------------------------------------------ HANG · TELL
+    # ------------------------------------------------------------------ TIMERS · HANG · TELL
+
+    # @beacon[
+    #   id=engine-sb@timers,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=TIMERS (spec VXED27 §15 step 4, §18): each rule with an every that came due journals timer.fired (only while some program is opted in and on) and runs its checks for each live Conductor of such a program: the context watchdog wakes a Conductor past its own profile's hand-off target with no hand-off begun once (text.hand_off_now), and at the second consecutive firing in the same tenure tells the Manager on duty once, classed by the delivery table. Its numbers are the profile's; no model in it.,
+    # ]
+    def _timers(self, now: float, world: dict) -> list[str]:
+        said = []
+        for rule in [r for r in self.rules.rules.values() if r.every and "timer.fired" in r.when]:
+            last = self._cursor(f"timer:{rule.name}")
+            if last is not None and now - float(last) < rule.every:
+                continue
+            self._set_cursor(f"timer:{rule.name}", now, now)
+            programs = [p for p in self._opted_in() if self.live(p)]
+            if not programs:
+                continue
+            fired = self.store.event("sb", "timer.fired", at=now, subject=rule.name, rule=rule.name, programs=programs)
+            for p in programs:
+                try:
+                    said += self._watchdog(rule, p, fired, now, world)
+                except Exception as error:  # noqa: BLE001 — one program's failure never stops another's
+                    said.append(f"{p}: {rule.name}: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
+        return said
+
+    def _watchdog(self, rule, program: str, fired: int, now: float, world: dict) -> list[str]:
+        conductor = self.meta.program(program).conductor or {}
+        sid, number = conductor.get("session"), conductor.get("number")
+        if not sid:
+            return []
+        fraction, target = (world.get("context") or checks.context_of)(sid)
+        ctx = checks.Ctx(self.store, self.meta, now, {"id": fired, "kind": "timer.fired", "session": sid}, None,
+                         program, {**world, "context": lambda s: (fraction, target)})
+        failed, _ = checks.run(rule.require, ctx)
+        tenure = f"{rule.name}:{_core(program)}:{number or 0}"
+        streak = 0 if failed else int(self._cursor(f"streak:{tenure}") or 0) + 1
+        self._set_cursor(f"streak:{tenure}", streak, now)
+        if not streak:
+            return []
+        text = self.rules.text(rule.text, percent=round(100 * fraction), target=round(100 * target))
+        if streak == 1:
+            got = self._wake(f"conductor:{program}", text, event=None, rule=tenure, program=program, now=now)
+            return [f"{program}: {rule.name} woke its Conductor {sid} ({round(100 * fraction)}%)"] if got else []
+        if streak == 2 and rule.escalate == "manager":
+            row = actions.intend(self.store, "wake", event=None, rule=f"{tenure}:manager", program=program,
+                                 target="manager", now=now)
+            if row is None:
+                return []
+            told = (f"{text} — told to the Manager on duty: {sid}, the Conductor of {program}, was told five minutes "
+                    f"ago and has begun no hand-off")
+            got = self.seats.deliver("manager", told, label=LABEL, key=row["key"], sender=LABEL, kind="seat.stalled")
+            actions.finish(self.store, row, "failed" if got.state in ("refused", "uncertain") else "done",
+                           receipt={"state": got.state, "session": got.session}, now=now)
+            return [f"{program}: {rule.name} told the Manager on duty (the second firing for {sid})"]
+        return []
 
     def _hang_check(self, now: float, world: dict) -> list[str]:
         """Each watched target that reads busy is read for a hang at most once per HANG_EVERY; a hang rings once per
@@ -466,14 +705,24 @@ class Switchboard:
         except commitments.CommitmentError as refused:
             raise SwitchboardError(str(refused)) from None
 
-    def _set_switch(self, program, *, off: int, by: str, why: str, now: float | None) -> dict:
+    def _set_switch(self, program, *, off: int, by: str, why: str, now: float | None,
+                    opted_in: int | None = None) -> dict:
         ensure(self.store)
         scope = _core(program) or "*"
         with self.store.write("sb") as tx:
-            tx.execute("INSERT INTO sb_switch(scope, off, by, at, why) VALUES (?,?,?,?,?) ON CONFLICT(scope) DO UPDATE "
-                       "SET off=excluded.off, by=excluded.by, at=excluded.at, why=excluded.why",
-                       (scope, off, by, time.time() if now is None else now, why))
+            tx.execute("INSERT INTO sb_switch(scope, off, opted_in, by, at, why) VALUES (?,?,?,?,?,?) "
+                       "ON CONFLICT(scope) DO UPDATE SET off=excluded.off, opted_in=COALESCE(?, sb_switch.opted_in), "
+                       "by=excluded.by, at=excluded.at, why=excluded.why",
+                       (scope, off, opted_in or 0, by, time.time() if now is None else now, why, opted_in))
         return self.switch(program)
+
+    def _opted_in(self) -> list[str]:
+        return [f"[ap:{r['scope']}]" for r in self.store.read("SELECT scope FROM sb_switch WHERE opted_in=1 AND "
+                                                              "scope <> '*' ORDER BY scope")]
+
+    def _cursor(self, name: str):
+        rows = self.store.read("SELECT value FROM sb_cursor WHERE name=?", (name,))
+        return rows[0]["value"] if rows else None
 
     def _program_of(self, target: str, by: str | None = None) -> str | None:
         """A watch's program: its target session's; for a socket ``[ap:S]`` its waiter's (Meta's index, never a note
@@ -516,6 +765,56 @@ class Switchboard:
         return {"waits": len(rows), "would_have_woken": sum(1 for w in rows if w["id"] in woke), "matched": matched,
                 "rows": [{"id": w["id"], "target": w.get("target"), "owner": w.get("owner"), "opened": w["opened_at"],
                           "closed": w.get("closed_at"), "would_wake_at": woke.get(w["id"])} for w in rows]}
+
+
+# @beacon[
+#   id=engine-sb@owned_watches,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Stage 2's "has open watches counts as working" on both runtimes (spec VXED27 §18, §22 item 5): how many open delivered watches of a program opted in and switched on a session owns now (session:‹id›, or conductor:[ap:P] while it is P's current Conductor in Meta's index; a commitment's own watch only while that commitment is armed; never the Manager on duty's rows nor a waiter's mirrored row). Read inside TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase), so a session owning one reads exactly as one holding a background wait. 0 when there is no store or it cannot be read: a watch nobody can confirm never hides a stop.,
+# ]
+def owned_watches(session: str | None, *, store: Store | None = None, meta=None) -> int:
+    """How many open stage-2 watches ``session`` owns now (see the beacon); reads only, never raises. ``store`` and
+    ``meta`` (tests) replace the live store's reader and Meta on it."""
+    if not session:
+        return 0
+    try:
+        own = store is None
+        if own:
+            from ..store import default_path
+            if not default_path().exists():
+                return 0
+            store = Store.reader()
+        try:
+            rows = store.read("SELECT id, owner, program, rule FROM sb_watches WHERE state IN ('open','rang') AND "
+                              "mode='deliver' AND (owner=? OR owner LIKE 'conductor:%')", (f"session:{session}",))
+            if not rows:
+                return 0
+            switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
+            armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
+            conductors: dict = {}
+            n = 0
+            for r in rows:
+                core = _core(r["program"])
+                off, opted = switch.get(core or "", (0, 0))
+                if not opted or off or (switch.get("*") or (0, 0))[0]:
+                    continue
+                if r["rule"] not in (None, "doorbell") and r["id"] not in armed:
+                    continue
+                if r["owner"].startswith("conductor:"):
+                    if core not in conductors:
+                        from ..meta import Meta
+                        conductors[core] = ((meta or Meta(store)).program(f"[ap:{core}]").conductor or {}).get(
+                            "session")
+                    if conductors[core] != session:
+                        continue
+                n += 1
+            return n
+        finally:
+            if own:
+                store.close()
+    except Exception:  # noqa: BLE001 — unreadable: nothing is hidden behind a watch nobody can confirm
+        return 0
 
 
 def _waits_on(w: dict, e: dict) -> bool:

@@ -5,11 +5,14 @@
     oc.sh switchboard commit --program P --after S --start "[ap:SOCKET]" --agent A [--command quick|dispatch]
     oc.sh switchboard confirm N · cancel N --why "…" · resume N --ruling "[ap:DECISION]"
     oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
-    oc.sh switchboard off --why "…" [--program P] · on --why "…"
+    oc.sh switchboard off --why "…" [--program P] · on --why "…" [--program P]
 
-``off`` stops every start and every Conductor wake the rules make (the Manager on duty's rings and conductor_gone's
-alert go on); looking and recording go on. Opting a program into stage 2 (``on --program``) is S1's. Exit 0 done ·
-1 refused (nothing changed).
+``on --program P`` opts one program into stage 2 (spec [ap:VXED27] §18): its watches are delivered (the owner is woken
+when the watched session ends) and its commitments fire (``--then-start`` on ``oc_seat.sh quick · dispatch · fork``,
+or ``commit``). No program is opted in until this names it. ``off`` (every program, or one) stops every start and every
+Conductor wake the rules make at once (the Manager on duty's rings and conductor_gone's alert go on); looking and
+recording go on, a landing is queued for the Conductor's next message, and it names the Conductors left waiting on a
+watch. ``on`` without ``--program`` lifts a global ``off``. Exit 0 done · 1 refused (nothing changed).
 """
 from __future__ import annotations
 
@@ -117,7 +120,10 @@ def main(argv: list[str] | None = None) -> int:
                 _print_status(out)
         else:
             got = getattr(sb, a.verb)(by=by, why=a.why, program=a.program)
-            print(f"📟 Switchboard {'OFF' if got['off'] else 'on'}" + (f" for {a.program}" if a.program else ""))
+            print(f"📟 Switchboard {'OFF' if got['off'] else 'on'}" + (f" for {a.program}" if a.program else "")
+                  + (" · opted into stage 2" if a.program and got.get("opted_in") and not got["off"] else ""))
+            for w in got.get("waiting") or []:
+                print(f"   ⚠️  {w['owner']} waits on {w['target']} ({w['program']}): nobody wakes it while this is off")
     except SwitchboardError as refused:
         print(f"REFUSED: {refused}. Nothing changed.")
         return 1

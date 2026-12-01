@@ -5,12 +5,15 @@ What a caller learns:
 
 - ``add(store, program, text, *, held=False)``: one line queued for the program's Conductor (``held``: a landing kept
   while nobody was home, carried into the next Conductor's first message under ``While nobody was here:``).
-- ``attach(session, message, *, program=None) → (message, taken)``: the one function the three places that compose a
-  message to a Conductor call (the Door's injected hook, installed by the keeper; ``oc_steer.run``'s send to a program;
-  ``oc_launch``'s ignitions). When ``session`` is ``program``'s current Conductor (or the caller names the program it
-  resolved the session for), the program's queued lines ride inside the message, before its label's closing tail;
-  ``taken(state, key)`` marks them taken under that message's key when its receipt is ``delivered`` or ``pending``.
-  A refused send leaves them queued. Nothing queued: the message unchanged, and ``taken`` does nothing.
+- ``attach(session, message, *, program=None, stamp=None) → (message, taken)``: the one function the three places that
+  compose a message to a Conductor call (the Door's injected hook, installed by the keeper; ``oc_steer.run``'s send to
+  a program; ``oc_launch``'s ignitions). When ``session`` is ``program``'s current Conductor (or the caller names the
+  program it resolved the session for), the program's queued lines ride inside the message, before its label's closing
+  tail; ``taken(state, key)`` marks them taken under that message's key when its receipt is ``delivered`` or
+  ``pending``. A refused send leaves them queued. Nothing queued: the message unchanged, and ``taken`` does nothing.
+  ``stamp`` (the message's send stamp, ``oc_steer``'s): when its cause is a Manager's word (manager · dan · relay ·
+  unknown, §23.1), the program's armed commitments are suspended before the send and the line saying so rides on that
+  very message (queued like any line: a send that fails leaves it for the next message).
 - ``Digest(store, meta)``: the same on a given store (the keeper's hook is ``Digest(...).attach``).
 
 What it hides: ``sb_digest``, the header and the 20-line cap (the rest summed with the command that lists them), the
@@ -101,7 +104,9 @@ class Digest:
         self.store = store
         self.meta = meta
 
-    def attach(self, session: str, message: str, *, program: str | None = None):
+    def attach(self, session: str, message: str, *, program: str | None = None, stamp=None):
+        if stamp is not None:
+            self._suspend(session, program, stamp)
         rows = queued(self.store)
         if not rows:
             return message, _nothing
@@ -124,6 +129,26 @@ class Digest:
                                   f"({marks})", (str(key or session), time.time(), *ids)).rowcount
         return _insert(message, block(mine, target)), taken
 
+    def _suspend(self, session: str, program: str | None, stamp) -> None:
+        """§23.1 at the source: a Manager's word (by the message's own send stamp) on its way to a program's Conductor
+        suspends the program's armed commitments now, each with its line queued so it rides on this message."""
+        from ..meta.rules import cause
+        from . import checks, commitments
+        from . import rules as _rules
+        if cause(stamp) not in checks.SUSPENDING:
+            return
+        armed = [c for c in commitments.live(self.store) if c["state"] == "armed"]
+        if program is not None:
+            mine = [c for c in armed if _core(c["program"]) == _core(program)]
+        else:
+            mine = [c for c in armed if self._is_conductor(session, c["program"])]
+        if not mine:
+            return
+        rules, why = _rules.load(), f"a Manager's message ({cause(stamp)}) is reaching its Conductor"
+        for c in mine:
+            commitments.change(self.store, c["id"], "suspended", reason=why)
+            add(self.store, c["program"], rules.text("suspended", commitment=c["label"], n=c["id"], why=why))
+
     def _is_conductor(self, session: str, program: str) -> bool:
         if self.meta is None:
             return False
@@ -134,14 +159,15 @@ class Digest:
         return bool(conductor) and conductor.get("session") == session
 
 
-def attach(session: str, message: str, *, program: str | None = None):
+def attach(session: str, message: str, *, program: str | None = None, stamp=None):
     """The digest on the live store, for callers outside the engine (``oc_steer``, ``oc_launch``): never a reason a
     message is not sent (an unreadable store attaches nothing), nor a send fails after the fact (its ``taken`` is
-    quiet: lines it could not mark stay queued for the next message)."""
+    quiet: lines it could not mark stay queued for the next message). ``stamp``: the message's send stamp (a Manager's
+    word suspends the program's armed commitments, the line on this message)."""
     try:
         from ..meta import Meta
         store = Store.open()
-        message, taken = Digest(store, Meta(store)).attach(session, message, program=program)
+        message, taken = Digest(store, Meta(store)).attach(session, message, program=program, stamp=stamp)
     except Exception:  # noqa: BLE001 — the digest waits for the next message; the message goes as it is
         return message, _nothing
 

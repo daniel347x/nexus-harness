@@ -15,8 +15,9 @@ from dataclasses import dataclass, field
 import hashlib
 import time
 
-CAP_PER_HOUR = 6    # P12 (§30.4): automatic starts per program per hour: one arranged hand-off every ten minutes,
-                    # sustained, which no program has needed by hand; raised only if S1's ledger read finds a busier hour
+CAP_PER_HOUR = 14   # P12 (§30.4): automatic starts per program per hour, a runaway guard set one above the busiest real
+                    # hour: in the usage ledger's 14 days to 2026-12-01 the busiest hour of Conductor-started workers was
+                    # 13 ([ap:RT86BM], 2026-11-28 13:57-14:57 UTC; six programs passed the default 6), helper [ap:MRQTGS]
 SUSPENDING = ("manager", "dan", "relay", "unknown")   # §23.1: a Manager's word (the inbox's relay of the primary's
                                                       # line included) or doubt suspends; notice, ask, resume, peer never
 
@@ -39,11 +40,39 @@ class Ctx:
 
 
 def _note(ctx: Ctx, handle: str) -> str:
+    """One socket's note, through the world's reader (tests) or the Workflowy client (a read; the keeper's deadline
+    bounds it). It once imported ``oc_inbox_agent._read_note``, which S0 deleted, so every note check failed as doubt
+    ([ap:5URDDL] finding 1)."""
     read = ctx.world.get("note")
     if read is not None:
         return read(handle)
-    from oc_inbox_agent import _read_note   # the one Workflowy note read the inbox's verbs use
-    return _read_note(handle)
+    import asyncio
+    from oc_common import Workflowy
+
+    async def go():
+        async with Workflowy(lightweight=True) as wf:
+            return (await wf.read_note(handle))[1]
+    return asyncio.run(go())
+
+
+def context_of(session: str) -> tuple[float | None, float]:
+    """(the window fraction in use, the role's hand-off target) for one session, the measure context_status uses
+    (``oc_ask.context_reading``): Claude from the host's context report, OpenCode from its newest assistant message's
+    tokens and its model. A fraction of None is unread (the check then fails: doubt)."""
+    from oc_ask import RECENT, context_reading
+    if str(session).startswith("cc-"):
+        import oc_claude
+        host = oc_claude.connect(require_seats=False, wait=False)
+        record = host.call("state", execution_id=session, wait=False) or {}
+        reading = context_reading(report=oc_claude.context_report(host, session, record, wait=False), session=record)
+    else:
+        from oc_client import oc_get, oc_recent_messages
+        meta = oc_get(f"/api/session/{session}", timeout=20) or {}
+        reading = context_reading(messages=list(reversed(oc_recent_messages(session, n=RECENT))),
+                                  model=meta.get("model") if isinstance(meta.get("model"), dict) else {}, session=meta)
+    if not reading or not reading.get("window"):
+        return None, 1.0
+    return reading["used"] / reading["window"], float(reading["handoff"])
 
 
 def ended_normally(ctx: Ctx) -> Check:
@@ -87,8 +116,11 @@ def socket_never_started(ctx: Ctx) -> Check:
 
 
 def no_manager_steer_since(ctx: Ctx) -> Check:
+    """No Manager's word reached the program since the commitment was last armed (made, confirmed or resumed: what the
+    Conductor confirmed it has read)."""
     c = ctx.commitment or {}
-    steers = [e for e in ctx.store.events(kinds=["steer.arrived"], program=c.get("program"), since=c.get("made_at"))
+    since = c.get("changed_at") if c.get("state") == "armed" and c.get("changed_at") else c.get("made_at")
+    steers = [e for e in ctx.store.events(kinds=["steer.arrived"], program=c.get("program"), since=since)
               if e.get("cause") in SUSPENDING]
     if steers:
         e = steers[-1]
@@ -99,8 +131,8 @@ def no_manager_steer_since(ctx: Ctx) -> Check:
 
 def admission(ctx: Ctx) -> Check:
     read = ctx.world.get("admission")
-    if read is None:   # the launcher's refusals and the allocator's lines are read at S1, with the first real start
-        return Check(False, "admission is not read before stage 2 (S1): the start is not made")
+    if read is None:   # the allocator's and the launcher's own readers (admission.read)
+        from .admission import read
     ok, found = read(ctx.commitment)
     return Check(bool(ok), found)
 
@@ -138,10 +170,7 @@ def no_live_conductor(ctx: Ctx) -> Check:
 
 
 def context_past_target(ctx: Ctx) -> Check:
-    read = ctx.world.get("context")
-    if read is None:   # the watchdog runs for opted-in programs only (S1)
-        return Check(False, "context is not read before stage 2 (S1)")
-    fraction, target = read((ctx.event or {}).get("session"))
+    fraction, target = (ctx.world.get("context") or context_of)((ctx.event or {}).get("session"))
     return Check(fraction is not None and fraction >= target, f"at {fraction} of its window (hand-off {target})")
 
 

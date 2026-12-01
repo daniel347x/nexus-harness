@@ -77,6 +77,18 @@ def test_a_socket_wait_and_a_fork_wait_keep_theirs(monkeypatch):
     assert rows()[-1] == (FORK, "manager", "mirror", "closed")
 
 
+def test_a_conductor_forks_own_wait_keeps_its_row_too(monkeypatch):
+    """[ap:E9JV6R] point 6, built in S1: conductor_fork_wait (a Conductor fork's one bell, fork --self and wait --fork on
+    a Conductor fork) keeps the same mirrored row as the other waits."""
+    engine_store()
+    seen: list = []
+    monkeypatch.setattr(oc_seat, "wait_any", lambda fork, max_s, **kw: (seen.append(rows()),
+                                                                        oc_backend.EXIT_RUNNING)[1])
+    code = on_a_worker(oc_seat.conductor_fork_wait, FORK, max_s=60)
+    assert int(code) == oc_backend.EXIT_RUNNING
+    assert seen == [[(FORK, "manager", "mirror", "open")]] and rows() == [(FORK, "manager", "mirror", "closed")]
+
+
 def test_a_store_absent_or_unopenable_never_changes_what_a_wait_does_or_prints(monkeypatch, capsys):
     said = []
     for store in ("absent", "corrupt", "kept"):

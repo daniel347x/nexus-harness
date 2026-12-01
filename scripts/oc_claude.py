@@ -105,7 +105,23 @@ def busy_reasons(record: dict) -> list[str]:
                            f"({retry.get('error_status') or 'error'})")
         if record.get("native_queued_turns"):
             reasons.append(f"{record['native_queued_turns']} native queued turn(s)")
+    watched = _owned_watches(record.get("execution_id"))
+    if watched:   # stage 2 (spec VXED27 §18): the Switchboard wakes it when a watched session ends, as a background
+        reasons.append(f"{watched} {WATCHES}")   # task's end wakes it: it reads exactly as holding a background wait
     return reasons
+
+
+WATCHES = "open Switchboard watch(es)"
+"""busy_reasons' words for stage 2's owned watches; _read_turn reads a turn ended on these alone as waiting."""
+
+
+def _owned_watches(execution_id: str | None) -> int:
+    """engine.switchboard.owned_watches for one session (0 without the engine, or a store it cannot read)."""
+    try:
+        from engine.switchboard import owned_watches
+        return owned_watches(execution_id)
+    except Exception:  # noqa: BLE001 — a watch nobody can confirm never hides a stop
+        return 0
 
 
 def released(receipt: dict) -> bool:
@@ -311,7 +327,7 @@ def _input_turn(receipt: dict):
 #   id=oc-claude@_read_turn,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase over them; waiting when idle on its own background tasks (native idle, no pending input); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
+#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase over them; waiting when idle on its own background tasks (native idle, no pending input) or on stage-2 Switchboard watches it owns alone (busy_reasons' owned watches, spec VXED27 §18: either wakes it); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
     """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
@@ -332,10 +348,11 @@ def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait
         stuck = undelivered(host, execution_id, record, wait=wait) if busy else []
         receipt = None if busy else _receipt(host, execution_id, record, wait=wait)
     phase, reasons = _seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
-    if (phase in ("running", "starting") and record.get("native_session_state") == "idle"
-            and not record.get("pending_message_uuids")
-            and (record.get("background_tasks") or record.get("background_unsettled"))):
-        phase = "waiting"                     # its turn ended on its own background tasks, which wake it again
+    if phase in ("running", "starting") and not record.get("pending_message_uuids") and (
+            (record.get("native_session_state") == "idle"
+             and (record.get("background_tasks") or record.get("background_unsettled")))
+            or (reasons and all(r.endswith(WATCHES) for r in reasons))):
+        phase = "waiting"   # its turn ended on its own background tasks, or on stage-2 watches it owns: either wakes it
     result = _wake_result(record) or _last_result(receipt)
     error = None
     if phase in ("done", "attention"):

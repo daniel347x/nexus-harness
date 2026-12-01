@@ -395,7 +395,7 @@ STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
 #   kind=ast,
 #   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, Standing seats' and the Switchboard's sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
 # ]
-def steer_stamp(message: str, who: dict | None) -> dict:
+def steer_stamp(message: str, who: dict | None, *, say: bool = True) -> dict:
     import oc_stamp
     m = LABEL_HEAD.match(message or "")
     kind = STEER_KINDS.get((m.group("kind") or m.group("dan")) if m else None)
@@ -415,7 +415,7 @@ def steer_stamp(message: str, who: dict | None) -> dict:
         except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops a steer
             sender, sender_kind = "terminal", "unknown"
     stamp, warnings = oc_stamp.send_stamp(kind=kind, sender=sender, sender_kind=sender_kind)
-    if line := oc_stamp.warning_line(warnings, "send stamp"):
+    if say and (line := oc_stamp.warning_line(warnings, "send stamp")):
         print(line, flush=True)
     return stamp
 
@@ -951,12 +951,17 @@ def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict
 #   id=oc_steer@program_digest,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The Switchboard's digest on a steer to a program's Conductor (spec VXED27 §17): engine.switchboard.digest.attach puts the program's queued lines inside the composed message, before its label's tail (named by the program when only --program chose the Conductor, else by Meta's current Conductor); the returned take(state, key) marks them taken under the message's id only on a delivered or pending receipt, quietly. Never a reason a steer is not sent or fails after it was.,
+#   comment=The Switchboard's digest on a steer to a program's Conductor (spec VXED27 §17, §23.1): engine.switchboard.digest.attach puts the program's queued lines inside the composed message, before its label's tail (named by the program when only --program chose the Conductor, else by Meta's current Conductor), and, given the steer's own send stamp, a Manager's word (manager, dan, relay, unknown) suspends the program's armed commitments with the line on this very message; the returned take(state, key) marks them taken under the message's id only on a delivered or pending receipt, quietly. Never a reason a steer is not sent or fails after it was.,
 # ]
-def program_digest(args: argparse.Namespace, session: str, message: str):
+def program_digest(args: argparse.Namespace, session: str, message: str, who: dict | None = None):
     """(message with the digest, take(state, key)) for a steer to ``session`` (run_claude, run_opencode)."""
     from engine.switchboard import digest
-    return digest.attach(session, message, program=args.program if args.program and not args.sid else None)
+    try:
+        stamp = steer_stamp(message, who, say=False)   # the stamp this send carries: its cause decides a suspension
+    except Exception:  # noqa: BLE001 — unread: Meta's steer.arrived is the backstop at fire time
+        stamp = None
+    return digest.attach(session, message, program=args.program if args.program and not args.sid else None,
+                         stamp=stamp)
 
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
@@ -1011,7 +1016,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
-        message, take = program_digest(args, eid, message)
+        message, take = program_digest(args, eid, message, who)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
@@ -1813,7 +1818,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
-        message, take = program_digest(args, session["id"], message)
+        message, take = program_digest(args, session["id"], message, who)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
         target_parent=md.get("parent_seat") or session.get("parentID"), under=getattr(args, "under", None))
