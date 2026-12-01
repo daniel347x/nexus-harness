@@ -1239,3 +1239,22 @@ def test_a_launch_writes_the_state_pointer_and_never_fails_on_it(env, monkeypatc
     assert code == 0, out
     assert calls == [PROG]
     assert "(no state pointer written: refused: no direct root child is titled ⚙️ ConductorState ·)" in out
+
+
+def test_a_new_conductors_ignition_carries_the_landing_held_while_nobody_was_here_taken_on_its_receipt(env):
+    """Spec [ap:VXED27] §17, §22 item 3: conductor_gone's held landing rides the next Conductor's ignition, under `While
+    nobody was here:`, through oc_launch.run's real send path (the scripted host), and is taken under the ignition's
+    message id once the host holds it; nothing queued leaves the ignition the fixed sentence it was."""
+    from engine.store import Store
+    from engine.switchboard import digest
+    with Store.open() as store:
+        digest.add(store, PROG, "[ap:WORK01] landed (Result) while no Conductor was live.", held=True)
+    assert launch()[0] == 0
+    ignition = env.host.sent[0]
+    assert ignition.startswith("You are the CONDUCTOR. Read ") and digest.HELD in ignition
+    assert "[ap:WORK01] landed (Result)" in ignition and ignition.index("Registry session number") < ignition.index(
+        digest.HELD)
+    mid = next(m for m, r in env.host.receipts.items() if r["submitted"] == ignition)
+    with Store.open() as store:
+        assert digest.queued(store, PROG) == []
+        assert [r["taken_key"] for r in store.read("SELECT taken_key FROM sb_digest")] == [mid]

@@ -136,10 +136,18 @@ class Digest:
 
 def attach(session: str, message: str, *, program: str | None = None):
     """The digest on the live store, for callers outside the engine (``oc_steer``, ``oc_launch``): never a reason a
-    message is not sent (an unreadable store attaches nothing)."""
+    message is not sent (an unreadable store attaches nothing), nor a send fails after the fact (its ``taken`` is
+    quiet: lines it could not mark stay queued for the next message)."""
     try:
         from ..meta import Meta
         store = Store.open()
-        return Digest(store, Meta(store)).attach(session, message, program=program)
+        message, taken = Digest(store, Meta(store)).attach(session, message, program=program)
     except Exception:  # noqa: BLE001 — the digest waits for the next message; the message goes as it is
         return message, _nothing
+
+    def quiet(state, key=None) -> int:
+        try:
+            return taken(state, key)
+        except Exception:  # noqa: BLE001 — still queued: the next message to the Conductor carries them
+            return 0
+    return message, quiet

@@ -941,6 +941,18 @@ def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict
     return {"message_uuid" if backend == "claude" else "id": mid}
 
 
+# @beacon[
+#   id=oc_steer@program_digest,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The Switchboard's digest on a steer to a program's Conductor (spec VXED27 §17): engine.switchboard.digest.attach puts the program's queued lines inside the composed message, before its label's tail (named by the program when only --program chose the Conductor, else by Meta's current Conductor); the returned take(state, key) marks them taken under the message's id only on a delivered or pending receipt, quietly. Never a reason a steer is not sent or fails after it was.,
+# ]
+def program_digest(args: argparse.Namespace, session: str, message: str):
+    """(message with the digest, take(state, key)) for a steer to ``session`` (run_claude, run_opencode)."""
+    from engine.switchboard import digest
+    return digest.attach(session, message, program=args.program if args.program and not args.sid else None)
+
+
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
     """The host's Send refused because a turn began between the observation and the send: nothing was delivered."""
     return not e.lost and "busy" in str(e)
@@ -991,6 +1003,9 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                                                          reminder=v["reminder"], via=v.get("via"),
                                                          adds=getattr(args, "adds", None))
     recorded = _record_by_default(args, message, manager, who)
+    take = None
+    if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
+        message, take = program_digest(args, eid, message)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
@@ -1171,6 +1186,9 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was "
                       "NOT resent")
             print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
+    if take:   # the host holds it: delivered, or pending until its next step (never resent)
+        take("delivered" if any(receipt.get(k) for k in ("delivered", "acknowledged", "completed")) else "pending",
+             mid)
     delivered_hook(manager, eid, mid, detail)
     if not manager:   # a Manager answers in its own chat: no doorbell on it
         print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
@@ -1787,6 +1805,9 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
                                                          reminder=v["reminder"], via=v.get("via"),
                                                          adds=getattr(args, "adds", None))
     recorded = _record_by_default(args, message, manager, who)
+    take = None
+    if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
+        message, take = program_digest(args, session["id"], message)
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=md.get("program"),
         target_parent=md.get("parent_seat") or session.get("parentID"), under=getattr(args, "under", None))
@@ -1874,6 +1895,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
+    if take:
+        take(state, mid)                  # delivered or pending: the digest's lines are taken under this message
     delivered_hook(manager, sid, mid, detail)
     if manager:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=None, is_worker=False,

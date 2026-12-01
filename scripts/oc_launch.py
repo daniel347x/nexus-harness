@@ -591,7 +591,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery and verified binding plus existing admission. After binding, ensure the full overlay entry and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Self-handoffs do neither, so posture cannot release a hold from a handoff. Keep archived rows birth cards seals and inbox wakes unchanged. A supplied typed hand-over facts file appends one factual Handoff facts block after the fixed ignition in the same message; omitted, the ignition bytes are unchanged.,
+#   comment=Seat either Conductor backend with registry recovery and verified binding plus existing admission. After binding, ensure the full overlay entry and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Self-handoffs do neither, so posture cannot release a hold from a handoff. Keep archived rows birth cards seals and inbox wakes unchanged. A supplied typed hand-over facts file appends one factual Handoff facts block after the fixed ignition in the same message; omitted, the ignition bytes are unchanged. The ignition carries the Switchboard's digest (engine.switchboard.digest.attach: a landing held while nobody was here, under While nobody was here:), taken only on the send's delivered or pending receipt.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -911,6 +911,10 @@ async def run(args: argparse.Namespace) -> int:
             ignition = compose_ignition(program, args.resume, n, args.human_present, briefs,
                                         args.model, args.variant)
         ignition = conductor_handoff_facts.attach_handoff_facts(ignition, getattr(args, "handoff_facts_file", None))
+        # The Switchboard's digest rides the new Conductor's first message (spec [ap:VXED27] §17, §22 item 3): a landing
+        # held while nobody was here, under `While nobody was here:`; taken only once the send's receipt holds it.
+        from engine.switchboard import digest
+        ignition, take_digest = digest.attach("", ignition, program=program)
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant
@@ -1075,6 +1079,7 @@ async def run(args: argparse.Namespace) -> int:
             sid = eid
             mid = f"message {started['message_uuid']}"
             delivery = "acknowledged" if started["acknowledged"] else "accepted"
+            take_digest("delivered" if started["acknowledged"] else "pending", started["message_uuid"])
             landed = True
             try:
                 st = oc_claude.status(eid, host=host)["phase"]
@@ -1124,6 +1129,7 @@ async def run(args: argparse.Namespace) -> int:
                 return 1
             delivery, detail = confirm_prompt(sid, mid)
             landed = delivery != "missing"
+            take_digest(delivery, mid)            # delivered or pending: taken; missing: still queued
             _ok, st_now = oc_status()
             st = st_now.get(sid, "idle")
             print(f"ignition {delivery}: {detail} · status: {st}")

@@ -1034,3 +1034,26 @@ def test_a_ruling_that_quotes_nothing_is_sent_as_written_with_a_warning(steer_en
     assert code == 0 and steer_env.host.sent == [MESSAGE] and oc_steer.UNQUOTED_RULES in out
     code, out = steer(steer_env, rules=False, asks=True, dry_run=True)       # not a ruling: no warning
     assert code == 0 and "Dan writes: " in out and oc_steer.UNQUOTED_RULES not in out
+
+
+def test_a_steer_to_a_programs_conductor_carries_the_switchboards_digest_taken_only_once_the_host_holds_it(steer_env):
+    """Spec [ap:VXED27] §17 on a Manager's steer to a program (oc_steer.run's real send path, the scripted host): the
+    program's queued digest rides inside the label, and is taken under the message's id once the host accepted it; a
+    dry run (nothing sent) leaves it queued."""
+    from engine.store import Store
+    from engine.switchboard import digest
+    conductor(steer_env)
+    with Store.open() as store:
+        digest.add(store, PROG, "C-0001 is suspended because a Manager's message arrived.")
+    assert steer(steer_env, dry_run=True)[0] == 0 and steer_env.host.sent == []
+    with Store.open() as store:
+        assert len(digest.queued(store, PROG)) == 1                    # nothing sent: still queued
+    code, out = steer(steer_env)
+    sent = steer_env.host.sent[-1]
+    assert code == 0 and digest.HEADER in sent and "C-0001 is suspended" in sent and STEER_TEXT in sent
+    assert oc_steer.LABEL_TAIL.search(sent) and sent.index(digest.HEADER) < oc_steer.LABEL_TAIL.search(sent).start()
+    mid = next(m for m, r in steer_env.host.receipts.items() if r["submitted"] == sent)
+    with Store.open() as store:
+        assert digest.queued(store, PROG) == []
+        assert [r["taken_key"] for r in store.read("SELECT taken_key FROM sb_digest")] == [mid]
+    assert digest.HEADER not in steer(steer_env)[1].split("STEER →")[-1]   # taken once: the next steer is plain
