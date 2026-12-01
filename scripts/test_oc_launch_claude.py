@@ -195,8 +195,8 @@ def env_meta(env, *, silent=()):
 def live_predecessor(env, sid="ses_old1", n=1):
     """A self-resume runs inside its live predecessor: row -00n's OpenCode session is on the server, stamped with its
     program as oc_launch stamps every Conductor (opencode_conductor_metadata), and its row is open, as a live
-    Conductor's row is until its successor is bound (a closed row is history: R9 of [ap:IPTGJH]), so Meta reads it as
-    the program's Conductor."""
+    Conductor's row is until its successor is bound, so Meta reads it as the program's Conductor (R9 as amended,
+    [ap:S0QDQS]: the newest bound row, if live)."""
     env.sessions.append({"id": sid, "title": f"{PROG}-{n:03d} · x", "agent": "conductor",
                          "metadata": {"kind": "conductor", "program": PROG, "conductor_n": n}})
     head = f"    - number: {n}\n"
@@ -342,7 +342,7 @@ def test_the_one_rule_reads_both_backends_and_never_past_a_row_it_cannot_read():
     def live(claude):
         return lambda sid: claude if sid.startswith("cc-") else sid == "ses_a"
     assert rules.conductor_now(rows, live(True))[0]["number"] == 2
-    assert rules.conductor_now(rows, live(False))[0]["number"] == 1
+    assert rules.conductor_now(rows, live(False))[0] is None                         # never the older -001
     found, why = rules.conductor_now(rows, live(None))                                # the host silent: UNKNOWN
     assert found is None and why.startswith("UNKNOWN: row -002")                     # never the older -001
 
@@ -489,11 +489,12 @@ def test_self_resume_falls_back_to_the_host_record_when_the_comment_is_gone(env)
     assert oc_binding.row_session_id(rows_of(env.wf.note)[3]) != eid2
 
 
-def test_self_resume_hands_over_from_the_newest_live_row_never_a_newer_row_whose_session_is_gone(env):
-    """The predecessor is the program's Conductor as Meta answers it (the newest open LIVE row), never the newest bound
-    row when that row's session is gone: -001, open, runs the command; -002 was bound to a Claude session the host no
-    longer has (a successor that died before -001's row was closed). And a closed row is history (R9 of [ap:IPTGJH]):
-    once -001 is closed, its idle session is nobody's Conductor, so the self-resume refuses with nothing written."""
+def test_self_resume_never_hands_over_from_an_older_row_past_a_newer_bound_row_whose_session_is_gone(env):
+    """R9 as amended ([ap:S0QDQS]): the predecessor is the program's Conductor as Meta answers it, the newest bound
+    row if its session is live, never an older row. -001, open, runs the command; -002 is bound to a Claude session
+    the host no longer has (a successor that died before -001's row was closed): nobody is home, so the self-resume
+    refuses with nothing written (the walk-on rule handed over from -001). -001 closed or not, the same: a row's
+    closed state never enters the rule."""
     eid2 = eid_of(2)
     gone = ("    - number: 2\n"
             f"      execution: {{backend: claude, id: \"{eid2}\", model: \"anthropic/claude-opus-5-5\", "
@@ -501,19 +502,14 @@ def test_self_resume_hands_over_from_the_newest_live_row_never_a_newer_row_whose
             "      entry_action: resume\n      human_present: false\n"
             f"      authority: \"{AUTH}\"\n      state: registered\n      report: null\n      briefs: []\n")
     env.wf.note = root_note(OLD_ROW + gone)
-    live_predecessor(env)                                          # -001's runs the self-resume; its row is open
+    live_predecessor(env)                                          # -001, open, runs the self-resume
     assert eid2 not in env.host.records                            # -002's session is gone: the host does not have it
-    code, out = launch(self_resume=True, authority=None, target=0.4)
-    assert code == 0, out
-    assert f"(note: row -002 ({eid2}) is newer, but its session is not live: the predecessor is -001" in out
-    rows = rows_of(env.wf.note)
-    assert rows[3]["authority"] == AUTH and oc_binding.row_session_id(rows[3]) not in (eid2, "ses_old1")
-    assert rows[2]["state"] == "registered" and oc_binding.row_session_id(rows[2]) == eid2   # never "me"
-    env.wf.note = root_note(OLD_ROW + gone)                        # -001 closed (stopped), its session still idle
-    env.wf.writes.clear()
-    code, out = refused(self_resume=True, authority=None, target=0.4)
-    assert "no live predecessor to resume from (no open registry row has a live session)" in str(code)
-    assert not env.wf.writes
+    for note in (env.wf.note, root_note(OLD_ROW + gone)):          # -001 open, then closed (its session still live)
+        env.wf.note = note
+        env.wf.writes.clear()
+        code, out = refused(self_resume=True, authority=None, target=0.4)
+        assert f"no live predecessor to resume from (the newest bound row -002 ({eid2}) has no live session)" in str(code)
+        assert not env.wf.writes
 
 
 # ------------------------------------------------------------------------------------ one active Conductor

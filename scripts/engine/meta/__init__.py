@@ -39,8 +39,8 @@ How a command-line reader asks Meta (the reader contract, M1a; every reader move
   ``session(s)``, ``socket(s)``, ``overview()``: what the keeper's last pass saw, with its coverage); a reader that
   acts on the answer (sends, starts, hands over, refuses) reads ``fresh=True`` (``program_now`` from async code).
 - **The acting answer:** the Conductor a caller acts on is ``rules.acting_conductor(view)``: the view's own
-  ``conductor`` (decided by ``rules.conductor_now``, R9 of [ap:IPTGJH]), or why there is none (UNKNOWN while an open
-  row's backend cannot be read; nobody home); a caller holding its own registry rows maps it with
+  ``conductor`` (decided by ``rules.conductor_now``, R9 as amended in [ap:S0QDQS]), or why there is none (UNKNOWN
+  while the newest bound row's backend cannot be read; nobody home); a caller holding its own registry rows maps it with
   ``rules.acting_row(view, rows)``. No reader keeps a rule of its own over the tenures.
 - **The test seam:** each rewired reader is tested at least once through the real Meta on in-memory adapters
   (``test_engine_meta.meta_over``), never a stubbed answer alone; the conftest fence ``_no_live_meta`` refuses
@@ -684,7 +684,7 @@ class Meta:
     #   id=engine-meta@_conductor_ended,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=A turn end of a program's current Conductor (point 3 of IPTGJH, one place in Meta's step): the program's Conductor is decided again by the one rule (rules.conductor_now) over this pass's liveness and its index row follows, so the step's record never keeps a dead Conductor until the next registry write; a Conductor gone with no open row live and open work → conductor.gone once; UNKNOWN (a backend silent this pass) moves nothing and announces nothing.,
+    #   comment=A turn end of a program's current Conductor (point 3 of IPTGJH, one place in Meta's step): the program's Conductor is decided again by the one rule (rules.conductor_now) over this pass's liveness and its index row follows, so the step's record never keeps a dead Conductor until the next registry write; a Conductor gone with no newer bound row live (never an older row: R9 as amended) and open work → conductor.gone once; UNKNOWN (a backend silent this pass) moves nothing and announces nothing.,
     # ]
     def _conductor_ended(self, plan: "_Plan", now: float) -> "_Plan":
         out = _Plan()

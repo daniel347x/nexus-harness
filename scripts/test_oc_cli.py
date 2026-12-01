@@ -520,7 +520,7 @@ class Common(unittest.TestCase):
         rows = rules.tenures([{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"},
                               {"number": 3, "opencode_session_id": None}])
         self.assertEqual(rules.conductor_now(rows, lambda s: s in ("a", "b"))[0]["number"], 2)
-        self.assertEqual(rules.conductor_now(rows, lambda s: s == "a")[0]["number"], 1)
+        self.assertIsNone(rules.conductor_now(rows, lambda s: s == "a")[0])   # never an older row (R9 amended)
         self.assertIsNone(rules.conductor_now(rows, lambda s: False)[0])
 
     def test_pick_workers(self):

@@ -10,7 +10,7 @@ The authority table (§4), and the function that decides each row:
 |---|---|---|
 | a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
 | its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
-| its Conductor now | the registry rows by number: the newest OPEN row (never a closed one, ``state: stopped``) whose session its backend reports live; a backend that cannot be read → UNKNOWN, never an older row (R9 of [ap:IPTGJH]) | ``conductor_now`` |
+| its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it (R9 as amended, [ap:S0QDQS]; a sealed program's none arrives with M1-seal) | ``conductor_now`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
@@ -464,50 +464,41 @@ def backend_of(session: str | None) -> str:
     return "claude" if str(session or "").startswith("cc-") else "opencode"
 
 
-def open_tenure(tenure) -> bool:
-    """A registry row (as ``tenures()`` gives it) that can hold the Conductor's seat: bound to a session and not
-    closed (``state: stopped`` and the registry's other closing words, ``oc_registry.closed``): a closed row is
-    history, whatever its session is doing."""
-    from oc_registry import closed
-    return isinstance(tenure, dict) and bool(tenure.get("session")) and not closed(tenure)
-
-
 class ConductorUnknown(LookupError):
-    """``current_conductor``: a backend that cannot be read holds an open row the answer depends on (UNKNOWN)."""
+    """``current_conductor``: the newest bound row's backend cannot be read, so the answer is UNKNOWN."""
 
 
 # @beacon[
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one current-Conductor rule (spec VXED27 §4, R9 of IPTGJH): a program's registry rows (as tenures) newest first; a row bound to no session or closed (state stopped, oc_registry.closed) is history and passed; the first open row whose backend cannot say (live → None, its backend silent) makes the answer UNKNOWN, never an older row; the first whose session its backend reports live is the Conductor. Meta's answer (program().conductor), acting_conductor and current_conductor all decide through it. → (tenure or None, why).,
+#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a program's newest registry row bound to a session (a row with no session holds no seat), if its backend reports that session live; not live → none, never an older row; its backend cannot say (live → None) → UNKNOWN. A row's closed state does not enter it, so a Conductor stopped at a HALT and a finished program's last Conductor stay reachable by the root while their sessions live; a hand-over binds the successor's newer row, so a predecessor is never chosen again. Meta's answer (program().conductor), acting_conductor and current_conductor all decide through it. → (tenure or None, why).,
 # ]
 def conductor_now(tenures, live=None) -> tuple[dict | None, str]:
     """→ (the tenure ``{number, session, state, …}`` of the Conductor now, "") or (None, why); ``why`` starts
-    ``UNKNOWN:`` when a backend that cannot be read decided it. ``live(session) → True | False | None`` (None: its
+    ``UNKNOWN:`` when the newest bound row's backend cannot be read. ``live(session) → True | False | None`` (None: its
     backend cannot say); without it each tenure's own ``live`` is read (Meta's views carry it)."""
     rows = sorted((t for t in tenures or () if isinstance(t, dict) and t.get("session")),
                   key=lambda t: int(t.get("number") or 0), reverse=True)
     if not rows:
         return None, "no registry row is bound to a session"
-    for t in rows:
-        if not open_tenure(t):
-            continue
-        said = live(t["session"]) if live is not None else t.get("live")
-        if said is None:
-            return None, (f"UNKNOWN: row -{int(t.get('number') or 0):03d} ({t['session']}) is open and its "
-                          f"{backend_of(t['session'])} backend cannot be read now")
-        if said:
-            return t, ""
-    return None, "no open registry row has a live session"
+    newest = rows[0]
+    said = live(newest["session"]) if live is not None else newest.get("live")
+    row = f"row -{int(newest.get('number') or 0):03d} ({newest['session']})"
+    if said is None:
+        return None, (f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} backend, "
+                      "which cannot be read now")
+    if said:
+        return newest, ""
+    return None, f"the newest bound {row} has no live session"
 
 
 async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """(id, number) of the program's CURRENT conductor session, by the one rule (``conductor_now``): the newest open
-    registry row whose session is live (an OpenCode `ses_…` on the server, a Claude `cc-…` the host knows). Lets a seat
-    be stamped with the conductor that started it without the conductor knowing its own id ([ap:HXRRRB]). None when no
-    open row is live; ``ConductorUnknown`` when a backend that cannot be read (the OpenCode server down, the Claude host
-    not answering) holds an open row the answer depends on: never an older row. ``workflowy`` is the client class: the
+    """(id, number) of the program's CURRENT conductor session, by the one rule (``conductor_now``): the newest bound
+    registry row, if its session is live (an OpenCode `ses_…` on the server, a Claude `cc-…` the host knows); never an
+    older row. Lets a seat be stamped with the conductor that started it without the conductor knowing its own id
+    ([ap:HXRRRB]). None when that session is not live; ``ConductorUnknown`` when its backend cannot be read (the
+    OpenCode server down, the Claude host not answering). ``workflowy`` is the client class: the
     stdlib-only Claude host passes WorkflowyHTTP. Its sources are read through ``oc_common`` at call time (its Workflowy
     client, registry reader and the two backends' session readers), so every caller and every test double sees one
     reader; the Claude host imports the name through ``oc_common`` (C1, kept)."""
@@ -536,11 +527,11 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
 #   id=engine-meta@acting_conductor,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), with the rule's why when there is none (UNKNOWN while an open row's backend cannot be read, or while the registry itself could not be read: no tenures and its records silent in the view's coverage; nobody home). → (conductor or None, why).,
+#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), with the rule's why when there is none (UNKNOWN while the newest bound row's backend cannot be read, or while the registry itself could not be read: no tenures and its records silent in the view's coverage; nobody home: the newest bound row's session is not live). → (conductor or None, why).,
 # ]
 def acting_conductor(view) -> tuple[dict | None, str]:
     """→ (``{session, number, state}``, "") when the view names a Conductor; else (None, why) from ``conductor_now``
-    over the same tenures: no row bound, no open row live, or UNKNOWN (an open row's backend cannot be read). A view
+    over the same tenures: no row bound, the newest bound row not live, or UNKNOWN (its backend cannot be read). A view
     with no tenures whose records (Workflowy) read silent never read its registry: UNKNOWN, never "no row is bound"."""
     current = getattr(view, "conductor", None)
     if current:

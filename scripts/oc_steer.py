@@ -624,15 +624,15 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: Meta's one answer, the newest open registry row whose session its backend reports live; UNKNOWN, nothing sent, while an open row's backend cannot be read, so with OpenCode down only a Claude Conductor no open OpenCode row outranks is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
+#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: Meta's one answer, the newest bound registry row, if its backend reports its session live, never an older row; UNKNOWN, nothing sent, while that backend cannot be read, so with OpenCode down only a Claude Conductor on the newest bound row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
     """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
     OpenCode session dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host
     record). Without --sid the Conductor is Meta's one answer, read now: ``program(p, fresh=True)`` through
-    ``rules.acting_conductor``, the newest open registry row whose session its backend reports live, and UNKNOWN while
-    an open row lives on a backend that cannot be read (R9: decided once, in Meta's own fresh read of both backends).
+    ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never an older
+    row), and UNKNOWN while that backend cannot be read (R9 as amended: decided once, in Meta's own fresh read).
     sessions None = this run's OpenCode read failed (oc_error says why): a Claude Conductor is still steered; an
     OpenCode one, or none, is refused as OpenCode unavailable.
     An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""

@@ -26,10 +26,11 @@ Each source is read once; one that cannot be read shows `unknown` with its reaso
             backends, any age, one fast Claude host attempt). Workers are the members still there other than its
             Conductors, newest first; Meta unread: unknown.
   conductor Meta's one answer, from its index (engage only shows; each command it prints decides again when it runs):
-            the newest OPEN registry row whose session is live, UNKNOWN while an open row's backend cannot be read
-            (engine.meta.rules.acting_conductor, R9). On the host or the server it is mid-turn, background or idle
-            (oc_steer.claude_gate on the host record; OpenCode's busy list). With nobody home the newest open row
-            reads gone, even while its row still says running; a closed row is history, its session idle or not.
+            the newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend
+            cannot be read (engine.meta.rules.acting_conductor, R9 as amended in [ap:S0QDQS]: a row closed at a HALT
+            or a finished program's last stop still names its Conductor while it lives). On the host or the server it
+            is mid-turn, background or idle (oc_steer.claude_gate on the host record; OpenCode's busy list). With
+            nobody home the newest bound row reads gone, even while its row still says running.
   room      oc_ask.context_reading, the reading `oc.sh ask` guards on: the Claude host's context report (one fast
             attempt per session) or the OpenCode session's newest messages. Past its land-by line a session is not
             askable without --force-context.
@@ -40,8 +41,8 @@ Which moves are open (round 1's B4 and B7, [ap:FBXR55]; PROGRAM ENGAGEMENT §3�
 ask with a live Conductor inside its land-by line, else a live worker by its id; tell, follow-up and offer only on a
 live, unsealed root, tell and offer only with a live Conductor (a follow-up with none goes through the resume);
 resume only on a live, unsealed root with no live Conductor (UNKNOWN is not none); reopen only while sealed with the
-root live. A dead Conductor (its row says running, its session is gone) closes ask, tell and offer and opens resume; so
-does a closed row whose session still idles (nobody is home: R9). Every printed command is the launcher's, checked
+root live. A dead Conductor (its row says running, its session is gone) closes ask, tell and offer and opens resume.
+Every printed command is the launcher's, checked
 against its script's own parser by test_oc_engage.py; ‹…› marks what the fork fills in. `[ap:PROG]` reaches the
 program's current Conductor (the same rule, decided again when the command runs), so it is printed only while that
 Conductor is live; every other case prints the session id.
@@ -263,18 +264,18 @@ def is_conductor(session: dict, numbers: dict) -> bool:
 
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
     """The card's Conductor. Who it is: Meta's one answer (``rules.acting_conductor`` over the program's view: the
-    newest open registry row whose session is live; UNKNOWN while an open row's backend cannot be read); never a rule
-    of engage's own. Its state on the host or the server: live_status over the NOW window; its room; the model and
-    level of its registry row, for the resume. With nobody home the newest open bound row reads gone ([ap:FBXR55]
-    B7), even while its row still says running; with no open row (every row closed), none."""
-    from engine.meta.rules import acting_conductor, backend_of, open_tenure
+    newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend cannot be read);
+    never a rule of engage's own. Its state on the host or the server: live_status over the NOW window; its room; the
+    model and level of its registry row, for the resume. With nobody home that newest bound row reads gone
+    ([ap:FBXR55] B7), even while its row still says running; with no row bound, none."""
+    from engine.meta.rules import acting_conductor, backend_of
     from oc_common import row_session_id
     if view is None:
         return {"status": "unknown", "number": None, "session": None,
                 "why": f"Meta could not answer ({view_error or 'not read'})"}
     current, why = acting_conductor(view)
-    seat = current or max((t for t in view.tenures if open_tenure(t)), key=lambda t: int(t.get("number") or 0),
-                          default=None)
+    seat = current or max((t for t in view.tenures if t.get("session")), key=lambda t: int(t.get("number") or 0),
+                          default=None)   # the row the rule examined: the newest bound
     if seat is None:
         return {"status": "none", "number": None, "session": None,
                 "why": why + (f" ({look['rows_error']})" if look.get("rows_error") else "")}
@@ -286,7 +287,7 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
         status, said = live_status(window, session, sid)
     elif why.startswith("UNKNOWN"):
         status, said = "unknown", why
-    else:   # Meta's answer decides: nobody is home, so the newest open row's session is not live
+    else:   # Meta's answer decides: nobody is home, so the newest bound row's session is not live
         status, said = live_status(window, session, sid)
         if status != "gone":
             status, said = "gone", f"its session is not live ({why})"
@@ -486,7 +487,7 @@ def moves_of(card: dict) -> list[dict]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest open registry row whose session is live; with nobody home the newest open row reads gone, even while its row says running; UNKNOWN while a backend cannot be read), its workers (Meta's members of the program, program(p).members, each read from the NOW inventory; unknown when Meta could not answer) with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
+#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest bound registry row, if its session is live, never an older row; with nobody home that row reads gone, even while it says running; UNKNOWN while its backend cannot be read), its workers (Meta's members of the program, program(p).members, each read from the NOW inventory; unknown when Meta could not answer) with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None) -> dict:

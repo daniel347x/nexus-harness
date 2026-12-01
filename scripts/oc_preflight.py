@@ -1158,7 +1158,7 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
 #   id=oc-preflight@prior_session,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The preflight's prior-session checks: the prior Conductor is Meta's one answer read now (oc_meta.program_now through rules.acting_row: the newest registry row whose session is live; UNKNOWN past a newer row whose backend cannot be read, a failure), asked idle on its own backend; then the one-active rule over every other bound row of both backends (other_busy_conductors). OpenCode down: an OpenCode row not marked stopped counts against the server.,
+#   comment=The preflight's prior-session checks: the prior Conductor is Meta's one answer read now (oc_meta.program_now through rules.acting_row: the newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend cannot be read, a failure), asked idle on its own backend; then the one-active rule over every other bound row of both backends (other_busy_conductors). OpenCode down: an OpenCode row not marked stopped counts against the server.,
 # ]
 async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
                         sessions: list[dict], status_ok: bool, status: dict) -> None:
@@ -1176,8 +1176,8 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
         if not model and bound and row_backend(bound[-1]) == "claude":
             r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
                             "(a successor presumably too: pass --model to say otherwise)")
-        # the prior Conductor is Meta's one answer, read now: the newest registry row whose session is live,
-        # UNKNOWN past a newer row whose backend cannot be read (rules.acting_row over oc_meta.program_now)
+        # the prior Conductor is Meta's one answer, read now: the newest bound registry row, if its session is live
+        # (never an older row); UNKNOWN while its backend cannot be read (rules.acting_row over oc_meta.program_now)
         import oc_meta
         from engine.meta import NoSuchProgram
         from engine.meta.rules import acting_row

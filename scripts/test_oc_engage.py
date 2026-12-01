@@ -167,21 +167,19 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     assert m["follow-up"]["command"] == m["resume"]["command"] and m["follow-up"]["first"] == "a Brief carrying his request"
 
 
-def test_a_closed_newest_row_whose_session_idles_is_nobody_home(host):
-    """R9 of [ap:IPTGJH], C3 moved onto Meta: -003 is closed (stopped) while its session still idles on the host, and
-    -002 is closed too: nobody is home, so tell and offer stay closed, ask reaches a worker by its id, and resume opens.
-    The old newest-bound rule showed -003 idle and offered to ask and tell a retired Conductor."""
+def test_a_finished_programs_last_conductor_is_reached_while_its_session_lives(host):
+    """R9 as amended ([ap:S0QDQS], Dan's ruling): -003 closed (stopped) at the program's final stop while its session
+    idles on the host is still the program's Conductor, so ask, tell and offer reach it by the root and resume stays
+    closed; never an older row, open or not (-002 open and live is not -003's stand-in)."""
     card = card_for(look(rows=[row(2, OLD, "stopped"), row(3, COND, "stopped")]), standard_window())
     c, m = card["conductor"], moves(card)
-    assert (c["status"], c["number"], c["why"]) == ("none", None, "no open registry row has a live session")
-    assert "conductor: none · no open registry row has a live session" in e.card_lines(card)
-    assert m["ask"]["command"] == f"{e.OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300"
-    assert not m["tell"]["open"] and not m["offer"]["open"] and m["resume"]["open"]
-    assert card["state"]["text"] == "running · no live Conductor"
+    assert (c["status"], c["number"], c["session"]) == ("idle", 3, COND)
+    assert m["ask"]["command"] == f'{e.OC_SH} ask "{PROG}" --max 540 --when-idle 300'
+    assert m["tell"]["open"] and m["offer"]["open"] and not m["resume"]["open"]
     both = window(session(OLD, f"{PROG}-002 · Program engagement", updated=2),
                   session(COND, f"{PROG}-003 · Program engagement", updated=9))
     live = card_for(look(rows=[row(2, OLD, "running"), row(3, COND, "stopped")]), both)
-    assert (live["conductor"]["status"], live["conductor"]["number"]) == ("idle", 2)   # the older OPEN row is home
+    assert (live["conductor"]["status"], live["conductor"]["number"]) == ("idle", 3)   # the newest bound row, never -002
 
 
 def test_a_mid_turn_conductor_is_asked_with_when_idle(host):

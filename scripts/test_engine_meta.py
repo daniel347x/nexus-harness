@@ -176,7 +176,7 @@ def test_the_authority_rows():
     f["claude"].put(card(C2, title=f"{P}-002 · Demo", archived=True))   # the newest row's session is gone
     meta.step(T0)
     view = meta.program(P)
-    assert view.kind == "full" and view.conductor["session"] == C1      # the newest LIVE row, never the newest row
+    assert view.kind == "full" and view.conductor is None    # the newest bound row's session is gone: never the older
     assert [t["number"] for t in view.tenures] == [1, 2]
     assert rules.program_of_row("[ap:STAMP1]", "[ap:ROOT01]") == "[ap:STAMP1]"
     assert rules.program_of_row(None, "[ap:ROOT01]") == "[ap:ROOT01]" and rules.program_of_row(None, "x") is None
@@ -213,7 +213,7 @@ def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot
     assert found is None and why.startswith("UNKNOWN: row -003") and view.conductor is None   # one answer (R9)
     # nothing live, nothing bound
     gone = meta_over(roots=roots, claude=[card(C2, archived=True)]).program(P, fresh=True)
-    assert rules.acting_conductor(gone) == (None, "no open registry row has a live session")
+    assert rules.acting_conductor(gone) == (None, f"the newest bound row -002 ({C2}) has no live session")
     unbound = meta_over(roots={P: {**roots[P], "registry": [{"number": 1}]}}).program(P, fresh=True)
     assert rules.acting_conductor(unbound) == (None, "no registry row is bound to a session")
 
@@ -241,40 +241,55 @@ def _claude_rows(*rows):
     return [{"number": n, "state": state, "execution": {"backend": "claude", "id": sid}} for n, sid, state in rows]
 
 
-def test_r9_a_closed_row_is_never_the_conductor_and_a_silent_backend_never_yields_an_older_row():
-    """R9 of [ap:IPTGJH] (§4 its Conductor now), applied once in Meta's own answer, so program().conductor and
-    acting_conductor agree. Engage's B7: -003 running, its session gone; -002 stopped (handed over), its session idle
-    on the host: nobody is home. The self-resume's leak: a newer bound row whose session is gone is never taken past a
-    live open row; a handover in flight names the successor once it is bound, before and after the predecessor
-    closes. A silent backend under an open row: UNKNOWN, never the older live row."""
-    def view(rows, claude=(), opencode=(), silent=()):
-        roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": rows}}
-        return meta_over(roots=roots, claude=claude, opencode=opencode, silent=silent).program(P, fresh=True)
-    idle2, idle3 = card(C2, title=f"{P}-002 · Demo"), card(C3, title=f"{P}-003 · Demo")
-    b7 = view(_claude_rows((2, C2, "stopped"), (3, C3, "running")), claude=[idle2])
-    assert b7.conductor is None and rules.acting_conductor(b7) == (None, "no open registry row has a live session")
-    assert [(t["number"], t["live"]) for t in b7.tenures] == [(2, True), (3, False)]   # -002 lives, and is history
-    leak = view(_claude_rows((2, C2, "running"), (3, C3, "running")), claude=[idle2])
-    assert rules.acting_conductor(leak) == ({"session": C2, "number": 2, "state": "idle"}, "")
-    for state in ("running", "stopped"):                            # the handover: bound, then the predecessor closed
-        assert view(_claude_rows((2, C2, state), (3, C3, "running")), claude=[idle2, idle3]).conductor["session"] == C3
-    oc4 = "ses_four0000000000000000004"
-    rows = [*_claude_rows((2, C2, "running")), {"number": 4, "state": "running",
-                                                 "execution": {"backend": "opencode", "id": oc4}}]
-    silent = view(rows, claude=[idle2], silent=("opencode",))
-    found, why = rules.acting_conductor(silent)
-    assert silent.conductor is None and found is None and why == (f"UNKNOWN: row -004 ({oc4}) is open and its opencode "
-                                                                  "backend cannot be read now")
-    closed = view([*_claude_rows((2, C2, "running")), {**rows[1], "state": "stopped"}], claude=[idle2],
-                  silent=("opencode",))
-    assert closed.conductor["session"] == C2                        # a closed row's silent backend decides nothing
+OC4 = "ses_four0000000000000000004"
+IDLE2, IDLE3 = card(C2, title=f"{P}-002 · Demo"), card(C3, title=f"{P}-003 · Demo")
+NOBODY3 = f"the newest bound row -003 ({C3}) has no live session"
+
+
+@pytest.mark.parametrize("case,rows,claude,silent,expect", [
+    # [ap:S0QDQS]'s table, row by row: (rows (number, session, state), live Claude sessions, silent backends, answer)
+    ("B7: the newest's session gone, the handed-over predecessor idles", ((2, C2, "stopped"), (3, C3, "running")),
+     (IDLE2,), (), NOBODY3),
+    ("a newest open row not live, an older open row live: never an older row", ((2, C2, "running"), (3, C3, "running")),
+     (IDLE2,), (), NOBODY3),
+    ("self-resume: the successor bound and live", ((2, C2, "running"), (3, C3, "running")), (IDLE2, IDLE3), (), C3),
+    ("self-resume: the predecessor closed, the successor live", ((2, C2, "stopped"), (3, C3, "running")),
+     (IDLE2, IDLE3), (), C3),
+    ("self-resume before the successor binds: an unbound row is no bound row", ((2, C2, "running"), (3, None, None)),
+     (IDLE2,), (), C2),
+    ("a Conductor stopped at a HALT: its row closed, its session waiting", ((3, C3, "stopped"),), (IDLE3,), (), C3),
+    ("a finished program: its last row closed at the final stop, its session idle",
+     ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2, IDLE3), (), C3),
+    ("a finished program whose last session is gone", ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2,), (), NOBODY3),
+    ("the newest bound row's backend cannot be read", ((2, C2, "running"), (4, OC4, "running")), (IDLE2,),
+     ("opencode",), f"UNKNOWN: row -004 ({OC4}), the newest bound, is on the opencode backend, which cannot be read now"),
+    ("... its row closed or not, never the older live row", ((2, C2, "running"), (4, OC4, "stopped")), (IDLE2,),
+     ("opencode",), f"UNKNOWN: row -004 ({OC4}), the newest bound, is on the opencode backend, which cannot be read now"),
+])
+def test_r9_amended_the_newest_bound_row_if_live_never_an_older_row(case, rows, claude, silent, expect):
+    """R9 as amended by [ap:S0QDQS] (§4 its Conductor now), through the real Meta (meta_over, a fresh read of both
+    backends): the newest registry row bound to a session, if its backend reports it live; never an older row; UNKNOWN
+    when that backend cannot be read; a row's closed state does not enter it, so a HALT's Conductor and a finished
+    program's last one are reached by the root. program().conductor and acting_conductor agree (one function). A
+    sealed program's none arrives with M1-seal (R8): Meta reads no completed seal into a program's status yet."""
+    registry = [{"number": n, "state": state, **({"execution": {"backend": rules.backend_of(sid), "id": sid}} if sid
+                                                 else {})} for n, sid, state in rows]
+    roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": registry}}
+    opencode = [{"id": OC4, "title": f"{P}-004 · Demo", "metadata": {"program": P}}]
+    view = meta_over(roots=roots, claude=list(claude), opencode=opencode, silent=silent).program(P, fresh=True)
+    found, why = rules.acting_conductor(view)
+    if expect.startswith(("cc-", "ses_")):
+        assert found["session"] == expect and why == "" and view.conductor["session"] == expect, case
+    else:
+        assert found is None and view.conductor is None and why == expect, case
 
 
 def test_point_3_a_conductor_turn_end_moves_the_index_without_a_registry_write():
     """Point 3 of [ap:IPTGJH]: Meta's step, recording a turn end of a program's current Conductor, decides the
     program's Conductor again by the one rule (its index row follows at once, with no registry write and no fresh
-    read); an older open row still live takes it; with every other row closed nobody is home, told once with open work."""
-    for older, expect in (("running", C1), ("stopped", None)):
+    read). Under R9 as amended ([ap:S0QDQS]) an older row never takes it, open or closed, live or not: nobody is home,
+    told once with open work."""
+    for older, expect in (("running", None), ("stopped", None)):
         meta, f, _ = build(registry=_claude_rows((1, C1, older), (2, C2, "running")), open_work=lambda p: True)
         f["claude"].put(card(C1, title=f"{P}-001 · Demo"))
         f["claude"].put(card(C2, title=f"{P}-002 · Demo", busy=True))
@@ -291,7 +306,8 @@ def test_point_3_a_conductor_turn_end_moves_the_index_without_a_registry_write()
 
 def test_current_conductor_decides_through_the_one_rule(monkeypatch):
     """C1 (``current_conductor``, the re-export the Claude host imports) reads its own sources and decides by
-    ``conductor_now``: a closed row is history, and a backend it cannot read is UNKNOWN (raised), never an older row."""
+    ``conductor_now``: the newest bound row decides, never the older -001 (live on the server), and a backend it
+    cannot read is UNKNOWN (raised)."""
     import oc_common
     rows = [{"number": 1, "state": "stopped", "opencode_session_id": "ses_old000000000000000001"},
             *_claude_rows((2, C2, "running"))]
