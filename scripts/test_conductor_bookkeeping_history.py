@@ -188,3 +188,39 @@ def test_typed_administrative_records_and_working_notes_are_not_leaves():
     got = B.derive_inputs({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"],
                            "nodes": nodes}, assignment(), {})
     assert [i["ap"] for i in got["inputs"]] == ["[ap:REAL]"]
+
+
+def test_acceptance_uses_string_targets_and_revision_fields():
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:PROG]"),
+             consolidation("[ap:FINAL]", "[ap:PROG]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL"),
+             node("[ap:FIDELITY]", "📁 Fidelity audit 1", "[ap:PROG]", None,
+                  note=block({"dispatch": {"role": "CONSOLIDATION_AUDITOR",
+                                          "target": {"ap": "[ap:FINAL]", "version": "rev 2"}}})),
+             node("[ap:AFINAL]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:PROG]",
+                  {"artifact": "Decision", "target": "[ap:FINAL]", "target_version": "rev 2", "on": "[ap:FIDELITY]"})]
+    tree = {"root": "[ap:PROG]", "nodes": nodes}
+    got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    nodes[-1]["note"] = block({"artifact": "Decision", "target": "[ap:FINAL]", "target_version": "rev 1"})
+    got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid"
+
+
+def test_coverage_preserves_row_order_and_does_not_launder_results():
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]", "[ap:R2]"]),
+             accept("[ap:P1]", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "nodes": nodes}
+    assert B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})["history_status"] == "valid"
+    nodes[3] = consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R2]", "[ap:R1]"])
+    assert B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})["history_status"] == "history_invalid"
+    # A RESULT with a target pointing at the PREFIX is activity, not its review lineage.
+    nodes[3] = consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]"])
+    nodes[2]["note"] = block({"gate_record": {"artifact": "Result", "target": "[ap:P1]"},
+                             "conductor_run": {"schema_version": 1, "program": "[ap:PROG]"}})
+    got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert next(f for f in got["frontier"] if f["prefix"])["leaves"][1]["ap"] == "[ap:R2]"

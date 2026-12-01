@@ -8,14 +8,19 @@ U1's public command adapters are added at their respective implementation gates.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import copy
+import fcntl
 import inspect
 import io
 import json
+import os
 import re
+import tempfile
+import uuid
 from collections import defaultdict
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
@@ -59,6 +64,13 @@ class BookkeepingError(Exception):
         self.code, self.step, self.outcome = code, step, outcome
 
 
+class _HandoffRequest(dict):
+    """A normal request mapping retaining the exact file text for its operation receipt."""
+    def __init__(self, value, submitted_text):
+        super().__init__(value)
+        self.submitted_text = submitted_text
+
+
 def _require(condition, message, *, code="malformed_input", step="check", outcome="failed"):
     if not condition:
         raise BookkeepingError(message, code=code, step=step, outcome=outcome)
@@ -83,6 +95,7 @@ def _unique_mapping(loader, node, deep=False):
 
 
 _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+_UniqueLoader.add_constructor("tag:yaml.org,2002:timestamp", lambda loader, node: loader.construct_scalar(node))
 
 
 def _yaml(text):
@@ -105,6 +118,7 @@ def _digest(value):
 
 def _mapping(value, where, allowed=None, required=()):
     _require(isinstance(value, dict), f"{where} must be a mapping.")
+    _require(all(isinstance(k, str) for k in value), f"{where} has a non-text schema key.")
     if allowed is not None:
         _require(not (value.keys() - allowed), f"{where} has unknown fields: {sorted(value.keys() - allowed)}.")
     _require(not (set(required) - value.keys()), f"{where} is missing fields: {sorted(set(required) - value.keys())}.")
@@ -143,7 +157,7 @@ def _record(note, key, *, required=False):
     found = []
     spans = list(FENCE.finditer(note))
     for match in spans:
-        if re.search(rf"^{re.escape(key)}\s*:", match[1], re.M):
+        if re.search(rf"\b{re.escape(key)}\s*:", match[1]):
             value = _yaml(match[1])
             if isinstance(value, dict) and key in value:
                 found.append(value[key])
@@ -296,6 +310,11 @@ def parse_return_page(note: str, page: str) -> dict:
     _require(sum(j["mode"] == "self" for j in jobs) <= 1, "A page can be only one self-mode instruction.")
     if isinstance(run["next"], list):
         _require(all(j.get("key") for j in jobs), "Every fan-out next descriptor needs its key.")
+    starts = run["start"] if isinstance(run["start"], list) else [run["start"]] if run["start"] is not None else []
+    for start in starts:
+        _mapping(start, "start", {"command", "argv", "job"}, {"command", "argv"})
+        _require(start["command"] in COMMANDS, "start.command must be one of the six U1 commands.")
+        _strings(start["argv"], "start.argv")
     header = note[:headings[0][2]]
     dispatch = _record(header, "dispatch")
     if any(j["mode"] == "self" and j["form"] == "full" for j in jobs):
@@ -361,7 +380,7 @@ def parse_handoff_file(text: str, program: str) -> dict:
     if request["occasion"] in ("work_complete", "seal"):
         _require(("report" in card) != ("no_report" in card), "A done card needs exactly one of report or no_report.")
     _json(request)
-    return copy.deepcopy(request)
+    return _HandoffRequest(copy.deepcopy(request), text)
 
 
 # @beacon[
@@ -483,6 +502,8 @@ class _Tree:
         raise BookkeepingError("The assignment scope is outside this program.", code="history_unreadable")
 
     def administrative(self, node):
+        if str(self.gate(node).get("artifact", "")).lower() in ("result", "consolidation", "decision", "verdict"):
+            return False  # An administrative type never launders an execution record.
         for key in ("conductor_report", "program_seal", "conductor_log", "conductor_run", "conductor_return"):
             value = _record(node["note"], key)
             if isinstance(value, dict) and value.get("program"):
@@ -502,7 +523,7 @@ class _Tree:
                     visit(node)
                 elif re.search(r"📁\s*Working notes|🧾\s*Running account", name) or self.administrative(node):
                     continue
-                elif self.is_scope(node) or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)|📁\s*(?:Audit|Consensus)", name):
+                elif self.is_scope(node) or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)|📁\s*(?:(?:Fidelity\s+)?[Aa]udit|Consensus)", name):
                     out.append(node)
                 elif "⚖️" in name and "DECISION" in name and not re.search(
                     r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I):
@@ -522,19 +543,24 @@ class _Tree:
         gate = self.consolidation(node)
         return bool(gate and str(gate.get("status", "")).lower() == "accepted")
 
-    def lineage(self, node, consolidation):
+    def lineage(self, node, consolidation, seen=()):
         gate = self.gate(node)
-        target = gate.get("on") or gate.get("target") or {}
-        target = target.get("ap") if isinstance(target, dict) else target
-        if not target:
-            target = (_record(node["note"], "dispatch") or {}).get("target", {})
+        dispatch = _record(node["note"], "dispatch") or {}
+        review = bool(re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I) or
+                      dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
+        if not review or node["id"] in seen:
+            return False
+        for target in (gate.get("on"), gate.get("target"), dispatch.get("target")):
             target = target.get("ap") if isinstance(target, dict) else target
-        if not target:
-            return False
-        try:
-            return self.resolve(target)["id"] == consolidation["id"]
-        except BookkeepingError:
-            return False
+            if not target:
+                continue
+            try:
+                other = self.resolve(target)
+                if other["id"] == consolidation["id"] or self.lineage(other, consolidation, (*seen, node["id"])):
+                    return True
+            except BookkeepingError:
+                pass
+        return False
 
     def result(self, node):
         return bool(re.search(r"⚖️.*RESULT", node["title"]))
@@ -578,6 +604,8 @@ class _History:
                 prior_gate = self.t.consolidation(prior) or {}
                 if not self.t.accepted(prior) or prior_gate.get("kind") != "PREFIX":
                     self.invalid(scope, "An absorption does not name an accepted PREFIX.")
+                if self.t.resolve((prior_gate.get("covers") or {}).get("scope"))["id"] != scope["id"]:
+                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.")
                 covered.add(prior["id"])
                 covered |= self.coverage(prior, scope, (*stack, node["id"]))
         except BookkeepingError as error:
@@ -634,6 +662,13 @@ class _History:
         activity = [n for n in rows if not self.t.consolidation(n) and
                     not any(self.t.lineage(n, c) for c in all_consolidations)]
         activity_ids = [n["id"] for n in activity]
+        try:
+            direct = [self.t.resolve(h)["id"] for h in gate.get("covers", {}).get("rows", [])]
+            positions = [activity_ids.index(identifier) for identifier in direct if identifier in activity_ids]
+            if positions != sorted(set(positions)):
+                self.invalid(scope, "covers.rows does not preserve activity chronology.")
+        except BookkeepingError as error:
+            self.invalid(scope, str(error))
         named = [i for i, identifier in enumerate(activity_ids) if identifier in covered]
         if named and not set(activity_ids[:max(named) + 1]).issubset(covered):
             self.invalid(scope, "The covers span skips an activity row.")
@@ -653,7 +688,7 @@ class _History:
                     evidence.append(self.t.resolve(handle))
                 except BookkeepingError:
                     pass
-            if not any(self.exit_witness(e, scope) for e in evidence):
+            if not any(self.t.below(e, scope) and self.exit_witness(e, scope) for e in evidence):
                 self.invalid(scope, "A FINAL has no exit witness for its scope.")
             at = rows.index(node)
             if any(n in activity for n in rows[at + 1:]):
@@ -664,9 +699,13 @@ class _History:
                 accepted = self.t.resolve(decision)
                 if not self.t.lineage(accepted, node):
                     self.invalid(scope, "The acceptance DECISION targets another consolidation.")
-                target = self.t.gate(accepted).get("target") or {}
-                actual = target.get("version") or self.t.gate(accepted).get("target_version")
-                if actual and str(actual) != f"rev {gate.get('rev')}":
+                decision_gate = self.t.gate(accepted)
+                target = decision_gate.get("target") or {}
+                actual = (target.get("version") if isinstance(target, dict) else None) or decision_gate.get("target_version")
+                if actual is None:
+                    stated = re.search(r"@\s*(rev\s+\d+)", accepted["title"])
+                    actual = stated[1] if stated else None
+                if str(actual) != f"rev {gate.get('rev')}":
                     self.invalid(scope, "The acceptance DECISION cites a different rev.")
             except BookkeepingError:
                 self.invalid(scope, "An accepted SYNTHESIZE has no acceptance DECISION.")
@@ -683,7 +722,7 @@ class _History:
                         final = self.final(row)
                         expected += [i["ap"] for i in self.reads(final, row)] if final else []
                 for prior in gate.get("covers", {}).get("absorbs", []):
-                    expected.insert(0, self.t.ref(self.t.resolve(prior)))
+                    expected[0:0] = [i["ap"] for i in self.reads(self.t.resolve(prior), scope)]
                 actual = [i.get("ap") if isinstance(i, dict) else i for i in gate.get("reads", [])]
                 if actual != expected:
                     self.invalid(scope, "A SELECT omits, chooses or reorders a normalized leaf.")
@@ -862,7 +901,7 @@ def _document(note, key):
     if not candidates:
         candidates = [(note, 0)]
     for body, offset in candidates:
-        if not re.search(rf"^{re.escape(key)}\s*:", body, re.M):
+        if not re.search(rf"\b{re.escape(key)}\s*:", body):
             continue
         _yaml(body)
         root = yaml.compose(body)
@@ -968,6 +1007,12 @@ def _state_edits(state, changes, removals=()):
     return edits, note
 
 
+# @beacon[
+#   id=conductor-bookkeeping@state_adapter,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Select canonical full state through state_record or the existing quick-policy home and retain the exact note and owned source window for targeted edits.,
+# ]
 def state_adapter(root, nodes):
     """Select the existing state owner and retain its exact note/window for later edits."""
     from oc_common import quick_policy
@@ -982,6 +1027,7 @@ def state_adapter(root, nodes):
                  record["error"] or "No canonical ConductorState was found.", code="state_invalid")
         key, node, value, kind = "conductor_state", record["node"], record["state"], "full"
         _record(node["note"], key, required=True)
+    value = _record(node["note"], key, required=True)
     body, offset, key_node, value_node = _document(node["note"], key)
     start = offset + body.rfind("\n", 0, key_node.start_mark.index) + 1
     end = offset + value_node.end_mark.index
@@ -993,6 +1039,12 @@ def state_adapter(root, nodes):
             "basis": "quick_state source window UTF-8" if quick else "ConductorState note UTF-8"}
 
 
+# @beacon[
+#   id=conductor-bookkeeping@tidy_inventory,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Inventory all live classified lines and exact unclassified legacy fields by content digest; print every entry without inferring retirement or imposing a size cap.,
+# ]
 def tidy_inventory(state):
     """Inventory every classified entry and exact unclassified legacy field, without pruning."""
     value, items = state["value"], {}
@@ -1027,6 +1079,29 @@ def tidy_inventory(state):
                 for identifier, item in items.items()]}
 
 
+def _assignment_source(state, socket, fallback):
+    body, offset, _, mapping = _document(state["note"], state["key"])
+    for key, value in mapping.value:
+        if key.value != "in_flight" or not isinstance(value, yaml.SequenceNode):
+            continue
+        for row in value.value:
+            if not isinstance(row, yaml.MappingNode):
+                continue
+            if any(k.value == "socket" and v.value == socket for k, v in row.value):
+                start = body.rfind("\n", 0, row.start_mark.index) + 1
+                end = row.end_mark.index - row.end_mark.column
+                if end <= start:
+                    end = row.end_mark.index
+                return state["note"][offset + start:offset + end]
+    return yaml.safe_dump(fallback, allow_unicode=True, sort_keys=False)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@project_state,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Plan explicit Now memory and tidy dispositions while preserving unknown fields and unreviewed arrivals; retain exact prior facts for the frozen log before any replacement or removal.,
+# ]
 def project_state(state, change=None, *, returned=(), tidy=None, now=None):
     """Plan explicit changes, retaining prior replaced/retired content for copy-before-remove."""
     change = change or {}
@@ -1095,7 +1170,7 @@ def project_state(state, change=None, *, returned=(), tidy=None, now=None):
             row = matches[0]
             if item["disposition"] == "resolved":
                 retired.append({"class": "assignment", "id": item["socket"], "source": state["handle"],
-                                "content": yaml.safe_dump(row, allow_unicode=True, sort_keys=False),
+                                "content": _assignment_source(state, item["socket"], row),
                                 "reason": "The Conductor resolved the assignment.", "retirement_source": item["socket"]})
                 rows.remove(row)
             else:
@@ -1243,6 +1318,8 @@ def _home_check(parsed, page_name, jobs, tree):
     if not needs_home:
         return
     run, t = parsed["run"], _Tree(tree)
+    _require(_ordinary(page_name) == f"Conductor return · {run['id']}",
+             "§6.1: HOME is the ordinary Conductor return page named for this operation.")
     typed = _record(parsed["header"], "conductor_return", required=True)
     _require(typed.get("schema_version") == 1 and typed.get("operation") == run["id"] and
              t.resolve(typed.get("program"))["id"] == t.root["id"],
@@ -1396,7 +1473,9 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     """Read-only hand-over projection; later execution retains the existing launch owner."""
-    request = parse_handoff_file(yaml.safe_dump({"handoff_request": request}, sort_keys=False), program)
+    submitted_text = getattr(request, "submitted_text", None) or yaml.safe_dump(
+        {"handoff_request": dict(request)}, sort_keys=False)
+    request = parse_handoff_file(submitted_text, program)
     context = await _context(program, runtime)
     for handle in request.get("next_reads", []):
         await _resolve_reference(runtime, handle, context["tree"])
@@ -1419,10 +1498,690 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     after_state = state_adapter({**context["root"], "note": state_plan["note_after"]}, context["tree"]["nodes"]) if state["kind"] == "quick" else {
         "bytes": len(state_plan["note_after"].encode("utf-8"))}
     _card_preflight(request["card"], kind=state["kind"], occasion=request["occasion"])
-    return {"kind": "handoff", "program": program, "input": request, "context": context, "state": state,
+    return {"kind": "handoff", "program": program, "input": request, "submitted_text": submitted_text,
+            "context": context, "state": state,
             "state_plan": state_plan, "handoff": handoff, "report": copy.deepcopy(request["report"]),
             "sizes": {"state": {"handle": state["handle"], "basis": state["basis"],
                                 "bytes_before_tidy": state["bytes"], "bytes_after_tidy": after_state["bytes"],
                                 "after_basis": "projected"}, "open_unit_prefixes": []},
             "steps": ["export", "log and tidy", "write the baton", "check records", "file the account",
                       "link HTML", "freeze", "seat the successor", "record successor", "card"]}
+
+
+def _journal_values(value):
+    """Historical YAML clocks serialize as their lexical ISO facts, not Python objects."""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: _journal_values(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_journal_values(v) for v in value]
+    return value
+
+
+def _atomic_json(path, value):
+    """Publish one durable JSON value and verify the bytes that became visible."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (_json(_journal_values(value)) + "\n").encode("utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        _require(path.read_bytes() == payload, f"The atomic readback of {path} differs.",
+                 code="journal_readback", step="receipt", outcome="unknown")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@asynccontextmanager
+async def _file_lock(path):
+    """A real local flock, acquired off the event loop so duplicate callers can join."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("a+b")
+    task = asyncio.create_task(asyncio.to_thread(fcntl.flock, stream.fileno(), fcntl.LOCK_EX))
+    try:
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            # Do not close or orphan a descriptor while its thread can still acquire it.
+            await task
+            raise
+        yield
+    finally:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        stream.close()
+
+
+# @beacon[
+#   id=conductor-bookkeeping@OperationJournal,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Keep one atomically published input and effect journal per stable operation identity with real local execution and program mutation locks; waits do not become another registry or effect identity.,
+# ]
+class OperationJournal:
+    """Durable evidence for one operation, never another Conductor or session registry."""
+    def __init__(self, plan, *, directory=None):
+        self.plan = copy.deepcopy(plan)
+        self.requested_max_s = plan.get("max_s")
+        root = plan["context"]["root"]
+        program_uuid = root["id"]
+        self.program = root.get("ap_id") or plan["program"]
+        if plan["kind"] == "step":
+            instruction = _Tree(plan["context"]["tree"]).resolve(plan["page"])["id"]
+            operation = plan["input"]["run"]["id"]
+            submitted = plan["input"]["note"]
+        else:
+            instruction = plan["input"]["session_number"]
+            operation = plan["input"]["id"]
+            submitted = plan.get("submitted_text") or yaml.safe_dump({"handoff_request": plan["input"]}, sort_keys=False)
+        self.identity = [program_uuid, instruction, operation]
+        self.operation, self.input_sha256 = operation, _digest(submitted)
+        self.submitted = submitted
+        core = re.search(r"\[ap:([A-Za-z0-9]+)\]", self.program)
+        core = core[1] if core else _digest(program_uuid)
+        base = Path(directory) if directory is not None else Path.home() / ".local/state/opencode-companion/conductor-bookkeeping"
+        self.program_directory = base / core
+        self.directory = self.program_directory / _digest(self.identity)
+        self.input_path = self.directory / "input.json"
+        self.journal_path = self.directory / "journal.json"
+        self.process_log = self.directory / "process.log"
+        self.observation_file = self.program_directory / "returns.jsonl"
+        self.data, self._owner, self._depth = None, None, 0
+
+    @asynccontextmanager
+    async def executing(self):
+        """Join the same operation, including an already-running invocation's wait."""
+        task = asyncio.current_task()
+        if self._owner is task:
+            self._depth += 1
+            try:
+                yield self
+            finally:
+                self._depth -= 1
+            return
+        async with _file_lock(self.directory / "execution.lock"):
+            self._owner, self._depth = task, 1
+            try:
+                if self.journal_path.exists():
+                    self.data = json.loads(self.journal_path.read_text(encoding="utf-8"))
+                yield self
+            finally:
+                self._owner, self._depth = None, 0
+
+    @asynccontextmanager
+    async def mutating_program(self):
+        """Keep the program mutation section short; a native wait never belongs here."""
+        async with _file_lock(self.program_directory / "mutation.lock"):
+            yield self
+
+    def initialize(self):
+        """Persist the exact accepted input before the first external effect."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if self.input_path.exists():
+            saved = json.loads(self.input_path.read_text(encoding="utf-8"))
+            _require(saved["identity"] == self.identity, "The operation journal has a different identity.",
+                     code="input_conflict", step="receipt")
+            current_sha256 = self.input_sha256
+            self.input_sha256 = saved["input_sha256"]
+            self.plan, self.submitted = saved["plan"], saved["submitted"]
+        else:
+            current_sha256 = self.input_sha256
+            _atomic_json(self.input_path, {"identity": self.identity, "input_sha256": self.input_sha256,
+                                           "submitted": self.submitted, "plan": self.plan})
+        if self.journal_path.exists():
+            self.data = json.loads(self.journal_path.read_text(encoding="utf-8"))
+        else:
+            self.data = {
+                "schema_version": 1, "identity": self.identity, "operation": self.operation,
+                "kind": self.plan["kind"], "program": self.program, "instruction": self.plan.get("page"),
+                "input_sha256": self.input_sha256, "journal": str(self.journal_path),
+                "outcome": "in progress", "steps": {}, "effects": {}, "produce": {},
+                "next": "Publish the operation receipt; no native work has started.",
+            }
+            self.save()
+        self.process_log.touch(exist_ok=True)
+        if current_sha256 != self.input_sha256:
+            self.data["input_observation"] = {
+                "current_sha256": current_sha256, "stored_sha256": self.input_sha256,
+                "basis": "The same operation resumes its stored submitted snapshot, not the later live page.",
+            }
+            self.save()
+        return self.data
+
+    def save(self):
+        _atomic_json(self.journal_path, self.data)
+
+    def step(self, name, status, *, next_step=None):
+        self.data["steps"].setdefault(name, {"effects": []})["status"] = status
+        if status == "in progress":
+            self.data["current_step"] = name
+        elif self.data.get("current_step") == name:
+            self.data.pop("current_step")
+        if next_step is not None:
+            self.data["next"] = next_step
+        self.save()
+
+    def failure(self, name, outcome, message):
+        self.data.setdefault("pending", {})[name] = {"outcome": outcome, "message": message}
+        self.data["outcome"] = "unknown" if any(p["outcome"] == "unknown" for p in self.data["pending"].values()) else "failed"
+        self.data["next"] = f"Reconcile {name}: {message}"
+        self.save()
+
+    def recovered(self, name):
+        pending = self.data.get("pending", {})
+        if name in pending:
+            pending.pop(name)
+            self.data["outcome"] = ("unknown" if any(p["outcome"] == "unknown" for p in pending.values()) else
+                                    "failed" if pending else "in progress")
+            if not pending:
+                self.data["next"] = "The uncertain effect is reconciled; continue the stored operation."
+            self.save()
+
+    def summary(self):
+        """The citable projection omits only its own recursive publication machinery."""
+        effects = []
+        for name, effect in self.data["effects"].items():
+            if name.startswith("receipt publication"):
+                continue
+            effects.append({
+                "name": name, "status": effect["status"], "family": effect["family"], "verb": effect["verb"],
+                "invocation_id": effect["invocation_id"], "target": effect.get("target"),
+                "result": effect.get("result"), "readback": effect.get("readback"), "error": effect.get("error"),
+                "witness": effect.get("witness"),
+            })
+        by_name = {effect["name"]: effect for effect in effects}
+        return {
+            "schema_version": 1, "operation": self.operation, "kind": self.plan["kind"], "program": self.program,
+            "instruction": self.plan.get("page"), "input_sha256": self.input_sha256, "journal": str(self.journal_path),
+            "outcome": self.data["outcome"], "steps": [
+                {"name": name, "status": value["status"], "effects": [
+                    by_name[e] for e in value.get("effects", []) if e in by_name]}
+                for name, value in self.data["steps"].items()],
+            "effects": effects, "produce": copy.deepcopy(self.data["produce"]), "next": self.data["next"],
+            "pending": copy.deepcopy(self.data.get("pending", {})),
+        }
+
+
+def _reply(value):
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    from oc_common import note_json
+    parsed = note_json(value) if isinstance(value, str) else None
+    _require(isinstance(parsed, dict), "The Workflowy acknowledgement is unreadable.",
+             code="acknowledgement_unknown", step="effect", outcome="unknown")
+    return parsed
+
+
+async def _checkpoint(runtime, boundary, name, journal):
+    hook = getattr(runtime, "checkpoint", None)
+    if hook:
+        await _await(hook(boundary, name, journal))
+
+
+# @beacon[
+#   id=conductor-bookkeeping@keyed_effect,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Persist each Workflowy effect intent key acknowledgement and readback; resume applied effects without resending and reconcile unknown writes without a replacement capture or blind legacy replay.,
+# ]
+async def keyed_effect(journal, name, *, runtime, family, verb, params, witness=None, reconcile=None, verify=None):
+    """One resumable Workflowy effect; a receipt never turns uncertainty into success."""
+    async with journal.executing():
+        journal.initialize()
+        effects = journal.data["effects"]
+        effect = effects.get(name)
+        if effect and effect["status"] == "completed":
+            return copy.deepcopy(effect)
+        if effect is None:
+            await _checkpoint(runtime, "before intent", name, journal)
+            key = "nxi1-" + str(uuid.uuid5(uuid.NAMESPACE_URL, _digest(journal.identity) + "/" + name))
+            effect = effects[name] = {
+                "family": family, "verb": verb, "params": copy.deepcopy(params),
+                "witness": copy.deepcopy(witness), "invocation_id": key, "status": "in progress",
+                "keyed": bool(getattr(runtime.wf, "_invocation_capable", False)),
+            }
+            step = journal.data.get("current_step") or "receipt"
+            effect["step"] = step
+            row = journal.data["steps"].setdefault(step, {"status": "in progress", "effects": []})
+            row["effects"].append(name)
+            journal.save()
+            await _checkpoint(runtime, "after intent", name, journal)
+            resumed = False
+        else:
+            _require((effect["family"], effect["verb"], effect["params"]) == (family, verb, params),
+                     f"The stored effect {name} has a different request.", code="effect_conflict", step=name)
+            resumed = True
+        if effect.get("invalid_acknowledgement"):
+            raise BookkeepingError(f"The {name} acknowledgement was invalid; reconcile that exact invocation.",
+                                   code="invalid_acknowledgement", step=name, outcome="unknown")
+        if effect["status"] == "failed":
+            raise BookkeepingError(f"The {name} effect failed: {effect.get('error')}",
+                                   code="effect_failed", step=name, outcome="failed")
+        if resumed and effect["status"] != "applied" and reconcile:
+            proof = await _await(reconcile(effect))
+            if proof:
+                effect.update(proof, status="completed", reconciled=True)
+                journal.save()
+                journal.recovered(name)
+                return copy.deepcopy(effect)
+        if effect["status"] != "applied":
+            if resumed and not (effect["keyed"] and getattr(runtime.wf, "_invocation_capable", False)):
+                effect.update(status="unknown", error="The prior effect may have run; invocation recovery is unavailable.")
+                journal.save()
+                journal.failure(name, "unknown", effect["error"])
+                raise BookkeepingError(effect["error"], code="effect_unknown", step=name, outcome="unknown")
+            try:
+                await _checkpoint(runtime, "before call", name, journal)
+                reply = _reply(await runtime.wf.call(family, verb, copy.deepcopy(params),
+                                                    invocation_id=effect["invocation_id"]))
+                await _checkpoint(runtime, "after call", name, journal)
+            except Exception as error:
+                effect.update(status="unknown", error=str(error))
+                journal.save()
+                journal.failure(name, "unknown", str(error))
+                raise BookkeepingError(f"The {name} reply is unknown: {error}",
+                                       code="effect_unknown", step=name, outcome="unknown") from error
+            if reply.get("success") is not True or reply.get("error"):
+                error = reply.get("error") or {"message": "No positive acknowledgement."}
+                unknown = error.get("code") in ("upstream_outcome_unknown", "invocation_key_conflict") or error.get("outcome") == "unknown"
+                effect.update(result=reply, error=error, status="unknown" if unknown else "failed")
+                journal.save()
+                journal.failure(name, "unknown" if unknown else "failed", str(error))
+                raise BookkeepingError(f"The {name} effect was not acknowledged: {error}", code=error.get("code", "effect_failed"),
+                                       step=name, outcome="unknown" if unknown else "failed")
+            effect.update(result=reply, status="applied")
+            journal.save()
+            await _checkpoint(runtime, "after acknowledgement", name, journal)
+        try:
+            proof = await _await(verify(effect)) if verify else {}
+        except BookkeepingError as error:
+            effect.update(status="unknown" if error.outcome == "unknown" else "failed", error=str(error))
+            if error.code == "invalid_acknowledgement":
+                effect["invalid_acknowledgement"] = True
+            journal.save()
+            journal.failure(name, error.outcome, str(error))
+            raise
+        if proof:
+            effect.update(proof)
+        await _checkpoint(runtime, "after verification", name, journal)
+        effect.update(status="completed", error=None)
+        journal.save()
+        journal.recovered(name)
+        await _checkpoint(runtime, "after completion", name, journal)
+        return copy.deepcopy(effect)
+
+
+def _capture_target(reply):
+    """The one created root's AP identity, through the established acknowledgement shapes."""
+    if isinstance(reply, dict):
+        if isinstance(reply.get("ap_id"), str) and HANDLE.fullmatch(reply["ap_id"]):
+            return reply["ap_id"]
+        for key in ("node", "point", "created", "detail", "data", "nodes", "roots", "results"):
+            value = reply.get(key)
+            if isinstance(value, dict):
+                found = _capture_target(value)
+                if found:
+                    return found
+            elif isinstance(value, list) and len(value) == 1:
+                found = _capture_target(value[0])
+                if found:
+                    return found
+        for key in ("node_id", "uuid", "id"):
+            if isinstance(reply.get(key), str) and HANDLE.fullmatch(reply[key]):
+                return reply[key]
+    return None
+
+
+def _ordinary(name):
+    from oc_archive_inventory import inventory_row
+    name = re.sub(r"^\[name: not editable\]\s*", "", name)
+    return inventory_row({"id": "name", "name": name, "note": ""})["title"]
+
+
+# @beacon[
+#   id=conductor-bookkeeping@capture_artifact,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Capture and read back one artifact with a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement.,
+# ]
+async def capture_artifact(journal, name, *, runtime, parent, title, content, tags=()):
+    """One AP capture, with an exact-content/create-identity recovery witness."""
+    params = {"parent_handle": parent, "name": title, "content": content, "ap_id": "auto", "tags": list(tags)}
+    witness = {"parent": parent, "title": title, "content_sha256": _digest(content)}
+
+    async def verify(effect):
+        target = effect.get("target") or _capture_target(effect.get("result"))
+        _require(target, "The capture acknowledgement names no single created AP.",
+                 code="capture_unknown", step=name, outcome="unknown")
+        actual_name, actual_note = await runtime.wf.read_note(target)
+        _require(actual_note == content and _ordinary(actual_name) == _ordinary(title),
+                 "The captured artifact's readback differs from its submitted content.",
+                 code="capture_readback", step=name, outcome="unknown")
+        return {"target": target, "readback": {"name": actual_name, "note_sha256": _digest(actual_note)}}
+
+    async def reconcile(effect):
+        if effect.get("target"):
+            return await verify(effect)
+        children = getattr(runtime, "children", None)
+        if children is None:
+            return None
+        candidates = [row for row in await _await(children(parent))
+                      if row.get("note") == content and _ordinary(row.get("name", "")) == _ordinary(title)]
+        if len(candidates) != 1:
+            return None
+        target = candidates[0].get("ap_id") or candidates[0].get("id") or candidates[0].get("uuid")
+        return {"target": target, "readback": {"name": candidates[0]["name"], "note_sha256": _digest(content)},
+                "reconciliation": "A unique parent, title and exact-content witness proves the capture."}
+
+    effect = await keyed_effect(journal, name, runtime=runtime, family="anchor", verb="point.capture", params=params,
+                                witness=witness, reconcile=reconcile, verify=verify)
+    return effect["target"]
+
+
+def _single_edit_ack(reply, name):
+    edits = reply.get("edit_results")
+    _require(reply.get("success") is True and reply.get("edits_applied") == 1 and
+             isinstance(edits, list) and len(edits) == 1 and edits[0].get("matched") is True and
+             edits[0].get("replacement_count", 1) == 1,
+             f"The {name} acknowledgement must report one applied edit and one matched edit.",
+             code="invalid_acknowledgement", step=name, outcome="unknown")
+
+
+def _after_witness(note, search, replacement):
+    return bool(replacement and note.count(replacement) == 1 and
+                note.replace(replacement, "", 1).count(search) == 0)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@exact_edit,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Use a fresh live note for one exact search replacement requiring one applied matched edit and intended readback; preserve disjoint text and retain conflicts or bad acknowledgements without a broad repair.,
+# ]
+async def exact_edit(journal, name, *, runtime, target, search, replacement):
+    """Apply exactly one owned edit and read it back; never dump a parsed root."""
+    async with journal.executing():
+        journal.initialize()
+        stored = journal.data["effects"].get(name)
+        if stored and stored["status"] == "completed":
+            return copy.deepcopy(stored)
+        _, note = await runtime.wf.read_note(target)
+        if stored is None:
+            _require(bool(search) and note.count(search) == 1, f"The {name} source does not have one exact match.",
+                     code="state_conflict", step=name)
+            after = note.replace(search, replacement, 1)
+            witness = {"before": search, "after": replacement, "note_before_sha256": _digest(note),
+                       "note_after_sha256": _digest(after)}
+        else:
+            witness = stored["witness"]
+        params = {"node_handle": target, "note_search": search, "note_replace": replacement,
+                  "replace_all": False, "diff": "none"}
+
+        async def reconcile(effect):
+            _, live = await runtime.wf.read_note(target)
+            if _digest(live) == witness["note_after_sha256"] or _after_witness(live, search, replacement):
+                return {"target": target, "readback": {"note_sha256": _digest(live)},
+                        "reconciliation": "The intended exact after-state is present; no write was repeated."}
+            _require(live.count(search) == 1, f"The {name} source changed; neither exact before nor after is proven.",
+                     code="state_conflict", step=name, outcome="unknown")
+            return None
+
+        async def verify(effect):
+            _single_edit_ack(effect["result"], name)
+            _, live = await runtime.wf.read_note(target)
+            _require(_digest(live) == witness["note_after_sha256"] or _after_witness(live, search, replacement),
+                     f"The {name} readback does not show the intended exact edit.",
+                     code="state_readback", step=name, outcome="unknown")
+            return {"target": target, "readback": {"note_sha256": _digest(live)}}
+
+        return await keyed_effect(journal, name, runtime=runtime, family="node", verb="edit", params=params,
+                                  witness=witness, reconcile=reconcile, verify=verify)
+
+
+async def _freeze_artifact(journal, name, *, runtime, target, source):
+    params = {"handles": [target], "basis": "write_once", "basis_ref": source,
+              "by": "Conductor bookkeeping"}
+
+    async def verify(effect):
+        reply = effect["result"]
+        detail = reply.get("detail", reply)
+        _require(not detail.get("refused") and bool(detail.get("frozen")),
+                 "The log freeze was not acknowledged.", code="freeze_refused", step=name, outcome="unknown")
+        return {"target": target, "readback": {"frozen": copy.deepcopy(detail["frozen"])}}
+
+    async def reconcile(effect):
+        reply = _reply(await runtime.wf.call("node", "freeze.status", {"handle": target}))
+        detail = reply.get("detail", reply)
+        roots = detail.get("frozen_roots") or []
+        if len(roots) == 1 and not roots[0].get("contested"):
+            return {"target": target, "readback": {"frozen": roots},
+                    "reconciliation": "The existing freeze owner reports the log frozen and uncontested."}
+        return None
+
+    return await keyed_effect(journal, name, runtime=runtime, family="node", verb="freeze", params=params,
+                              witness={"target": target, "basis": "write_once"}, reconcile=reconcile, verify=verify)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@log_note,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Compose the new write-once log from source pointers whole retired bytes and the previous log link; earlier history pointers survive without rewriting an old page.,
+# ]
+def log_note(plan, journal, *, basis=None):
+    """Write-once log content, keeping sole-home prior bytes rather than a new synopsis."""
+    before = basis if basis is not None else plan["state_plan"]["before"]
+    source = plan.get("page") or plan["state"]["handle"]
+    header = {
+        "schema_version": 1, "program": journal.program, "operation": journal.operation,
+        "previous": before.get("log_head"), "source": source,
+        "state_version_before": before.get("version", 0),
+        "recorded_at": plan["state_plan"]["after"]["updated"],
+    }
+    text = _fenced({"conductor_log": header}) + f"\nRecord source: {source}\n"
+    if not before.get("log_head"):
+        prior = {key: value for key, value in before.items() if re.search(r"history|log", key, re.I) and value}
+        if prior:
+            text += "\n## Earlier history pointers\n\n" + _fenced(prior)
+    for item in plan["state_plan"]["retired"]:
+        text += (
+            f"\n## Retired {item['class']} · {item['id']}\n\n"
+            f"Source: {item['source']}\n\nRetirement: {item['reason']}\n\n"
+            f"Retirement source: {item.get('retirement_source', source)}\n\n"
+            "Exact prior content:\n\n~~~~text\n" + item["content"] + "\n~~~~\n"
+        )
+    return text
+
+
+def _receipt_note(journal):
+    text = _fenced({"conductor_run": journal.summary()})
+    text += "\n## Submitted input\n\n~~~~markdown\n" + journal.submitted + "\n~~~~\n"
+    request = journal.plan["input"]
+    classes = request["run"].get("state", {}) if journal.plan["kind"] == "step" else request.get("tidy", {})
+    return text + "\n## Submitted classifications\n\n" + _fenced({"classified": classes})
+
+
+# @beacon[
+#   id=conductor-bookkeeping@publish_receipt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Publish one citable administrative receipt beneath the submitted page or live state; preserve the exact input snapshot and update only its current receipt block with honest local progress.,
+# ]
+async def publish_receipt(journal, *, runtime, create_only=False):
+    """A failed publication leaves local evidence; it is never reported as a published AP."""
+    async with journal.executing():
+        journal.initialize()
+        parent = journal.plan.get("page") or journal.plan["state"]["handle"]
+        receipt = journal.data["produce"].get("receipt")
+        if not receipt:
+            # The submitted snapshot is immutable, even if a worker later fills its page.
+            capture = journal.data["effects"].get("receipt capture")
+            content = capture["params"]["content"] if capture else _receipt_note(journal)
+            receipt = await capture_artifact(journal, "receipt capture", runtime=runtime, parent=parent,
+                                             title=f"Conductor run · {journal.operation}", content=content)
+            journal.data["produce"]["receipt"] = receipt
+            journal.data["steps"].get("receipt", {})["status"] = "completed"
+            journal.save()
+        if create_only:
+            return receipt
+        _, note = await runtime.wf.read_note(receipt)
+        matches = [m for m in FENCE.finditer(note) if re.search(r"^conductor_run:", m[1], re.M)]
+        _require(len(matches) == 1, "The citable receipt block is missing or ambiguous.",
+                 code="receipt_conflict", step="receipt", outcome="unknown")
+        replacement = _fenced({"conductor_run": journal.summary()}).rstrip("\n")
+        old = matches[0].group()
+        if old != replacement:
+            base = "receipt publication"
+            name = base if base not in journal.data["effects"] else base + ": " + _digest(replacement)
+            # A pending publication retains its exact stored request and stable key.
+            pending = next((n for n, e in journal.data["effects"].items()
+                            if n.startswith(base) and e["status"] != "completed"), None)
+            if pending:
+                name = pending
+                params = journal.data["effects"][name]["params"]
+                old, replacement = params["note_search"], params["note_replace"]
+            await exact_edit(journal, name, runtime=runtime, target=receipt, search=old, replacement=replacement)
+        return receipt
+
+
+def _projection_changes(state, planned):
+    before, after = planned["state_plan"]["before"], planned["state_plan"]["after"]
+    changes = {k: copy.deepcopy(v) for k, v in after.items() if k not in before or before[k] != v}
+    removals = list(before.keys() - after.keys())
+    for field in set(changes) | set(removals):
+        if field in ("version", "updated"):
+            continue
+        current = state["value"].get(field)
+        prepared = planned["state_plan"].get("before_start", {})
+        _require(current == before.get(field) or current == after.get(field) or current == prepared.get(field),
+                 f"The live owned field {field} changed after the plan; preserve it and reconcile.",
+                 code="state_conflict", step="record and retire", outcome="unknown")
+    changes["version"] = int(state["value"].get("version", 0)) + 1
+    return changes, removals
+
+
+def _state_title(name, value):
+    title = _ordinary(name)
+    if re.search(r"\bv\d+\b", title):
+        title = re.sub(r"\bv\d+\b", f"v{value['version']}", title, count=1)
+    else:
+        title = title.replace("ConductorState", f"ConductorState · v{value['version']}", 1)
+    if value.get("stage"):
+        title = re.sub(r"(\bv\d+\s*·\s*)[^·]+(?=·)", lambda m: m[1] + value["stage"] + " ", title, count=1)
+    title = re.sub(r"in flight:\s*\d+", f"in flight: {len(value.get('in_flight', []))}", title)
+    halt = value.get("pending_halt")
+    halt = halt.get("flag", "—") if isinstance(halt, dict) else halt or "—"
+    title = re.sub(r"halt:\s*[^·]+", f"halt: {halt}", title)
+    return title
+
+
+async def _project_state_title(journal, plan, *, runtime):
+    if plan["state"]["kind"] != "full":
+        return
+    name, note = await runtime.wf.read_note(plan["state"]["handle"])
+    value = _record(note, "conductor_state", required=True)
+    stored = journal.data["effects"].get("state title")
+    if stored and stored["status"] == "completed":
+        return
+    title = stored["params"]["name"] if stored else _state_title(name, value)
+    if not stored and _ordinary(name) == title:
+        return
+    params = {"node_handle": plan["state"]["handle"], "name": title}
+
+    async def verify(effect):
+        actual, _ = await runtime.wf.read_note(plan["state"]["handle"])
+        _require(_ordinary(actual) == title, "The ConductorState title readback differs.",
+                 code="state_title_readback", step="state title", outcome="unknown")
+        return {"target": plan["state"]["handle"], "readback": {"name": actual}}
+
+    async def reconcile(effect):
+        actual, _ = await runtime.wf.read_note(plan["state"]["handle"])
+        return {"target": plan["state"]["handle"], "readback": {"name": actual}} if _ordinary(actual) == title else None
+
+    await keyed_effect(journal, "state title", runtime=runtime, family="node", verb="edit",
+                       params=params, witness={"before": name, "after": title}, verify=verify, reconcile=reconcile)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@record_and_retire,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Publish and freeze the new linked log before exact state retirements and memory replacements; keep old logs immutable disjoint root bytes intact and every interrupted boundary resumable without starting native work.,
+# ]
+async def record_and_retire(journal, plan, *, runtime):
+    """P2's record/state primitive. No worker, successor, card or notification is started."""
+    async with journal.executing():
+        try:
+            # Always use the durable snapshot when the same operation is resumed.
+            journal.initialize()
+            return await _record_projection(journal, journal.plan, runtime=runtime)
+        except BookkeepingError as error:
+            journal.failure(error.step, error.outcome, str(error))
+            if journal.data["produce"].get("receipt") and not error.step.startswith("receipt"):
+                try:
+                    await publish_receipt(journal, runtime=runtime)
+                except BookkeepingError:
+                    pass  # Its exact pending effect is already durable; never claim publication.
+            raise
+
+
+async def _record_projection(journal, plan, *, runtime):
+    async with journal.executing():
+        journal.initialize()
+        if journal.data["steps"].get("record and retire", {}).get("status") == "completed":
+            await publish_receipt(journal, runtime=runtime)
+            return copy.deepcopy(journal.data)
+        async with journal.mutating_program():
+            await publish_receipt(journal, runtime=runtime, create_only=True)
+            journal.step("record and retire", "in progress", next_step="Create and freeze the new log before removing any live content.")
+            if "log_basis" not in journal.data:
+                _, live = await runtime.wf.read_note(plan["state"]["handle"])
+                state = {**plan["state"], "note": live, "value": _record(live, plan["state"]["key"], required=True)}
+                _projection_changes(state, plan)
+                journal.data["log_basis"] = copy.deepcopy(state["value"])
+                journal.save()
+            # Persist this exact log payload before its capture; later phases never append to it.
+            content = journal.data["effects"].get("log capture", {}).get("params", {}).get("content") or log_note(
+                plan, journal, basis=journal.data["log_basis"])
+            log = await capture_artifact(journal, "log capture", runtime=runtime, parent=plan["program"],
+                                         title=f"Conductor log · {journal.operation}", content=content)
+            journal.data["produce"]["log"] = log
+            journal.save()
+            await _freeze_artifact(journal, "log freeze", runtime=runtime, target=log,
+                                   source=plan.get("page") or plan["state"]["handle"])
+            if "prepared_state_edits" not in journal.data:
+                _, live = await runtime.wf.read_note(plan["state"]["handle"])
+                state = {**plan["state"], "note": live, "value": _record(live, plan["state"]["key"], required=True)}
+                _require(state["value"].get("log_head") in (journal.data["log_basis"].get("log_head"), log),
+                         "The live log head changed after this log was frozen; preserve both records and reconcile.",
+                         code="state_conflict", step="record and retire", outcome="unknown")
+                changes, removals = _projection_changes(state, plan)
+                changes["log_head"] = log
+                edits, note_after = _state_edits(state, changes, removals)
+                journal.data["prepared_state_edits"] = edits
+                journal.data["prepared_state_after_sha256"] = _digest(note_after)
+                journal.save()
+            for edit in journal.data["prepared_state_edits"]:
+                await exact_edit(journal, f"state field: {edit['field']}", runtime=runtime, target=plan["state"]["handle"],
+                                 search=edit["search"], replacement=edit["replace"])
+            await _project_state_title(journal, plan, runtime=runtime)
+            _, final_note = await runtime.wf.read_note(plan["state"]["handle"])
+            _record(final_note, plan["state"]["key"], required=True)
+            journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": _digest(final_note)}
+            journal.step("record and retire", "completed",
+                         next_step="The record and state projection are complete; no native work was started by this primitive.")
+            await publish_receipt(journal, runtime=runtime)
+            return copy.deepcopy(journal.data)

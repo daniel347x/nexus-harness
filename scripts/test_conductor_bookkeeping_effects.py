@@ -1,0 +1,399 @@
+"""U1 P2 fault injection uses real journal files and controlled Workflowy replies."""
+import asyncio
+import copy
+import importlib
+import json
+from collections import Counter
+from pathlib import Path
+
+import pytest
+import yaml
+
+from test_conductor_bookkeeping_forms import ReadRuntime, fenced, handoff_request, page, run_block
+
+
+def engine():
+    return importlib.import_module("conductor_bookkeeping")
+
+
+class Interrupted(BaseException):
+    pass
+
+
+class EffectRuntime(ReadRuntime):
+    def __init__(self, *, quick=False):
+        super().__init__(quick=quick)
+        self._invocation_capable = True
+        self.receipts, self.applied, self.calls = {}, Counter(), []
+        self.frozen, self.parents = set(), {}
+        self.lost, self.bad_ack = set(), None
+        self.stop_at, self.stopped = None, False
+
+    def checkpoint(self, boundary, effect, journal):
+        if self.stop_at == (boundary, effect) and not self.stopped:
+            self.stopped = True
+            raise Interrupted(f"Stopped at {boundary} for {effect}.")
+
+    async def children(self, parent):
+        return [{"id": handle, "ap_id": handle, "name": self.notes[handle][0], "note": self.notes[handle][1]}
+                for handle, owner in self.parents.items() if owner == parent]
+
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if verb == "resolve":
+            return await super().call(family, verb, params)
+        self.calls.append((family, verb, copy.deepcopy(params), invocation_id))
+        if invocation_id in self.receipts:
+            return copy.deepcopy(self.receipts[invocation_id])
+        target = params.get("node_handle")
+        if verb == "freeze.status":
+            handle = params["handle"]
+            return {"success": True, "detail": {"frozen_roots": [{"ap_id": handle, "contested": False}]
+                                                if handle in self.frozen else []}}
+        if target in self.frozen:
+            return {"success": False, "error": {"code": "frozen_target", "outcome": "not_sent"}}
+        if (family, verb) == ("anchor", "point.capture"):
+            target = f"[ap:NEW{len(self.parents) + 1}]"
+            self.parents[target] = params["parent_handle"]
+            self.notes[target] = (f"{target} {params['name']}", params["content"])
+            reply = {"success": True, "ap_id": target, "uuid": target}
+        elif (family, verb) == ("node", "edit"):
+            name, old = self.notes[target]
+            if "name" in params:
+                self.notes[target] = target + " " + params["name"], old
+                reply = {"success": True}
+                self.applied[(family, verb)] += 1
+                self.receipts[invocation_id] = copy.deepcopy(reply)
+                return reply
+            search, replacement = params.get("note_search"), params.get("note_replace")
+            assert search is not None and "note" not in params and not params.get("replace_all")
+            count = old.count(search)
+            if count == 1:
+                self.notes[target] = name, old.replace(search, replacement, 1)
+            reply = {"success": True, "edits_applied": int(count == 1),
+                     "edit_results": [{"matched": count == 1, "index": old.find(search)}]}
+            if self.bad_ack:
+                reply.update(self.bad_ack)
+        elif (family, verb) == ("node", "freeze"):
+            for target in params["handles"]:
+                self.frozen.add(target)
+            reply = {"success": True, "detail": {"frozen": [{"ap_id": h, "fingerprint": "proved"} for h in params["handles"]],
+                                                  "refused": []}}
+        else:
+            raise AssertionError(f"Unexpected effect: {family}.{verb}")
+        self.applied[(family, verb)] += 1
+        self.receipts[invocation_id] = copy.deepcopy(reply)
+        if verb in self.lost:
+            self.lost.remove(verb)
+            raise ConnectionError("The applied reply was lost.")
+        return reply
+
+
+def prepare(runtime):
+    B = engine()
+    return asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+
+
+def journal_for(plan, directory):
+    journal = engine().OperationJournal(plan, directory=directory)
+    journal.initialize()
+    return journal
+
+
+def test_keyed_effect_recovery_and_single_edit_ack(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    journal = journal_for(prepare(runtime), tmp_path)
+    runtime.lost.add("point.capture")
+    with pytest.raises(B.BookkeepingError) as error:
+        asyncio.run(B.capture_artifact(journal, "artifact", runtime=runtime, parent="[ap:PROG]",
+                                      title="One artifact", content="The exact submitted material."))
+    assert error.value.outcome == "unknown"
+    assert journal.data["outcome"] == "unknown" and "artifact" in journal.data["pending"]
+    key = journal.data["effects"]["artifact"]["invocation_id"]
+    journal = journal_for(prepare(runtime), tmp_path)
+    target = asyncio.run(B.capture_artifact(journal, "artifact", runtime=runtime, parent="[ap:PROG]",
+                                           title="One artifact", content="The exact submitted material."))
+    assert runtime.applied[("anchor", "point.capture")] == 1
+    assert journal.data["effects"]["artifact"]["invocation_id"] == key and target in runtime.notes
+    assert json.loads(journal.journal_path.read_text())["effects"]["artifact"]["status"] == "completed"
+    before = runtime.notes["[ap:STATE]"][1]
+    result = asyncio.run(B.exact_edit(journal, "one edit", runtime=runtime, target="[ap:STATE]",
+                                     search="Collect the worker.", replacement="Collect the same worker."))
+    assert result["readback"]["note_sha256"] == B._digest(runtime.notes["[ap:STATE]"][1])
+    assert runtime.notes["[ap:STATE]"][1] == before.replace("Collect the worker.", "Collect the same worker.")
+    for number, bad in enumerate([
+        {"edits_applied": 0}, {"edits_applied": 2},
+        {"edit_results": [{"matched": False}]},
+        {"edit_results": [{"matched": True}, {"matched": True}]},
+        {"edit_results": [{"matched": True, "replacement_count": 2}]},
+    ]):
+        other = EffectRuntime()
+        other.bad_ack = bad
+        other_plan = prepare(other)
+        other_plan["input"]["run"]["id"] += str(number)
+        bad_journal = journal_for(other_plan, tmp_path)
+        with pytest.raises(B.BookkeepingError, match="acknowledgement"):
+            asyncio.run(B.exact_edit(bad_journal, "bad edit", runtime=other, target="[ap:STATE]",
+                                    search="Collect the worker.", replacement="Do not call this acknowledged."))
+        # A bad acknowledgement is never upgraded to success merely because text changed.
+        with pytest.raises(B.BookkeepingError):
+            asyncio.run(B.exact_edit(bad_journal, "bad edit", runtime=other, target="[ap:STATE]",
+                                    search="Collect the worker.", replacement="Do not call this acknowledged."))
+        assert bad_journal.data["effects"]["bad edit"]["status"] != "completed"
+
+
+@pytest.mark.parametrize("boundary", ["before intent", "after intent", "before call", "after call",
+                                     "after acknowledgement", "after verification", "after completion"])
+@pytest.mark.parametrize("effect", ["receipt capture", "log capture", "log freeze", "state field: next_step",
+                                   "state field: in_flight", "state field: memory", "state field: version",
+                                   "state field: updated", "state field: log_head", "state title", "receipt publication"])
+def test_resume_at_every_effect_boundary(tmp_path, boundary, effect):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    runtime.stop_at = boundary, effect
+    try:
+        asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    except Interrupted:
+        pass
+    assert runtime.stopped, f"The fixture did not exercise {boundary} for {effect}."
+    resumed = journal_for(plan, tmp_path)
+    asyncio.run(B.record_and_retire(resumed, plan, runtime=runtime))
+    assert runtime.applied[("anchor", "point.capture")] == 2  # One receipt and one log.
+    log = resumed.data["produce"]["log"]
+    receipt = resumed.data["produce"]["receipt"]
+    assert log in runtime.frozen and receipt not in runtime.frozen
+    assert resumed.data["steps"]["record and retire"]["status"] == "completed"
+    # A worker may have filled its socket after its capture was acknowledged.
+    runtime.notes[receipt] = runtime.notes[receipt][0], runtime.notes[receipt][1] + "\nA later reader's note.\n"
+    old_count = runtime.applied.copy()
+    asyncio.run(B.record_and_retire(journal_for(plan, tmp_path), plan, runtime=runtime))
+    assert runtime.applied[("anchor", "point.capture")] == old_count[("anchor", "point.capture")]
+    assert runtime.notes[receipt][1].endswith("A later reader's note.\n")
+
+
+def test_log_copy_freeze_then_remove(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    name, note = runtime.notes["[ap:STATE]"]
+    memory = {"schema_version": 1, "threads": {}, "rules": {
+        "keep": {"scope": "[ap:PROG]", "fact": "Keep this human rule.", "next": "Carry it.",
+                 "source": "[ap:OLD]", "leaves": "When withdrawn."},
+        "retire": {"scope": "[ap:PROG]", "fact": "The only home of the retired rule.", "next": "It no longer applies.",
+                   "source": "[ap:OLD]", "leaves": "When explicitly retired."}}, "owed": {}}
+    runtime.notes["[ap:STATE]"] = name, note.replace("  next_step:", "  memory:\n" + "".join(
+        "    " + line + "\n" for line in yaml.safe_dump(memory, sort_keys=False).splitlines()) + "  next_step:")
+    run = run_block()
+    run["state"]["retires"] = [{"class": "rules", "id": "retire", "reason": "The Conductor withdrew it.", "source": "[ap:PAGE]"}]
+    runtime.notes["[ap:PAGE]"] = runtime.notes["[ap:PAGE]"][0], page(run)
+    plan, original = prepare(runtime), runtime.notes["[ap:STATE]"][1]
+    journal = journal_for(plan, tmp_path)
+    runtime.stop_at = "after completion", "log freeze"
+    with pytest.raises(Interrupted):
+        asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    assert runtime.notes["[ap:STATE]"][1] == original  # Frozen copy first, then removals.
+    log = next(h for h in runtime.frozen)
+    assert "The only home of the retired rule." in runtime.notes[log][1]
+    asyncio.run(B.record_and_retire(journal_for(plan, tmp_path), plan, runtime=runtime))
+    final = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert set(final["memory"]["rules"]) == {"keep"}
+    assert final["log_head"] == log and final["cost_so_far"] == "Keep exact old cost."
+    assert final["active_scopes_017"] == ["[ap:PROG]"] and "legacy_story" in final
+    assert not any(verb == "edit" and params["node_handle"] == log for _, verb, params, _ in runtime.calls)
+    assert "Record source: [ap:PAGE]" in runtime.notes[log][1]
+
+
+def test_legacy_and_new_arrivals_are_preserved(tmp_path):
+    B, runtime = engine(), EffectRuntime(quick=True)
+    root_name, root_note = runtime.notes["[ap:PROG]"]
+    runtime.notes["[ap:PROG]"] = root_name, root_note.replace(
+        "quick_state:\n", "quick_state:\n  legacy_words: A fact with no other home.\n")
+    plan = prepare(runtime)
+    reviewed = plan["state_plan"]["inventory"]["inventory"]
+    run = run_block(tidy={"inventory": reviewed, "keep": [], "retire": [
+        {"id": "legacy:legacy_words", "reason": "The Conductor filed the old record.", "source": "[ap:PAGE]"}]})
+    runtime.notes["[ap:PAGE]"] = runtime.notes["[ap:PAGE]"][0], page(run)
+    plan = prepare(runtime)
+    before = runtime.notes["[ap:PROG]"][1]
+    # A newly arrived rule was absent from the earlier reviewed inventory.
+    memory = {"schema_version": 1, "threads": {}, "rules": {
+        "new": {"scope": "[ap:PROG]", "fact": "A new human rule.", "next": "Keep it.",
+                "source": "[ap:OLD]", "leaves": "When withdrawn."}}, "owed": {}}
+    runtime.notes["[ap:PROG]"] = root_name, before.replace("quick_state:\n", "quick_state:\n  memory:\n" + "".join(
+        "    " + line + "\n" for line in yaml.safe_dump(memory, sort_keys=False).splitlines()))
+    live_plan = prepare(runtime)
+    assert "rules:new" in live_plan["state_plan"]["unreviewed_arrivals"]
+    journal = journal_for(live_plan, tmp_path)
+    asyncio.run(B.record_and_retire(journal, live_plan, runtime=runtime))
+    final_note = runtime.notes["[ap:PROG]"][1]
+    final = B._record(final_note, "quick_state")
+    assert final["memory"]["rules"]["new"]["fact"] == "A new human rule."
+    assert "legacy_words" not in final and final["record"] == "Keep the old record."
+    assert final_note.split("quick_state:")[0] == before.split("quick_state:")[0]
+    assert "worker_sessions" in final and "in_flight" not in final
+
+
+def test_unknown_legacy_capture_is_not_repeated_and_conflicting_edit_is_not_success(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    runtime._invocation_capable = False
+    runtime.lost.add("point.capture")
+    with pytest.raises(B.BookkeepingError):
+        asyncio.run(B.capture_artifact(journal, "unknown capture", runtime=runtime, parent="[ap:PROG]",
+                                      title="One artifact", content="Exact material."))
+    # No unique readback witness: do not manufacture a replacement AP.
+    runtime.parents.clear()
+    with pytest.raises(B.BookkeepingError) as error:
+        asyncio.run(B.capture_artifact(journal, "unknown capture", runtime=runtime, parent="[ap:PROG]",
+                                      title="One artifact", content="Exact material."))
+    assert error.value.outcome == "unknown" and runtime.applied[("anchor", "point.capture")] == 1
+    with pytest.raises(B.BookkeepingError, match="source"):
+        asyncio.run(B.exact_edit(journal, "conflict", runtime=runtime, target="[ap:STATE]",
+                                search="A source that is absent.", replacement="Never written."))
+    assert runtime.applied[("node", "edit")] == 0
+
+
+def test_frozen_refusal_and_receipt_publication_failure_keep_local_evidence(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    runtime.frozen.add("[ap:STATE]")
+    with pytest.raises(B.BookkeepingError):
+        asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    assert journal.data["produce"].get("log")
+    assert "Collect the worker." in runtime.notes["[ap:STATE]"][1]
+    assert journal.journal_path.exists() and journal.input_path.exists()
+    assert json.loads(journal.input_path.read_text())["submitted"] == plan["input"]["note"]
+
+
+def test_operation_identity_ignores_wait_bound_and_duplicate_invocations_join(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    other = copy.deepcopy(plan)
+    other["max_s"] = 8123
+    first, second = B.OperationJournal(plan, directory=tmp_path), B.OperationJournal(other, directory=tmp_path)
+    assert first.directory == second.directory
+
+    async def together():
+        async def one(journal):
+            async with journal.executing():
+                journal.initialize()
+                await B.record_and_retire(journal, journal.plan, runtime=runtime)
+        await asyncio.gather(one(first), one(second))
+    asyncio.run(together())
+    assert runtime.applied[("anchor", "point.capture")] == 2
+    assert json.loads(first.journal_path.read_text())["produce"] == json.loads(second.journal_path.read_text())["produce"]
+
+
+def test_old_frozen_log_and_first_history_pointer_are_never_rewritten(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    name, note = runtime.notes["[ap:STATE]"]
+    runtime.notes["[ap:STATE]"] = name, note.replace(
+        "  next_step:", "  log_head: '[ap:OLDLOG]'\n  prior_history: '[ap:HISTORY]'\n  next_step:")
+    runtime.notes["[ap:OLDLOG]"] = "[ap:OLDLOG] Conductor log · previous", "An immutable old log."
+    runtime.frozen.add("[ap:OLDLOG]")
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    log = journal.data["produce"]["log"]
+    assert B._record(runtime.notes[log][1], "conductor_log")["previous"] == "[ap:OLDLOG]"
+    assert runtime.notes["[ap:OLDLOG]"][1] == "An immutable old log."
+    assert not any(params.get("node_handle") == "[ap:OLDLOG]" for _, _, params, _ in runtime.calls)
+    assert "[ap:HISTORY]" in runtime.notes["[ap:STATE]"][1]
+
+
+@pytest.mark.parametrize("flow", [False, True])
+def test_owned_edits_preserve_unicode_comments_and_unrelated_root_bytes(tmp_path, flow):
+    B, runtime = engine(), EffectRuntime(quick=True)
+    prefix = "# The human's exact prose: café 🧭.\n\n"
+    suffix = "\nAfter the state, preserve  two spaces and this line.\n"
+    interface = "program_interface:\n  sessions: []\npolicy:\n  profile: quick\n"
+    state = ("quick_state: {state: running, record: 'Keep the old record.', worker_sessions: []}\n" if flow else
+             "quick_state:\n  state: running\n  record: 'Keep the old record.'\n  worker_sessions: []\n")
+    original = prefix + "```yaml\n" + interface + state + "unrelated: 'Do not rewrite me.' # Keep this comment.\n```\n" + suffix
+    runtime.notes["[ap:PROG]"] = "[ap:PROG] Program", original
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    final = runtime.notes["[ap:PROG]"][1]
+    assert final.startswith(prefix + "```yaml\n" + interface)
+    assert final.endswith("unrelated: 'Do not rewrite me.' # Keep this comment.\n```\n" + suffix)
+    assert B._record(final, "quick_state")["record"] == "Keep the old record."
+    assert "in_flight" not in B._record(final, "quick_state")
+
+
+def test_a_filled_captured_socket_is_not_rewritten_on_replay(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    journal = journal_for(prepare(runtime), tmp_path)
+    socket = asyncio.run(B.capture_artifact(journal, "socket fixture", runtime=runtime, parent="[ap:PROG]",
+                                           title="An instruction", content="The original instruction."))
+    runtime.notes[socket] = runtime.notes[socket][0], "The worker's landed Result."
+    assert asyncio.run(B.capture_artifact(journal, "socket fixture", runtime=runtime, parent="[ap:PROG]",
+                                        title="An instruction", content="The original instruction.")) == socket
+    assert runtime.notes[socket][1] == "The worker's landed Result." and runtime.applied[("anchor", "point.capture")] == 1
+
+
+def test_ambiguous_source_and_unreadable_receipt_never_claim_success(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    journal = journal_for(prepare(runtime), tmp_path)
+    name, note = runtime.notes["[ap:STATE]"]
+    runtime.notes["[ap:STATE]"] = name, note + "\nCollect the worker.\n"
+    with pytest.raises(B.BookkeepingError, match="one exact match"):
+        asyncio.run(B.exact_edit(journal, "ambiguous", runtime=runtime, target="[ap:STATE]",
+                                search="Collect the worker.", replacement="Never replace two matches."))
+    assert runtime.applied[("node", "edit")] == 0
+    runtime = EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path / "publication")
+    original_call = runtime.call
+
+    async def refuse_publication(family, verb, params, **kwargs):
+        if verb == "edit" and params.get("node_handle") in runtime.parents and "conductor_run:" in params.get("note_search", ""):
+            raise ConnectionError("The receipt update did not answer.")
+        return await original_call(family, verb, params, **kwargs)
+    runtime.call = refuse_publication
+    with pytest.raises(B.BookkeepingError):
+        asyncio.run(B.record_and_retire(journal, plan, runtime=runtime))
+    assert journal.data["produce"]["log"] in runtime.frozen
+    assert journal.data["effects"]["receipt publication"]["status"] == "unknown"
+    runtime.call = original_call
+    asyncio.run(B.record_and_retire(journal_for(plan, tmp_path / "publication"), plan, runtime=runtime))
+    assert journal_for(plan, tmp_path / "publication").data["effects"]["receipt publication"]["status"] == "completed"
+
+
+def test_handoff_snapshot_keeps_the_exact_submitted_file(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    source = "# The Conductor's original file: café.\n" + yaml.safe_dump(
+        {"handoff_request": handoff_request()}, sort_keys=False) + "\n# Keep this exact trailing comment.\n"
+    request = B.parse_handoff_file(source, "[ap:PROG]")
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=runtime))
+    journal = journal_for(plan, tmp_path)
+    stored = json.loads(journal.input_path.read_text())
+    assert stored["submitted"] == source and stored["input_sha256"] == B._digest(source)
+
+
+def test_the_same_operation_uses_its_snapshot_after_the_page_is_filled(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    first = journal_for(plan, tmp_path)
+    later = copy.deepcopy(plan)
+    later["input"]["note"] += "\n## Result\nThe worker has filled its original socket.\n"
+    resumed = journal_for(later, tmp_path)
+    assert resumed.plan["input"]["note"] == plan["input"]["note"]
+    assert resumed.input_sha256 == first.input_sha256
+    assert resumed.data["input_observation"]["current_sha256"] != resumed.input_sha256
+
+
+def test_concurrent_plans_keep_the_current_log_chain(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    first = prepare(runtime)
+    later_run = run_block(id="return-18", returned=[
+        {"socket": "[ap:OLD]", "version": "rev 1", "disposition": "unchanged"}])
+    runtime.notes["[ap:PAGE]"] = "[ap:PAGE] Conductor return · return-18", page(later_run)
+    second = prepare(runtime)  # Both plans observed the same initial log head.
+    first_journal, second_journal = journal_for(first, tmp_path), journal_for(second, tmp_path)
+    asyncio.run(B.record_and_retire(first_journal, first, runtime=runtime))
+    first_log = first_journal.data["produce"]["log"]
+    asyncio.run(B.record_and_retire(second_journal, second, runtime=runtime))
+    second_log = second_journal.data["produce"]["log"]
+    assert B._record(runtime.notes[second_log][1], "conductor_log")["previous"] == first_log
+    assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["log_head"] == second_log
