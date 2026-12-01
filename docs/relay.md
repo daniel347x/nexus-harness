@@ -18,7 +18,7 @@ Run from the product worktree, through the launcher:
 ```text
 bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
   --agent cheap-one,cheap-two [--step-up-agent gpt-one,gpt-two|none] \
-  [--implementer-agent frontier] [--legs 8] \
+  [--implementer-agent frontier] [--legs 16] \
   (--audit "[ap:AUDIT]" --finder-agent finder --adjudicator-agent adjudicator \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
   [--worktree PATH] [--scratch PATH] [--then "The next action"] \
@@ -42,7 +42,7 @@ bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--hea
 `start` validates the prepared first socket, standing prompt, agents and audit
 slots before starting, then detaches one owner. Exactly one of `--audit` and
 `--round` is required. P0 and `route: frontier` require `--implementer-agent`.
-`--legs` is 1–8 (8 when omitted). The ordered `--agent` list is only for step-down fallback.
+`--legs` is 1–16 (16 when omitted). The ordered `--agent` list is only for step-down fallback.
 Step-up legs try their own ordered list of GPT agents; neither they nor
 auditors fall back to the step-down list.
 A ladder name such as `opus55-max` may be used when its exact `quick-` twin is

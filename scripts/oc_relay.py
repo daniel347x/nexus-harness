@@ -2030,7 +2030,7 @@ def validate_cast(cast: dict, runtime: Runtime) -> None:
 def validate_start(args, runtime: Runtime) -> dict:
     """Read and validate every arming input before a leg can be started."""
     require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
-    require(1 <= args.legs <= 8, "--legs is between 1 and 8")
+    require(1 <= args.legs <= 16, "--legs is between 1 and 16")
     require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
     require(bool(args.audit) or not (args.lump or args.lump_with or args.overlap),
             "Lumping and overlap use --audit")
@@ -3744,7 +3744,7 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--agent", required=True)
     arm.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
     arm.add_argument("--implementer-agent")
-    arm.add_argument("--legs", type=int, default=8)
+    arm.add_argument("--legs", type=int, default=16)
     route = arm.add_mutually_exclusive_group(required=True)
     route.add_argument("--audit")
     route.add_argument("--round", action="store_true")
