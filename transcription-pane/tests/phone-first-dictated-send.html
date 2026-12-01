@@ -55,7 +55,7 @@
         const row=f.managers.find(row=>row.executionId===q.get('executionId')||row.targetRef===q.get('targetRef')||row.sessionRef===q.get('sessionRef'))||f.managers[0];
         if(u.pathname==='/api/claude/state')return json(env({...row,liveState:{native_session_state:'idle',primary_turn_open:false,
           settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}));
-        if(u.pathname==='/api/claude/context')return json(env({...row,...pin,status:'stored',targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text:'[USER] Earlier context.',historyBoundaries:[]}));
+        if(u.pathname==='/api/claude/context')return json(env({...row,...pin,status:'stored',targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text:'[USER] Earlier context.',bytes:new TextEncoder().encode('[USER] Earlier context.').length,leafUuid:null,historyBoundaries:[]}));
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
           events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
         if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({receipt:null,controlReceipt:null}));

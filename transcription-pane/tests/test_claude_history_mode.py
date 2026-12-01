@@ -391,6 +391,36 @@ class HostHistoryModeTests(unittest.TestCase):
                          ["STREAM-SECRET"])
         self.assertIn("partial/internal/recovery/tool/unknown", str(context["exclusions"]))
 
+    def test_u31_p14_tool_only_turn_has_no_exclusion(self):
+        """CV-279: a genuine settled turn with empty prose is skipped without an exclusion."""
+        for stored in (False, True):
+            with self.subTest(source="stored" if stored else "replay"):
+                self._u31_host_parity_case(stored=stored)
+                page = self.page()
+                context = self.reader.context(page["targetRef"], 1, historyMode="whole")
+                self.assertNotIn("a3", [entry["uuid"] for entry in context["exclusions"]])
+
+    def test_u31_p14_metadata_partial_entries_and_prose_are_preserved(self):
+        """P14 preserves the metadata and partial exclusions, text and UTF-16 boundaries."""
+        blocks = ["[USER]\nQuestion one", "[ASSISTANT]\nAnswer one",
+                  "[ASSISTANT]\nAnswer two"]
+        expected_text = SEPARATOR.join(blocks)
+        expected_boundaries = [
+            {"id": identity, "end": utf16_len(SEPARATOR.join(blocks[:index + 1]))}
+            for index, identity in enumerate(("u1", "a1", "a7"))
+        ]
+        for stored in (False, True):
+            with self.subTest(source="stored" if stored else "replay"):
+                self._u31_host_parity_case(stored=stored)
+                page = self.page()
+                context = self.reader.context(page["targetRef"], 1, historyMode="whole")
+                exclusions = {entry["uuid"]: entry["reason"] for entry in context["exclusions"]}
+                partial_uuid = next(event["uuid"] for event in page["events"] if event["partial"])
+                self.assertEqual(exclusions["a2"], "partial/internal/recovery/tool/unknown")
+                self.assertEqual(exclusions[partial_uuid], "partial/internal/recovery/tool/unknown")
+                self.assertEqual(context["text"], expected_text)
+                self.assertEqual(context["historyBoundaries"], expected_boundaries)
+
     def test_u31_p4_host_history_goldens_preserved(self):
         """P4-D: the host bulk non-BMP whole/budgeted goldens, and a replay echo control, unchanged."""
         for number in range(1, 7):
