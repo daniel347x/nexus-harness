@@ -26,7 +26,7 @@
       const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
       // The two quarantined shapes Dan's label can name: broken JSON and a complete-looking record with an invalid witness.
       f.badKeys=['pane_m_v1:send:99999999-9999-4999-8999-999999999999','pane_m_v1:send:88888888-8888-4888-8888-888888888888'];
-       store.set(f.badKeys[0],'{broken\n'+'A complete raw record line for copying.\n'.repeat(60));
+       store.set(f.badKeys[0],'{broken\\n'+'A complete raw record line for copying.\\n'.repeat(60));
       store.set(f.badKeys[1],JSON.stringify({schemaVersion:1,target:f.managers[0],messageUuid:f.badKeys[1].slice('pane_m_v1:send:'.length),
         original:'An old malformed record.',submitted:'An old malformed record.',createdAt:Date.now(),state:'accepted',
         witness:{page:'old page',executionId:f.managers[0].executionId,draftRevision:0}}));
@@ -177,6 +177,7 @@
      w.getSelection().removeAllRanges();log.querySelector('header button').click();
      check('Copying display messages does not change the draft, selected Manager or selection revision',
        box.value===untouchedDraft&&api.state.selected===untouchedTarget&&api.state.selectionRevision===untouchedRevision);
+     record.open=false;
      await dictate('Before the switch with unreadable records present',older);
     f.managers=[current,older];await api.loadManagers();await sleep(100);
     check('The empty-box older-Manager bar offers Go to',!el('older').hidden&&el('older-move').textContent==='Go to 343');

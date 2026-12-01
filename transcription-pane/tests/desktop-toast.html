@@ -51,7 +51,9 @@
     const entries=[...log.querySelectorAll('.pane-status-entry')].map(n=>n.textContent);
      check('the header Status button opens the page-local log with every note, and opening it reads the error ['+entries.length+' notes]',
        !log.hidden&&entries.some(n=>n.includes(success))&&entries.some(n=>n.includes(switching))&&entries.some(n=>n.includes('Error · '+failure))&&history.dataset.error==='false');
-     const f=w.desktopToastFixture,message=log.querySelector('.pane-status-message'),entry=message.closest('.pane-status-entry'),
+     const message=log.querySelector('.pane-status-message');
+     check('desktop Status messages have a tap-to-copy text target and a visible Copy control',!!message&&!!log.querySelector('.pane-copy-button'));
+     const f=w.desktopToastFixture,entry=message.closest('.pane-status-entry'),
        feedback=entry.querySelector('.pane-copy-feedback'),draft=el('transcript'),draftText='Keep these unsent words.';
      draft.value=draftText;f.hold=true;f.clicking=true;message.click();f.clicking=false;
      check('desktop Status text starts its complete clipboard copy inside the click and shows Copying',f.copies.at(-1).duringClick&&
