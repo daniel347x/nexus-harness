@@ -133,6 +133,18 @@
       [...api.state.journals.values()].every(operation=>!api.state.badJournals.has('pane_m_v1:send:'+operation.messageUuid)));
     check('Unreadable records were not pruned or replayed while valid dictated Sends completed',
       f.badKeys.every(key=>f.storage.has(key))&&api.state.badJournals.size===2);
+    // Corruption cannot erase a previously known unresolved Send's in-memory hold. That is a separate
+    // condition from a quarantined record on boot, and its refusal must name the earlier Send rather than vanish.
+    const settled=[...api.state.journals.values()].find(operation=>operation.target.executionId===current.executionId),
+      journalKey='pane_m_v1:send:'+settled.messageUuid,raw=f.storage.get(journalKey),beforeHeld=f.sends.length;
+    const held={...settled,state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false,withheld:true,status:'withheld'}};
+    api.state.journals.set(held.messageUuid,held);f.storage.set(journalKey,'{broken after a known Send');
+    box.value='A new attempt while an earlier Send is unresolved.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    await api.send();
+    check('A cached valid pending Send still holds after storage corruption, with a named stop and no new POST',
+      f.sends.length===beforeHeld&&f.notices.some(note=>note.includes('Earlier Send '+held.messageUuid.slice(0,8)))&&api.state.badJournals.has(journalKey));
+    api.state.journals.set(settled.messageUuid,settled);f.storage.set(journalKey,raw);
+    box.value='';box.dispatchEvent(new w.Event('input',{bubbles:true}));await api.loadManagers();
     // A deliberately failed chunk Refine reproduces the visible ending, not Dan's unknown triggering cause.
     f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length;
     el('mic').click();await until(()=>el('mic').dataset.state==='recording','fault control recording');
