@@ -52,6 +52,9 @@ def render(receipt):
             lines.append("Re-arm: " + value["rearm"])
     for value in receipt.get("waits", {}).get("remaining", []):
         lines.append("Remaining wait: " + value["rearm"])
+    owner = receipt.get("wait_owner") or receipt.get("waits", {}).get("owner")
+    if owner:
+        lines.append(f"Wait owner: {owner}")
     if receipt.get("state_bytes_after") is not None:
         lines.append(f"State bytes after: {receipt['state_bytes_after']} · {receipt['state_bytes_basis']} · {receipt['state_handle']}")
     inventory = receipt.get("tidy_inventory")

@@ -224,9 +224,11 @@ def _tidy(value):
 
 
 def _next(value):
-    _mapping(value, "next", {"key", "mode", "form", "parent", "title", "node_type", "tags", "dispatch", "carry"},
+    _mapping(value, "next", {"key", "mode", "form", "parent", "title", "node_type", "tags", "dispatch", "carry",
+                             "handle"},
              {"mode"})
-    _require(value["mode"] in ("self", "create", "none"), "next.mode must be self, create or none.")
+    _require(value["mode"] in ("self", "create", "none", "existing"),
+             "next.mode must be self, create, none or existing.")
     if value["mode"] != "none":
         _require(value.get("form") in ("full", "quick"), "next.form must be full or quick.")
     if value["mode"] == "create":
@@ -239,6 +241,15 @@ def _next(value):
         _strings(value["tags"], "next.tags")
         if value["form"] == "full":
             _mapping(value.get("dispatch"), "next.dispatch")
+    if value["mode"] == "existing":
+        # U2 §6.3: adopt exactly the named pre-made socket; it must already hold
+        # its assignment, so this descriptor carries no authored copy of it.
+        _require("handle" in value, "next.mode existing requires the pre-made socket's exact handle.")
+        _handle(value["handle"], "next.handle")
+        _require("carry" not in value,
+                 "§6.3: carry is omitted for an existing-mode descriptor; its prompt already contains what it reads.")
+    elif "handle" in value:
+        _require(False, "next.handle belongs to an existing-mode descriptor only.")
     carry = value.get("carry") or {}
     _mapping(carry, "next.carry", set(CLASSES))
     for cls, ids in carry.items():
@@ -1342,8 +1353,8 @@ def _home_check(parsed, page_name, jobs, tree):
     first, page = t.resolve(run["returned"][0]["socket"]), t.resolve(parsed["page"])
     parent = first["parent_id"]
     for job in jobs:
-        if job.get("blinded") and job["mode"] == "create":
-            container = t.resolve(job["parent"])
+        if job.get("blinded") and job["mode"] in ("create", "existing"):
+            container = t.resolve(job["parent"] if job["mode"] == "create" else job["handle"])
             if container["id"] != t.root["id"] and t.below(first, container):
                 parent = container["parent_id"]
                 break
@@ -1390,7 +1401,7 @@ def _card_preflight(card, *, kind, occasion=None, parts=None):
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME and blind-copy projections; validate native commands destinations and the required history before effects.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands destinations the required history and the adopted then grammar before effects.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Read-only preflight, including exact per-job instruction projections; no effects."""
@@ -1423,7 +1434,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
         job = copy.deepcopy(descriptor)
         key = job.setdefault("key", "main")
         briefing = parsed["sections"]["For the next seat"]
-        if isinstance(run["next"], list) and job["mode"] != "none":
+        if isinstance(run["next"], list) and job["mode"] not in ("none", "existing"):
             headings = [h for h in _visible_headings(briefing) if h[0] == 3 and h[1].startswith("Job · ")]
             selected = [i for i, h in enumerate(headings) if h[1] == f"Job · {key}"]
             _require(len(selected) == 1, f"For the next seat needs one ### Job · {key} subsection.")
@@ -1442,6 +1453,71 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 compiled = compile_start(requested, {"program": run["program"], "page": page})
                 job["compiled_start"] = compiled
                 waits.append({"job": key, "kind": "relay", "max_s": _wait_bound(compiled, max_s)})
+            jobs.append(job)
+            continue
+        if job["mode"] == "existing":
+            # U2 §6.3: adopt exactly the named pre-made recipe socket. Read its own
+            # complete prompt/dispatch and run U1's normal preflight and input
+            # derivation against it; never create a second socket, rewrite its note,
+            # copy the mixed return page into it or reconstruct its assignment.
+            handle = job["handle"]
+            await _resolve_reference(runtime, handle, tree)
+            _, existing_note = await runtime.wf.read_note(handle)
+            existing_dispatch, blinded = None, False
+            if job["form"] == "full":
+                existing_dispatch = _record(existing_note, "dispatch")
+                _require(isinstance(existing_dispatch, dict),
+                         "§6.3: the existing socket must already hold its complete dispatch.")
+                _dispatch_check(existing_dispatch, policy)
+                for ref in (existing_dispatch.get("role_manual"), existing_dispatch.get("recipe")):
+                    if ref and ref != "none":
+                        await _resolve_reference(runtime, ref, tree)
+                derived = derive_inputs(tree, {**existing_dispatch, "scope": run["scope"],
+                                               "step_inputs": existing_dispatch.get("step_inputs", [])}, policy)
+                _require(derived["history_status"] != "history_invalid" and derived["permitted"],
+                         f"DISPATCH SCHEMA check 4: {derived['history_status']}: {derived['diagnostics']}",
+                         code=derived["history_status"])
+                supplied = [_input(v) for v in existing_dispatch["inputs"]]
+                expected = derived["inputs"]
+                _require(supplied[:len(expected)] == expected,
+                         "DISPATCH SCHEMA check 4: the existing socket's inputs do not preserve the derived ordered core.")
+                blinded = _blinded(existing_dispatch)
+                if blinded:
+                    # A blinded existing reader never receives the mixed return page
+                    # or its declared forbidden history as an input.
+                    forbidden = [page, *(existing_dispatch.get("reads_forbidden") or [])]
+                    for value in forbidden:
+                        match = HANDLE.match(value) if isinstance(value, str) else None
+                        if not match:
+                            continue
+                        for item in supplied:
+                            _require(item["ap"] != match.group(),
+                                     "DISPATCH SCHEMA check 6: a blinded existing socket names forbidden history.")
+                            try:
+                                source, blocked = t.resolve(item["ap"]), t.resolve(match.group())
+                            except BookkeepingError:
+                                continue
+                            _require(not t.below(source, blocked) and not (
+                                item["how"] == "subtree" and t.below(blocked, source)),
+                                "DISPATCH SCHEMA check 6: a blinded existing socket includes forbidden history.")
+            else:
+                headings = {h[1] for h in _visible_headings(existing_note)}
+                _require({"Task", "Purpose", "Materials", "Known", "Readings", "May change", "Bring back"}.issubset(
+                    headings), "§6.3: the existing quick socket must already hold its complete prompt.")
+                derived = {"inputs": [], "history_status": "valid", "frontier": [], "diagnostics": [], "permitted": True}
+            # The $socket reference is that node; state registration, native start,
+            # id recording, receipts and the wait are the same U1 steps.
+            compiled = compile_start(start_by_job.pop(key, None),
+                                     {"socket": handle, "program": run["program"], "page": page})
+            if compiled:
+                if compiled["owner"] == "seat":
+                    _require(compiled["parsed"].get("socket") == handle,
+                             "The supplied start does not target its job's pre-made socket.")
+                    if compiled["parsed"].get("program"):
+                        _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
+                                 "The start names another program.")
+                waits.append({"job": key, "kind": compiled["owner"], "max_s": _wait_bound(compiled, max_s)})
+            job.update(dispatch=existing_dispatch, derived=derived, compiled_start=compiled, blinded=blinded)
             jobs.append(job)
             continue
         carry = _carry(job, state_plan["after"])
@@ -1496,6 +1572,17 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
         job.update(carry_lines=carry, dispatch=dispatch, derived=derived, compiled_start=compiled, blinded=blinded)
         jobs.append(job)
     _require(not start_by_job, "A supplied start names no next job.")
+    # U2 §6.3: validate this unit's then grammar only when the adopted path is
+    # selected; otherwise U1's opaque mapping round trip stays byte for byte.
+    enabled = getattr(runtime, "return_loop_enabled", None)
+    if enabled is not None and await _await(enabled(run["program"])):
+        import conductor_return_rules
+        try:
+            conductor_return_rules.parse_then(run.get("then"),
+                                              jobs=[{"key": job["key"], "mode": job["mode"]} for job in jobs])
+        except conductor_return_rules.ReturnRuleError as error:
+            raise BookkeepingError(f"The adopted then grammar is refused: {error}",
+                                   code="malformed_input", step="check") from error
     _home_check(parsed, name, jobs, tree)
     for job in jobs:
         if job["mode"] == "create":
@@ -1513,8 +1600,10 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             "jobs": jobs, "waits": waits, "max_s": max_s, "then": run.get("then"), "on_return": run.get("on_return"),
             "steps": ["check", "socket", "state before start", "record and human", "start", "card and parse", "wait"]}
     # Include write-ahead rows in the read-only state-projection check. The real
-    # created identities replace these placeholders only after capture/readback.
-    sockets = {job["key"]: page if job["mode"] == "self" else "$created:" + job["key"]
+    # created identities replace these placeholders only after capture/readback;
+    # an existing-mode job is registered under its adopted pre-made socket.
+    sockets = {job["key"]: page if job["mode"] == "self" else job["handle"] if job["mode"] == "existing"
+               else "$created:" + job["key"]
                for job in jobs if job["mode"] != "none"}
     for final in (False, True):
         candidate = _assignment_projection(plan, sockets, final=final)
@@ -2782,6 +2871,11 @@ async def _step_sockets(journal, *, runtime):
         if job["mode"] == "self":
             await _self_carry(journal, job, runtime=runtime)
             socket = plan["page"]
+        elif job["mode"] == "existing":
+            # U2 §6.3: adopt the pre-made socket exactly. No second socket is
+            # created, its note is never rewritten or briefed, and the mixed
+            # return page is not copied into it.
+            socket = job["handle"]
         else:
             socket = await capture_artifact(journal, "socket " + key, runtime=runtime, parent=job["parent"],
                                             title=job["title"], content=project_socket(plan, job), tags=job["tags"])
@@ -3074,7 +3168,49 @@ def _wait_target(journal, job, max_s):
             "rearm": shlex.join(words), "start": copy.deepcopy(receipt)}
 
 
+def _return_arm_request(journal, max_s):
+    """U2 §5.2/§6.3's arming request: the stored U1 identity, exact targets and opaque slots."""
+    plan = journal.plan
+    targets = []
+    for job in plan["jobs"]:
+        receipt = journal.data.get("starts", {}).get(job["key"], {})
+        if not receipt.get("target"):
+            continue
+        kind = receipt.get("kind", "seat")
+        target = {"job": job["key"], "label": "job:" + job["key"], "kind": kind,
+                  "socket": journal.data["produce"]["sockets"].get(job["key"])}
+        target["series" if kind == "relay" else "session"] = receipt["target"]
+        if job.get("compiled_start"):
+            target["max_s"] = _wait_bound(job["compiled_start"], max_s)
+        targets.append(target)
+    return {"schema_version": 1, "program": journal.program, "page": plan["page"],
+            "operation": journal.operation, "input_sha256": journal.input_sha256,
+            "targets": targets, "then": plan.get("then"), "on_return": plan.get("on_return")}
+
+
 async def _step_wait(journal, *, runtime, max_s):
+    plan = journal.plan
+    journal.data.setdefault("wait_owner", "caller")
+    # U2 §6.3: an adopted stage-2 operation arms all its exact targets through the
+    # return loop's owner; only an acknowledged arming omits the old caller-owned
+    # wait, and an arming failure retains every bounded observer with its re-arm.
+    enabled = getattr(runtime, "return_loop_enabled", None)
+    if enabled is not None and await _await(enabled(plan["program"])):
+        try:
+            armed = await _await(runtime.arm_returns(_return_arm_request(journal, max_s)))
+        except Exception as error:
+            armed = {"armed": False, "reason": f"The return loop's owner could not be consulted: {error}"}
+        if isinstance(armed, dict) and armed.get("armed"):
+            journal.data["wait_owner"] = armed.get("owner", "return loop")
+            journal.data["waits"] = {"owner": journal.data["wait_owner"], "watches": armed.get("watches", []),
+                                     "observed": [], "remaining": [],
+                                     "note": "Custody was acknowledged by the return loop; "
+                                             "no completion has yet been observed."}
+            journal.step("wait", "completed")
+            journal.save()
+            return
+        journal.data["arming_failure"] = armed if isinstance(armed, dict) else {"armed": False, "reason": str(armed)}
+        journal.save()
     targets = [value for job in journal.plan["jobs"] if job.get("compiled_start") and
                (value := _wait_target(journal, job, max_s))]
     if not targets:
@@ -3877,7 +4013,7 @@ def _send_evidence(target, socket, *, before=None):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries expose future return ownership without adopting any program.,
 # ]
 class BookkeepingRuntime:
     """Reuse existing step and stop owners; preserve inventory refusals and doubtful-launch evidence."""
@@ -3921,11 +4057,31 @@ class BookkeepingRuntime:
                     await asyncio.to_thread(oc_seat.cast_agent, args["agent"])
                 if args.get("row"):
                     oc_seat.checked_row(args["row"])
-                if job["mode"] == "self" and compiled["verb"] != "resume":
+                if job["mode"] in ("self", "existing") and compiled["verb"] != "resume":
+                    # An existing-mode start guards its adopted pre-made socket,
+                    # exactly as a self-mode start guards the submitted page.
+                    socket = parsed["page"] if job["mode"] == "self" else job["handle"]
                     backend = oc_seat.seat_backend(args.get("agent"), args.get("model")) if args.get("agent") else "opencode"
-                    await asyncio.to_thread(oc_seat.guard_socket, parsed["page"], False, claude=backend == "claude")
+                    await asyncio.to_thread(oc_seat.guard_socket, socket, False, claude=backend == "claude")
             except SystemExit as error:
                 raise BookkeepingError(f"The existing seat preflight refused: {error}") from error
+
+    async def return_loop_enabled(self, program):
+        """U2 §6.3 boundary: whether this program's return ownership is adopted.
+
+        No program is opted in by installation; the engine's integration (U2 P4/P5)
+        answers for an adopted program. Until then the default U1 path is unchanged.
+        """
+        return False
+
+    async def arm_returns(self, request):
+        """U2 §6.3 boundary: arm U1's exact targets with the return loop's owner.
+
+        Until that owner is released, arming is honestly unavailable; no custody
+        is faked and the caller keeps its existing bounded observers.
+        """
+        return {"armed": False, "owner": "unavailable",
+                "reason": "The return loop's owner is not installed for this program."}
 
     async def _command(self, words, *, output_path=None):
         if output_path:
