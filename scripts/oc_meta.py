@@ -110,13 +110,25 @@ def show_overview(v) -> str:
 
 # ------------------------------------------------------------------ compare (old readers beside Meta)
 
+def _light_workflowy():
+    """The old readers' Workflowy reads through the lightweight client (the same reads; the full client's connect
+    costs about a minute per handle, the lightweight one a second)."""
+    from oc_common import Workflowy
+    return Workflowy(lightweight=True)
+
+
 def compare(meta, reader: str, handle: str) -> dict:
-    """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only."""
+    """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only.
+
+    ``conductor``: the one current-Conductor rule as the old readers applied it (``current_conductor``: the newest
+    registry row whose session is live, the rule oc_steer.resolve_conductor kept its own copy of) beside the Conductor
+    a caller may act on now (``rules.acting_conductor`` over ``program(p, fresh=True)``: what the steer asks)."""
     if reader == "conductor":
         import oc_common
-        old = asyncio.run(oc_common.current_conductor(handle))
-        view = meta.program(handle, fresh=True)
-        new = (view.conductor["session"], view.conductor["number"]) if view.conductor else None
+        from engine.meta.rules import acting_conductor
+        old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
+        found, why = acting_conductor(meta.program(handle, fresh=True))
+        new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
         old = tuple(old) if old else None
     elif reader == "kind":
         import oc_common
@@ -175,7 +187,7 @@ def main(argv=None) -> int:
     e.add_argument("--json", action="store_true")
     m = verbs.add_parser("compare")
     m.add_argument("reader", choices=COMPARE)
-    m.add_argument("handle")
+    m.add_argument("handle", nargs="+", help="one or more handles, each compared on its own")
     m.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -204,10 +216,20 @@ def main(argv=None) -> int:
                   f"{args.handle}: {written} new diary line(s); shape rewritten in {where}")
             return 0
         if verb == "compare":
-            row = compare(meta, args.reader, args.handle)
-            print(json.dumps(row, default=str) if args.json else
-                  f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}\n"
-                  f"  old  {row['old']}\n  meta {row['meta']}")
+            differs = 0
+            for handle in args.handle:
+                try:
+                    row = compare(meta, args.reader, handle)
+                except Exception as error:  # noqa: BLE001 — one handle unreadable: said, and the rest still compared
+                    row = {"reader": args.reader, "handle": handle, "old": None, "meta": None, "equal": False,
+                           "error": f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"}
+                differs += 0 if row["equal"] else 1
+                print(json.dumps(row, default=str) if args.json else
+                      f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}"
+                      + (f" ({row['error']})" if row.get("error") else "")
+                      + f"\n  old  {row['old']}\n  meta {row['meta']}", flush=True)
+            if len(args.handle) > 1 and not args.json:
+                print(f"{len(args.handle) - differs} of {len(args.handle)} equal")
             return 0
         if verb == "changes":
             v = meta.changes(args.since)

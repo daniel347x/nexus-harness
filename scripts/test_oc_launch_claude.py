@@ -23,6 +23,7 @@ import oc_common
 import oc_doorbell
 import oc_launch
 import oc_kimi_seats
+import oc_meta
 import oc_quick
 import oc_registry
 from oc_pins import SessionPins
@@ -170,12 +171,26 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_launch, "oc_status", lambda: (True, dict(ns.status)))
     monkeypatch.setattr(oc_common, "oc_sessions", lambda **k: ns.sessions)
     monkeypatch.setattr(oc_launch, "CONDUCTOR_CWD", str(tmp_path))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(ns))   # the real Meta over this env's facts
 
     def refuse(*a, **k):
         raise AssertionError("an OpenCode session call was made")
     for name in ("oc_create_session", "oc_prompt", "confirm_prompt", "oc_update_session", "oc_request"):
         monkeypatch.setattr(oc_launch, name, refuse)
     return ns
+
+
+def env_meta(env, *, silent=()):
+    """The real Meta (in-memory adapters, test_engine_meta.meta_over) over this env's facts as they are at the call:
+    the fake root's note and registry, the fake host's records as Catalog cards, OpenCode's session list."""
+    from test_engine_meta import meta_over
+    cards = [{"id": eid, "labels": rec.get("labels") or {}, "role": rec.get("role"), "socket": rec.get("socket"),
+              "archived": bool(rec.get("archived")), "created": rec.get("first_launched_at"), "state": rec.get("state"),
+              "busy": False} for eid, rec in env.host.records.items()]
+    root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note,
+            "registry": oc_common.registry_rows(env.wf.note)}
+    return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)
+
 
 
 def args(**kw):
@@ -1014,7 +1029,7 @@ def test_oc_steer_targets_a_claude_current_conductor_and_never_falls_back(env, m
     assert launch()[0] == 0
     eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: env.wf)
-    env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x"}]                    # the older OpenCode row is live
+    env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x", "metadata": {"program": PROG}}]   # -001 is live
     target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, None, env.sessions))
     assert (target["backend"], target["id"], int(row["number"])) == ("claude", eid2, 2)   # U2b: steered, never -001
     with pytest.raises(SystemExit) as e:                                                # an id the host does not know

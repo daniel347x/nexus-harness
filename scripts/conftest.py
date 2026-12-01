@@ -161,6 +161,18 @@ def _no_live_conductor_resolution(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_meta(monkeypatch):
+    """A command-line reader asks the live Meta through oc_meta.open_meta (the live store and the production feeds:
+    OpenCode's server, the Claude host, Workflowy). Its tests inject the real Meta on in-memory adapters
+    (test_engine_meta.meta_over); one that reaches the live opener fails at once, before any read."""
+    import oc_meta
+    def refuse(**_):
+        raise RuntimeError("tests ask the real Meta on in-memory adapters (test_engine_meta.meta_over); "
+                           "the live one is never opened")
+    monkeypatch.setattr(oc_meta, "open_meta", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_meter_wake(tmp_path, monkeypatch):
     """A stale meter's reading starts a detached wake (a model call through the live OpenCode, a systemd unit, a
     native Claude renewal). Tests keep its claims private and its default detached start inert; a test of the

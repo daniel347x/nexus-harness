@@ -497,6 +497,39 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
     return str(row_session_id(row)), int(row.get("number") or 0)
 
 
+def backend_of(session: str | None) -> str:
+    """The backend a session id names: ``cc-…`` is Claude Code, every other id OpenCode."""
+    return "claude" if str(session or "").startswith("cc-") else "opencode"
+
+
+# @beacon[
+#   id=engine-meta@acting_conductor,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's conductor (the newest registry row whose session its backend reports live), unless a NEWER bound row lives on a backend the view's coverage reads silent: then UNKNOWN, never a row past one that cannot be read (§4: backend silent → UNKNOWN; oc_steer's OpenCode-down rule, moved in). → (conductor or None, why).,
+# ]
+def acting_conductor(view) -> tuple[dict | None, str]:
+    """→ (``{session, number, state}``, "") when the view names a Conductor no unreadable newer row could outrank;
+    (None, why) when no registry row is bound, none is live, or a newer row's backend is silent (UNKNOWN)."""
+    bound = [t for t in (getattr(view, "tenures", None) or ()) if t.get("session")]
+    if not bound:
+        return None, "no registry row is bound to a session"
+    current = getattr(view, "conductor", None)
+    floor = int((current or {}).get("number") or 0)
+    coverage = getattr(view, "coverage", None) or {}
+    for t in sorted(bound, key=lambda t: int(t.get("number") or 0), reverse=True):
+        if int(t.get("number") or 0) <= floor:
+            break
+        backend = backend_of(t["session"])
+        reading = str(coverage.get(backend) or "")
+        if reading.startswith("silent"):
+            return None, (f"UNKNOWN: row -{int(t.get('number') or 0):03d} ({t['session']}) is newer and its backend "
+                          f"cannot be read ({backend} {reading})")
+    if not current:
+        return None, "no registry row has a live session"
+    return dict(current), ""
+
+
 def tenures(rows: list[dict], live=None) -> list[dict]:
     """A program's Conductors in order (the registry rows, archive included), each ``{number, session, state}``;
     ``live(session) → bool | None`` (None: its backend cannot say) adds ``live``."""

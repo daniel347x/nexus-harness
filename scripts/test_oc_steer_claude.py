@@ -22,7 +22,7 @@ import oc_preflight
 import oc_seal
 import oc_steer
 from test_oc_claude import FakeHost, eid_of, live
-from test_oc_launch_claude import PROG, env, launch, rows_of  # noqa: F401  (env is the shared fixture)
+from test_oc_launch_claude import PROG, env, env_meta, launch, rows_of  # noqa: F401  (env: the shared fixture, with the real Meta)
 
 STEER_TEXT = "Hold the second wave until the audit lands."
 UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
@@ -56,6 +56,7 @@ def steer_env(env, tmp_path, monkeypatch):
 
 async def _verified(nnn, source, **k):
     return "ok", nnn
+
 
 
 def steer(env, **kw) -> tuple[int, str]:
@@ -257,7 +258,7 @@ def test_only_a_manager_relays_dans_ruling_into_a_claude_conductor(steer_env, mo
 
 def test_an_older_live_opencode_row_is_never_steered_instead(steer_env):
     eid, _ = conductor(steer_env)
-    steer_env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x"}]               # -001 still on the server
+    steer_env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x", "metadata": {"program": PROG}}]   # -001 live
     target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, None, steer_env.sessions))
     assert target["backend"] == "claude" and target["id"] == eid and int(row["number"]) == 2
     target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, eid[:11], steer_env.sessions))

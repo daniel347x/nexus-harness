@@ -145,12 +145,9 @@ from oc_common import (
     Workflowy,
     WorkflowyHTTP,
     cached_children,
-    claude_live_checker,
     find_yaml_key,
-    row_backend,
     row_session_id,
     load_config,
-    newest_live_row,
     newest_session_row,
     note_json,
     confirm_prompt,
@@ -166,7 +163,6 @@ from oc_common import (
     today,
     verify_manager_session,
     normalize_session_id,
-    row_binding,
 )
 import oc_backend
 import oc_claude
@@ -628,14 +624,17 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the explicit target or newest live registry Conductor on either backend; the already-needed explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp, without another read pass.,
+#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (program(p, fresh=True) through rules.acting_conductor: the newest registry row whose session its backend reports live; UNKNOWN, nothing sent, while a newer row's backend cannot be read, so with OpenCode down only a Claude newest row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
-    """→ (session, root_name_line, program short name, registry row or None). The session is an OpenCode session
-    dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host record).
-    sessions None = OpenCode did not answer (oc_error says why): only a Claude target can still be steered, and only
-    when it is the program's NEWEST bound row (an OpenCode row above it may be live: never steer past it).
+    """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
+    OpenCode session dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host
+    record). Without --sid the Conductor is Meta's one answer, read now: ``program(p, fresh=True)`` through
+    ``rules.acting_conductor``, the newest registry row whose session its backend reports live, and UNKNOWN while a
+    newer row lives on a backend that cannot be read. sessions None = OpenCode did not answer (oc_error says why), and
+    Meta's coverage is read the same way: only a Claude target can still be steered, and only when it is the program's
+    NEWEST bound row (an OpenCode row above it may be live: never steer past it).
     An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
     by_id = sessions_by_id(sessions) if sessions is not None else {}
     root_name = ""
@@ -655,28 +654,36 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
         return s, root_name, program_short_name(root_name, program), None
-    async with Workflowy() as wf:
-        root_name, root_note = await wf.read_note(program)
-    rows = registry_rows(root_note)
-    if not rows:
-        raise SystemExit(f"{program}: no `sessions` registry rows in the root note — give --sid")
-    live = claude_live_checker()
-    if sessions is None:
-        bound = sorted((r for r in rows if row_binding(r)), key=lambda r: int(r.get("number") or 0), reverse=True)
-        row = bound[0] if bound and row_backend(bound[0]) == "claude" and live(row_session_id(bound[0])) else None
-        if row is None:
-            raise SystemExit(f"OpenCode unavailable: {oc_error}")
-    else:
-        row = newest_live_row(rows, by_id, claude_live=live)
-    if not row:
-        listing = "\n".join(
-            f"  -{int(r.get('number') or 0):03d} sid={row_session_id(r) or 'null'} state={r.get('state')}"
-            for r in rows)
-        raise SystemExit(f"{program}: no registry row has a LIVE session:\n{listing}\n(give --sid to override)")
-    if row_backend(row) == "claude":
+    import dataclasses
+    import oc_meta
+    from engine.meta import NoSuchProgram
+    from engine.meta.rules import acting_conductor
+    try:   # on a thread: Meta's records adapter runs each Workflowy read in its own event loop
+        view = await asyncio.to_thread(lambda: oc_meta.open_meta().program(program, fresh=True))
+    except NoSuchProgram:
+        view = None
+    if view is None or not view.tenures:
+        unread = str(((view.coverage if view else {}) or {}).get("workflowy") or "")
+        raise SystemExit(f"{program}: " + (f"its root could not be read ({unread})" if unread.startswith("silent")
+                                           else "no `sessions` registry rows in the root note") + " — give --sid")
+    if sessions is None:   # this run's own OpenCode read failed: an OpenCode row's liveness is unknown here too
+        view = dataclasses.replace(view, coverage={**view.coverage, "opencode": f"silent: {oc_error}"})
+    current, why = acting_conductor(view)
+    if current is None and sessions is None:
+        raise SystemExit(f"OpenCode unavailable: {oc_error}")
+    if current is None:
+        listing = "\n".join(f"  -{int(t.get('number') or 0):03d} sid={t.get('session') or 'null'} state={t.get('state')}"
+                            for t in view.tenures)
+        raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}\n(give --sid to override)")
+    root_name = view.name or ""
+    row = {"number": int(current.get("number") or 0), "session": current["session"]}
+    if is_claude_handle(current["session"]):
         # the program's current Conductor runs on Claude Code: never fall back to an older OpenCode row
-        return claude_target(row_session_id(row)), root_name, program_short_name(root_name, program), row
-    return by_id[row_session_id(row)], root_name, program_short_name(root_name, program), row
+        return claude_target(current["session"]), root_name, program_short_name(root_name, program), row
+    if current["session"] not in by_id:
+        raise SystemExit(f"{program}: Meta names -{row['number']:03d} ({current['session']}), but this run's OpenCode "
+                         "session list does not hold it — give --sid")
+    return by_id[current["session"]], root_name, program_short_name(root_name, program), row
 
 
 # ----------------------------------------------------------------------------- Claude Code targets

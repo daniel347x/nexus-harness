@@ -4,6 +4,7 @@ list; the questions never write; and the budgets (a pass over 5,000 cards within
 3 s, an indexed one within 50 ms)."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -46,6 +47,35 @@ def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
 
 def kinds(meta, since=0):
     return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
+
+
+def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0):
+    """The real Meta on in-memory adapters holding these facts, for a rewired reader's own tests (never a stubbed
+    answer): ``roots`` {handle: {name, note, registry, children}}, ``opencode`` the server's session dicts, ``claude``
+    cards (``card()``'s shape: the host's records as the Catalog shows them), ``silent`` the sources whose every read
+    raises (``claude`` · ``opencode`` · ``records``), so Meta's coverage reads them silent."""
+    feeds = {"claude": MemoryClaude(claude), "opencode": MemoryOpenCode(opencode), "journal": MemoryJournal(),
+             "records": MemoryRecords()}
+    for handle, root in (roots or {}).items():
+        feeds["records"].roots[rules.program_handle(handle) or handle] = {"id": f"root-{handle}", "children": [],
+                                                                          **root}
+
+    def down(*_, **__):
+        raise ConnectionError("this source is down")
+    for name in silent:
+        for verb in ("select", "session", "page", "active", "changes", "inputs", "phase", "root", "registry",
+                     "children", "socket", "card"):
+            if hasattr(feeds[name], verb):
+                setattr(feeds[name], verb, down)
+    # The production records adapter (feeds.WorkflowyRecords._run) runs each Workflowy read in its own event loop, so
+    # a caller inside a running loop must hand Meta to a thread (asyncio.to_thread): these reads keep that property.
+    for verb in ("root", "registry", "children", "socket"):
+        def looped(*a, _read=getattr(feeds["records"], verb), **k):
+            async def go():
+                return _read(*a, **k)
+            return asyncio.run(go())
+        setattr(feeds["records"], verb, looped)
+    return Meta(Store.memory(), None, feeds=feeds, clock=lambda: now)
 
 
 def test_the_five_questions_answer_from_one_place():
@@ -155,6 +185,35 @@ def test_the_authority_rows():
     assert rules.leg_status("x\n## PARTIAL\n", started=True) == ("partial", "## PARTIAL")
     assert rules.leg_status("## Result", socket_name("S", "l", 2, "continues"))[0] == "continues"
     assert rules.parse_title(f"{P}-007 · Demo")["number"] == 7
+
+
+def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot_read():
+    """rules.acting_conductor over the real Meta's cold read (§4: backend silent → UNKNOWN): an OpenCode row newer than
+    the live Claude Conductor is read when OpenCode answers, and makes the answer UNKNOWN when it does not."""
+    oc1, oc3 = "ses_one000000000000000001", "ses_three0000000000000003"
+    registry = [{"number": 1, "execution": {"backend": "opencode", "id": oc1}},
+                {"number": 2, "execution": {"backend": "claude", "id": C2}}]
+    roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": registry}}
+    claude = [card(C2, title=f"{P}-002 · Demo")]
+    opencode = [{"id": oc1, "title": f"{P}-001 · Demo", "metadata": {"program": P}}]
+    view = meta_over(roots=roots, claude=claude, opencode=opencode).program(P, fresh=True)
+    assert rules.acting_conductor(view) == ({"session": C2, "number": 2, "state": "idle"}, "")
+    # OpenCode down: the Claude row is still the newest bound row, so it may be acted on
+    view = meta_over(roots=roots, claude=claude, opencode=opencode, silent=("opencode",)).program(P, fresh=True)
+    assert view.coverage["opencode"].startswith("silent") and rules.acting_conductor(view)[0]["session"] == C2
+    # a newer OpenCode row: read when OpenCode answers, UNKNOWN (never the older Claude row) when it does not
+    newer = {P: {**roots[P], "registry": [*registry, {"number": 3, "execution": {"backend": "opencode", "id": oc3}}]}}
+    opencode3 = [*opencode, {"id": oc3, "title": f"{P}-003 · Demo", "metadata": {"program": P}}]
+    view = meta_over(roots=newer, claude=claude, opencode=opencode3).program(P, fresh=True)
+    assert rules.acting_conductor(view)[0]["session"] == oc3
+    view = meta_over(roots=newer, claude=claude, opencode=opencode3, silent=("opencode",)).program(P, fresh=True)
+    found, why = rules.acting_conductor(view)
+    assert found is None and why.startswith("UNKNOWN: row -003") and view.conductor["session"] == C2
+    # nothing live, nothing bound
+    gone = meta_over(roots=roots, claude=[card(C2, archived=True)]).program(P, fresh=True)
+    assert rules.acting_conductor(gone) == (None, "no registry row has a live session")
+    unbound = meta_over(roots={P: {**roots[P], "registry": [{"number": 1}]}}).program(P, fresh=True)
+    assert rules.acting_conductor(unbound) == (None, "no registry row is bound to a session")
 
 
 def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
