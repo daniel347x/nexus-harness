@@ -468,6 +468,30 @@ class Parser(unittest.TestCase):
             self.assertEqual(seen, [], argv)
 
 
+
+class QuickOrFull(unittest.TestCase):
+    """`oc.sh view`'s quick-or-full header is the one test (spec [ap:VXED27] §5: oc_common.quick_policy, the root's
+    policy.profile, behind Meta's kind), no inline copy of it: what that test says, load_program shows."""
+
+    class WF:
+        async def read_note(self, handle):
+            return ("[ap:PROG01] ⚡ QUICK · Demo",
+                    "```yaml\npolicy:\n  profile: quick\n  route: fresh\nquick_state:\n  state: running\n```")
+
+        async def children(self, handle):
+            return []
+
+    def test_the_header_follows_the_one_test(self):
+        import oc_common
+        info = asyncio.run(V.load_program(self.WF(), "[ap:PROG01]"))
+        self.assertTrue(info["quick"])
+        self.assertTrue(any(l.startswith("QUICK PROGRAM: route=fresh") for l in info["state_lines"]))
+        self.assertIn("  state: running", info["state_lines"])
+        with patch.object(oc_common, "quick_policy", lambda note: None):   # the one test says full
+            info = asyncio.run(V.load_program(self.WF(), "[ap:PROG01]"))
+        self.assertFalse(info["quick"])
+        self.assertFalse(any(l.startswith("QUICK PROGRAM:") for l in info["state_lines"]))
+
 class SealState(unittest.TestCase):
     """`oc.sh view` shows the seal's STATE (oc_seal_status.sealed_now), never the pointer's presence."""
 

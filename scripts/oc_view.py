@@ -1075,7 +1075,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
-    from oc_common import policy_maps
+    from oc_common import policy_maps, quick_policy
     from oc_registry import live_registry, read_registry, state_node
     info: dict[str, Any] = {
         "handle": program,
@@ -1130,13 +1130,13 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
                 "interface: (no program_interface block in root note — legacy program or not seeded)"
             )
         # A QUICK PROGRAM ([ap:XUWU84]) keeps its configuration and its one state in the root note: no ConductorState,
-        # no Ledger. Its policy and quick_state are the header.
-        qb = extract_yaml_block(root_note, "policy") or {}
-        qpol = qb.get("policy") if isinstance(qb.get("policy"), dict) else None
-        quick = bool(qpol) and str(qpol.get("profile") or "").strip() == "quick"
+        # no Ledger. Its policy and quick_state are the header. Quick or full is the one test (spec [ap:VXED27] §5:
+        # oc_common.quick_policy, behind Meta's kind).
+        found = quick_policy(root_note)
+        quick = found is not None
         info["quick"] = quick
         if quick:
-            qs = qb.get("quick_state") if isinstance(qb.get("quick_state"), dict) else {}
+            qpol, qs = found
             info["state_lines"].append(
                 f"QUICK PROGRAM: route={qpol.get('route')} · job={qpol.get('job')} · worker={qpol.get('worker')} · "
                 f"maps={policy_maps(qpol)}"
