@@ -307,12 +307,23 @@ def test_windows_status_reads_the_watchers_heartbeat(tmp_path):
     assert not ok and 'NOT RUNNING' in lines[0]
 
 
-def test_install_dest_writes_both_sides_config(tmp_path):
+def a_library_setting(tmp_path, monkeypatch):
+    """A temporary Manager Library, named by a temporary copy of the Library's one settings file."""
+    library = tmp_path / 'ManagerLibrary'
+    settings = tmp_path / 'session-history.json'
+    settings.write_text(json.dumps({'library_dir': str(library)}), encoding='utf-8')
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(settings))
+    return str(library)
+
+
+def test_install_dest_writes_both_sides_config(tmp_path, monkeypatch):
     user = os.environ.get('USER') or 'daniel347x'
+    library = a_library_setting(tmp_path, monkeypatch)
     assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
     cfg = tw.load_config(str(tmp_path / 'root' / 'etc/oc-tripwire/sentinels.toml'))
-    assert cfg.mode == 'halt' and cfg.windows_folders == [os.path.normpath(f) for f in tw.PROPOSED_WINDOWS_FOLDERS]
-    assert all(f.endswith('/.git') for f in cfg.windows_folders[6:])
+    proposed = tw.proposed(tw.pwd.getpwnam(user).pw_dir, library)[1]
+    assert cfg.mode == 'halt' and cfg.windows_folders == [os.path.normpath(f) for f in proposed]
+    assert all(f.endswith('/.git') for f in cfg.windows_folders[7:]) and not any('.git' in f for f in cfg.windows_folders[:7])
     text = open(cfg.path).read()
     tw.write_atomic(cfg.path, text.split('# The E: side')[0])           # a Leg 1 config: no windows block yet
     assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
@@ -320,6 +331,26 @@ def test_install_dest_writes_both_sides_config(tmp_path):
     assert open(cfg.path).read().count('windows_folders') == 1
     unit = open(tmp_path / 'root' / 'etc/systemd/system/oc-tripwire.service').read()
     assert '--config /etc/oc-tripwire/sentinels.toml watch' in unit
+
+
+def test_a_fresh_install_proposes_a_sentinel_for_each_engine_folder_by_relative_path(tmp_path, monkeypatch):
+    """Spec [ap:VXED27] §21 (RB [ap:AFTRME]): the proposals gain a {library} placeholder beside {home}, filled from the
+    Library's one setting (oc_history_settings.load().library_dir), and propose the engine's two folders, because a
+    parent's sentinel never covers a subfolder's deletion: {library}/engine (its diary and shape, E:) and
+    {home}/.local/state/opencode-companion/engine (its store, WSL). A fresh install writes them as that setting says."""
+    library = a_library_setting(tmp_path, monkeypatch)
+    assert tw.library_dir() == library                        # the setting, read by path as an isolated install does
+    folders, windows_folders = tw.proposed('/home/u', '/mnt/x/Lib')
+    assert '/home/u/.local/state/opencode-companion/engine' in folders
+    assert windows_folders[4:6] == ['/mnt/x/Lib', '/mnt/x/Lib/engine']   # the Library itself, by the same setting
+    assert not any('{' in f for f in folders + windows_folders)
+    user = os.environ.get('USER') or 'daniel347x'
+    assert tw.install('observe', str(tmp_path / 'root'), user, '/repo') == 0
+    cfg = tw.load_config(str(tmp_path / 'root' / 'etc/oc-tripwire/sentinels.toml'))
+    home = tw.pwd.getpwnam(user).pw_dir
+    assert os.path.join(home, '.local/state/opencode-companion/engine') in cfg.folders
+    assert os.path.join(library, 'engine') in cfg.windows_folders and library in cfg.windows_folders
+    assert (len(cfg.folders), len(cfg.windows_folders)) == (18, 12)   # the live 17 + 11 and the engine's two
 
 
 def test_windows_heartbeat_is_not_starved_by_events():

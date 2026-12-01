@@ -1519,9 +1519,12 @@ windows_folders = [
 ]
 '''
 
+# What a fresh install proposes, filled by `proposed`: {home} the user's home, {library} the Manager Library. A parent's
+# sentinel never covers a subfolder's deletion (both watchers are per folder), so each folder the engine adds has its
+# own: {library}/engine (its diary and shape) and {home}/.local/state/opencode-companion/engine (its store).
 PROPOSED_WINDOWS_FOLDERS = [
     '/mnt/e/__daniel347x', '/mnt/e/__daniel347x/__Dan_Root', '/mnt/e/__daniel347x/__Dan_Root/__repos',
-    '/mnt/e/__daniel347x/__Files', '/mnt/e/__daniel347x/__Files/ManagerLibrary', '/mnt/e/WSL-Backup',
+    '/mnt/e/__daniel347x/__Files', '{library}', '{library}/engine', '/mnt/e/WSL-Backup',
 ] + [f'/mnt/e/__daniel347x/__Dan_Root/__repos/{r}/.git' for r in (
     'opencode-companion', 'workflowy-nexus-mcp-tools', 'manager-sessions', 'samplemealplan', 'quick-worker')]
 
@@ -1529,8 +1532,30 @@ PROPOSED_FOLDERS = [
     '{home}', '{home}/.ssh', '{home}/.config', '{home}/.config/opencode', '{home}/.config/opencode-companion',
     '{home}/.config/systemd', '{home}/.local', '{home}/.local/bin', '{home}/.local/share',
     '{home}/.local/share/opencode', '{home}/.local/state', '{home}/.local/state/opencode-companion',
+    '{home}/.local/state/opencode-companion/engine',
     '{home}/.claude', '{home}/.claude/projects', '{home}/.claude-third', '{home}/.claude-work', '{home}/.opencode',
 ]
+
+
+def proposed(home: str, library: str) -> tuple[list[str], list[str]]:
+    """The proposed sentinel folders with their placeholders filled → (folders, windows_folders)."""
+    fill = lambda folder: folder.format(home=home, library=library)  # noqa: E731
+    return [fill(f) for f in PROPOSED_FOLDERS], [fill(f) for f in PROPOSED_WINDOWS_FOLDERS]
+
+
+def library_dir() -> str:
+    """The Manager Library as its one setting names it (``oc_history_settings.load().library_dir``). `install` runs
+    from the repository, isolated (``python3 -I``: this folder is not on sys.path), so it loads the settings module
+    beside this file by its path. The installed copy never calls this."""
+    import importlib.util
+    path = os.path.join(HERE, 'oc_history_settings.py')
+    if not os.path.exists(path):
+        raise SystemExit(f'{path} is missing: install proposes the Library sentinels from the Library setting, so run '
+                         'it from the repository (oc.sh tripwire install)')
+    spec = importlib.util.spec_from_file_location('oc_history_settings', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.load().library_dir
 
 UNIT_TEMPLATE = '''[Unit]
 Description=Sentinel tripwire: halt every agent the instant a sentinel file goes (opencode-companion oc_tripwire.py, docs/tripwire.md)
@@ -1553,7 +1578,7 @@ WantedBy=multi-user.target
 #   id=oc-tripwire@install,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire install`: as root, copies this file to /usr/local/lib/oc-tripwire/, writes the config once (later only its mode; a pre-E: config gains the windows_folders block once) and the unit, enables and restarts oc-tripwire.service, then deploy_windows (the .ps1, config.json, the logon task); --dest writes the files under a folder only,
+#   comment=`oc.sh tripwire install`: as root, copies this file to /usr/local/lib/oc-tripwire/, writes the config once (later only its mode; a pre-E: config gains the windows_folders block once) and the unit, enables and restarts oc-tripwire.service, then deploy_windows (the .ps1, config.json, the logon task); --dest writes the files under a folder only. A config it writes proposes the folders by relative path (proposed: {home} the user's home, {library} the Manager Library as its one setting names it, library_dir), the engine's two folders included; the live config stays absolute.,
 # ]
 def install(mode: str, dest: str | None, user: str, repo: str) -> int:
     """Copy this file outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""
@@ -1567,17 +1592,18 @@ def install(mode: str, dest: str | None, user: str, repo: str) -> int:
         os.makedirs(d, exist_ok=True)
     shutil.copyfile(os.path.abspath(__file__), os.path.join(paths['install'], 'oc_tripwire.py'))
     os.chmod(os.path.join(paths['install'], 'oc_tripwire.py'), 0o644)
-    windows = WINDOWS_BLOCK.format(distro=os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu',
-                                   windows_folders='\n'.join(f'  "{f}",' for f in PROPOSED_WINDOWS_FOLDERS))
+    toml_list = lambda folders: '\n'.join(f'  "{f}",' for f in folders)  # noqa: E731
+    windows = lambda folders: WINDOWS_BLOCK.format(distro=os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu',  # noqa: E731
+                                                   windows_folders=toml_list(folders))
     if not os.path.exists(paths['config']):
-        folders = '\n'.join(f'  "{f.format(home=home)}",' for f in PROPOSED_FOLDERS)
+        folders, windows_folders = proposed(home, library_dir())
         write_atomic(paths['config'], CONFIG_TEMPLATE.format(mode=mode, name=SENTINEL_NAME, user=user, repo=repo,
-                                                             folders=folders) + windows)
+                                                             folders=toml_list(folders)) + windows(windows_folders))
     else:
         with open(paths['config'], encoding='utf-8') as f:
             text = set_mode_text(f.read(), mode)
         if 'windows_folders' not in tomllib.loads(text):
-            text += windows                       # an install before the E: side: add its block once
+            text += windows(proposed(home, library_dir())[1])   # an install before the E: side: add its block once
         write_atomic(paths['config'], text)
     write_atomic(paths['unit'], UNIT_TEMPLATE.format(install=INSTALL_DIR, config=DEFAULT_CONFIG))
     print('\n'.join(f'wrote {p}' for p in (os.path.join(paths['install'], 'oc_tripwire.py'), paths['config'], paths['unit'])))

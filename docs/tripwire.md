@@ -4,7 +4,7 @@ The third layer against a runaway delete, beside the 15-minute backups ([backup]
 ([delete guard](delete-guard.md)), which cannot see a delete inside a script. A sentinel file sits in each folder whose
 loss would hurt most. The moment one is deleted or moved away, every agent's tool processes are frozen, within
 milliseconds on ext4 and about a quarter of a second on E:. Undoing it takes one command. It is **live in `halt`
-mode** on both sides: WSL (17 sentinels) and E: (11).
+mode** on both sides: WSL (18 sentinels) and E: (12).
 
 Code: `scripts/oc_tripwire.py` (WSL), `scripts/windows/oc_tripwire_watch.ps1` (Windows), `scripts/oc_tripwire_drill.py`
 (the drill), `scripts/test_oc_tripwire.py`. What a Manager does after a trip: [below](#after-a-trip).
@@ -15,7 +15,7 @@ Code: `scripts/oc_tripwire.py` (WSL), `scripts/windows/oc_tripwire_watch.ps1` (W
 |---|---|---|---|
 | WSL | `oc-tripwire.service` (system unit, root, `Restart=always`) runs `oc_tripwire.py watch` | `/etc/systemd/system/oc-tripwire.service` | `UNIT_TEMPLATE` in `oc_tripwire.py` |
 | WSL | the watcher, and every root verb | `/usr/local/lib/oc-tripwire/oc_tripwire.py` | `scripts/oc_tripwire.py`, copied by `install` |
-| WSL | the one config: mode, both folder lists, the E: settings | `/etc/oc-tripwire/sentinels.toml` | `CONFIG_TEMPLATE` + `WINDOWS_BLOCK`, with `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS`; written once, then only `mode` and `install` change it |
+| WSL | the one config: mode, both folder lists, the E: settings | `/etc/oc-tripwire/sentinels.toml` | `CONFIG_TEMPLATE` + `WINDOWS_BLOCK`, with `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` filled by `proposed`; written once, then only `mode` and `install` change it |
 | WSL | state, made at run time | `/var/lib/oc-tripwire/`: `armed.json`, `state.json` (from the first halt on), `tripwire.log` (one line per event, rotated at 256 KiB), `incidents/`, `trips/` (the inbox), `watch.lock` | |
 | Windows | the logon task `oc-tripwire-e` (per user, at sign-in, `conhost --headless`, restarts on failure) runs the script's `-Run` | Task Scheduler `\oc-tripwire-e` | the script's own `-Install`, run by `install` |
 | Windows | the watcher | `C:\ProgramData\oc-tripwire\oc_tripwire_watch.ps1` | `scripts/windows/oc_tripwire_watch.ps1`, copied by `install` |
@@ -30,16 +30,23 @@ so it works with the venvs or `~/.config` gone.
 
 - **ext4, `OC-SENTINEL-DO-NOT-DELETE`** (`folders`): the home, `.ssh`, `.config` (and its `opencode`,
   `opencode-companion`, `systemd`), `.local` (and its `bin`, `share`, `share/opencode`, `state`,
-  `state/opencode-companion`), `.claude`, `.claude/projects`, `.claude-third`, `.claude-work` and `.opencode`.
+  `state/opencode-companion`, `state/opencode-companion/engine`), `.claude`, `.claude/projects`, `.claude-third`,
+  `.claude-work` and `.opencode`.
 - **E:, `+OC-SENTINEL-DO-NOT-DELETE`** (`windows_folders`): `E:\__daniel347x`, `\__Dan_Root`, `\__Dan_Root\__repos`,
-  `\__Files`, `\__Files\ManagerLibrary`, `E:\WSL-Backup`, and the `.git\` of `opencode-companion`,
-  `workflowy-nexus-mcp-tools`, `manager-sessions`, `samplemealplan` and `quick-worker`. The `+` sorts first on NTFS,
-  so an `rm -rf` reaches it first. In `.git\` it shows in no `git status` and no `git clean` removes it.
+  `\__Files`, `\__Files\ManagerLibrary`, `\__Files\ManagerLibrary\engine`, `E:\WSL-Backup`, and the `.git\` of
+  `opencode-companion`, `workflowy-nexus-mcp-tools`, `manager-sessions`, `samplemealplan` and `quick-worker`. The `+`
+  sorts first on NTFS, so an `rm -rf` reaches it first. In `.git\` it shows in no `git status` and no `git clean`
+  removes it.
+- **A parent's sentinel never covers a subfolder's deletion** (both watchers watch one folder, names only), so each
+  folder the engine adds has its own: its store's (`~/.local/state/opencode-companion/engine`) and its Library
+  folder (`‹Library›\engine`, each program's diary and shape).
 - Checked against every recursive delete in the agents' recorded shell calls: no ordinary past cleanup would have
   removed one; the only one that would is the 11-23 command itself.
 - **Changing the list:** edit the TOML as root (the WSL watcher reloads at once), run `oc.sh tripwire mode ‹current
   mode›` to rewrite the Windows `config.json`, then `oc.sh tripwire place`. Make the same change to `PROPOSED_FOLDERS`
-  or `PROPOSED_WINDOWS_FOLDERS` so a fresh install reproduces it. **Retiring a sentinel:** `mode off` first.
+  or `PROPOSED_WINDOWS_FOLDERS` so a fresh install reproduces it, by placeholder where one fits: `{home}` the user's
+  home, `{library}` the Manager Library as `library_dir` in `config/session-history.json` names it (the live TOML
+  stays absolute). **Retiring a sentinel:** `mode off` first.
 
 ## Commands
 
