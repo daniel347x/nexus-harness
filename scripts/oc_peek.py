@@ -51,6 +51,7 @@ from oc_common import (
     WorkflowyHTTP,
     row_backend,
     extract_yaml_block,
+    quick_policy,
     hms,
     model_ref_str,
     match_session_id,
@@ -235,9 +236,9 @@ def wait_steer(program: str, steer: str, deadline: datetime, *, clock=time.monot
     async def inspect(after):
         nonlocal quick
         async with WorkflowyHTTP() as wf:
-            if quick is None:
+            if quick is None:   # quick or full by the one test (§5: oc_common.quick_policy, Meta's kind), on this read
                 _, root = await _live_note(wf, program)
-                quick = bool(extract_yaml_block(root, "quick_state"))
+                quick = quick_policy(root) is not None
             return await _steer_disposition(wf, program, steer, mid, relay, after,
                                              quick=quick, claude=is_claude_handle(sid))
 

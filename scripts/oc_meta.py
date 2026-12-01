@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members", "telemetry", "doorbells")
+COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells")
 
 
 def _at(ts) -> str:
@@ -234,6 +234,14 @@ def compare(meta, reader: str, handle: str) -> dict:
         from engine.meta.feeds import WorkflowyRecords
         root = WorkflowyRecords().root(handle) or {}
         old = "quick" if oc_common.quick_policy(root.get("note") or "") else "full"
+        new = meta.program(handle, fresh=True).kind
+    elif reader == "peek":
+        # oc_peek's quick-or-full test before M1a (a quick_state block present in the root note) beside Meta's kind
+        # (rules.program_kind: oc_common.quick_policy, the root's policy.profile, which oc_peek now calls)
+        from engine.meta.feeds import WorkflowyRecords
+        from oc_common import extract_yaml_block
+        root = WorkflowyRecords().root(handle) or {}
+        old = "quick" if extract_yaml_block(root.get("note") or "", "quick_state") else "full"
         new = meta.program(handle, fresh=True).kind
     elif reader == "socket":
         import oc_seat

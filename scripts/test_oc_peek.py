@@ -142,12 +142,24 @@ def test_quick_state_record_from_the_live_root_is_whole_and_must_name_this_relay
     w = World(monkeypatch, claude=True)
     def root_note():
         who = RELAY if w.now else "ses_other_fork"
-        return f"{ROOT} Quick\n```yaml\nquick_state:\n  record: |-\n    Absorbed as a second leg.\n    Relay from: {who}\n```"
+        return (f"{ROOT} Quick\n```yaml\npolicy:\n  profile: quick\nquick_state:\n  record: |-\n"
+                f"    Absorbed as a second leg.\n    Relay from: {who}\n```")
     w.notes[ROOT] = root_note
     w.messages = lambda: [user(w.mid), said(f"Absorbed; written in {ROOT} quick_state.record.", finish=None)]
     assert w.wait() == 0 and w.laps == [0, 2]
     assert f"quick_state.record · {ROOT}\nAbsorbed as a second leg.\nRelay from: {RELAY}" in w.text
     assert "ses_other_fork" not in w.text
+
+
+def test_a_promoted_roots_leftover_quick_state_is_never_its_disposition(monkeypatch):
+    """Quick or full is the one test (spec VXED27 §5: oc_common.quick_policy, the root's policy.profile, behind Meta's
+    kind), never the mere presence of a quick_state block: a program promoted to full that still carries its old
+    quick_state.record naming this relay answers through its DECISION, never that leftover record."""
+    w = World(monkeypatch, claude=True)
+    w.notes[ROOT] = (f"{ROOT} Promoted\n```yaml\npolicy:\n  profile: full\nquick_state:\n  record: |-\n"
+                     f"    Absorbed as a second leg.\n    Relay from: {RELAY}\n```")
+    w.messages = lambda: [user(w.mid), said(f"Absorbed; written in {ROOT} quick_state.record.", finish=None)]
+    assert w.wait(5) == 2 and "quick_state.record ·" not in w.text
 
 
 def test_cutoff_keeps_timely_record_evidence_even_if_chat_has_not_arrived(monkeypatch):
