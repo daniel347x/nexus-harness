@@ -126,6 +126,20 @@ def default_path() -> Path:
     return Path(state) / "opencode-companion" / "engine" / FILE_NAME
 
 
+@contextmanager
+def patience(seconds: float) -> Iterator[None]:
+    """Within the block, every ``Store.open()`` in this process waits at most ``seconds`` (not ``BUSY_SECONDS``) for
+    another process's transaction, then refuses (``database is locked``). For a watchdog that must tell, never hang,
+    when the store is held: ``oc.sh engine check``, whose own look and whose whole send path are as patient. Restored
+    when the block ends."""
+    global BUSY_SECONDS
+    before, BUSY_SECONDS = BUSY_SECONDS, float(seconds)
+    try:
+        yield
+    finally:
+        BUSY_SECONDS = before
+
+
 def _authorizer(store: weakref.ref):
     """The connection's authorizer: the store's prefix rule, reached through a weak reference. The store's own bound
     method would tie the store and its connection in a cycle, so a store dropped without ``close()``

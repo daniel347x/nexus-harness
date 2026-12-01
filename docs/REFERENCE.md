@@ -1305,12 +1305,25 @@ coverage changes, and **recovers** a standing seat proved dead: a holder its bac
 gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
 a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
-decides nothing. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors; `oc.sh
-engine pass` runs one pass by hand; `oc.sh engine install` writes the system unit (sudo -n), reloads systemd and enables
-it at boot without starting it (`--print` shows the unit and the commands); `sudo systemctl start oc-engine` starts it.
-At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab answer. The sentinel tripwire's
-halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand; `scripts/start_after_reboot.sh` still
-runs it after waiting briefly for those three, harmlessly beside the keeper.
+decides nothing. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
+engine check's last look, alarm and recovery; `oc.sh engine pass` runs one pass by hand; `oc.sh engine install` writes
+the system units (sudo -n: the keeper's, and the engine check's service and timer), reloads systemd, enables the keeper
+at boot without starting it and starts the check's timer (`--print` shows the units and the commands); `sudo systemctl
+start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
+answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand;
+`scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.
+
+**The engine check** (`oc.sh engine check`, `scripts/oc_engine.py`; the system timer `oc-engine-check.timer`, every
+minute) watches the keeper from outside it. When the keeper has not been seen passing for five minutes (the heartbeat's
+own rule), counted from its newest pass or a deliberate start of its unit, the check tells the primary Manager at once,
+once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
+standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart. It tells once
+more when passes resume. It sends as the notice sender `Engine check`, which the delivery table sends at once, straight to
+the primary, never into the inbox's batch (which the keeper itself sends). It stays quiet while the tripwire's halt
+holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
+over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
+`--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
+recovered` composes that message as of now and routes it the same way as a dry run.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`steer.arrived` with its cause, `socket.landed`, `seat.halted`, `seat.gone`, `seat.stalled`,

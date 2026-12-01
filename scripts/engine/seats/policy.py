@@ -55,8 +55,9 @@ MARKERS = ("for-dan", "rtm-halt")                    # a message opening address
 DISPOSITIONS = ("hold", "urgent", "done")            # the inbox's: hold, hold --urgent, done
 KINDS = EVENTS + ("notice", "finding") + ALLOCATOR_KINDS + MARKERS + DISPOSITIONS
 ALLOCATOR = "Seat allocator"
+ENGINE_CHECK = "Engine check"                        # oc.sh engine check: oc-engine stopped passing, and passes again
 NOTICE_SENDERS = (ALLOCATOR, "Daily archive", "Command memory cap", "Subscription meter check", "Claude login monitor",
-                  "Sentinel tripwire")               # the notice senders' fixed labels (H2 [ap:KE13RM])
+                  "Sentinel tripwire", ENGINE_CHECK)   # the notice senders' fixed labels (H2 [ap:KE13RM])
 
 _HEADLINE = re.compile(r"^\s*🎛️?\s*Allocator-\d+\s*(?:→|->)\s*Manager\s*·\s*(?P<kinds>[^·\n]+?)\s*·")
 _FOR_DAN = re.compile(r"^(?:message for dan|for dan)\b", re.I)

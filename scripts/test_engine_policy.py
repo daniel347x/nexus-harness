@@ -157,7 +157,7 @@ def test_an_unreadable_table_still_lets_everything_reach_the_manager(tmp_path, m
     ("for-dan", "Conductor -002 of [ap:58NKE4]", None, "at once"), ("rtm-halt", "Conductor -001 of [ap:P]", None,
                                                                     "at once"),
     ("money", "Seat allocator", None, "at once"), ("runaway", "Seat allocator", None, "at once"),
-    ("notice", "Sentinel tripwire", None, "at once"),
+    ("notice", "Sentinel tripwire", None, "at once"), ("notice", "Engine check", None, "at once"),
     # at once: the inbox's own: a held message of a program Dan waits on or a critical one; hold --urgent
     ("hold", None, "waited on", "at once"), ("hold", None, "critical", "at once"), ("urgent", None, None, "at once"),
     # batch: every other finish, HALT, question, death or stall (a stall even of a program Dan waits on)
@@ -235,6 +235,8 @@ def test_the_allocators_money_warnings_and_runaway_are_told_apart_by_its_headlin
     ("Command memory cap", "Command memory cap: the kernel killed a process · pytest", ("notice",)),
     ("Subscription meter check", "Subscription meter check: 12 new or grown gaps or uncertainties.", ("notice",)),
     ("Claude login monitor", "Claude third login expires in 2 days — message for Dan, not a ruling.", ("notice",)),
+    ("Engine check", "ENGINE DOWN: the keeper is hung: its unit reads active (running), but no pass since 05:12 UTC",
+     ("notice",)),
 ])
 def test_a_messages_kind_comes_only_from_where_it_is_structured(sender, text, kinds_):
     assert policy.kind_of(sender, text) == kinds_
@@ -281,6 +283,7 @@ CONDUCTOR = {"kind": "conductor", "label": "Conductor -002 of [ap:58NKE4]", "pro
     (["--allocator"], SESSION("Allocator-046"), ALLOCATOR["302"], "inbox"),
     (["--allocator"], SESSION("oc_allocator_loop"), ALLOCATOR["loop"], "inbox"),
     (["--tripwire"], SESSION("oc_tripwire"), "Sentinel went: the backup's sentinel file is gone.", "primary"),
+    ([], SESSION("Engine check"), "ENGINE DOWN: oc-engine is not running: its unit reads failed.", "primary"),
     ([], SESSION("Daily archive"), "Daily archive needs attention · 2026-11-29 UTC · 2 items", "inbox"),
     ([], SESSION("Command memory cap"), "Command memory cap: the kernel killed a process · pytest", "inbox"),
     ([], SESSION("Subscription meter check"), "Subscription meter check: 12 new or grown gaps.", "inbox"),

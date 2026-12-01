@@ -49,6 +49,12 @@ senders = ["Sentinel tripwire"]
 class = "at once"
 
 [[row]]
+why = "the engine check: oc-engine has not passed for five minutes (hung, stopped, restarting, or its store unreadable), and once when it passes again"
+kinds = ["notice"]
+senders = ["Engine check"]
+class = "at once"
+
+[[row]]
 why = "a message the inbox holds from a program Dan is waiting on, or a critical one: its HALT or question"
 kinds = ["hold"]
 programs = ["waited on", "critical"]

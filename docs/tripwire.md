@@ -111,8 +111,9 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
 - **The timers paused** (`pause_timers`): each active one of `wsl-backup-15m`, `-1h`, `-6h`, `-daily`, `-weekly`,
   `oc-history-capture`, `oc-archive-daily`, `oc-export` (system) and `usage-db-backup`, `oc-strands` (user) is stopped. A service of
   the same name caught mid-run is frozen (`systemctl freeze`); so is the engine's keeper, `oc-engine` (a service with no timer: no
-  pass runs, so no standing agent is woken or recovered, until `resume`). That way no thinning rotates a good copy out and no
-  timer starts new work. Exactly what was changed is recorded, so `resume` undoes only that. History's sweep also
+  pass runs, so no standing agent is woken or recovered, until `resume`). The engine check (`oc-engine-check.timer`) is
+  not paused: it reads the keeper frozen by the halt and stays quiet, and tells the primary if the keeper is still frozen
+  once the halt is lifted. That way no thinning rotates a good copy out and no timer starts new work. Exactly what was changed is recorded, so `resume` undoes only that. History's sweep also
   skips by itself while the halt stands.
 - **Then, in the background (`aftermath`):**
   - **the culprit rules** (`name_culprits`), read from `/proc` while the frozen processes still exist. Ranked: a
