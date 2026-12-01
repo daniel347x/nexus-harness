@@ -27,7 +27,10 @@ simply run again:
    nudge, the inbox's batch), the watch's coverage notice.
 4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
-   reads it: a pass older than five minutes makes every role read ``unknown``.
+   reads it: a pass older than five minutes makes every role read ``unknown``. A pass that could not reach Workflowy
+   leaves its ``workflowy`` error on the next pass's first beat too, until a pass ends without a miss: in an outage
+   each pass begins as soon as the last ends, so an end beat lasts milliseconds and the first beats carry the error
+   through (``oc.sh engine check`` reads the row once a minute and tells the primary after fifteen minutes of it).
 
 It tolerates OpenCode, the host or Workflowy being down: a step that cannot read says so in its errors and the next
 pass runs it again; nothing is decided from an unreadable source. **Workflowy has a deadline:** every call a pass makes
@@ -37,7 +40,7 @@ later call of that pass fail at once. The pass goes on without Workflowy, so eve
 runs (the allocator's wake, the inbox's nudge and its batch to the last adopted primary, the coverage notice, the
 watches' rings from Meta's index); what does need it waits whole for the next pass (Meta's journal lines, a
 Switchboard event a rule must read for, a relay, the mirror, a recovery), and the pass's errors say ``workflowy:
-unreachable``.
+unreachable``, on its end beat and on the first beat of the passes after it, until one ends without a miss.
 """
 from __future__ import annotations
 
@@ -58,7 +61,7 @@ PASS_SECONDS = 5.0        # P3: one pass every five seconds
 # under the 30 s the keeper's own page reads allow themselves (adopt_primary, the status page), so the pass's bound is
 # the one that fires and trips the rest of the pass.
 WORKFLOWY_DEADLINE = 25.0
-WORKFLOWY = "workflowy"   # the pass's error key while Workflowy cannot be reached
+WORKFLOWY = health.WORKFLOWY   # the pass's error key while Workflowy cannot be reached
 JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
 SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
 RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this often
@@ -89,7 +92,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. Every Workflowy daemon call of the pass carries one PassDeadline (WORKFLOWY_DEADLINE s each): the first without an answer trips the rest of the pass, which runs on without Workflowy and reports workflowy: unreachable; the next pass tries again.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. Every Workflowy daemon call of the pass carries one PassDeadline (WORKFLOWY_DEADLINE s each): the first without an answer trips the rest of the pass, which runs on without Workflowy and reports workflowy: unreachable, on its end beat and on the first beat of every pass after it until one ends without a miss (carried across a restart too, so the row says it all through an outage and the engine check can count fifteen minutes of it); the next pass tries again.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -113,6 +116,8 @@ class Keeper:
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
         self.number = int(beat["pass"]) if beat else 0
+        # The last pass's workflowy error, said again on the next pass's first beat (run_pass); a restart keeps it.
+        self.unreached = (beat["errors"].get(WORKFLOWY) or None) if beat else None
         self.ready, self.waiting = False, None
         self.next_ready = self.next_recovery = self.next_housekeeping = 0.0
 
@@ -121,13 +126,18 @@ class Keeper:
     def run_pass(self, now: float | None = None) -> dict:
         """One pass (§5's order) → {pass, started_at, ended_at, steps: {name: [what it did]}, errors: {name: [...]}}.
         Its Workflowy daemon calls share one PassDeadline: when one gets no answer, the rest of the pass runs without
-        Workflowy and ``errors["workflowy"]`` says so."""
+        Workflowy and ``errors["workflowy"]`` says so, on its end beat and on the next pass's first beat, which a pass
+        in an outage writes at once (no pause after a pass that waited out the deadline); a pass that ends without a
+        miss clears it. So the heartbeat says it for as long as no pass reaches Workflowy."""
         now = self.clock() if now is None else now
         start = time.monotonic()
         self.number += 1
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._step(report, health.TABLE, self._table)   # before the first beat: both beats of every pass say it
+        if self.unreached:   # the last pass could not reach Workflowy: this pass's first beat says so too
+            report["errors"][WORKFLOWY] = self.unreached
         self._beat(now, None, report)
+        report["errors"].pop(WORKFLOWY, None)   # what this pass finds replaces it
         reach = PassDeadline(self.deadline)
         with pass_deadline(reach):
             self._step(report, "intents", lambda: self._settle(now))
@@ -148,6 +158,8 @@ class Keeper:
             report["errors"][WORKFLOWY] = [f"unreachable: {reach.first}"
                                            + (f"; {later} later call(s) this pass not made" if later else "")
                                            + "; what needs it waits for the next pass"]
+        self.unreached = ([f"unreachable at pass {self.number}, the last to end: {reach.first}; this pass tries again"]
+                          if reach.first else None)
         report["ended_at"] = now + (time.monotonic() - start)
         self._beat(now, report["ended_at"], report)
         return report

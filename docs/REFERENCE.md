@@ -1335,7 +1335,9 @@ decides nothing. Each call a pass makes into the Workflowy daemon gets 25 s (`WO
 included): the first with no answer (the daemon sitting through its own retries of Workflowy's 502s, or hung, or down)
 makes the rest of that pass go on without Workflowy. The duties that need no Workflowy answer still run in it (a wake,
 a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
-decided from the missing answer, and the pass's errors say `workflowy: unreachable`. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
+decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
+beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each
+such pass begins as soon as the last ends). A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
 engine check's last look, alarm and recovery; `oc.sh engine pass` runs one pass by hand; `oc.sh engine install` writes
 the system units (sudo -n: the keeper's, and the engine check's service and timer), reloads systemd, enables the keeper
 at boot without starting it and starts the check's timer (`--print` shows the units and the commands); `sudo systemctl
@@ -1349,13 +1351,16 @@ own rule), counted from its newest pass or a deliberate start of its unit, the c
 once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
 standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart. It tells once
 more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
-of its own (`table`), told once, and once more when a restart reads a table again. It sends as the notice sender
+of its own (`table`), told once, and once more when a restart reads a table again. So is a keeper whose heartbeat has
+said at every look for fifteen minutes that its passes cannot reach Workflowy (`workflowy`, counted from the first look
+that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
+pass reaches Workflowy again. It sends as the notice sender
 `Engine check`, which the delivery table sends at once, straight to
 the primary, never into the inbox's batch (which the keeper itself sends). It stays quiet while the tripwire's halt
 holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
 over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
-table|recovered` composes that message as of now and routes it the same way as a dry run.
+table|workflowy|recovered` composes that message as of now and routes it the same way as a dry run.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`steer.arrived` with its cause, `socket.landed`, `seat.halted`, `seat.gone`, `seat.stalled`,

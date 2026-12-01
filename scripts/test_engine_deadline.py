@@ -45,6 +45,10 @@ class Daemon:
         self.calls: list[tuple[str, str]] = []
         self.release = threading.Event()
 
+    def mode_for(self, family: str, verb: str) -> str:
+        """How this call answers: ``mode`` for every call here (a subclass may answer some calls from its cache)."""
+        return self.mode
+
     def reply(self, family: str, verb: str, params: dict) -> dict:
         if (family, verb) == ("node", "read"):
             handle = params.get("node_handle")
@@ -105,10 +109,11 @@ def serving(daemon: Daemon):
             params = args.get("params") or {}
             params = json.loads(params) if isinstance(params, str) else params
             daemon.calls.append((name, args["verb"]))
-            if daemon.mode == "502":
+            mode = daemon.mode_for(name, args["verb"])
+            if mode == "502":
                 self.answer(502, b"Bad Gateway")
                 return
-            if daemon.mode == "hang":   # the daemon sits in its own retries: pings, and never a reply
+            if mode == "hang":   # the daemon sits in its own retries: pings, and never a reply
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")

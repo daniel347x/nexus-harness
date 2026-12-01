@@ -30,6 +30,8 @@ LATE_AFTER = clock.LATE_AFTER   # a due batch not out, or a wake duty not done, 
 STALE_AFTER = 5 * 60            # a keeper pass older than this makes every role read unknown (§13.2)
 TABLE = "delivery table"        # the heartbeat's errors name the keeper's unreadable delivery table under this key, on
 #                                 every pass until it restarts with one it reads (engine status prints it; check tells)
+WORKFLOWY = "workflowy"         # ... and its passes not reaching Workflowy (the pass deadline) under this one, on both
+#                                 beats from a pass that missed until one ends without a miss (check tells at 15 min)
 COVERAGE_ROLE = "watch"         # the role whose coverage the primary is told about (it keeps its own check-in otherwise)
 COVERAGE_SCHEMA_NAME = "seats.coverage"
 COVERAGE_SCHEMA = (
