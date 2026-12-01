@@ -31,7 +31,7 @@ import json
 import os
 import sys
 
-COMPARE = ("conductor", "newest", "ledger", "kind", "socket")
+COMPARE = ("conductor", "newest", "ledger", "kind", "socket", "members")
 
 
 def _at(ts) -> str:
@@ -203,6 +203,24 @@ def compare(meta, reader: str, handle: str) -> dict:
         ok, status = oc_status()
         old = sorted(r[1] for r in oc_seat.socket_rows(handle, oc_sessions(), ok, status))
         new = sorted(s.id for s in meta.socket(handle).sessions)
+    elif reader == "members":
+        # which sessions belong to a program: the rule the command-line readers kept before M1a (oc_engage's,
+        # oc_view_now's and oc_telemetry's program_sessions: the program named in the session's metadata, or its
+        # handle in the title), over every session both backends hold now, beside Meta's program(p).members (the
+        # index, else its fresh read: what a display reader gets); only_old / only_meta name the difference
+        from engine.meta.rules import metadata, program_handle
+        from oc_claude_view import inventory
+        from oc_client import oc_sessions
+        claude = inventory()
+        if not claude.get("ok"):
+            raise RuntimeError(claude.get("note") or "the Claude host did not answer")
+        every = [*(claude.get("sessions") or []), *oc_sessions()]
+        p = program_handle(handle) or handle
+        old = sorted({s["id"] for s in every if s.get("id") and (
+            program_handle(metadata(s).get("program")) == p or p.upper() in str(s.get("title") or "").upper())})
+        new = sorted(meta.program(p).members)
+        return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
+                "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
     else:
         raise ValueError(f"no reader {reader!r} to compare (one of {', '.join(COMPARE)})")
     return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}
@@ -341,10 +359,11 @@ def main(argv=None) -> int:
                     row = {"reader": args.reader, "handle": handle, "old": None, "meta": None, "equal": False,
                            "error": f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"}
                 differs += 0 if row["equal"] else 1
+                said = (f"\n  only old  {row['only_old']}\n  only meta {row['only_meta']}" if "only_old" in row
+                        else f"\n  old  {row['old']}\n  meta {row['meta']}")
                 print(json.dumps(row, default=str) if args.json else
                       f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}"
-                      + (f" ({row['error']})" if row.get("error") else "")
-                      + f"\n  old  {row['old']}\n  meta {row['meta']}", flush=True)
+                      + (f" ({row['error']})" if row.get("error") else "") + said, flush=True)
             if len(args.handle) > 1 and not args.json:
                 print(f"{len(args.handle) - differs} of {len(args.handle)} equal")
             return 0
