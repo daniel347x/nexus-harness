@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view as V
 import oc_view_reports as R
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 import test_oc_view_entries as E
 from test_oc_view_entries import conductor, facts, session
 

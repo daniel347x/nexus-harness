@@ -299,7 +299,7 @@ def _workers_read():
     if not _WORKERS:
         from oc_claude_view import inventory
         from oc_client import oc_sessions
-        from oc_view_entries import ViewEntries
+        from engine.meta.rules import ViewEntries
         claude = inventory()
         if not claude.get("ok"):
             raise RuntimeError(claude.get("note") or "the Claude host did not answer")

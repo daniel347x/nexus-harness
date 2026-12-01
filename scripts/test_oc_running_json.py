@@ -18,7 +18,7 @@ import oc_running as R
 import oc_running_accounts as A
 import oc_view as V
 import usage_db_store as Store
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 
 
 def session(sid, title="task", parent=None, md=None, agent="sol", model="default"):

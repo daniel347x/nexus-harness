@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view as V
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 
 
 def session(sid, title="task", updated=0, parent=None, md=None, agent="sol", created=1):

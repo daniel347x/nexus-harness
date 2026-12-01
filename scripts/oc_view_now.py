@@ -424,12 +424,12 @@ def job_kind(lead, launched=frozenset()) -> str:
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=ViewEntries groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
+#   comment=Meta's grouping (rules.ViewEntries) groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
     from oc_pins import SessionPins
-    from oc_view_entries import ViewEntries
+    from engine.meta.rules import ViewEntries
     from program_cards import ProgramCards, core_of, group
     import oc_seal_ledger
     now_ms = now_ms or time.time() * 1000
@@ -1037,7 +1037,7 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
 # ]
 def program_reach(rows: list[Row], window: Window) -> None:
     """Set count, count coverage and earliest activity, and each program's kind (``fill_kinds``)."""
-    from oc_view_entries import ViewEntries
+    from engine.meta.rules import ViewEntries
     from program_cards import core_of
     programs = [r for r in rows if r.kind == "program"]
     if not programs:

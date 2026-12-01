@@ -11,8 +11,7 @@ from pathlib import Path
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type, oc_list
 from oc_running import brief, metadata, short_ids
-from engine.meta.rules import session_socket
-from oc_view_entries import activity, links
+from engine.meta.rules import activity, links, session_socket
 from oc_binding import row_session_id
 from oc_claude_view import is_claude_id, phase_note
 from oc_claude_view import messages as claude_messages

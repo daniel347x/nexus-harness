@@ -23,7 +23,7 @@ import oc_running
 import oc_search
 import oc_view as V
 import oc_view_reports as R
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 
 T0 = 1_792_000_000          # epoch seconds
 CONDUCTOR = "cc-11111111-1111-4111-8111-111111111111"

@@ -17,7 +17,7 @@ from oc_running import program_handle
 # The title's role words are Meta's one parser (rules.title_role / label_role); the ledger's reading this file writes
 # (role) is the word Meta's derived role reading starts from (rules.role_reading, ruling [ap:72T3YU] item 3).
 from engine.meta.rules import label_role as role_of_label, title_role as role_of_title
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
 from usage_db_store import state_get, state_put, upsert_call, upsert_session

@@ -307,7 +307,7 @@ class Entry:
 #   id=engine-meta@ViewEntries,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The ownership ladder's grouping (moved in from oc_view_entries, which re-exports it): every observed session keyed to its program, Manager job, Manager conversation or lone session before any recent limit; a program's Conductors by registry binding or title; identified Manager conversations left out of the default recent jobs but kept for explicit selection.,
+#   comment=The ownership ladder's grouping (moved in from oc_view_entries, a module now gone; its callers import it here): every observed session keyed to its program, Manager job, Manager conversation or lone session before any recent limit; a program's Conductors by registry binding or title; identified Manager conversations left out of the default recent jobs but kept for explicit selection.,
 # ]
 class ViewEntries:
     def __init__(self, sessions, roots=None):

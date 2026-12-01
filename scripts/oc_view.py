@@ -1546,7 +1546,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     status = {**status, **claude["status"]}
 
     from oc_running import Owner, brief, metadata, program_handle, verify_running_roots
-    from oc_view_entries import ViewEntries, activity, links
+    from engine.meta.rules import ViewEntries, activity, links
     if programs:
         from oc_view_now import activity_text, first_activity, history_sources, program_kind
         from program_cards import ProgramCards

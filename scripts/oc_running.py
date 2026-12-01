@@ -261,7 +261,7 @@ def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_on
 
 
 def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=None):
-    from oc_view_entries import ViewEntries  # local import: oc_view_entries imports this module
+    from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
 
     inventory = ViewEntries(sessions, roots)
     owners = inventory.owners
@@ -320,7 +320,7 @@ async def collect_running(no_workflowy=False, verify_programs=False):
             raise ValueError("invalid active-session response")
     except Exception as error:
         return {"error": f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"}
-    from oc_view_entries import ViewEntries  # local import: oc_view_entries imports this module
+    from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
     # The Claude host's live sessions join OpenCode's active ones, with the host's own status (busy · bg-wait · …).
     # Bare on purpose (every session, any age): ownership walks parent and conductor links of any age, a program's
     # name is its first Conductor-titled session in this order, --verify-programs scans every session's conductor

@@ -164,7 +164,7 @@ def test_info_prints_before_native_resolver_inventory_and_rereads_only_a_correct
 def test_boom_running_and_shared_recent_rows_carry_one_marker_without_histories(monkeypatch):
     session = {"id": "ses_test", "agent": "test", "model": {"providerID": "openai", "id": "gpt-test"},
                "metadata": {"kind": "seat"}, "time": {"created": 1, "updated": 2}, "title": "fixture"}
-    from oc_view_entries import ViewEntries
+    from engine.meta.rules import ViewEntries
     inventory = ViewEntries([session])
     entry = next(iter(inventory.groups.values()))
     monkeypatch.setattr(seat, "oc_messages", lambda *a: pytest.fail("lean view must not read history"))

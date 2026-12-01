@@ -15,7 +15,7 @@ import oc_client as C
 import oc_running as R
 import oc_view as V
 import oc_view_now
-from oc_view_entries import ViewEntries
+from engine.meta.rules import ViewEntries
 
 
 def session(sid, title="task", parent=None, md=None, agent="sol", directory="/somewhere"):
