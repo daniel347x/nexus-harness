@@ -29,6 +29,7 @@ SESSIONS = [
     oc("ses_h", minute=4, program=P, kind="helper", parent_seat="ses_seat", socket="[ap:HELP01]"),
     oc("ses_title", title=f"{P}-001 ▸ seat · ask", minute=5),              # a seat named by its title alone
     oc("ses_q", minute=6, program=Q, kind="seat"),                         # Q: known by its sessions, never its root
+    oc("ses_hc", minute=8, program=P, kind="helper", parent_seat="ses_c1", conductor_sid="ses_c1"),   # led by -001
     oc("ses_probe01", title="probe · one", minute=7),                            # no program: Unattributed
 ]
 # -002 is bound to ses_c2, which is no longer on the server: Meta's Conductor now is none (C7 named -002, the highest)
@@ -76,11 +77,12 @@ def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot)
     # laid out by each member's own links (display only): -001 is its tenure; worker, seat and title seat under it
     assert list(p.conductors) == [1] and p.conductors[1].sid == "ses_c1" and not p.orphans
     under = {n.sid: n for n in p.conductors[1].children}
-    assert set(under) == {"ses_w", "ses_seat", "ses_title"} and under["ses_w"].kind == "worker"
+    assert set(under) == {"ses_w", "ses_seat", "ses_title", "ses_hc"} and under["ses_w"].kind == "worker"
+    assert under["ses_hc"].kind == "helper"      # a helper its Conductor leads directly (the old ladder: Unattributed)
     assert [(h.sid, h.kind) for h in under["ses_seat"].children] == [("ses_h", "helper")]
     assert states["ses_c1"] == "busy" and states["ses_probe01"] == "idle" and p.busy(states) == 1
     row = S.program_row(p, states)
-    assert row.startswith("🟢 ") and "· 5 sessions · 1 busy · last " in row and "📌 persisted" in row
+    assert row.startswith("🟢 ") and "· 6 sessions · 1 busy · last " in row and "📌 persisted" in row
     # Q is known to Meta only by its sessions (its root unread): listed with its member, read on Meta's cold path
     assert [n.sid for n in by[Q].nodes()] == ["ses_q"] and by[Q].read_error
     assert S.coverage_note(coverage) == ""
@@ -98,7 +100,7 @@ def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapsh
     p = next(p for p in progs if p.handle == P)
     row = S.program_row(p, states)
     assert row.startswith("❔ ") and "idle" not in row            # a lower bound, its Conductor UNKNOWN: never a pick
-    assert "· current UNKNOWN · at least 5 sessions, unread: opencode · 5 UNKNOWN · last " in row
+    assert "· current UNKNOWN · at least 6 sessions, unread: opencode · 6 UNKNOWN · last " in row
     assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent since")
     plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, states)
     assert plans == [] and "UNKNOWN" in dict(refused)["ses_probe01"]

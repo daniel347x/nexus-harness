@@ -409,7 +409,7 @@ def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[
 #   id=oc_sessions@lay_out,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's members (Meta's) laid out by each session's own links, display only: the registry's tenures as conductors (a top-level member titled [ap:P]-NNN at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program under the conductor their conductor_n / conductor_sid / title number names, a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
+#   comment=One program's members (Meta's) laid out by each session's own links, display only: the registry's tenures as conductors (a top-level member titled [ap:P]-NNN at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program under the conductor their conductor_n / conductor_sid / title number names (a helper its Conductor leads directly too), a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
 # ]
 def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict] | None = None) -> None:
     """Fill ``p.conductors`` and ``p.orphans`` from Meta's members (the OpenCode list's session dicts) and tenures
@@ -457,8 +457,8 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
         kind = str(md.get("kind") or (m.group(3).lower() if m else "seat"))
         kind = kind if kind in KIND_EMOJI else "seat"
         # Cached helpers are top-level forks too: left for step 4 so their work rolls up under the lead, just like
-        # fresh helpers with parentID; never attached twice.
-        if kind == "helper" and md.get("parent_seat") in linked:
+        # fresh helpers with parentID; never attached twice. A helper its Conductor leads directly stays here (under it).
+        if kind == "helper" and md.get("parent_seat") in linked and md.get("parent_seat") not in cond_of:
             continue
         n = md.get("conductor_n") or (int(m.group(2)) if m else None)
         if not n and md.get("conductor_sid") in cond_of:
