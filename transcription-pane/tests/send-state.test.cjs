@@ -36,6 +36,17 @@ function page(f) {
   f.activeRing = () => Array.from(f.run('[drafts.colorOf(drafts.activeId()), drafts.nameOf(drafts.activeId())]'));
   return f;
 }
+test('desktop status keeps identical polling text mounted while receipt subjects and marks still update',()=>{
+  const f=page(pane({manualTimers:true})),node=f.el('status');let text='',writes=0;
+  Object.defineProperty(node,'textContent',{configurable:true,get:()=>text,set:value=>{text=value;writes++;}});
+  f.run("status('A complete polling message.','info','send:first',true); status('A complete polling message.','info','send:second',true);");
+  assert.equal(writes,1);
+  f.run("resolveStatus('send:first','Wrong operation.');");
+  assert.equal(text,'A complete polling message.');
+  f.run("resolveStatus('send:second','The exact acknowledgement.','ok');");
+  assert.equal(writes,2);assert.equal(text,'The exact acknowledgement.');
+  assert.equal(node.className,'status ok');assert.equal(node.dataset.toast,'');
+});
 
 function claude({ manualTimers = true } = {}) {
   const f = page(pane({ manualTimers }));

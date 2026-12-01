@@ -10,7 +10,7 @@ function fixture(phone=true) {
   class Node {
     constructor(tag='div',text='') { this.tagName=tag;this._text=text;this.childNodes=[];this.dataset={};this.className='';this.attrs={};this.events={};this.hidden=false;
       this.style={setProperty(k,v){this[k]=v;}};this.rect={left:10,right:338,top:20,bottom:330,width:328,height:310};
-      this.classList={contains:name=>this.className.split(/\s+/).includes(name)}; }
+      this.classList={contains:name=>this.className.split(/\s+/).includes(name),add:name=>{this.className+=' '+name;}}; }
     set textContent(text){this._text=String(text);this.childNodes=[];if(text)this.append(new Node('#text',String(text)));}
     get textContent(){return this.childNodes.length?this.childNodes.map(n=>n.textContent).join(''):this._text;}
     append(...children){for(const child of children){if(child.parentNode)child.parentNode.childNodes=child.parentNode.childNodes.filter(n=>n!==child);this.childNodes.push(child);child.parentNode=this;}}
@@ -18,7 +18,8 @@ function fixture(phone=true) {
     addEventListener(k,fn){(this.events[k] ||= []).push(fn);}
     fire(k,event={}){for(const fn of this.events[k] || [])fn(event);}
     getBoundingClientRect(){return this.rect;}
-    focus(){doc.activeElement=this;}
+     focus(){doc.activeElement=this;}
+     contains(node){return node===this||this.childNodes.some(child=>child.contains(node));}
   }
   const make=id=>{const node=new Node();node.id=id;ids.set(id,node);return node;};
   const status=make(phone?'m-status':'status'),recall=make(phone?'m-status-history':'status-history'),originalParent=new Node(),body=new Node();
@@ -55,6 +56,61 @@ test('the same status node moves into a hidden holder; no note ever pops up, and
     assert.equal(f.entries().length,3);assert.equal(f.popups(),0,'a Manager switch note pops nothing');assert.equal(f.holder.hidden,true);
     assert.equal(f.timers.size,0,'no fade timer: nothing shows to fade');assert.equal(f.recall.dataset.error,undefined);
   }
+});
+test('Copy writes full message text synchronously in its click, shows pending/success/failure and never changes a draft',async()=>{
+  for (const phone of [true,false]) {
+    const f=fixture(phone),calls=[];let pressing=false,finish;
+    f.draft.value='Keep these unsent words.';
+    f.win.navigator={clipboard:{writeText:text=>{calls.push({text,pressing});return new Promise(resolve=>finish=resolve);}}};
+    const text='Exact message\n<script>plain text, not markup</script> '+ 'An unabridged line. '.repeat(500);
+    f.set(text);
+    const entry=f.entries()[0],message=entry.childNodes.find(n=>n.className.includes('pane-status-message')),
+      actions=entry.childNodes.find(n=>n.className==='pane-copy-actions'),button=actions.childNodes[0],feedback=actions.childNodes[1];
+    const event={target:message,preventDefault(){},stopPropagation(){}};
+    pressing=true;message.fire('click',event);pressing=false;
+    assert.deepEqual(calls,[{text,pressing:true}]);assert.equal(feedback.textContent,'Copying…');
+    finish();await Promise.resolve();assert.equal(feedback.textContent,'Copied');
+    f.win.navigator.clipboard.writeText=()=>{throw Error('Unavailable');};
+    button.fire('click',event);assert.match(feedback.textContent,/Clipboard unavailable.*Select/);
+    f.win.navigator.clipboard.writeText=()=>Promise.reject(Error('Denied'));
+    button.fire('click',event);await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable.*Select/);
+    assert.equal(f.draft.value,'Keep these unsent words.');assert.equal(f.doc.activeElement,f.draft);
+    assert.equal(f.status.textContent,text,'feedback is beside the message, never a new status note');
+  }
+});
+test('a native selection remains selectable, and an appended note does not scroll the selected or scrolled-up log',()=>{
+  const f=fixture(),entries=f.log.childNodes[1];entries.scrollHeight=1000;entries.scrollTop=0;entries.clientHeight=100;
+  f.set('First complete message.');f.recall.fire('click',{detail:1});
+  const first=f.entries()[0],message=first.childNodes.find(n=>n.className.includes('pane-status-message')),text=message.childNodes[0];
+  const selection={isCollapsed:false,anchorNode:text,focusNode:text};f.win.getSelection=()=>selection;
+  let copied=0;f.win.navigator={clipboard:{writeText:()=>{copied++;return Promise.resolve();}}};
+  message.fire('click',{target:message,preventDefault(){},stopPropagation(){}});
+  assert.equal(copied,0,'selecting text does not also copy it');
+  entries.scrollTop=42;f.set('A new polling note.');
+  assert.equal(f.entries()[0],first);assert.equal(entries.scrollTop,42,'a new note leaves the selected reading place alone');
+  selection.isCollapsed=true;f.set('Another note.');assert.equal(entries.scrollTop,42,'scrolled up is not following');
+  entries.scrollTop=900;f.set('At the end, follow this note.');assert.equal(entries.scrollTop,1000,'at the end and unselected still follows arrivals');
+});
+test('a late clipboard completion cannot overwrite the newer attempt’s feedback',async()=>{
+  const f=fixture();let oldDone;
+  f.win.navigator={clipboard:{writeText:()=>new Promise(resolve=>oldDone=resolve)}};
+  const control=f.api.copyControl(()=>'{the full raw record}',f.doc),feedback=control.element.childNodes[1];
+  control.copy();f.win.navigator.clipboard.writeText=()=>Promise.reject(Error('Denied'));
+  control.copy();await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable/);
+  oldDone();await Promise.resolve();assert.match(feedback.textContent,/Clipboard unavailable/);
+});
+test('the phone notice writer leaves identical text mounted while still updating its error and quiet marks',()=>{
+  const m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8'),start=m.indexOf('  function notice('),
+    body=m.slice(start,m.indexOf('\n  }',start)+4),node={dataset:{}};
+  let text='',writes=0;
+  Object.defineProperty(node,'textContent',{get:()=>text,set:value=>{text=value;writes++;}});
+  const ctx={$:()=>node};vm.runInNewContext(body,ctx);
+  ctx.notice('A complete polling message.',false,'status',true);
+  ctx.notice('A complete polling message.',false,'status',true);
+  assert.equal(writes,1);assert.equal(node.dataset.toast,'quiet');
+  ctx.notice('A complete polling message.',true);
+  assert.equal(writes,1);assert.equal(node.dataset.error,'true');assert.equal(node.dataset.toast,undefined);
+  ctx.notice('An actually changed message.');assert.equal(writes,2);
 });
 test('an error marks History red (and the phone ⋯) until Status messages is opened; later notes, quiet or not, never clear it',()=>{
   for (const phone of [true,false]) {

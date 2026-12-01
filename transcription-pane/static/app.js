@@ -99,7 +99,7 @@ const ls = {
 //   id=opc-pane@paneStatusSubjects,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives. Every line goes to the hidden status node and Status messages, never a pop-up (status-toast.js); an err line turns Status red until it is read. A quiet line (a routine Refine/Send progress note, never an err) keeps its data-toast mark.,
+//   comment=One status line with receipt-owned subjects as before: resolveStatus replaces only its own uncertainty. Identical polling text keeps its node intact. Every changed note goes to the shared stable Status messages log with full-text tap or Copy and inline feedback never a pop-up. Error and quiet marks and all Send control and draft policies stay unchanged.,
 // ]
 // `subject` ties an uncertain line to the operation it is about ('send:<uuid>', 'control:<id>').
 // Any newer line clears the tie, so evidence only ever replaces the line it is about.
@@ -107,7 +107,8 @@ const ls = {
 // messages, and the text box shows a Send's state (sendCue). An error is never quiet.
 let statusSubject = null;
 function status(msg, kind = '', subject = null, quiet = false) {
-  const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject;
+  const el = $('status'); if (el.textContent !== msg) el.textContent = msg;
+  el.className = 'status ' + kind; statusSubject = subject;
   el.dataset.toast = quiet && kind !== 'err' ? 'quiet' : '';
 }
 // The per-attempt reason, not a read of the shared status line.

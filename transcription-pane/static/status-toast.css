@@ -14,6 +14,16 @@
 .pane-status-entry { padding: 8px 4px; border-bottom: 1px solid #394254; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pane-status-entry[data-error="true"] { color: #ffcfca; border-left: 3px solid #ff8178; padding-left: 8px; }
 .pane-status-entry time { display: block; color: #b8c2d4; font-size: 12px; }
+.pane-status-error { display: block; font-weight: 600; }
+.pane-copy-source { cursor: copy; user-select: text; -webkit-user-select: text; }
+.pane-copy-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; white-space: normal; margin: 4px 0; font-size: 13px; }
+.pane-copy-actions[hidden] { display: none; }
+.pane-copy-button { flex: none; min-height: 44px; min-width: 56px; padding: 6px 10px; border: 1px solid #8193b4;
+  border-radius: 6px; background: #202c40; color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
+.pane-status-log .pane-copy-button { min-height: 44px; min-width: 56px; }
+.pane-copy-feedback { overflow-wrap: anywhere; }
+.pane-copy-feedback[data-error="true"] { color: #ffbdad; }
+.pane-copy-line { min-width: 0; }
 :is(#status-history, #m-status-history)[data-error="true"] { color: #ff9f95; }
 #status-history[data-error="true"], #m-actions #m-more[data-error="true"] { color: #ff9f95; border-color: #ff8178; }
 #status-history { margin-left: auto; }

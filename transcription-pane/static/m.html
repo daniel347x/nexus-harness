@@ -129,8 +129,8 @@
                 <button id="m-sub-send" type="submit" title="Start this sub-session on the runtime, model and thinking chosen here (the same choices as ＋ New Manager) and send this text as its first message">Send</button>
               </form>
             </div>
-            <div id="m-new-status" role="status"></div>
-            <div id="m-sub-status" role="status"></div>
+            <div class="pane-copy-line"><div id="m-new-status" role="status" data-status-copy></div></div>
+            <div class="pane-copy-line"><div id="m-sub-status" role="status" data-status-copy></div></div>
             <div class="m-lines">
               <button id="m-lines-toggle" type="button" aria-label="Conversation status" aria-expanded="false" aria-controls="m-lines-text" hidden></button>
               <div id="m-lines-text" class="m-lines-text"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
@@ -317,7 +317,7 @@
           <p class="m-new-hint">On: Refine sends only the passage; What Refine sends still shows the full prompt, with no history.</p>
           <!-- 🔊 Read Aloud settings (read-aloud.js settingsPanel mounts here; read only when opened). -->
           <div id="m-read-aloud-settings" data-read-aloud-settings></div>
-          <div id="m-setup-status" role="status"></div>
+          <div class="pane-copy-line"><div id="m-setup-status" role="status" data-status-copy></div></div>
         </div>
         <div id="m-original-panel" class="m-extra-panel" hidden>
           <div class="m-extra-head"><span>The full original before Refine, to recover</span>
@@ -360,7 +360,7 @@
         </details>
         <button id="m-tune-apply" type="button">Nothing to apply</button>
         <div id="m-tune-note" role="status"></div>
-        <div id="m-tune-status" role="status" aria-live="polite"></div>
+        <div class="pane-copy-line"><div id="m-tune-status" role="status" aria-live="polite" data-status-copy></div></div>
       </div>
     </section>
     <!-- The Rounds pill's tap: the rounds list (seen-latest.js paintRounds), a sheet over the visible screen within thumb reach;

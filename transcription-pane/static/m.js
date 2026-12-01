@@ -137,7 +137,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // quiet: a routine Refine/Send progress note (data-toast="quiet"). No note pops up, quiet or not: status-toast.js keeps
   // each in the hidden status node and ⋯ → Status messages, an error marking ⋯ red; the box shows a Send (sendCue).
   function notice(text, error=false, id='status', quiet=false) {
-    const node=$(id); node.textContent = text; node.dataset.error = String(error);
+    const node=$(id);
+    // An unchanged polling note must not replace its text node and discard a native selection.
+    if (node.textContent !== text) node.textContent = text;
+    node.dataset.error = String(error);
     if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;
   }
   // The per-attempt reason, not a read of the shared status line.
@@ -3157,6 +3160,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       finally { state.receiptBusy.delete('oc:'+rec.operationId); }
     }
   }
+  // @beacon[
+  //   id=opc-pane@renderJournals,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Repaint the existing Send hold and release controls without changing their rules. Unreadable phone and OpenCode records reconcile by storage key and raw text: unchanged disclosures and textareas stay mounted with open state scroll and selection intact. Each has direct-click full raw Copy with inline feedback; records never write into the draft.,
+  // ]
   function renderJournals() {
     for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
     // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
@@ -3186,17 +3195,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       button.setAttribute('aria-haspopup','dialog'); button.title='OpenCode operation '+rec.operationId+' · '+(rec.error || rec.receipt?.state || 'Receipt unresolved.');
       button.addEventListener('click',()=>void releaseOcSend(rec.operationId)); releases.append(button);
     }
-    $('unreadable').replaceChildren();
-    for (const [key,raw] of state.badJournals) {
-      const details=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('textarea');
-      summary.textContent='Unreadable phone Send record set aside (does not hold Send): '+key;
-      text.readOnly=true; text.value=raw ?? ''; text.rows=5; details.append(summary,text); $('unreadable').append(details);
+    const unreadable=$('unreadable'), existing=new Map([...unreadable.children].map(node=>[node.dataset.recordKey,node])), kept=new Set();
+    const records=[...[...state.badJournals].map(([key,raw])=>['phone Send',key,raw]),...ocBadRecords().map(([key,raw])=>['OpenCode Manager',key,raw])];
+    for (const [kind,key,raw] of records) {
+      const id=JSON.stringify([kind,key]); kept.add(id);
+      let details=existing.get(id);
+      if (!details) {
+        details=document.createElement('details'); details.dataset.recordKey=id; details.setAttribute('data-opc-no-handles','');
+        const summary=document.createElement('summary'), label=document.createElement('span'), text=document.createElement('textarea');
+        label.textContent='Unreadable '+kind+' record set aside (does not hold Send): '+key;
+        text.readOnly=true; text.rows=12; text.className='m-record-raw'; text.setAttribute('aria-label','Full unreadable '+kind+' record: '+key);
+        const copy=globalThis.opcStatusToast?.copyControl(()=>text.value,document);
+        summary.append(label); if (copy) summary.append(copy.element);
+        details.append(summary,text); unreadable.append(details);
+      }
+      const text=details.querySelector('textarea'), value=raw ?? '';
+      if (text.value !== value) text.value=value;
     }
-    for (const [key,raw] of ocBadRecords()) {
-      const details=document.createElement('details'), summary=document.createElement('summary'), text=document.createElement('textarea');
-      summary.textContent='Unreadable OpenCode Manager record set aside (does not hold Send): '+key;
-      text.readOnly=true; text.value=raw ?? ''; text.rows=5; details.append(summary,text); $('unreadable').append(details);
-    }
+    for (const [id,node] of existing) if (!kept.has(id)) node.remove();
   }
   // @beacon[
   //   id=opc-pane@phoneApplyReceipt,
