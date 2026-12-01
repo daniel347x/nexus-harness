@@ -82,6 +82,21 @@ def test_every_sender_row_round_trips_through_the_app_regex(message, sender, kin
         'type': 'queued_command', 'prompt': message}})['origin'] == "steer"
 
 
+@pytest.mark.parametrize("message, sender, kind, under, dan, reply", ROWS)
+def test_dans_words_are_read_off_the_label_head_alone(message, sender, kind, under, dan, reply):
+    """Dan's words (the steer's default record, the report door's gather) are exactly the rows whose head is his."""
+    assert oc_steer.dans_words(message) is bool(dan), message
+
+
+def test_dans_words_never_takes_a_quote_or_an_older_verb_for_another_sender():
+    quoted = oc_steer.compose('Dan rules: "Hold it."', False, "261", sender="Manager-Session-261")
+    assert not oc_steer.dans_words(quoted) and not oc_steer.dans_words("") and not oc_steer.dans_words(None)
+    assert oc_steer.dans_words(f"Dan asks: {TEXT} (relayed by Manager-Session-261)")     # the older verb is his too
+    assert not oc_steer.dans_words(f"Inbox-005 rules, under [ap:9YT8P2]: {TEXT} (from Inbox-005, not Dan)")
+    assert not oc_steer.dans_words(f"Seat allocator writes: {TEXT} (from Seat allocator, not Dan)")
+    assert oc_steer.dans_words(f"Dan rules: {TEXT} (relayed by Manager-Session-261 via Inbox-005)")   # the inbox's relay
+
+
 def test_the_exact_strings():
     assert program_message(MANAGER, True) == f"Dan rules: {TEXT} (relayed by Manager-Session-261)"
     assert program_message(CONDUCTOR, False) == (f"Conductor -020 of [ap:PROG01] writes: {TEXT} (from Conductor -020 of "

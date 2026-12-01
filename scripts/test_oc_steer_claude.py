@@ -97,6 +97,25 @@ def test_confirmed_resume_line_carries_queue_words_and_record_prints_entry(steer
     assert steer_env.resumed[-1][1] == {"halted_only": False}
 
 
+def test_dans_words_into_a_program_are_recorded_without_the_flag_and_no_one_elses(steer_env, monkeypatch):
+    """[ap:F7LAUA] item 3: a relay of Dan's words into a program always leaves a node; every other sender's steer
+    keeps --record as given."""
+    import oc_allocator_queue
+    async def event(program, args=None, **kw):
+        pass
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    conductor(steer_env)
+    code, out = steer(steer_env)                                # Dan's ruling relayed, no --record
+    assert code == 0, out
+    assert "kind: Dan rules · relayed by Manager-Session-183 · recorded (Dan's words always are)" in out
+    assert len(steer_env.recorded) == 1 and steer_env.recorded[0][0][4] == MESSAGE and "📨 recorded under" in out
+    who = {"kind": "conductor", "conversation": "cc-caller", "label": "Conductor -003 of [ap:PROG01]", "program": PROG}
+    monkeypatch.setattr(oc_steer, "identify", lambda: who)
+    code, out = steer(steer_env, rules=False, asks=True, session=None)   # the Conductor's own words
+    assert code == 0, out
+    assert len(steer_env.recorded) == 1 and "Dan's words always are" not in out and "📨 recorded under" not in out
+
+
 def test_keep_hold_follow_up_keeps_the_hold_and_redates_it_after_the_card_stamp(steer_env, monkeypatch):
     import time
     import oc_allocator_queue

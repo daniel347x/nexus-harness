@@ -12,6 +12,8 @@ brief and the writer's briefing into it, makes its folder in nexus-data (Exporte
 card as being written, and prints the writer's start command and the land command. --reuse takes an existing report
 up again (a dead writer's, or one to update) and mints nothing. The brief is what only the taker holds: at a stop or
 a wave's end it may be left out, and one standing line takes its place; at discretion and on request it is required.
+Between the head and the brief, open lists Dan's recorded words (his follow-ups, rulings and steers) since the
+program's last report landed, dated, with handles, the writer's first read (gather_words; leg 6, DECISION [ap:F7LAUA]).
 
 land checks index.html, commits the folder (Exporter.commit_artifact, under the export's lock), marks the page landed,
 puts the landed line on the card(s) and on each For-the-human page that can still be written (looked at first, never
@@ -54,6 +56,12 @@ FOR_AGENT = ('For an agent: read the file itself; its source carries every diagr
 # The brief of a program's own report (a stop, a wave's end) when its taker wrote none (rev 2.1 §3.2).
 NO_BRIEF = ("None was written. This is the program's own report (trigger: {trigger}): nobody asked for it by name. "
             'HTML REPORT [ap:JMH50D] section 1 says what it covers, and section 2 how its writer finds what matters.')
+# The list of Dan's recorded words between the head and the brief (gather_words), and the two capture forms it reads
+# besides his recorded steers: ⚡ QUICK PROGRAM's `↪ Follow-up · …` and its `Ruling` child of the job.
+WORDS = "## Dan's words since the last report"
+WORDS_CUT = 100                                   # characters of one message's words in the list
+FOLLOW_UP = re.compile(r'^↪️?\s*Follow-up\b\s*(?:·\s*)?')
+RULING = re.compile(r'^\W*Ruling\b\s*(?:·\s*)?')
 
 
 class Refused(Exception):
@@ -214,8 +222,16 @@ def head_block(head: dict, *, ident: str, file_line: str) -> str:
 
 
 def briefing(ident: str, home_core: str | None) -> str:
-    """The writer's fixed briefing (D §1.1, as rev 2.1 §3.1 amends it), the same every time: with it the note is a
-    fresh writer's whole prompt. The dig-in bullet names the home program, so a page in no program has none."""
+    """The writer's fixed briefing (D §1.1, as rev 2.1 §3.1 and leg 6 amend it), the same every time: with it the note
+    is a fresh writer's whole prompt. The Dan's-words bullet (leg 6's three sentences: his words first and the SkyView
+    by name, the dating rule, say which it followed) and the dig-in bullet need the home program, so a page in no
+    program has neither."""
+    dans = ("- Begin with Dan's words: read every message in the list above, by its handle, and open the program's "
+            'SkyView by name (the page tagged #prog-skyview--expand, or the SkyView line of its job or Brief). Words an '
+            "earlier report's brief already quotes belonged to that report; words given since the last report landed "
+            'are for this one; older words count only if they say "from now on". Under the page\'s title, say which of '
+            'his words it followed, by handle, or that none applied.\n'
+            if home_core else '')
     dig = (f'- Dig in before you write; it may take time. One free look first: oc.sh engage "[ap:{home_core}]". Then '
            f'the standing account, in the background: oc.sh view "[ap:{home_core}]" -v --no-modal --wait 3000. Then '
            'your questions to the boom, one for each thing the page turns on, side by side in the background: '
@@ -228,6 +244,7 @@ def briefing(ident: str, home_core: str | None) -> str:
             f'- Write the page as index.html in the folder `oc.sh export dir "[ap:{ident}]"` prints: one self-contained '
             'file, pictures inline. Commit nothing yourself.\n'
             f'- Its head shows its name and [ap:{ident}], as text Dan can copy.\n'
+            f'{dans}'
             '- Read HTML REPORT [ap:JMH50D] first: its section 1 says what this page covers when nobody asked for it by '
             "name, and its section 2 how you dig in before you write. Words of Dan's in the brief above outrank both.\n"
             f'{dig}'
@@ -259,6 +276,134 @@ def _file_line(repository: Path, folder: Path, ident: str) -> str:
     if rel.startswith(('programs/', 'docks/')):
         return f"artifacts/{ident}/index.html, in the home's nexus-data folder"
     return f'{rel}/index.html, in nexus-data'
+
+
+# ----------------------------------------------------------------------------- Dan's words since the last report
+
+def _excerpt(text: str, cut: int = WORDS_CUT) -> str:
+    """One line of at most `cut` characters, cut at a word."""
+    line = ' '.join((text or '').split())
+    return line if len(line) <= cut else line[:cut - 1].rsplit(' ', 1)[0].rstrip(' ,;:·') + '…'
+
+
+def _steer_words(note: str) -> str | None:
+    """The message a recorded steer carries: what follows its `*Sent by oc_steer.py …*` line (record_steer's form);
+    None for any other note (a 💬 Q&A is the asker's, unlabelled)."""
+    lines = (note or '').split('\n')
+    at = next((i for i, line in enumerate(lines) if line.startswith('*Sent by ')), None)
+    return '\n'.join(lines[at + 1:]).strip() if at is not None else None
+
+
+def _drop_words(rest: str) -> str:
+    """A report page's note after its head, without the door's list of Dan's words (open writes it afresh)."""
+    if not rest.startswith(WORDS):
+        return rest
+    cut = re.search(r'^## ', rest[len(WORDS):], re.M)
+    return rest[len(WORDS) + cut.start():] if cut else ''
+
+
+def _briefs(note: str) -> str:
+    """A report page's briefs (its `## Brief` sections, up to the briefing): the words its taker quoted."""
+    return _body(_drop_words(_split(note)[1]))[0]
+
+
+# @beacon[
+#   id=oc-html@gather_words,
+#   slice_labels=opc-html-report,opc-basic,
+#   kind=ast,
+#   comment=The report page's list of Dan's words (D §1.1 as leg 6 amends it), which open writes between the head and the brief: one whole-tree scry of the home program (a nested program and completed nodes left out) finds his ↪ Follow-up and Ruling nodes and the recorded steers whose label is his (oc_steer.dans_words), dated by createdAt. Since the program's last landed report (the report heads in its tree, and the card's Reports part), newest first, each marked when another report's brief quotes its handle or it sits under another report's page; older ones on one Earlier line. Never stops an open: a tree it cannot read is said in the section.,
+# ]
+async def gather_words(wf, home: dict, ident: str) -> str:
+    """The section `## Dan's words since the last report` for report `ident` ('' when the page has no home program).
+    Never raises: what could not be read is said in the section, and the open goes on."""
+    if not home.get('core') or not home.get('root'):
+        return ''
+    try:
+        lines = await _gather(wf, home, ident)
+    except Exception as error:  # noqa: BLE001 — the gather never stops an open
+        lines = [f'Not gathered ({str(error)[:160]}): find his follow-ups, rulings and recorded steers yourself '
+                 '(HTML REPORT [ap:JMH50D] section 2, item 3).']
+    return '\n'.join([WORDS, '', *lines])
+
+
+async def _gather(wf, home: dict, ident: str) -> list[str]:
+    import oc_steer
+    core = home['core']
+    answer = await _call(wf, 'node', 'scry', {'root_handle': home['root']['id'], 'size_limit': 2 ** 63 - 1,
+                                              'allow_anchor_dock': True})
+    if answer.get('export_root_children_status', 'complete') != 'complete':
+        raise RuntimeError("the program's tree came back incomplete")
+    reports, words = {}, []                       # this program's report pages (ID → note); his messages
+
+    def walk(nodes, under):
+        for node in nodes:
+            name = node.get('name') or ''
+            if node.get('completed') or L.is_program_root(name):
+                continue                          # done with; or another program's
+            note, own = node.get('note') or '', L.ap_of(name)
+            head = read_head(note) if L.has_tag(name, TAG) else None
+            if head is not None:                  # a report page: this program's when it is home or also on it
+                ours = bool(own) and f'[ap:{core}]' in [head.get('home'), *head.get('also', [])]
+                if ours:
+                    reports[own] = note
+                walk(node.get('children') or [], own if ours else under)
+                continue
+            title, kind, text = L.plain_title(name), None, ''
+            if FOLLOW_UP.match(title):
+                kind, text = 'follow-up', FOLLOW_UP.sub('', title, count=1)
+            elif RULING.match(title):
+                kind, text = 'ruling', RULING.sub('', title, count=1)
+            elif L.has_tag(name, oc_steer.STEER_TAG):
+                message = _steer_words(note)
+                if message and oc_steer.dans_words(message):
+                    label = oc_steer.LABEL_HEAD.match(message)
+                    body = message[label.end():].split('\n\n', 1)[0]
+                    tail = oc_steer.LABEL_TAIL.search(body)
+                    kind, text = f"steer, Dan {label.group('dan')}", body[:tail.start()] if tail else body
+            if kind:
+                words.append({'at': float(node.get('createdAt') or 0), 'handle': f'[ap:{own}]' if own
+                              else node['id'][:8], 'kind': kind, 'text': _excerpt(text), 'under': under})
+            walk(node.get('children') or [], under)
+
+    walk(answer.get('children') or [], None)
+    for item in ((ProgramCards().load(core) or {}).get('reports') or {}).get('items') or []:
+        other = item.get('id')                    # a report of this program opened --under a page elsewhere
+        if other and other not in reports:
+            try:
+                _, note = await _read(wf, f'[ap:{other}]')
+            except Exception:  # noqa: BLE001 — a report page gone is no report
+                continue
+            if read_head(note):
+                reports[other] = note
+    heads = {r: read_head(n) or {} for r, n in reports.items()}
+    landed = [(h.get('updated') or h.get('landed'), r) for r, h in heads.items() if h.get('landed')]
+    last = max(landed) if landed else None        # (its time, its ID): the newest landing, a --reuse's own included
+    briefs = {r: _briefs(n) for r, n in reports.items() if r != ident}
+    words.sort(key=lambda w: w['at'], reverse=True)
+    since, earlier = [], []
+    for w in words:                               # to the minute, as the heads give a landing
+        (since if last is None or _stamp(w['at']) >= last[0] else earlier).append(w)
+
+    def line(w):
+        took = [f'[ap:{r}]' for r, text in briefs.items() if w['handle'] in text]
+        marks = [f"quoted in the brief of {', '.join(took)}"] if took else []
+        if w['under'] and w['under'] != ident:
+            marks.append(f"sent to the writer of [ap:{w['under']}]")
+        return ' · '.join([f"- {_stamp(w['at'])}", w['handle'], w['kind'], *([w['text']] if w['text'] else []),
+                           *marks])
+
+    if last is None:
+        first = ('No report of this program has landed yet: all of his recorded follow-ups, rulings and steers in '
+                 'this program, newest first.' if words else 'None on record in this program.')
+    elif since:
+        first = (f'Since [ap:{last[1]}] landed ({last[0]}), newest first: his recorded follow-ups, rulings and '
+                 'steers in this program.')
+    else:
+        first = f'None since [ap:{last[1]}] landed ({last[0]}).'
+    lines = [first, *(line(w) for w in since)]
+    if earlier:
+        lines += ['', 'Earlier, before it landed: ' + ' · '.join(f"{_stamp(w['at'])} {w['handle']}" for w in earlier)]
+    return lines
 
 
 # ----------------------------------------------------------------------------- the card lines
@@ -303,7 +448,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion or on request, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion or on request, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time) -> list[str]:
@@ -345,10 +490,10 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
         if old is None or not L.has_tag(page_title, TAG):
             raise Refused(f'--reuse [ap:{ident}] is not a report page opened by oc.sh html')
         head = {**old, 'since': _stamp(now), 'trigger': trigger, **({} if old.get('landed') else {'opened_by': by})}
-        briefs, tail = _body(_split(note)[1])
+        briefs, tail = _body(_drop_words(_split(note)[1]))
         dated = f'## Brief · {_stamp(now)} · opened by {by}' if briefs.strip() else '## Brief'
-        rest = '\n\n'.join(part for part in (briefs.strip(), f'{dated}\n\n{words}', briefing(ident, home['core']),
-                                             tail.strip()) if part)
+        rest = '\n\n'.join(part for part in (await gather_words(wf, home, ident), briefs.strip(),
+                                             f'{dated}\n\n{words}', briefing(ident, home['core']), tail.strip()) if part)
     else:
         try:
             reply = await _call(wf, 'anchor', 'point.capture', {
@@ -364,7 +509,8 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
             raise Refused(f'the capture returned no AP-ID ({json.dumps(reply)[:200]}); read back {parent} first')
         ident, page_title, head = match[1], page_name(name), {'landed': None, 'since': _stamp(now), 'opened_by': by,
                                                               'trigger': trigger, 'human': [], 'also': []}
-        rest = f'## Brief\n\n{words}\n\n{briefing(ident, home["core"])}'
+        rest = '\n\n'.join(part for part in (await gather_words(wf, home, ident), f'## Brief\n\n{words}',
+                                             briefing(ident, home['core'])) if part)
     address = phone_links_server.address(ident)
     head.update(about=_ap(home['subject']), home=f"[ap:{home['core']}]" if home['core'] else None, address=address,
                 human=_merge(head.get('human') or [], [_ap(h) for h in human]),

@@ -125,6 +125,20 @@ def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_under_its
     assert "its session metadata" in out
 
 
+def test_dans_words_into_a_worker_are_recorded_under_its_socket_without_the_flag(env, monkeypatch):
+    """[ap:F7LAUA] item 3 on OpenCode: Dan's words steered into a program's worker always leave a node under its socket;
+    the Manager's own words keep --record as given."""
+    s = dispatched()
+    env.sessions, env.status = [s], {s["id"]: "busy"}
+    code, out = steer(env, sid=s["id"])                                       # Dan's ruling relayed, no --record
+    assert code == 0, out
+    assert env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
+    assert "record: under socket [ap:SOCK01]" in out and "· recorded (Dan's words always are)" in out
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(MANAGER))
+    code, out = steer(env, sid=s["id"], rules=False, asks=True)               # the Manager's own words
+    assert code == 0 and len(env.recorded) == 1 and "Dan's words always are" not in out, out
+
+
 def test_socket_flag_beats_the_metadata_and_no_reminder_is_honoured(env):
     s = dispatched()
     env.sessions, env.status = [s], {s["id"]: "busy"}
