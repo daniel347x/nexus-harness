@@ -191,6 +191,15 @@
       show('FULLAA');
       check(label + ' program menu adds Release beside the existing seal and selection actions', !!action('star') && !!action('pin') && !!action('program-seal') && !!action('program-release') &&
         !!action('program-seal-accept') && !!action('select') && !!action('programs') && !fx.opens.length);
+      const releaseHelp=action('program-release').title;
+      check(label + ' full-program Running menu receives the actual shared Release explanation',
+        fx.programs.find(p=>p.core==='FULLAA').kind==='full'&&
+        ['For full programs','two-day grace','For quick programs, Release moves no pages at the daily archive',
+          'Keep, not Release, prevents automatic sealing','manual archive cut'].every(text=>releaseHelp.includes(text)));
+      show('QUICKA');
+      check(label + ' quick-program Running menu keeps Release enabled with the daily-archive limit and Keep distinction',
+        fx.programs.find(p=>p.core==='QUICKA').kind==='quick'&&action('program-release').title===releaseHelp&&!action('program-release').disabled);
+      show('FULLAA');
       const held = action('star'); strip.tick(true);
       check(label + ' a repaint preserves the focused menu button', action('star') === held);
       action('star').focus(); d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));
@@ -248,6 +257,8 @@
       check(label + ' Running and Recently finished share the Programs selection and one hosted bar',
         [...api.state.select.cores].sort().join() === 'DONEAA,FULLAA,QUICKA' && bar()?.textContent.includes('3 selected') &&
         api.state.select.bar === bar() && !source.contentDocument.getElementById('sessions-select-bar') && !worker.querySelector('.program-select'));
+      check(label + ' Running Actions carries the same explanation for its mixed full and quick selection',
+        bar().querySelector('[data-bulk="release"]')?.title===releaseHelp);
       click(bar().querySelector('.sidebar-menu-toggle'));
       let panel = d.querySelector('.rs-bulk-menu:not([hidden])'), first = panel.firstElementChild;
       first.focus(); panel.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));

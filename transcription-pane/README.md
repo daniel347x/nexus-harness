@@ -1562,8 +1562,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
   **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,
   an already-queued program and 📦 History offer no Release. It records Dan's word, with the device and reason
-  `pressed Release in the Manager App`: already-frozen finished pages may leave when an archive runs after the
-  two-day grace; unfinished and pinned pages stay, and later work cancels the release. POST uses
+  `pressed Release in the Manager App`: for full programs, already-frozen finished pages may leave at the daily archive
+  after the two-day grace; unfinished and pinned pages stay, and later work cancels the release. The shared tooltip
+  explains that Release moves no quick-program pages at the daily archive: those programs leave whole when sealed,
+  and Keep, not Release, prevents their automatic seal. A manual archive cut can still use a quick program's release. POST uses
   `{action:"release"|"release_revoke", via, items:[{core}], batch?}`. The worker runs `oc.sh release … --by Dan --via
   app:… --reason … --json` (`--revoke` for Undo) with the seal script's reply contract. **Revoke release** uses only
   the last successful Release receipt retained in this queue, not a fresh claim that the release is still in force.

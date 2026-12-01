@@ -1412,7 +1412,7 @@
     const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
     const KEEP_TITLE='Mark this starred program as Keep: an otherwise finished card stays in Needs you, and the daily archive will not automatically seal a done quick program. This does not pin Workflowy pages or block a manual Seal or Release.';
     const UNKEEP_TITLE='Remove only the Keep mark, leaving its star and program records unchanged. Normal card grouping and automatic quick-program sealing rules apply again.';
-    const RELEASE_TITLE="Let this program's finished, already-frozen pages leave Workflowy when the daily archive runs after a two-day grace. Unfinished and pinned pages stay. The program can work again; a later work write cancels the release.";
+    const RELEASE_TITLE="For full programs, let finished, already-frozen pages leave Workflowy at the daily archive after a two-day grace; unfinished and pinned pages stay, and later work cancels the release. For quick programs, Release moves no pages at the daily archive: they leave whole when sealed. Keep, not Release, prevents automatic sealing of a done quick program. A manual archive cut can still use a quick program's release.";
     const REVOKE_RELEASE_TITLE='Undo the last Release recorded here for pages that have not moved. Later work may already have cancelled it; this is an app receipt, not a fresh release status check.';
     const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
     // A status's "as of": 14:20 today, else Oct 14 14:20 (clock without the seconds).
