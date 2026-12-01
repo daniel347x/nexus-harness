@@ -288,12 +288,12 @@
        f.sends.length===heldCount&&api.state.journals.get(boundUuid)?.state==='accepted'&&el('send').disabled);
      f.receipts.get(boundUuid).acknowledged=true;f.receipts.get(boundUuid).status='acknowledged';f.pendingAck=false;
      await api.pollReceipts();
-     const settled=JSON.parse(f.storage.get(boundKey));
+     const boundSettled=JSON.parse(f.storage.get(boundKey));
      check('An exact later receipt settles the same UUID and clears only its origin draft',
-       settled.state==='settled'&&settled.handledAck&&api.drafts().live(originDraft)?.mark==='sent'&&box.value===unrelated&&f.sends.length===heldCount);
+       boundSettled.state==='settled'&&boundSettled.handledAck&&api.drafts().live(originDraft)?.mark==='sent'&&box.value===unrelated&&f.sends.length===heldCount);
      const legacyUuid='fb7212c5-3c1e-4f98-a58e-9f395339cb93',legacyKey='pane_m_v1:send:'+legacyUuid,
-       legacy={...settled,messageUuid:legacyUuid,createdAt:1795167968971,original:'Already delivered legacy message.',submitted:'Already delivered legacy message.',
-         witness:{...settled.witness,executionId:current.executionId,origin:true},state:'settled',handledAck:true,
+       legacy={...boundSettled,messageUuid:legacyUuid,createdAt:1795167968971,original:'Already delivered legacy message.',submitted:'Already delivered legacy message.',
+         witness:{...boundSettled.witness,executionId:current.executionId,origin:true},state:'settled',handledAck:true,
          receipt:{durable:true,acknowledged:true,queued:true,status:'acknowledged'}};
      f.seed=[...f.storage.entries(),[legacyKey,JSON.stringify(legacy)]];
      const boot=document.createElement('iframe');boot.hidden=true;document.body.append(boot);boot.srcdoc=frame.srcdoc;
@@ -303,11 +303,11 @@
      check('Boot never replays or re-holds the old settled origin-mismatch record',
        restored.state.badJournals.has(legacyKey)&&!restored.state.journals.has(legacyUuid)&&
        !boot.contentDocument.getElementById('m-send').disabled&&f.sends.length===heldCount);
-     const verdict=api.rules.phoneJournalReport('phone Send',boundKey,JSON.stringify(settled)).data.validation;
-     f.boundEvidence={admission:f.admissions.at(-1),settledState:settled.state,handledAck:settled.handledAck,
+     const verdict=api.rules.phoneJournalReport('phone Send',boundKey,JSON.stringify(boundSettled)).data.validation;
+     f.boundEvidence={admission:f.admissions.at(-1),settledState:boundSettled.state,handledAck:boundSettled.handledAck,
        validator:verdict,newRecordQuarantined:restored.state.badJournals.has(boundKey),posts:f.sends.length-heldCount};
      check('A newly written origin-bound witness names its actual Send target and survives boot validation',
-       settled.witness.executionId===settled.target.executionId&&verdict.valid&&!restored.state.badJournals.has(boundKey));
+       boundSettled.witness.executionId===boundSettled.target.executionId&&verdict.valid&&!restored.state.badJournals.has(boundKey));
      boot.remove();delete f.seed;
      check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
