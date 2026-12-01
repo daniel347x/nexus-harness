@@ -171,13 +171,15 @@
               entries:[{id:'refusal1',core:'MARK01',action:'seal',via:'app:desktop',outcome:'stopped',batch:null,state:'refused',message:'Refused for the fixture',reply:null}]}};
           await reload();
           assert(head(ld).querySelector('[data-seal-action="program-unseal"]')&&line(ld)?.querySelector('.program-seal-refusal .program-seal-dismiss')&&ld.getElementById('sessions-seal-paused'),'live: Unseal, the refusal row and the paused bar');
-          assert(!d.querySelector('[data-seal-action]'),'History offers no Seal, Unseal, Cancel, ✕ or Resume');
+          assert(!d.querySelector('[data-seal-action]'),'History offers no Keep, Seal, Unseal, Cancel, ✕ or Resume');
           assert(line(d)?.querySelector('.program-seal-marker')?.textContent===marker&&line(ld).querySelector('.program-seal-marker').textContent===marker,'the same read-only marker in both');
           assert(!line(d).querySelector('.program-seal-refusal')&&!d.querySelector('.program-seal-paused'),'no refusal row or paused bar in History');
           assert(fx.posts.length===posts,'nothing written');
         } finally {fx.seals=null;}
         await reload();
-        assert(!ld.querySelector('.program-seal-line,[data-seal-action]')&&!ld.getElementById('sessions-seal-paused'),'a server without seals shows no seal control');
+        assert(!ld.querySelector('.program-seal-line,[data-seal-action]:not(.program-keep)')&&!ld.getElementById('sessions-seal-paused')&&
+          head(ld).querySelector('.program-keep')?.dataset.menuLabel==='Remove Keep',
+          'a server without seals keeps the independent Keep control but no seal control');
       });
       await test(prefix+': 📦 History keeps only its read-only 🔒 Sealed filter: units with sealedAt, the marker, no Seal or Unseal',async()=>{
         const role=d.getElementById('sessions-role'),option=value=>role.querySelector('option[value="'+value+'"]');
