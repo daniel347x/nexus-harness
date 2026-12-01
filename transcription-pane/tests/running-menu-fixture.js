@@ -265,7 +265,7 @@
                 lock.getClientRects().length === 0 && !marker.innerText.includes('🔒')));
           check(label + ' seal information and wrapping remain in the original grey row' + detail,
             marker.innerText.trim() === (phone ? marker.textContent : marker.textContent.slice('🔒'.length).trim()) &&
-            w.getComputedStyle(seal).color === w.getComputedStyle(root.querySelector('.rs-summary')).color &&
+            w.getComputedStyle(seal).color === w.getComputedStyle(node.querySelector('.rs-state')).color &&
             w.getComputedStyle(marker.parentElement).flexWrap === 'wrap' &&
             (state !== 'archived' || seal.textContent.includes('Archived with the program: can’t be unsealed. ★ keeps its conversations.')));
           if (!phone) check('Desktop keeps the accepted seal/name column alignment' + detail,
