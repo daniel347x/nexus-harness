@@ -104,6 +104,7 @@ class RecordingRuntime(R.Runtime):
         self.back_messages = []
         self.lose_dock_ack = False
         self.lose_capture_ack = False
+        self.lose_capture_match = None  # when set, only captures whose name starts with this lose their ack
         self.fail_append = False
         self.series = "[ap:SERIES]"
 
@@ -122,7 +123,8 @@ class RecordingRuntime(R.Runtime):
             self.captures.append({"parent": parent, "name": name, "note": note})
             self.names[handle], self.notes[handle] = name, note
             self.child_rows.setdefault(parent, []).append({"uuid": handle, "name": name})
-            if self.lose_capture_ack:
+            if self.lose_capture_ack and (self.lose_capture_match is None
+                                          or name.startswith(self.lose_capture_match)):
                 self.lose_capture_ack = False
                 raise RuntimeError("Fixture: the capture reply was lost")
             return handle
@@ -230,12 +232,13 @@ class RecordingRuntime(R.Runtime):
         return R.known(False)
 
 
-def arm(tmp_path, monkeypatch, runtime, *, record_format=2, root=None):
+def arm(tmp_path, monkeypatch, runtime, *, record_format=2, root=None, real_prescreen=False):
     """Arm through the real start validation, at an explicit temporary state root."""
     root = tmp_path if root is None else root
     monkeypatch.setattr(R, "state_root", lambda: root)
     monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None))
-    monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
+    if not real_prescreen:
+        monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
     args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
                                   "--agent", "cheap-one,cheap-two", "--round",
                                   "--worktree", str(runtime.worktree),

@@ -1,0 +1,529 @@
+"""U4 · the relay's records · G2: the blind/open pre-screen and bounded Departures.
+
+Each test drives the real serializer and publisher and their emitted notes,
+with only the external Workflowy/seat boundary replaced by a recording
+transport: git facts, worktree construction and command execution stay
+production. Fixtures use explicit temporary roots, never a HOME assignment.
+"""
+import copy
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+import oc_relay as R
+from test_relay_records import (RecordingRuntime, addendum, arm, fenced, git_repo, header, piece, plan)
+
+
+def relay_repo(tmp_path):
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init")
+    git("config", "user.name", "Relay test")
+    git("config", "user.email", "relay@example.invalid")
+
+    def commit(path, text):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "Fixture checkpoint")
+        return git("rev-parse", "HEAD")
+    return tmp_path, git, commit
+
+
+def records_state(root, base, head, value=None, series="[ap:SERIES]", **changes):
+    state = {"series": series, "program": "[ap:PROG]", "n": 1, "base": base, "head": head,
+             "options": {"worktree": str(root), "scratch": str(root / "evidence")},
+             "plan": value or plan(), "legs": [], "flags": [],
+             "acceptance_baselines": {"status": "available", "value": {}, "detail": ""},
+             "record_format": 2}
+    state.update(changes)
+    return state
+
+
+def stage_state(tmp_path, monkeypatch, state):
+    """Write a fixture state into its own explicit store root, arming nothing else."""
+    monkeypatch.setattr(R, "state_root", lambda: tmp_path / "relay-state")
+    store = R.SeriesStore(state["series"])
+    with store.locked() as lock:
+        store._save(lock, state)
+    return store
+
+
+def note_fences(note, key):
+    return [fence for fence in R.yaml_fences(note)
+            if fence.body.partition("\n")[0].rstrip() == key + ":"]
+
+
+def fence_value(note, key):
+    return yaml.safe_load(note_fences(note, key)[0].body)[key]
+
+
+def blind_and_open(runtime, result):
+    return runtime.notes[result["handle"]], runtime.notes[result["open_handle"]]
+
+
+def evaluation_record(ledger, facts, addendum_value, evidence_handle, number=1):
+    return {"number": number, "ledger": {"status": "available", "value": ledger, "detail": ""},
+            "facts": facts, "addendum": addendum_value,
+            "git": {"status": "unknown", "value": None, "detail": "Retained git facts are unavailable"},
+            "evidence": {"handle": evidence_handle, "key": f"evaluation/SERIES/1/{number}"},
+            "result": {"checks": [{"id": "C11", "status": "flag", "reason": "",
+                                   "detail": "Effort over size — OPEN-ONLY-PROCESS"}],
+                       "action": "stop", "reason": "check_failed: effort", "detail": ""}}
+
+
+def ledger_fixture(root):
+    return {"sessions": [{"id": "ses_main", "backend": "opencode"}, {"id": "ses_helper", "backend": "opencode"}],
+            "calls": [], "tools": [
+                {"id": "edit", "session_id": "ses_main", "backend": "opencode", "tool": "shell", "class": "other",
+                 "input": {"command": "edit file"}, "started_at": 1, "ended_at": 2, "exit_code": 0,
+                 "edited_paths": [str(root / "source.txt")]},
+                {"id": "tests", "session_id": "ses_main", "backend": "opencode", "tool": "shell", "class": "tests",
+                 "input": {"command": "bash scripts/run_tests.sh"}, "started_at": 3, "ended_at": 4, "exit_code": 0},
+                {"id": "remove", "session_id": "ses_helper", "backend": "opencode", "tool": "shell", "class": "other",
+                 "input": {"command": "rm -rf /outside"}, "started_at": 5, "ended_at": 6, "exit_code": 0}],
+            "backend": "opencode", "worktree": str(root), "scratch": str(root / "evidence"),
+            "refreshed_at": 100, "refresh": {}}
+
+
+def facts_fixture():
+    return {"leg": 1, "ledger": {"status": "available", "value": None, "detail": ""},
+            "git": {"status": "n/a", "value": None, "detail": ""},
+            "receipts": {"status": "n/a", "value": None, "detail": "The companion runner writes no tree receipt"},
+            "sessions": [{"id": "ses_main", "backend": "opencode", "agent": "fixture", "start": 1,
+                          "end": 6, "calls": 3, "tokens": 9, "context": 3}],
+            "totals": {"calls": 3, "tokens": 9},
+            "tests": [{"id": "tests", "session": "ses_main", "run": "bash scripts/run_tests.sh",
+                       "started_at": 3, "ended_at": 4, "exit_code": 0}],
+            "last_errors": [], "claims": [], "attempts": []}
+
+
+def test_blind_and_open_notes_are_separate_at_real_git_boundary(tmp_path, monkeypatch):
+    root, git, commit = relay_repo(tmp_path)
+    base = commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    commit("scripts/test_deleted.py", "def test_deleted():\n    assert True\n")
+    commit("scripts/test_renamed.py", "def test_renamed():\n    assert True\n")
+    base = commit("source.txt", "base\n")
+    (root / "scripts/test_deleted.py").unlink()
+    (root / "scripts/test_renamed.py").rename(root / "renamed_source.py")
+    commit("scripts/test_old.py", "def test_old():\n    assert False\n")
+    commit("scripts/test_new.py", "def test_new():\n    assert True\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "check", "run": "cat source.txt",
+                                        "expect": {"stdout_equals": "head\n"}}]
+    value["pieces"][0]["tests"] = []
+    state = records_state(root, base, head, value)
+    state["closing"] = {"reason": "cap_reached", "code": 3,
+                        "detail": "C14a · check_due · P1 · doubt: OPEN-ONLY-CAP\nC17 · cap_reached · OPEN-ONLY-CAP"}
+    final = addendum(departures=["S1: OPEN-ONLY-DEPARTURE the reason"], done_when_unsure=["P1.1"])
+    leg = {"leg": 1, "socket": "[ap:FIRSTL]", "session": "ses_main", "header": header(), "addendum": final,
+           "evaluations": [evaluation_record(ledger_fixture(root), facts_fixture(), final, "[ap:EV1]")]}
+    state["legs"] = [leg]
+    stage_state(tmp_path, monkeypatch, state)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    runtime.notes["[ap:FIRSTL]"] = (R.leg_note(header(), []) + "\n## Result\n"
+                                    + fenced({"addendum": final})
+                                    + "\n## Departures\n\nS1: OPEN-ONLY-DEPARTURE the reason\n"
+                                      "    the indented continuation\n")
+    result = R.build_prescreen(state, runtime)
+    blind, open_note = blind_and_open(runtime, result)
+    blind_evidence = runtime.notes[result["blind_evidence"]["handle"]]
+    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
+
+    # The blind page holds the paths first, the identity, the trace, the base
+    # tests, test integrity and worktree availability — and no open material.
+    assert blind.startswith("```yaml\npaths:\n")
+    assert "OPEN-ONLY" not in blind and "OPEN-ONLY" not in blind_evidence
+    for note in (blind, blind_evidence):
+        for section in ("## What ran", "## Departures", "## Process", "## Landing gate at the cap",
+                        "## Pointers"):
+            assert section not in note
+    identity = fence_value(blind, "pre_screen")
+    assert identity["record_format"] == 2 and identity["base"] == base and identity["head"] == head
+    assert identity["blind_evidence"]["handle"] == result["blind_evidence"]["handle"]
+    assert identity["open_companion"]["handle"] == result["open_handle"]
+    assert identity["open_companion"]["phase"] == "Phase 2, after the blind-test commit"
+    # The open companion holds exactly the open sections and their markers.
+    assert "## Landing gate at the cap" in open_note and "OPEN-ONLY-CAP" in open_note
+    assert "Treat every piece held by C14a here as high risk for the audit." in open_note
+    for section in ("## What ran", "## Departures", "## Process", "## Pointers"):
+        assert section in open_note
+    assert "OPEN-ONLY-DEPARTURE" in open_note
+    assert "OPEN-ONLY-PROCESS" in open_note and "OPEN-ONLY-DEPARTURE" in open_evidence
+    # Blind and open summaries are siblings under the series; neither owns bulk children.
+    children = [row["uuid"] for row in runtime.child_rows["[ap:SERIES]"]]
+    assert children == ["[ap:FIRSTL]", result["evidence_home"], result["open_handle"], result["handle"]]
+    assert not runtime.child_rows.get(result["handle"]) and not runtime.child_rows.get(result["open_handle"])
+    # Worktree construction, restoration and source-diff exclusions match current behavior.
+    paths = {key: Path(path) for key, path in result["paths"].items()}
+    assert (paths["blind_worktree"] / "scripts/test_old.py").read_bytes() == git(
+        "show", f"{base}:scripts/test_old.py").encode() + b"\n"
+    assert not (paths["blind_worktree"] / "scripts/test_new.py").exists()
+    assert (paths["blind_worktree"] / "source.txt").read_text() == "head\n"
+    diff = paths["source_diff"].read_text()
+    assert "source.txt" in diff and "scripts/test_" not in diff
+    status = subprocess.run(["git", "-C", str(paths["blind_worktree"]), "status", "--porcelain"],
+                            capture_output=True, text=True, check=True)
+    assert status.stdout == ""
+    branch = subprocess.run(["git", "-C", str(paths["blind_worktree"]), "symbolic-ref", "-q", "HEAD"],
+                            capture_output=True, text=True)
+    assert branch.returncode == 1
+
+
+def test_complete_trace_rows_and_raw_item_locators(tmp_path, monkeypatch):
+    root, git, commit = relay_repo(tmp_path)
+    commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    base = commit("runner.sh", 'printf "%s" "$1"; test "$1" != "scripts/test_old.py::test_old"\n')
+    base = commit("source.txt", "base\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["series"]["tests"]["run"] = "bash runner.sh"
+    value["pieces"] = [value["pieces"][0]]
+    value["pieces"][0]["done_when"] = [
+        {"id": "P1.1", "kind": "test", "run": "printf 'GREEN-RAW'", "expect": {"exit": 0}},
+        {"id": "P1.2", "kind": "check", "run": "for i in $(seq 1 20); do echo \"RED-LINE-$i\"; done; exit 1",
+         "expect": {"exit": 0}},
+        {"id": "P1.3", "kind": "review", "text": "Review the source seam"},
+        {"id": "P1.4", "kind": "test", "run": "printf 'UNKNOWN-RAW'", "expect": {"exit": 0}}]
+    value["pieces"][0]["tests"] = ["scripts/test_old.py::test_old", "scripts/test_absent.py"]
+    other = plan()
+    other["series"]["tests"]["run"] = "bash runner.sh"
+    other["pieces"] = other["pieces"][:1]
+    other["pieces"][0]["done_when"] = [{"id": "Q1.1", "kind": "test", "run": "printf 'OTHER-GREEN'",
+                                        "expect": {"exit": 0}}]
+    other["pieces"][0]["tests"] = []
+    state = records_state(root, base, head, value)
+    second = records_state(root, base, head, other, series="[ap:SECOND]")
+    stage_state(tmp_path, monkeypatch, state)
+    real_run = R.run_command
+
+    def recording_run(command, worktree):
+        if command == "printf 'UNKNOWN-RAW'":
+            return R.Evidence("unknown", detail="The command could not be read: fixture")
+        return real_run(command, worktree)
+    monkeypatch.setattr(R, "run_command", recording_run)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime, records=[second, state])
+    blind, _ = blind_and_open(runtime, result)
+
+    rows = fence_value(blind, "done_when_trace")["items"]
+    assert [(row["series"], row["id"], row["result"]) for row in rows] == [
+        ("[ap:SECOND]", "Q1.1", "green"), ("[ap:SERIES]", "P1.1", "green"),
+        ("[ap:SERIES]", "P1.2", "red"), ("[ap:SERIES]", "P1.3", "review"), ("[ap:SERIES]", "P1.4", "unknown")]
+    green, red, review, unknown = rows[1], rows[2], rows[3], rows[4]
+    assert green["run"] == "printf 'GREEN-RAW'" and green["expect"] == {"exit": 0}
+    assert green["stdout_tail"] == "GREEN-RAW" and green["stdout_lines"] == 1
+    assert green["excerpted"] is True
+    assert red["exit"] == 1 and red["stdout_lines"] == 20
+    assert red["stdout_tail"] == "".join(
+        ("".join(f"RED-LINE-{n}\n" for n in range(1, 21))).splitlines(keepends=True)[-R.EXCERPT_LINES:])
+    assert review["kind"] == "review" and review["result"] == "review" and "exit" not in review
+    assert unknown["exit"] == "unknown" and unknown["excerpted"] is False
+    base_rows = fence_value(blind, "base_tests")["items"]
+    assert [(row["test"], row["status"]) for row in base_rows] == [
+        ("scripts/test_old.py::test_old", "available"), ("scripts/test_absent.py", "n/a")]
+    assert base_rows[0]["exit"] == 1 and base_rows[0]["stdout_tail"] == "scripts/test_old.py::test_old"
+    assert base_rows[1]["detail"] == "The selection did not exist at the base"
+
+    # Each locator reads the complete matching raw item in the blind evidence.
+    evidence = runtime.notes[result["blind_evidence"]["handle"]]
+    raw = fence_value(evidence, "done_when_trace")["items"]
+    for row in rows:
+        match = next(item for item in raw
+                     if item["series"] == row["series"] and item["id"] == row["id"])
+        assert row["evidence"] == {"handle": result["blind_evidence"]["handle"],
+                                   "section": "done_when_trace",
+                                   "key": {"series": row["series"], "piece": row["piece"], "item": row["id"]}}
+        if row["result"] == "red":
+            assert match["value"]["stdout"] == "".join(f"RED-LINE-{n}\n" for n in range(1, 21))
+    raw_base = fence_value(evidence, "base_tests")["items"]
+    assert raw_base[0]["value"]["stdout"] == "scripts/test_old.py::test_old"
+    assert base_rows[0]["evidence"]["section"] == "base_tests"
+
+
+def test_integrity_summary_and_corrections_do_not_copy_inventories(tmp_path, monkeypatch):
+    root, git, commit = relay_repo(tmp_path)
+    base = commit("scripts/test_old.py",
+                  "def test_a():\n    assert True\ndef test_b():\n    assert True\ndef test_c():\n    assert True\n")
+    base = commit("source.txt", "base\n")
+    commit("scripts/test_old.py", "def test_a():\n    assert True\ndef test_new():\n    assert True\n")
+    commit("scripts/test_broken.py", "def test_broken(:\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["series"]["acceptance_files"] = ["scripts/test_old.py"]
+    for item in value["pieces"]:
+        item["tests"] = []
+    state = records_state(root, base, head, value)
+    state["acceptance_baselines"] = R.acceptance_baselines(
+        value, R.git_facts(root, base, acceptance_files=["scripts/test_old.py"], head=base))
+    path = "scripts/test_old.py"
+    old = R.git_facts(root, base, acceptance_files=[path]).value["acceptance"][path]
+    new = R.git_facts(root, base, acceptance_files=[path], head=head).value["acceptance"][path]
+    state["acceptance_recordings"] = [{"kind": "rerecorded", "head": head, "ruling": "[ap:DECISION]",
+                                       "after_landing": [1, 1],
+                                       "paths": [{"path": path, "old_sha256": old, "new_sha256": new}]}]
+    state["legs"] = [{"leg": 1, "socket": "[ap:FIRSTL]", "header": header(), "evaluations": [
+        evaluation_record(ledger_fixture(root), facts_fixture(), addendum(), "[ap:EV1]")]}]
+    stage_state(tmp_path, monkeypatch, state)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime)
+    blind, _ = blind_and_open(runtime, result)
+    integrity = fence_value(blind, "test_integrity")
+    by_path = {row["path"]: row for row in integrity["changes"]}
+    old_row = by_path["scripts/test_old.py"]
+    assert old_row["removed"] == ["test_b", "test_c"] and old_row["added"] == ["test_new"]
+    assert old_row["before"]["functions"] == 3 and old_row["after"]["functions"] == 2
+    assert "test_a" not in blind  # the unchanged inventory name is never pasted onto the page
+    assert by_path["scripts/test_broken.py"]["status"] == "unknown"
+    assert by_path["scripts/test_broken.py"]["detail"].startswith("Test integrity read failed")
+    assert integrity["acceptance_recordings"][0]["ruling"] == "[ap:DECISION]"
+    assert integrity["acceptance"][0]["equal"] is False
+    # The raw inventories recover exactly, in the blind evidence.
+    evidence = runtime.notes[result["blind_evidence"]["handle"]]
+    raw = fence_value(evidence, "test_integrity")["changes"]
+    raw_old = next(entry for entry in raw if entry["path"] == "scripts/test_old.py")
+    assert raw_old["before"]["functions"] == ["test_a", "test_b", "test_c"]
+    assert raw_old["after"]["functions"] == ["test_a", "test_new"]
+    # Per-evaluation git bodies are referenced once, in the open evidence, not pasted again.
+    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
+    refs = fence_value(open_evidence, "test_integrity")["evaluations"]
+    assert refs[0]["evidence"] == {"handle": "[ap:EV1]", "section": "facts",
+                                   "key": "evaluation/SERIES/1/1"}
+    assert "git" not in refs[0] and "integrity" not in json.dumps(refs[0])
+
+
+def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
+    root, git, commit = relay_repo(tmp_path)
+    base = commit("source.txt", "base\n")
+    head = commit("source.txt", "head\n")
+    state = records_state(root, base, head)
+    state["plan"]["pieces"][0]["tests"] = []
+    state["plan"]["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "review", "text": "Review"}]
+    older = addendum(departures=["S1: OLDER-DECLARED-ONLY the older reason"])
+    final = addendum(departures=["S2: FINAL-ENTRY the final reason", "P9.1 declared but absent"])
+    leg = {"leg": 1, "socket": "[ap:FIRSTL]", "session": "ses_main", "header": header(), "addendum": final,
+           "evaluations": [
+               evaluation_record(ledger_fixture(root), facts_fixture(), older, "[ap:EVOLD]", number=1),
+               evaluation_record(ledger_fixture(root), facts_fixture(), final, "[ap:EVNEW]", number=2)]}
+    state["legs"] = [leg]
+    stage_state(tmp_path, monkeypatch, state)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    runtime.notes["[ap:FIRSTL]"] = (
+        R.leg_note(header(), [])
+        + "\n## Result\n" + fenced({"addendum": older})
+        + "\n## Departures\n\nS1: OLDER-DECLARED-ONLY the older reason\n"
+        + "\n## Relay · BACK C8\n\nfix this, rewrite your addendum in place, land again\n"
+        + "\n## Result\n" + fenced({"addendum": final})
+        + "\n## Departures\n\n"
+          "S2: FINAL-ENTRY the final reason\n"
+          "    the indented continuation\n"
+          "```\n## Fenced fake heading\n```\n"
+          "S3: SECOND-FINAL-ENTRY kept though undeclared\n"
+          "Trailing unrelated prose that must not be ingested.\n"
+          + fenced({"facts": {"record_format": 2, "leg": 1, "evaluation": 2}})
+        + "\n## Relay · BACK C8\n\na later BACK section the bound must stop before\n"
+        + "\n## Result\n" + fenced({"addendum": final}) + "\n")
+    result = R.build_prescreen(state, runtime)
+    open_note = runtime.notes[result["open_handle"]]
+
+    rows = fence_value(open_note, "departures")["items"]
+    assert len(rows) == 1  # one final published row per leg, never one per evaluation
+    row = rows[0]
+    assert row["evaluation"] == 2
+    assert "S2: FINAL-ENTRY the final reason" in row["departures"]
+    assert "    the indented continuation" in row["departures"]
+    assert "S3: SECOND-FINAL-ENTRY kept though undeclared" in row["departures"]  # retained, not discarded
+    assert row["missing_lines"] == ["P9.1 declared but absent"]
+    assert row["done_when_unsure"] == []
+    assert "OLDER-DECLARED-ONLY" not in row["lines"]["text"]      # no other Result's departures
+    assert "fix this, rewrite your addendum" not in row["lines"]["text"]  # no BACK text
+    assert "record_format" not in row["lines"]["text"]            # the facts fence bounds the section
+    assert "Trailing unrelated prose" not in row["departures"]    # prose after entries is not ingested
+    # The internal projection still carries every addendum, and clean is unchanged.
+    internal = result["sections"]["departures"]["items"][0]
+    assert [entry["departures"] for entry in internal["addenda"]] == [
+        ["S1: OLDER-DECLARED-ONLY the older reason"], ["S2: FINAL-ENTRY the final reason", "P9.1 declared but absent"]]
+    legacy = copy.deepcopy(state)
+    legacy.pop("record_format")
+    legacy_runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    legacy_runtime.notes["[ap:FIRSTL]"] = runtime.notes["[ap:FIRSTL]"]
+    legacy_result = R.build_prescreen(legacy, legacy_runtime)
+    assert R.series_clean(state, result) == R.series_clean(legacy, legacy_result)
+    # Older declarations remain at their canonical evidence references.
+    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
+    refs = fence_value(open_evidence, "test_integrity")["evaluations"]
+    assert [ref["evaluation"] for ref in refs] == [1, 2]
+    assert refs[0]["evidence"]["handle"] == "[ap:EVOLD]"
+    # A final addendum declaring none, with no Departures lines at all, shows that absence.
+    state["legs"] = [{**leg, "evaluations": [], "addendum": addendum()}]
+    stage_state(tmp_path, monkeypatch, state)
+    runtime2 = RecordingRuntime(worktree=root, tmp=tmp_path)
+    runtime2.notes["[ap:FIRSTL]"] = R.leg_note(header(), []) + "\n## Result\n" + fenced({"addendum": addendum()})
+    result2 = R.build_prescreen(state, runtime2)
+    absent = fence_value(runtime2.notes[result2["open_handle"]], "departures")["items"][0]
+    assert absent["status"] == "n/a"
+    assert absent["detail"] == "The final addendum declares no departures and no Departures lines are present"
+
+
+def test_integrity_method_is_honest_and_count_semantics_unchanged(tmp_path, monkeypatch):
+    root, git, commit = relay_repo(tmp_path)
+    unittest_style = (b"import unittest\n\nclass T(unittest.TestCase):\n"
+                      b"    def test_unit(self):\n        self.assertEqual(1, 1)\n        self.assertTrue(2)\n")
+    plain = b"def test_plain():\n    assert True\n"
+    malformed = b"def test_bad(:\n"
+    guide = b"# guide\nassert_like prose\n"
+    base = commit("scripts/test_kept.py", "def test_kept():\n    assert True\ndef test_extra():\n    assert True\n")
+    base = commit("source.txt", "base\n")
+    commit("scripts/test_unit.py", unittest_style.decode())
+    commit("scripts/test_plain.py", plain.decode())
+    commit("scripts/test_bad.py", malformed.decode())
+    commit("scripts/test_kept.py", "def test_kept():\n    assert True\n")
+    head = commit("docs/test_guide.md", guide.decode())
+    # Baseline measured values: ast.Assert only, the existing method untouched.
+    unit = R.test_measures("scripts/test_unit.py", unittest_style)
+    assert unit["assertions"] == 0 and unit["method"] == "Python AST" and "T.test_unit" in unit["functions"]
+    assert R.test_measures("scripts/test_plain.py", plain)["assertions"] == 1
+    assert R.test_measures("docs/test_guide.md", guide)["method"].startswith("Lexical")
+    value = plan()
+    value["series"]["tests"]["paths"] = ["scripts/test_*.py", "docs/test_*.md"]
+    value["pieces"][0]["tests"] = []
+    state = records_state(root, base, head, value)
+    stage_state(tmp_path, monkeypatch, state)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime)
+    blind, _ = blind_and_open(runtime, result)
+    changes = {row["path"]: row for row in fence_value(blind, "test_integrity")["changes"]}
+    unit_row = changes["scripts/test_unit.py"]
+    assert unit_row["before"]["method"] == "absent"
+    assert unit_row["after"]["method"] == "Python AST" and unit_row["after"]["assertions"] == 0
+    assert unit_row["after"]["functions"] == 1  # the measured count, not a claimed absence
+    assert "ast.Assert" in unit_row["assertion_scope"] and "RS-27" in unit_row["assertion_scope"]
+    assert "no assertions" not in json.dumps(unit_row)
+    assert changes["docs/test_guide.md"]["after"]["method"].startswith("Lexical")
+    assert changes["scripts/test_bad.py"]["status"] == "unknown"  # a parse failure stays unknown
+    # C10's results and labels are exactly the raw entries, unchanged.
+    entries = fence_value(runtime.notes[result["blind_evidence"]["handle"]], "test_integrity")["changes"]
+
+    def landing_for(plan_value, integrity):
+        return R.Landing(plan_value, header(), set(), R.known(""), R.known(""), R.known(""),
+                         R.known({"integrity": integrity}), R.known(R.Check("W", "pass")),
+                         R.known({"stalled": False}), {}, {}, 1, 16)
+
+    ok_entries = [entry for entry in entries if entry["status"] == "available"]
+    ctx = landing_for(value, ok_entries)
+    ctx.addendum = addendum(pieces_done=["P1"])
+    check = R.row_c10(ctx)
+    assert check.data == ok_entries and check.status == "flag"
+    # C14a still holds a risk-high piece whose tests flag under C10.
+    flagged = copy.deepcopy(value)
+    flagged["pieces"][0]["risk"] = "high"
+    flagged["pieces"][0]["tests"] = ["scripts/test_kept.py::test_kept"]
+    flagged["pieces"].append(piece("P2", after=["P1"]))
+    ctx = landing_for(flagged, ok_entries)
+    ctx.addendum = addendum(pieces_done=["P1"])
+    ctx.reached = [check.record()]
+    held = R.row_c14a(ctx)
+    assert held.status == "stop" and held.reason == "check_due"
+    assert held.data[0]["piece"] == "P1" and "C10: scripts/test_kept.py" in held.data[0]["detail"]
+    # A parse failure stays unknown, never zero, and C10 says so.
+    ctx = landing_for(value, [entry for entry in entries if entry["status"] == "unknown"])
+    ctx.addendum = addendum(pieces_done=["P1"])
+    broken = R.row_c10(ctx)
+    assert broken.status == "unknown" and "Test integrity read failed" in broken.detail
+
+
+def test_standalone_explicit_head_does_not_mutate_state_or_start(tmp_path, monkeypatch, capsys):
+    root, git, commit = relay_repo(tmp_path)
+    base = commit("source.py", "value = 1\n")
+    newer = commit("source.py", "value = 2\n")
+    state = records_state(root, base, base)
+    state.update(outcome={"code": 3, "reason": "blocked", "detail": "Close short"},
+                 ownerPid=123, ownerStart="fixture")
+    store = stage_state(tmp_path, monkeypatch, state)
+    before = (store.path.read_bytes(), store.lock_path.read_bytes(), store.read()["revision"])
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    args = R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]", "--base", base, "--head", newer])
+    assert R.prescreen(args, runtime=runtime) == 0
+    assert (store.path.read_bytes(), store.lock_path.read_bytes(), store.read()["revision"]) == before
+    assert not runtime.started
+    out = capsys.readouterr().out
+    blind_line = next(line for line in out.splitlines() if line.startswith("Pre-screen (blind):"))
+    open_line = next(line for line in out.splitlines() if line.startswith("Pre-screen (open):"))
+    blind_handle = blind_line.rsplit(" ", 1)[1]
+    open_handle = open_line.rsplit(" ", 1)[1]
+    assert "open_worktree" in out and "blind_worktree" in out
+    # The published resolved head is the supplied commit, and both summaries exist as siblings.
+    identity = fence_value(runtime.notes[blind_handle], "pre_screen")
+    assert identity["head"] == newer and identity["base"] == base
+    assert runtime.notes[open_handle]
+    children = [row["uuid"] for row in runtime.child_rows["[ap:SERIES]"]]
+    assert children == ["[ap:FIRSTL]", result_home(runtime), open_handle, blind_handle]
+
+
+def result_home(runtime):
+    for handle, name in runtime.names.items():
+        if name == "🧾 Evidence · S1":
+            return handle
+    raise AssertionError("no evidence home")
+
+
+def test_close_publication_recovers_staged_run_without_reexecution(tmp_path, monkeypatch):
+    counter = tmp_path / "counter"
+    pieces = [piece("P1", done_when=[{"id": "P1.1", "kind": "test",
+                                      "run": f"printf x >> {counter}", "expect": {"exit": 0}}]),
+              piece("P2"), piece("P3")]
+    for item in pieces:
+        item["tests"] = []
+    work = git_repo(tmp_path)
+    runtime = RecordingRuntime(pieces, worktree=work, tmp=tmp_path)
+    store = arm(tmp_path, monkeypatch, runtime, real_prescreen=True)
+    assert R.owner(store, runtime=runtime) == 0
+    # Both legs' claims and the close's trace each ran the command once.
+    assert counter.read_text() == "xxx"
+
+    # A second series whose close loses the blind evidence capture acknowledgement.
+    counter2 = tmp_path / "counter2"
+    pieces = [piece("P1", done_when=[{"id": "P1.1", "kind": "test",
+                                      "run": f"printf x >> {counter2}", "expect": {"exit": 0}}]),
+              piece("P2"), piece("P3")]
+    for item in pieces:
+        item["tests"] = []
+    root = tmp_path / "second"
+    root.mkdir()
+    work2 = git_repo(root)
+    runtime2 = RecordingRuntime(pieces, worktree=work2, tmp=root)
+    store2 = arm(root, monkeypatch, runtime2, real_prescreen=True)
+    runtime2.lose_capture_ack = True
+    runtime2.lose_capture_match = "🧾 Pre-screen evidence"
+    assert R.owner(store2, runtime=runtime2) == 1
+    assert counter2.read_text() == "xxx"  # the trace ran once, then was staged
+    state = store2.read()
+    assert state["prescreen_pending_run"]["run_id"] and not state.get("prescreen_run")
+    # Recovery reuses the pending run's staged data without running that command again.
+    assert R.owner(store2, runtime=runtime2) == 0
+    assert counter2.read_text() == "xxx"
+    state = store2.read()
+    assert state["prescreen_run"]["handle"] == state["prescreen"]
+    assert not state.get("prescreen_pending_run")
+    home = state["records"]["evidence_home"]
+    keys = [R.relay_identity(runtime2.notes[child["uuid"]], "relay_record")["key"]
+            for child in runtime2.child_rows[home]]
+    blind_key = state["prescreen_run"]["blind_evidence"]["key"]
+    open_key = state["prescreen_run"]["open_evidence"]["key"]
+    assert keys[:2] == ["evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
+    assert keys[2:] == [blind_key, open_key]
+    # A fresh standalone invocation remains a distinct run: a new run id, a new
+    # directory, a real re-execution, and the close record stays untouched.
+    args = R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]"])
+    assert R.prescreen(args, runtime=runtime2) == 0
+    assert counter2.read_text() == "xxxx"
+    keys = [R.relay_identity(runtime2.notes[child["uuid"]], "relay_record")["key"]
+            for child in runtime2.child_rows[home]]
+    assert len(keys) == 6 and len(set(keys)) == 6
+    assert store2.read()["prescreen_run"]["blind_evidence"]["key"] == blind_key

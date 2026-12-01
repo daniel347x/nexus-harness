@@ -44,6 +44,7 @@ import threading
 import sqlite3
 import shlex
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2196,6 +2197,8 @@ def run_command(command: str, worktree: str) -> Evidence:
 
 EXCERPT_LINES = 12
 EXCERPT_CHARACTERS = 2000
+GREEN_EXCERPT_LINES = 2
+GREEN_EXCERPT_CHARACTERS = 480
 
 
 def record_format_of(state) -> int:
@@ -2255,28 +2258,35 @@ def done_when_items(ctx: Landing) -> object:
             for pid, item in claim_items(ctx.plan["pieces"], claimed, ctx.done)]
 
 
-def issue_row(item: dict, run: dict | None, state: str, evidence: str) -> dict:
-    """One red or unknown done-when item: exact identities, original counts, closing excerpt.
+def output_fields(run: dict | None, *, lines: int, characters: int) -> dict:
+    """Excerpt fields for one observed run: original counts, closing tail, exit, excerpted.
 
-    An unavailable channel or exit reads unknown, never an empty string or
-    zero; any actually available partial channel is retained. excerpted is
-    false only when no excerpt could be made at all, and it never turns an
-    unknown observation into an available one.
+    Unavailable channels and exits read unknown, never an empty string or zero;
+    any actually available partial channel is retained; excerpted is false only
+    when no excerpt could be made at all, and it never turns an unknown
+    observation into an available one.
     """
-    row = {"id": item.get("id"), "piece": item.get("piece"), "kind": item.get("kind"),
-           "run": item.get("run"), "expect": item.get("expect"), "result": state}
+    fields = {}
     excerpted = False
     for channel in ("stdout", "stderr"):
         text = run.get(channel) if isinstance(run, dict) else None
         if isinstance(text, str):
-            tail, lines, characters = closing_excerpt(text, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)
-            row[f"{channel}_lines"], row[f"{channel}_chars"], row[f"{channel}_tail"] = lines, characters, tail
+            tail, count, width = closing_excerpt(text, lines=lines, characters=characters)
+            fields[f"{channel}_lines"], fields[f"{channel}_chars"], fields[f"{channel}_tail"] = count, width, tail
             excerpted = True
         else:
-            row[f"{channel}_lines"] = row[f"{channel}_chars"] = row[f"{channel}_tail"] = "unknown"
+            fields[f"{channel}_lines"] = fields[f"{channel}_chars"] = fields[f"{channel}_tail"] = "unknown"
     exit_code = run.get("exit") if isinstance(run, dict) else None
-    row["exit"] = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else "unknown"
-    row["excerpted"] = excerpted
+    fields["exit"] = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else "unknown"
+    fields["excerpted"] = excerpted
+    return fields
+
+
+def issue_row(item: dict, run: dict | None, state: str, evidence: str) -> dict:
+    """One red or unknown done-when item: exact identities, original counts, closing excerpt."""
+    row = {"id": item.get("id"), "piece": item.get("piece"), "kind": item.get("kind"),
+           "run": item.get("run"), "expect": item.get("expect"), "result": state,
+           **output_fields(run, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)}
     if isinstance(run, dict):
         row["evidence"] = {"handle": evidence, "section": "facts.claims", "key": item.get("id")}
     else:
@@ -2357,13 +2367,17 @@ def compact_leg_summary(facts: dict, result: dict, evidence: str) -> dict:
             "totals": facts.get("totals"), "checks": checks, "done_when": counts, "issues": issues}
 
 
-def evaluation_evidence_note(facts: dict, record: dict) -> str:
+def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = None,
+                             departures: dict | None = None) -> str:
     """The canonical evaluation body: relay identity first, then the complete facts payload.
 
     C8's run list and C10's integrity entries are the only normalized fields:
     their canonical bodies live at facts.claims and facts.git.value.integrity,
     and the published checks refer to them instead of serializing them again.
-    The live table object and the operational state keep their values.
+    The live table object and the operational state keep their values. The
+    addendum snapshot retains this evaluation's own addendum and bounded
+    Departures lines (never the whole leg note), keeping the multi-evaluation
+    history addressable while the open summary shows only the final one.
     """
     body = copy.deepcopy(facts)
     for check in body.get("checks") or []:
@@ -2371,8 +2385,13 @@ def evaluation_evidence_note(facts: dict, record: dict) -> str:
             check["data"] = {"ref": "facts.claims"}
         elif check.get("id") == "C10" and check.get("data") is not None:
             check["data"] = {"ref": "facts.git.value.integrity"}
-    return ("```yaml\n" + yaml.safe_dump({"relay_record": record}, sort_keys=False, allow_unicode=True) + "```\n"
+    note = ("```yaml\n" + yaml.safe_dump({"relay_record": record}, sort_keys=False, allow_unicode=True) + "```\n"
             + "```yaml\n" + yaml.safe_dump({"facts": body}, sort_keys=False, allow_unicode=True) + "```\n")
+    if addendum is not None or departures is not None:
+        note += ("```yaml\n" + yaml.safe_dump({"addendum_snapshot": {"addendum": addendum,
+                                                                    "departures": departures}},
+                                               sort_keys=False, allow_unicode=True) + "```\n")
+    return note
 
 
 def evidence_dock_description(state: dict) -> str:
@@ -2452,15 +2471,20 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
     key = f"evaluation/{series_core(state['series'])}/{leg['leg']}/{pending['number']}"
     record = {"record_format": 2, "kind": "evaluation", "series": state["series"], "key": key}
     name = f"🧾 Evidence · S{state['n']} · leg {leg['leg']} · evaluation {pending['number']}"
+    _, note_text = runtime.read(leg["socket"])
+    departures = bounded_departures(note_text)
     handle = (pending.get("evidence") or {}).get("handle")
     if not handle:
-        handle = publish_evidence_item(runtime, home, name, record, evaluation_evidence_note(facts, record))
+        body = evaluation_evidence_note(facts, record, addendum=pending.get("addendum"),
+                                        departures={"status": departures["status"],
+                                                    "detail": departures["detail"],
+                                                    "text": departures.get("text")})
+        handle = publish_evidence_item(runtime, home, name, record, body)
         pending["evidence"] = {"handle": handle, "key": key}
         save_leg(store, leg)
     summary = compact_leg_summary(facts, result, handle)
     text = "```yaml\n" + yaml.safe_dump({"facts": summary}, sort_keys=False, allow_unicode=True) + "```\n"
-    _, note = runtime.read(leg["socket"])
-    if text not in note:
+    if text not in note_text:
         runtime.append(leg["socket"], text)
     pending["written"] = True
     leg["facts"] = facts
@@ -2975,7 +2999,7 @@ def interim_report(store: SeriesStore, runtime: Runtime) -> None:
 #   id=oc-relay@close_series,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Journals the pre-screen and audit route including clean deferral combined records the once-only interim return and audited cap completion.,
+#   comment=Journals the pre-screen and audit route including clean deferral combined records the once-only interim return and audited cap completion; a compact close journals its pending pre-screen run id before building it.,
 # ]
 def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
     state = store.read()
@@ -2984,10 +3008,20 @@ def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", 
                                                     audit_progress={}))
     state = store.read()
     if not state.get("prescreen_run"):
+        # A compact close journals its pending pre-screen run id before
+        # constructing it, so a recovery reuses the staged run instead of
+        # executing the trace again to repair a lost acknowledgement.
+        run_id = None
+        if record_format_of(state) == 2:
+            run_id = (state.get("prescreen_pending_run") or {}).get("run_id") or uuid.uuid4().hex[:12]
+            store.update(lambda current: current.update(
+                prescreen_pending_run={"run_id": run_id, "at": utc_now()}))
+            state = store.read()
         result = build_prescreen(state, runtime, records=report_records(state),
-                                 base=report_records(state)[0]["base"])
+                                 base=report_records(state)[0]["base"], run_id=run_id)
         store.update(lambda current: current.update(prescreen_run=result, prescreen=result["handle"],
-                                                    clean=series_clean(current, result)))
+                                                    clean=series_clean(current, result),
+                                                    prescreen_pending_run=None))
     state = store.read()
     if (state["options"].get("lump") == "first" and state["clean"]
             and not state["options"].get("audit_deferred")):
@@ -3871,6 +3905,12 @@ def section_text(note: str, title: str) -> str | None:
     return None
 
 
+# @beacon[
+#   id=oc-relay@prescreen_leg_sections,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Projects retained facts and raw F rows for the pre-screen, and the final-only bounded departures row each leg publishes.,
+# ]
 def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
     """Project R2's retained facts and raw F rows; no new ledger or tool reader."""
     what_ran, departures, process = [], [], []
@@ -3934,18 +3974,386 @@ def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
     def section(rows):
         return {"status": "unknown" if any(r["status"] == "unknown" for r in rows) else
                 "available" if any(r["status"] == "available" for r in rows) else "n/a", "items": rows}
-    return {"what_ran": section(what_ran), "departures": section(departures), "process": section(process)}
+    return {"what_ran": section(what_ran), "departures": section(departures), "process": section(process),
+            "final_departures": [final_departures_row(record, leg, runtime) for leg in record["legs"]]}
+
+
+DEPARTURE_ID = re.compile(r"^(?:[-*]\s*)?(P\d+(?:\.\d+)?\b|S\d+\b)")
+
+
+def departure_token(text: str) -> str | None:
+    """The leading id of an id-bearing departure line: piece, item, standing line or changed path."""
+    stripped = text.lstrip()
+    if stripped[:2] in ("- ", "* "):
+        stripped = stripped[2:]
+    match = DEPARTURE_ID.match(stripped)
+    if match:
+        return match[1]
+    token = re.match(r"([\w./\\-]+)", stripped)
+    if token and ("/" in token[1] or re.search(r"\.\w{1,8}$", token[1])):
+        return token[1]
+    return None
+
+
+def bounded_departures(note: str) -> dict:
+    """The leg's own final Departures section text, bounded before any run-on material.
+
+    The section ends before the next Markdown heading of the same or higher
+    level, any relay facts fence, a BACK section, another Result, or the note's
+    end, whichever comes first; headings inside fences never count. The text is
+    preserved as written; the id-bearing entry filter belongs to the published
+    projection, not to this bound.
+    """
+    rows = list(heading_rows(note))
+    own = [(index, level) for index, level, name in rows if name.casefold() == "departures"]
+    if not own:
+        return {"status": "n/a", "detail": "No Departures section is present", "text": None}
+    line, level = own[-1]
+    lines = note.splitlines(keepends=True)
+    end = len(lines)
+    for index, next_level, name in rows:
+        if index > line and (next_level <= level or name.casefold() == "result"
+                             or name.startswith("Relay · BACK")):
+            end = min(end, index)
+            break
+    for fence in yaml_fences(note):
+        if fence.start > line and fence.body.partition("\n")[0].rstrip() == "facts:":
+            end = min(end, fence.start)
+    return {"status": "available", "detail": "",
+            "text": "".join(lines[line + 1:end]).strip()}
+
+
+def departures_entries(text: str, declared: list) -> tuple[list[str], list]:
+    """The id-bearing entries and their indented continuations, verbatim, plus unmatched declared entries.
+
+    Unrelated Result prose that follows the entries is not ingested; a
+    mismatching id-bearing line is retained as visible audit material, never a
+    relay judgment.
+    """
+    kept, in_entry = [], False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if departure_token(line) is not None:
+            kept.append(line)
+            in_entry = True
+        elif in_entry and line[:1] in (" ", "\t"):
+            kept.append(line)
+        else:
+            in_entry = False
+    kept_ids = {token for token in (departure_token(line) for line in kept) if token}
+    missing = [entry for entry in declared
+               if departure_token(entry) not in kept_ids and entry.strip() not in kept]
+    return kept, missing
+
+
+def final_departures_row(record: dict, leg: dict, runtime: Runtime) -> dict:
+    """One published departures row per source-series leg: its final own addendum and bounded lines.
+
+    A carried or older evaluation's declaration is not a second final
+    departure: earlier snapshots stay at their canonical evaluation evidence
+    handles. An unreadable source keeps its unknown and reason; a valid final
+    addendum declaring none with no lines shows that absence explicitly.
+    """
+    prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
+    evaluations = leg.get("evaluations") or []
+    final = evaluations[-1] if evaluations else {}
+    value = final.get("addendum") or leg.get("addendum") or {}
+    declared = value.get("departures") or []
+    kept, missing = [], []
+    try:
+        _, note = runtime.read(leg["socket"])
+        bounded = bounded_departures(note)
+        if bounded["status"] == "available" and bounded["text"]:
+            kept, missing = departures_entries(bounded["text"], declared)
+        lines = bounded
+    except Exception as exc:
+        lines = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}", "text": None}
+    row = {**prefix, "evaluation": final.get("number"),
+           "status": ("unknown" if lines["status"] == "unknown" else
+                      "available" if (declared or kept) else "n/a"),
+           "departures": kept, "missing_lines": missing,
+           "extraction": ("Bounded to the leg's own final Departures lines; "
+                          + (f"{len(missing)} declared entries unmatched" if missing else "all declared entries matched")),
+           "done_when_unsure": value.get("done_when_unsure") or [], "lines": lines}
+    if row["status"] == "n/a":
+        row["detail"] = "The final addendum declares no departures and no Departures lines are present"
+    return row
+
+
+def fenced_note(value) -> str:
+    return "```yaml\n" + yaml.safe_dump(value, sort_keys=False, allow_unicode=True) + "```\n"
+
+
+def capture_recovering(runtime: Runtime, parent: str, title: str, note: str) -> str:
+    """Recover an identical prior capture, without editing any node."""
+    for child in runtime.children(parent):
+        if title in child["name"]:
+            _, existing = runtime.read(child["uuid"])
+            if existing.strip() == note.strip():
+                return child["uuid"]
+    return runtime.capture(parent, title, note)
+
+
+def blind_trace_rows(trace: list, evidence: str) -> list:
+    """The blind page's done-when rows: complete identities, status, counts and closing excerpts.
+
+    Every row of the ordered trace survives, in existing record/piece/item
+    order; no top-N or failed-only selection replaces the complete set, and
+    each row's locator reads the complete matching raw item in blind evidence.
+    """
+    rows = []
+    for row in trace:
+        identity = {"series": row.get("series"), "piece": row.get("piece"), "id": row.get("id")}
+        projected = {**identity, "kind": row.get("kind")}
+        for key in ("run", "expect", "text"):
+            if key in row:
+                projected[key] = row[key]
+        projected["evidence"] = {"handle": evidence, "section": "done_when_trace",
+                                 "key": {"series": row.get("series"), "piece": row.get("piece"),
+                                         "item": row.get("id")}}
+        if row.get("kind") == "review" or row.get("result") == "review":
+            projected.update(status=row.get("status", "n/a"), result="review",
+                             detail=row.get("detail", "Left to the auditor"))
+        else:
+            result = row.get("result") or "unknown"
+            caps = ((GREEN_EXCERPT_LINES, GREEN_EXCERPT_CHARACTERS) if result == "green"
+                    else (EXCERPT_LINES, EXCERPT_CHARACTERS))
+            projected.update(status=row.get("status"), result=result,
+                             **output_fields(row.get("value") if row.get("status") == "available" else None,
+                                             lines=caps[0], characters=caps[1]))
+        rows.append(projected)
+    return rows
+
+
+def blind_base_rows(base_runs: list, evidence: str) -> list:
+    """The blind page's base-test rows: one per actual selection and result, with excerpts."""
+    rows = []
+    for row in base_runs:
+        identity = {"series": row.get("series"), "piece": row.get("piece"), "test": row.get("test")}
+        projected = {**identity, "status": row.get("status"),
+                     "evidence": {"handle": evidence, "section": "base_tests",
+                                  "key": {"series": row.get("series"), "piece": row.get("piece"),
+                                          "test": row.get("test")}}}
+        if row.get("status") != "available":
+            projected["detail"] = row.get("detail", "")
+        else:
+            run = row.get("value") or {}
+            caps = ((GREEN_EXCERPT_LINES, GREEN_EXCERPT_CHARACTERS) if run.get("exit") == 0
+                    else (EXCERPT_LINES, EXCERPT_CHARACTERS))
+            projected.update(**output_fields(run, lines=caps[0], characters=caps[1]))
+        rows.append(projected)
+    return rows
+
+
+def blind_integrity_change(entry: dict) -> dict:
+    """One changed test file for the blind page: findings, counts, delta names, not inventories.
+
+    The exact existing method and counts are carried with their labels; a
+    Python file's zero counted assert statements is measured evidence of the
+    ast.Assert scope, never a claim that the file holds no assertions
+    (RS-27 is held). A parse failure stays unknown, never zero.
+    """
+    if entry.get("status") != "available":
+        return {"path": entry.get("path"), "status": entry.get("status"), "detail": entry.get("detail", "")}
+
+    def counts(measure):
+        return {"functions": len(measure["functions"]), "assertions": measure["assertions"],
+                "skips": measure["skips"], "early_returns": measure["early_returns"], "method": measure["method"]}
+
+    before, after = entry["before"], entry["after"]
+    row = {"path": entry["path"], "status": "available", "findings": entry.get("findings", []),
+           "before": counts(before), "after": counts(after),
+           "added": sorted(set(after["functions"]) - set(before["functions"])),
+           "removed": sorted(set(before["functions"]) - set(after["functions"]))}
+    if str(entry.get("path", "")).endswith(".py"):
+        row["assertion_scope"] = ("Python files are measured with ast.Assert statements only; "
+                                  "self.assert… call sites are not counted (RS-27 is held)")
+    return row
+
+
+def blind_integrity_section(sections: dict, evidence: str) -> dict:
+    """The blind page's test integrity: findings, counts, delta names, digests and rulings."""
+    integrity = sections["test_integrity"]
+    return {"status": integrity.get("status"),
+            "changes": [blind_integrity_change(entry) for entry in (integrity.get("changes") or [])],
+            "acceptance": integrity.get("acceptance"),
+            "acceptance_recordings": integrity.get("acceptance_recordings"),
+            "detail": integrity.get("detail", ""),
+            "evidence": {"handle": evidence, "section": "test_integrity", "key": "aggregate"}}
+
+
+def located_rows(rows: list, evidence: str, section_name: str) -> list:
+    """Measured rows with their locators into the open evidence."""
+    return [{**row, "evidence": {"handle": evidence, "section": section_name,
+                                 "key": {"series": row.get("series"), "leg": row.get("leg")}}}
+            for row in rows]
+
+
+def evaluation_reference(record: dict, leg: dict, evaluation: dict) -> dict:
+    """A reference to one evaluation's canonical body, never a second pasted copy.
+
+    A compact-format evaluation points at its evidence item; a legacy
+    evaluation stays at its original leg handle plus evaluation identifier.
+    """
+    receipt = evaluation.get("evidence") or {}
+    row = {"series": record["series"], "leg": leg["leg"], "evaluation": evaluation.get("number")}
+    if receipt.get("handle"):
+        row["evidence"] = {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")}
+    else:
+        row.update(socket=leg["socket"],
+                   note="Legacy evaluation: read the leg's own facts fence by evaluation number")
+    return row
+
+
+def read_staged_prescreen(manifest_path) -> dict | None:
+    """A complete staged publication manifest, or None; a partial file is never reused."""
+    if manifest_path is None:
+        return None
+    try:
+        value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    required = ("paths", "base", "head", "git", "trees", "trace", "base_runs", "comparisons",
+                "sections", "final_departures")
+    if isinstance(value, dict) and all(key in value for key in required):
+        return value
+    return None
+
+
+def write_staged_prescreen(manifest_path, payload: dict) -> None:
+    """Stage the run's complete command results and outgoing data before publication."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = manifest_path.with_suffix(".json.partial")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(manifest_path)
+
+
+def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
+                              final_departures, base_value, head_value) -> dict:
+    """Publish the blind and open pre-screen summaries and their backing evidence (format 2).
+
+    Evidence is published before the summaries that point at it: the blind and
+    open evidence items first, then the open companion summary, then the blind
+    summary (the ‹relay:prescreen› slot target, whose note names the open
+    companion for Phase 2). The blind page holds only the paths, the identity,
+    the done-when trace, the base tests, test integrity and worktree
+    availability; its evidence holds those sections complete. The open page
+    holds the gate at the cap, what ran, the final-only departures, the
+    process facts and pointers; its evidence holds those complete plus
+    references to every evaluation's canonical body. A lost acknowledgement is
+    recovered by key and exact staged body, and an identical summary capture is
+    adopted, never duplicated.
+    """
+    core = series_core(state["series"])
+    run = run_id or uuid.uuid4().hex[:12]
+    store = SeriesStore(state["series"])
+    home = ensure_evidence_home(store, runtime, journal=run_id is not None)
+    blind_key = f"prescreen/{core}/{run}/blind"
+    open_key = f"prescreen/{core}/{run}/open"
+    blind_record = {"record_format": 2, "kind": "prescreen", "series": state["series"], "key": blind_key}
+    open_record = {"record_format": 2, "kind": "prescreen", "series": state["series"], "key": open_key}
+    evaluation_refs = [evaluation_reference(record, leg, evaluation)
+                       for record in records for leg in record["legs"]
+                       for evaluation in leg.get("evaluations", [])]
+    blind_body = (fenced_note({"relay_record": blind_record})
+                  + fenced_note({"done_when_trace": sections["done_when_trace"]})
+                  + fenced_note({"base_tests": sections["base_tests"]})
+                  + fenced_note({"test_integrity": {"changes": sections["test_integrity"].get("changes"),
+                                                    "acceptance": sections["test_integrity"].get("acceptance"),
+                                                    "acceptance_recordings":
+                                                        sections["test_integrity"].get("acceptance_recordings"),
+                                                    "detail": sections["test_integrity"].get("detail", "")}}))
+    open_body = (fenced_note({"relay_record": open_record})
+                 + fenced_note({"what_ran": sections["what_ran"]})
+                 + fenced_note({"process": sections["process"]})
+                 + fenced_note({"departures": {"status": ("unknown" if any(
+                     row["status"] == "unknown" for row in final_departures) else "available"
+                     if any(row["status"] == "available" for row in final_departures) else "n/a"),
+                     "items": final_departures}})
+                 + fenced_note({"test_integrity": {"evaluations": evaluation_refs}}))
+    blind_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · blind",
+                                           blind_record, blind_body)
+    open_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · open",
+                                          open_record, open_body)
+    closing = state.get("closing") or {}
+    open_note = ""
+    if closing.get("reason") == "cap_reached":
+        open_note += f"## Landing gate at the cap\n\n{closing['detail']}\n"
+        if "C14a · check_due · " in closing["detail"]:
+            open_note += "\nTreat every piece held by C14a here as high risk for the audit.\n"
+    open_note += ("\n## What ran\n\n" + fenced_note({"what_ran": {"status": sections["what_ran"]["status"],
+                                                                   "items": located_rows(sections["what_ran"]["items"],
+                                                                                         open_evidence, "what_ran")}})
+                  + "\n## Departures\n\n" + fenced_note({"departures": {"status": ("unknown" if any(
+                      row["status"] == "unknown" for row in final_departures) else "available"
+                      if any(row["status"] == "available" for row in final_departures) else "n/a"),
+                      "items": located_rows(final_departures, open_evidence, "departures")}})
+                  + "\n## Process\n\n" + fenced_note({"process": {"status": sections["process"]["status"],
+                                                                   "items": located_rows(sections["process"]["items"],
+                                                                                         open_evidence, "process")}})
+                  + "\n## Pointers\n\n" + fenced_note({"pointers": {
+                      "open_evidence": {"handle": open_evidence, "key": open_key},
+                      "legs": [{"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
+                               for record in records for leg in record["legs"]],
+                      "report": state.get("report")}}))
+    open_title = f"🔓 Pre-screen · S{state['n']} · open · base {base_value}..head {head_value}"
+    open_handle = capture_recovering(runtime, state["series"], open_title, open_note)
+    blind_note = (fenced_note({"paths": paths})
+                  + fenced_note({"pre_screen": {"record_format": 2, "series": state["series"], "run_id": run,
+                                                "base": base_value, "head": head_value,
+                                                "blind_evidence": {"handle": blind_evidence, "key": blind_key},
+                                                "open_companion": {"handle": open_handle,
+                                                                   "phase": "Phase 2, after the blind-test commit"}}})
+                  + "\n## The done-when trace\n\n" + fenced_note({"done_when_trace": {
+                      "status": sections["done_when_trace"]["status"],
+                      "items": blind_trace_rows(sections["done_when_trace"]["items"], blind_evidence)}})
+                  + "\n## The base tests on the head's source\n\n" + fenced_note({"base_tests": {
+                      "status": sections["base_tests"]["status"],
+                      "items": blind_base_rows(sections["base_tests"]["items"], blind_evidence)}})
+                  + "\n## Test integrity\n\n" + fenced_note({"test_integrity": blind_integrity_section(
+                      sections, blind_evidence)})
+                  + "\n" + fenced_note({"worktrees": evidence_record(trees)}))
+    blind_title = f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}"
+    blind_handle = capture_recovering(runtime, state["series"], blind_title, blind_note)
+    return {"handle": blind_handle, "open_handle": open_handle, "paths": paths,
+            "base": base_value, "head": head_value, "sections": sections,
+            "worktrees": evidence_record(trees), "git": evidence_record(facts),
+            "evidence_home": home,
+            "blind_evidence": {"handle": blind_evidence, "key": blind_key},
+            "open_evidence": {"handle": open_evidence, "key": open_key}}
 
 
 # @beacon[
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence, with acceptance history and the cap's held causes visible before the audit.,
+#   comment=Builds pinned open and blind evidence; format 2 publishes the blind and open summaries beside their evidence items, and an owner close reuses its staged run after a lost acknowledgement.,
 # ]
-def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None) -> dict:
-    """Publish evidence at the head, including the decisions behind guarded test bytes."""
+def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
+    """Publish evidence at the head, including the decisions behind guarded test bytes.
+
+    Format 1 keeps the single six-section note. Format 2 publishes the blind
+    and open summaries as siblings plus their backing evidence items in the
+    series' evidence home, while `sections` remains the complete internal
+    evaluation the clean computation reads. An owner close passes the journaled
+    run_id: the run's complete command results and outgoing data are staged in
+    a publication manifest before any capture, and a recovery reuses them
+    rather than executing the trace again; a standalone call passes none and
+    generates a fresh run id, as today.
+    """
     records = records or [state]
+    fmt = record_format_of(state)
+    manifest_path = (Path(state["options"]["scratch"]).expanduser().resolve() / "relay"
+                     / series_core(state["series"]) / "prescreen" / f"run-{run_id}.json"
+                     if fmt == 2 and run_id else None)
+    staged = read_staged_prescreen(manifest_path)
+    if staged is not None:
+        paths, facts, trees = staged["paths"], Evidence(**staged["git"]), Evidence(**staged["trees"])
+        trace, base_runs, comparisons = staged["trace"], staged["base_runs"], staged["comparisons"]
+        sections, final_departures = staged["sections"], staged["final_departures"]
+        return publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
+                                         final_departures, staged["base"], staged["head"])
     patterns = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["tests"]["paths"]))
     acceptance = list(dict.fromkeys(p for record in records for p in record["plan"]["series"]["acceptance_files"]))
     selections = list(dict.fromkeys(t for record in records for piece in record["plan"]["pieces"] for t in piece["tests"]))
@@ -4022,8 +4430,21 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
         rows = [r for part in section_rows for r in part[key]["items"]]
         sections[key] = {"status": "unknown" if any(part[key]["status"] == "unknown" for part in section_rows) else
                          "available" if any(part[key]["status"] == "available" for part in section_rows) else "n/a", "items": rows}
+    final_departures = [row for part in section_rows for row in part["final_departures"]]
     base_value = facts.value["base"] if facts.status == "available" else base or records[0]["base"]
     head_value = facts.value["head"] if facts.status == "available" else head or state["head"]
+    if manifest_path is not None:
+        # The complete command results and outgoing data are staged before any
+        # publication, so recovering a lost capture acknowledgement never
+        # re-executes the trace.
+        write_staged_prescreen(manifest_path, {
+            "run_id": run_id, "paths": paths, "base": base_value, "head": head_value,
+            "git": evidence_record(facts), "trees": evidence_record(trees),
+            "trace": trace, "base_runs": base_runs, "comparisons": comparisons,
+            "sections": sections, "final_departures": final_departures})
+    if fmt == 2:
+        return publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
+                                         final_departures, base_value, head_value)
     note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
     closing = state.get("closing") or {}
     if closing.get("reason") == "cap_reached":
@@ -4044,13 +4465,17 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
 #   id=oc-relay@prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes standalone close-short evidence including both lumped records without changing owner state or starting any seat.,
+#   comment=Publishes standalone close-short evidence including both lumped records without changing owner state or starting any seat; format 2 prints the blind and open summary handles.,
 # ]
 def prescreen(args, *, runtime: Runtime | None = None) -> int:
     """Read the locked series snapshot and its saved pair record, without a state write."""
     state = SeriesStore(args.series).read()
     result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head, records=report_records(state))
-    print(f"Pre-screen: {result['handle']}")
+    if "open_handle" in result:
+        print(f"Pre-screen (blind): {result['handle']}")
+        print(f"Pre-screen (open): {result['open_handle']}")
+    else:
+        print(f"Pre-screen: {result['handle']}")
     print(yaml.safe_dump({"paths": result["paths"]}, sort_keys=False), end="")
     return 0
 
