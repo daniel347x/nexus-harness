@@ -2152,11 +2152,23 @@ def _ordinary(name):
     return inventory_row({"id": "name", "name": name, "note": ""})["title"]
 
 
+def _unframed_readback(text):
+    """Drop the one presentation newline the note reader keeps before a note.
+
+    oc_view.Workflowy.read_note partitions node.read's text on the first
+    newline: the name line goes, the blank separator between the name and
+    the note stays, so the framed read-back of a note N is "\\n" + N. An
+    exact comparison needs the note's own bytes: drop exactly that separator
+    when present, never a broader strip.
+    """
+    return text[1:] if text.startswith("\n") else text
+
+
 # @beacon[
 #   id=conductor-bookkeeping@capture_artifact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Capture and read back one artifact with a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement.,
+#   comment=Capture and read back one artifact with a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement. The readback comparison drops the note reader's one presentation newline so it sees the exact submitted bytes.,
 # ]
 async def capture_artifact(journal, name, *, runtime, parent, title, content, tags=()):
     """One AP capture, with an exact-content/create-identity recovery witness."""
@@ -2168,6 +2180,7 @@ async def capture_artifact(journal, name, *, runtime, parent, title, content, ta
         _require(target, "The capture acknowledgement names no single created AP.",
                  code="capture_unknown", step=name, outcome="unknown")
         actual_name, actual_note = await runtime.wf.read_note(target)
+        actual_note = _unframed_readback(actual_note)
         _require(actual_note == content and _ordinary(actual_name) == _ordinary(title),
                  "The captured artifact's readback differs from its submitted content.",
                  code="capture_readback", step=name, outcome="unknown")
