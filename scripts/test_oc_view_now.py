@@ -188,21 +188,33 @@ def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeyp
     assert [N.msg_text(m) for m in texts] == ["earlier step 1", "earlier final", "closing final"]
 
 
+def meta_of(monkeypatch, sessions=(), claude=()):
+    """oc_view_now's Meta (spec VXED27 §5 M3): the real one (test_engine_meta.meta_over) holding these OpenCode
+    sessions and Claude cards, as oc_meta.open_meta answers it."""
+    import oc_meta
+    from test_engine_meta import meta_over
+    meta = meta_over(opencode=list(sessions), claude=list(claude))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    return meta
+
+
 def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
     """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
-    Conductor is older than it, are rebuilt over their sessions of any age; a finished row is left alone."""
-    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR),
-             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR),
-             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR)]
+    Conductor is older than it, are rebuilt over their sessions of any age (Meta's members, read by id); a finished
+    row is left alone."""
+    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR, program="[ap:AAAAAA]"),
+             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR, program="[ap:AAAAAA]"),
+             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR, program="[ap:BBBBBB]")]
     asked = []
 
     def db(where, params):
         asked.append(set(params))
-        return [s for s in older if any(h in s["title"] for h in params)]
+        return [s for s in older if s["id"] in params]
     monkeypatch.setattr(N, "db_sessions", db)
     in_window = [session("ses_w", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR // 6, parent="ses_c2", program="[ap:AAAAAA]"),
                  session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR),
                  session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR)]
+    meta_of(monkeypatch, [*older, *in_window])
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
     w = window(list(in_window), {"ses_w": "busy"})
     first = N.program_rows(w, cards=cards, now_ms=NOW)
@@ -210,12 +222,12 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
     assert N.lead_text(alpha, w.status, NOW) == "Conductor busy"      # the window alone: a worker stands in
 
     lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}), cards=cards, now_ms=NOW)
-    assert asked == [{"[ap:AAAAAA]"}]                                  # compact: only the running program
+    assert asked == [{"ses_c1", "ses_c2", "ses_w"}]                    # compact: only the running program's
     assert "C-002 idle 3h +1 busy" in N.row_line(next(r for r in lean if r.handle == "[ap:AAAAAA]"), w.status, NOW)
 
     asked.clear()
     rows = N.complete_rows(first, w, verbose=True, cards=cards, now_ms=NOW)
-    assert asked == [{"[ap:AAAAAA]", "[ap:BBBBBB]"}]                  # -v: the running and the halted program
+    assert asked == [{"ses_c1", "ses_c2", "ses_w", "ses_h1"}]         # -v: the running and the halted program's
     assert [r.handle for r in rows] == [r.handle for r in first] and rows[-1] is first[-1]
     beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
     created = in_window[1]["time"]["created"]
@@ -226,16 +238,35 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
     assert "Conductor -005 · ses_h2" in text and "Conductor -004 (previous) · ses_h1" in text and "older 2" in text
 
 
-def test_named_and_window_views_read_program_sessions_the_same_way(monkeypatch):
+def test_a_programs_sessions_are_metas_members_each_read_by_id(monkeypatch):
+    """M3 (spec VXED27 §5): which sessions are a program's is Meta's answer (program(p).members, the real Meta),
+    never a title or metadata substring: each OpenCode member read from the database by id, a hundred a read; each
+    Claude member taken from the given list. A session whose title names the program while its stamp names another
+    is that other program's; a program Meta cannot answer qualifies the window, never reads as none."""
+    from test_engine_meta import card as claude_card
+    members = [session(f"ses_{i:03d}", "w", NOW - HOUR, program="[ap:AAAAAA]") for i in range(150)]
+    stray = session("ses_stray", "[ap:AAAAAA]-009 · stray", NOW - HOUR, program="[ap:OTHER1]")
+    meta = meta_of(monkeypatch, [*members, stray], [claude_card("cc-1", program="[ap:AAAAAA]"),
+                                                     claude_card("cc-2", program=None, title="[ap:AAAAAA] in a title")])
     seen = []
-    monkeypatch.setattr(N, "db_sessions", lambda where, params: seen.append((where.count("instr(title"), params)) or [])
-    claude = [{"id": "cc-1", "title": "[ap:AAAAAA]-001 · PROGRAM · Alpha"}, {"id": "cc-2", "title": "Other"}]
-    assert N.program_sessions(["[ap:AAAAAA]", "[ap:AAAAAA]"], claude) == [claude[0]]
-    assert seen == [(1, ("[ap:AAAAAA]", "[ap:AAAAAA]"))]
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: seen.append(len(params)) or
+                        [s for s in [*members, stray] if s["id"] in params])
+    claude = [{"id": "cc-1", "title": "worker"}, {"id": "cc-2", "title": "[ap:AAAAAA] in a title"}]
+    found = N.program_sessions(["[ap:AAAAAA]", "[ap:AAAAAA]"], claude)
+    assert {s["id"] for s in found} == {s["id"] for s in members} | {"cc-1"} and seen == [100, 50]
     seen.clear()
     assert N.program_sessions([], claude) == [] and seen == []
-    N.program_sessions([f"[ap:P{i:05d}]" for i in range(150)])
-    assert [count for count, _ in seen] == [100, 50]
+    import oc_meta
+    from test_engine_meta import meta_over
+    silent = meta_over(opencode=members, claude=[claude_card("cc-1", program="[ap:AAAAAA]")], silent=("opencode",))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: silent)
+    failed = []                                     # OpenCode silent for Meta: the Claude member, and a lower bound
+    assert [s["id"] for s in N.program_sessions(["[ap:AAAAAA]"], claude, failed=failed)] == ["cc-1"]
+    assert failed == [["[ap:AAAAAA]"]]
+    w = window([], {})
+    silent.program = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("the store cannot be read"))
+    assert N.program_sessions(["[ap:AAAAAA]"], claude, window=w) == []
+    assert w.source_status["opencode"] == "unavailable" and any("UNKNOWN" in n for n in w.notes)
 
 
 def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
@@ -318,12 +349,13 @@ def test_running_line_carries_the_first_relay_marker(stores):
 def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger_count(stores, monkeypatch):
     """Agents = every session the program ever had (window and all-age read, parked seat bases left out) or History's
     conversation count when larger; first = its earliest activity."""
-    older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR),
+    older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]"),
              session("ses_o2", "[ap:AAAAAA]-001 ▸ worker", NOW - 99 * HOUR, parent="ses_o1", program="[ap:AAAAAA]"),
              session("ses_warm", "[ap:AAAAAA] seat base", NOW - 98 * HOUR, kind="warm", program="[ap:AAAAAA]")]
-    monkeypatch.setattr(N, "db_sessions", lambda where, params: [s for s in older if any(h in s["title"] for h in params)])
+    monkeypatch.setattr(N, "db_sessions", lambda where, params: [s for s in older if s["id"] in params])
     in_window = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR),
                  session("ses_b1", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - 2 * HOUR)]
+    meta_of(monkeypatch, [*older, *in_window])
     cards = Cards({"AAAAAA": card("done"), "BBBBBB": card("done")})
     w = window(list(in_window), {})
     w.history = {"BBBBBB": {"conversations": 40, "first": NOW - 300 * HOUR}}

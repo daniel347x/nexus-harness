@@ -221,26 +221,65 @@ def display_status(window: Window) -> dict:
     return {s["id"]: session_status(window, s["id"]) or "UNKNOWN" for s in window.sessions}
 
 
+def _members_of(handles) -> tuple[set, list]:
+    """(Meta's members of these programs, the reads it could not answer): ``program(p).members`` from its index, as a
+    display reader reads it, else its fresh read; a backend Meta read silent leaves that program a lower bound."""
+    from engine.meta import NoSuchProgram
+    members, failures = set(), []
+    try:
+        import oc_meta
+        meta = oc_meta.open_meta()
+    except Exception:  # noqa: BLE001 — Meta could not be opened: every program's members unread
+        return members, [list(handles)]
+    for handle in handles:
+        try:
+            view = meta.program(handle)
+        except NoSuchProgram:   # no source has it: no sessions, not an unread answer
+            continue
+        except Exception:  # noqa: BLE001 — this program's members unread: said, never none
+            failures.append([handle])
+            continue
+        members.update(view.members)
+        if any(str((view.coverage or {}).get(b, "")).startswith("silent") for b in ("claude", "opencode")):
+            failures.append([handle])
+    return members, failures
+
+
+# @beacon[
+#   id=oc-view-now@program_sessions,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=Every session of these programs, any age (spec VXED27 §5 M3): which sessions are a program's is Meta's answer (program(p).members, its index as a display reader reads it, else its fresh read), each read from OpenCode's database by id (one read per hundred) or from the given Claude sessions; a program Meta could not answer, or an unreadable database read, qualifies the window (or a caller's failed list) rather than pretending its older sessions do not exist.,
+# ]
 def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[dict]:
-    """Every session of these programs, any age: OpenCode database rows whose title or metadata names a handle (one
-    read per hundred handles) and the given Claude sessions whose title names one. An unreadable all-age
-    database read qualifies the shared window rather than pretending the older Conductors do not exist; a caller
-    that must not touch the window's coverage passes a `failed` list instead, which gets one entry per failed read."""
+    """Every session of these programs, any age: Meta's members of each (``program(p).members``), the OpenCode ones
+    read from the database by id (one read per hundred ids), the Claude ones from the given Claude sessions. A program
+    Meta could not answer, or an unreadable database read, qualifies the shared window rather than pretending the
+    older Conductors do not exist; a caller that must not touch the window's coverage passes a `failed` list instead,
+    which gets one entry per failed read."""
     handles = [h for h in dict.fromkeys(handles) if h]
+    if not handles:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:   # off any running loop: Meta's records reads run loops of their own
+        members, failures = pool.submit(_members_of, handles).result()
+    ids = sorted(s for s in members if not str(s).startswith("cc-"))
     found = []
-    for start in range(0, len(handles), 100):
-        part = handles[start:start + 100]
-        where = " or ".join(["instr(title, ?) > 0 or instr(coalesce(metadata, ''), ?) > 0"] * len(part))
-        rows = db_sessions(where, tuple(x for h in part for x in (h, h)))
-        if rows is None and failed is not None:
+    for start in range(0, len(ids), 100):
+        part = ids[start:start + 100]
+        rows = db_sessions(f"id in ({','.join('?' * len(part))})", tuple(part))
+        if rows is None:
+            failures.append(part)
+        found += rows or []
+    for part in failures:
+        if failed is not None:
             failed.append(part)
-        if rows is None and window is not None:
+        if window is not None:
             window.source_status["opencode"] = "unavailable"
             note = "OpenCode all-age program sessions unavailable: older Conductors UNKNOWN"
             if note not in window.notes:
                 window.notes.append(note)
-        found += rows or []
-    return found + [s for s in claude if handles and any(h in str(s.get("title") or "") for h in handles)]
+    return found + [s for s in claude if s.get("id") in members]
 
 
 # @beacon[

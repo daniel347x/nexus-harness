@@ -55,6 +55,8 @@ def world(monkeypatch, tmp_path):
         data.reads.append((where, params))
         if where.startswith("time_updated"):
             return [copy.deepcopy(s) for s in data.sessions if s["time"]["updated"] >= params[0]]
+        if where.startswith("id in"):   # a program's members, read by id (oc_view_now.program_sessions, M3)
+            return [copy.deepcopy(s) for s in data.sessions if s["id"] in params]
         return [copy.deepcopy(s) for s in data.sessions if any(h in s["title"] or h == (s.get("metadata") or {}).get("program")
                                                              for h in params)]
 
@@ -125,22 +127,32 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(R, "observe", observe)
     monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
+
+    def meta(**_):
+        """The real Meta (test_engine_meta.meta_over) over the fixture's sessions, read when NOW asks (M3)."""
+        from test_engine_meta import card as claude_card, meta_over
+        cards = [claude_card(s["id"], program=(s.get("metadata") or {}).get("program"), title=s.get("title") or "")
+                 for s in data.claude if data.claude_ok]
+        return meta_over(opencode=copy.deepcopy(data.sessions), claude=cards)
+    import oc_meta
+    monkeypatch.setattr(oc_meta, "open_meta", meta)
     for twin in TWINS:
         monkeypatch.delenv(twin, raising=False)
     return data
 
 
 def populated(world):
-    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR),
-                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 60 * HOUR),
+    # Conductors carry their launch stamp's program, as every live one does (Meta's members read it: M3)
+    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]"),
+                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 60 * HOUR, program="[ap:AAAAAA]"),
                       session("ses_worker", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR, parent="ses_current", program="[ap:AAAAAA]"),
-                      session("ses_beta", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 2 * HOUR),
+                      session("ses_beta", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 2 * HOUR, program="[ap:BBBBBB]"),
                       session("ses_job", "Manager-Session-300 ▸ ⚡ quick fork worker · Job", NOW - HOUR - 1000, quick=True, kind="seat", manager_session="300"),
                       session("ses_fork", "Manager-Session-300 ▸ ⚡ quick fork worker · Fork", NOW - 3 * HOUR, quick=True, kind="seat", manager_session="300"),
                       session("ses_fork_helper", "Fork helper", NOW - 4 * HOUR, parent="ses_fork", kind="helper"),
                       session("ses_stray", "Unclassified fixture session", NOW - 4 * HOUR)]
-    world.sessions += [session(f"ses_finished{i}", f"[ap:F{i:05d}]-001 · PROGRAM · Finished {i}", NOW - (i + 1) * HOUR)
-                       for i in range(12)]
+    world.sessions += [session(f"ses_finished{i}", f"[ap:F{i:05d}]-001 · PROGRAM · Finished {i}", NOW - (i + 1) * HOUR,
+                               program=f"[ap:F{i:05d}]") for i in range(12)]
     world.cards = {"AAAAAA": card("halted", ["Dan: choose Alpha"], "Alpha"),
                    "BBBBBB": card("halted", ["Dan: choose Beta"], "Beta")}
     world.cards.update({f"F{i:05d}": card("done", title=f"Finished {i}") for i in range(12)})
@@ -230,7 +242,8 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
 
 def test_named_any_age_multiple_input_order_and_normalized_since(world):
     populated(world)
-    world.sessions.append(session("ses_ancient", "[ap:ZZZZZZ]-009 · PROGRAM · Ancient", NOW - 1000 * HOUR))
+    world.sessions.append(session("ses_ancient", "[ap:ZZZZZZ]-009 · PROGRAM · Ancient", NOW - 1000 * HOUR,
+                                  program="[ap:ZZZZZZ]"))
     world.cards["ZZZZZZ"] = card("done", title="Ancient")
     result = N.snapshot_wire(build(program=["zzzzzz", "[ap:BBBBBB]", "[ap:AAAAAA]"], verbose=True, since=" 6 H ", summary=False))
     assert result["mode"] == "program" and result["since"] == "6h" and result["all"] is False
