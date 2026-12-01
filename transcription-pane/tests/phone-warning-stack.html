@@ -1,0 +1,174 @@
+<!doctype html><meta charset="utf-8"><title>Phone header warnings: one owner over the actual warning modules and shells</title>
+<style>body{margin:0}iframe{height:844px;border:0;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual Manager App with inert warning transport"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], frame = document.getElementById('pane'), base = new URL('../static/', location.href);
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function until(fn, name) {
+    for (let i = 0; i < 300; i++) { if (fn()) return; await pause(5); }
+    throw new Error(name + ' did not settle');
+  }
+  const MIN = 60000, T0 = Date.UTC(2026, 11, 1, 12);
+  for (const [kind, width] of [['phone', 390], ['phone', 375], ['desktop', 1200]]) {
+    const check = (name, ok) => {
+      checks.push({name: kind + ' ' + width + ' px: ' + name, passed: !!ok});
+      if (!ok) throw new Error(name);
+    };
+    try {
+      const fx = window.warningFixture = {now: T0, healthy: new Set(), green: false, polls: [], requests: [], errors: []};
+      fx.transport = async (url, options = {}) => {
+        const path = new URL(url, location.href), body = options.body ? JSON.parse(options.body) : null;
+        fx.requests.push({path: path.pathname, method: options.method || 'GET', action: body?.action, account: body?.account});
+        let answer;
+        if (path.pathname === '/api/claude/accounts') {
+          answer = {available: true, now: fx.now / 1000, login_observed_at: fx.now / 1000,
+            selected: {label: 'personal'}, labels: ['personal', 'work'],
+            accounts: ['personal', 'work'].map(label => ({label, enrolled: true, identity: {email: label + '@example.test'},
+              login: {state: fx.healthy.has(label) ? 'ready' : 'unknown', verified: fx.healthy.has(label),
+                window_start_at: '2027-06-01T12:30:00Z', expires_at: '2027-06-04T12:30:00Z'},
+              annual_enrollment: fx.annual && label === 'personal' ? fx.annual : {phase: 'not_enrolled'}}))};
+        } else if (path.pathname === '/api/usage') {
+          answer = {now: fx.now / 1000, claude: {ok: true, account: {label: path.searchParams.get('account')}, windows: []}};
+        } else if (path.pathname === '/api/backup/status') {
+          answer = {ok: true, readAt: fx.now, backup: {ok: true, state: fx.green ? 'ok' : 'red',
+            problems: fx.green ? [] : Array.from({length: 4}, (_, i) =>
+              'Fixture backup problem ' + (i + 1) + ': the last verified copy is missing for this data group. Check the source and the backup status before retrying.'),
+            lastSuccessAt: '2026-12-01T10:00:00Z'}, history: {ok: true, captureState: 'ok'}};
+        } else if (path.pathname === '/api/claude/account-renewal' && body) {
+          answer = {flowId: body.flowId, label: body.account, mode: body.mode,
+            phase: body.action === 'start' ? 'awaiting_code' : 'cancelled',
+            authorization_url: 'https://example.test/inert-authorization'};
+        } else throw new Error('No real transport permitted: ' + path.pathname);
+        return new Response(JSON.stringify(answer), {headers: {'Content-Type': 'application/json'}});
+      };
+      const source = await (await fetch(new URL(kind === 'phone' ? 'm.html' : 'index.html', base))).text();
+      const assets = [...source.matchAll(/<script src="\/((?:claude-renewal|backup-warning|phone-warning-stack|account-switch)\.js)"><\/script>/g)];
+      const mock = `<script>
+        const fx = parent.warningFixture;
+        addEventListener('error', e => fx.errors.push(e.message));
+        addEventListener('unhandledrejection', e => fx.errors.push(String(e.reason)));
+        Date.now = () => fx.now;
+        window.fetch = (...args) => fx.transport(...args);
+        window.setInterval = (fn, ms) => { if (ms === 60000) fx.polls.push(fn); return 1; };
+        sessionStorage.clear();
+      <\/script>`;
+      frame.style.width = width + 'px';
+      const loaded = new Promise(resolve => { frame.onload = resolve; });
+      frame.srcdoc = source.replace('<head>', '<head><base href="' + base.href + '">')
+        .replace(/href="\/(?!\/)/g, 'href="' + base.href)
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace('</body>', () => mock + assets.map(([, file]) => '<script src="' + new URL(file, base) + '"><\/script>').join('') + '</body>');
+      await loaded;
+      const w = frame.contentWindow, d = w.document;
+      const root = d.querySelector('[data-phone-warning-stack]'), list = d.querySelector('[data-phone-warning-list]');
+      const bell = d.querySelector('[data-phone-warning-toggle]');
+      const controller = w.OCAccounts.get(d.querySelector('[data-oc-accounts]'));
+      const rows = () => [...d.querySelectorAll('.claude-login-warning')];
+      const shown = () => rows().filter(row => w.getComputedStyle(row).display !== 'none');
+      const refresh = async () => { fx.now += 1000; await controller.refresh(false); await Promise.all(fx.polls.map(fn => fn())); await pause(20); };
+      await until(() => controller.state.status && fx.polls.length, 'warning readers');
+      check('unknown account health and backup keep their existing five-minute grace', rows().length === 0);
+      for (let minute = 1; minute <= 5; minute++) { fx.now = T0 + minute * MIN; await refresh(); }
+      await until(() => rows().length === 3, 'three source warnings');
+      check('three real warning rows are mounted, two unknown Claude accounts and the backup',
+        rows().filter(row => row.textContent.includes('sign-in health unknown')).length === 2 &&
+        rows().some(row => row.textContent.includes('WSL backup needs attention')));
+      if (kind === 'desktop') {
+        check('desktop keeps three full boxes with no stack owner or bell', !root && !bell && shown().length === 3 &&
+          rows().every(row => w.getComputedStyle(row.querySelector('.claude-login-actions')).display !== 'none'));
+        check('desktop warning reads remain inert and error-free', fx.errors.length === 0);
+        continue;
+      }
+      check('collapsed by default: one newest headline and a bell count of three',
+        !root.hidden && root.dataset.expanded === 'false' && shown().length === 1 &&
+        shown()[0].textContent.includes('WSL backup needs attention') && !bell.hidden &&
+        bell.textContent.includes('3') && bell.getAttribute('aria-expanded') === 'false');
+      check('the collapsed stack costs one line and stays inside the phone width',
+        root.getBoundingClientRect().height <= 40 && d.documentElement.scrollWidth <= width + 1);
+      const originals = rows().map(row => ({row, text: row.textContent, action: row.querySelector('.claude-login-actions')}));
+      bell.click();
+      check('one tap expands every warning and exposes its unchanged text and actions',
+        bell.getAttribute('aria-expanded') === 'true' && shown().length === 3 &&
+        originals.every(({row, text, action}) => row.isConnected && row.textContent === text &&
+          row.querySelector('.claude-login-actions') === action && w.getComputedStyle(action).display !== 'none'));
+      check('expanded warnings scroll within the bounded height, with the bell outside the scroller',
+        list.scrollHeight > list.clientHeight && list.clientHeight <= Math.min(0.45 * w.innerHeight, 360) + 1 &&
+        w.getComputedStyle(list).overflowY === 'auto' && !list.contains(bell));
+      list.scrollTop = list.scrollHeight;
+      await pause(20);
+      check('the expanded list can scroll to the backup command', list.scrollTop > 0 &&
+        list.querySelector('code').textContent === 'oc.sh backup status');
+      const work = d.querySelector('[data-login-label="work"][data-login-mode="monthly"]');
+      work.querySelector('button').scrollIntoView({block: 'nearest'});
+      work.querySelector('button').click();
+      const panel = d.querySelector('.claude-renewal-panel');
+      await until(() => !panel.querySelector('.claude-renewal-authorize').hidden, 'named renewal form');
+      check('the existing Renew button still opens the named private form and authorization link',
+        !panel.hidden && panel.textContent.includes('work@example.test') &&
+        panel.querySelector('input').type === 'password' &&
+        fx.requests.some(request => request.action === 'start' && request.account === 'work'));
+      bell.click();
+      check('the second tap collapses to one again without hiding an open private form',
+        shown().length === 1 && root.dataset.expanded === 'false' && !panel.hidden &&
+        w.getComputedStyle(panel).display !== 'none');
+      panel.querySelector('.claude-renewal-top button').click();
+      check('Close still clears the private form, not the warning', panel.hidden && rows().length === 3);
+
+      // A new standard row needs no stack-specific registration. It leaves without changing any source owner.
+      const future = d.createElement('div');
+      future.className = 'claude-login-warning';
+      future.innerHTML = '<div><strong>A future header warning</strong><div class="claude-login-dates">Its own details</div></div><div class="claude-login-actions"><button type="button">Its own action</button></div>';
+      d.querySelector('[data-claude-login-header]').after(future);
+      await until(() => bell.textContent.includes('4'), 'new warning count');
+      check('a newly mounted warning joins for free and becomes the folded headline', shown().length === 1 && shown()[0] === future);
+      future.remove();
+      await until(() => bell.textContent.includes('3'), 'removed warning count');
+      check('a removed warning leaves the count and restores the newest surviving headline',
+        shown().length === 1 && shown()[0].textContent.includes('WSL backup needs attention'));
+
+      // The annual palette is not amber, but it belongs to this same persistent header stack.
+      fx.annual = {phase: 'expired', revision: 'a'.repeat(32),
+        minted_at: new Date(T0 - 366 * 86400000).toISOString(),
+        deadline: new Date(T0 - 86400000).toISOString(), warn_at: new Date(T0 - 15 * 86400000).toISOString()};
+      await refresh();
+      await until(() => rows().length === 4 && bell.textContent.includes('4'), 'annual warning count');
+      const annual = d.querySelector('[data-login-mode="annual"]');
+      check('a newly due annual warning joins with its own violet palette and action',
+        shown().length === 1 && shown()[0] === annual &&
+        annual.querySelector('button').textContent === 'Renew annual token');
+      // Monthly DOM rows were repainted with the annual arrival; existing backup and credential arrivals persist.
+      bell.click();
+      check('annual and monthly warning palettes remain distinct after expansion',
+        w.getComputedStyle(annual).backgroundColor !==
+          w.getComputedStyle(d.querySelector('[data-login-label="work"][data-login-mode="monthly"]')).backgroundColor);
+      fx.annual = {phase: 'stored', revision: 'b'.repeat(32),
+        minted_at: new Date(T0).toISOString(), deadline: new Date(T0 + 365 * 86400000).toISOString(),
+        warn_at: new Date(T0 + 351 * 86400000).toISOString()};
+      fx.healthy.add('work');
+      fx.green = true;
+      await refresh();
+      await until(() => rows().length === 1, 'cleared warnings');
+      const lone = rows()[0];
+      check('cleared warnings leave immediately; one warning has no bell and keeps its full box',
+        bell.hidden && root.dataset.expanded === 'false' && !root.hidden && shown().length === 1 &&
+        lone.textContent.includes('Claude personal') &&
+        w.getComputedStyle(lone.querySelector('.claude-login-dates')).display !== 'none' &&
+        w.getComputedStyle(lone.querySelector('.claude-login-actions')).display !== 'none');
+      fx.healthy.add('personal');
+      await refresh();
+      await until(() => root.hidden, 'empty stack');
+      check('an empty stack disappears completely', rows().length === 0 && root.hidden);
+      check('only the existing warning reads and explicit private action were requested, with no errors',
+        fx.errors.length === 0 && fx.requests.every(request =>
+          ['/api/claude/accounts', '/api/usage', '/api/backup/status', '/api/claude/account-renewal'].includes(request.path)));
+    } catch (error) {
+      checks.push({name: kind + ' ' + width + ' px: ' + error.message, passed: false});
+    }
+  }
+  document.getElementById('results').textContent = JSON.stringify({
+    passed: checks.filter(check => check.passed).length, failed: checks.filter(check => !check.passed).length, checks,
+  }, null, 2);
+  document.body.dataset.testPassed = String(checks.length > 0 && checks.every(check => check.passed));
+})();
+</script>

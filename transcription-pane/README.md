@@ -2525,6 +2525,15 @@ once a minute (`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a 
 code: `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
 browser `--suite backup-warning`, `tests/test_backup_status.py`.
 
+**Phone warning stack.** On `/m`, two or more header warnings share one compact headline (the newest
+warning) and a **🔔 count**. Tap the bell to show every warning, with their original details and actions,
+in a list that scrolls within 45% of the screen (at most 360 px); tap again to fold it. Monthly sign-in
+and unknown-health warnings, violet annual-token warnings and the backup box all join this same owner.
+Cleared warnings leave the count immediately; one warning alone keeps its full box without a bell.
+Desktop and the contextual quota notices inside Context are unchanged. Code: `static/phone-warning-stack.js`
+and `.css`, mounted by `m.html`; a new header `.claude-login-warning` joins the same list automatically.
+Reload `/m` to activate; no server restart. Browser check: `--suite phone-warning-stack`.
+
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.

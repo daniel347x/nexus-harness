@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/running-strip.css">
   <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/account-switch.css">
+  <link rel="stylesheet" href="/phone-warning-stack.css">
   <link rel="stylesheet" href="/status-toast.css">
   <link rel="stylesheet" href="/teams-break.css">
   <link rel="stylesheet" href="/drafts.css">
@@ -44,7 +45,12 @@
             <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
             <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
           </div>
-          <div class="claude-login-header" data-claude-login-header hidden></div>
+          <section class="phone-warning-stack" data-phone-warning-stack aria-label="Warnings" hidden>
+            <div id="m-warning-list" class="phone-warning-list" data-phone-warning-list>
+              <div class="claude-login-header" data-claude-login-header hidden></div>
+            </div>
+            <button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>
+          </section>
         </header>
         <div id="m-chat-view">
           <section id="m-chat" aria-labelledby="m-title">
@@ -429,6 +435,7 @@
   <script src="/rounds-timing.js"></script>
   <script src="/claude-renewal.js"></script>
   <script src="/backup-warning.js"></script>
+  <script src="/phone-warning-stack.js"></script>
   <script src="/account-switch.js"></script>
   <script src="/chatgpt-accounts.js"></script>
   <script src="/teams-break.js"></script>

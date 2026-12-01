@@ -69,6 +69,7 @@ MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
 SUITES += ('running-menu',)
 SUITES += ('phone-first-dictated-send',)
 SUITES += ('view-frame-back',)
+SUITES += ('phone-warning-stack',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
@@ -90,6 +91,7 @@ CDP_SUITES += ('phone-glare',)
 # Item-stars needs real frames for native note visibility and phone keyboard focus delivery; its assertions and waits stay unchanged.
 CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
+CDP_SUITES += ('phone-warning-stack',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
