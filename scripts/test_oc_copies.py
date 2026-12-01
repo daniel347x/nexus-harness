@@ -62,7 +62,6 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(peek, 'claude_inventory', e.inventory)
     monkeypatch.setattr(peek, 'oc_sessions', lambda: [])
     monkeypatch.setattr(peek, 'oc_status', lambda: (True, {}))
-    monkeypatch.setattr(peek, 'claude_live_checker', lambda: lambda sid: sid == EID)
     monkeypatch.setattr(oc_client, 'oc_messages', lambda sid: (_ for _ in ()).throw(oc_error(404)))
     monkeypatch.setattr(h, 'restore', lambda *a, **k: pytest.fail('reading must never restore'))
     db = e.tmp / 'opencode.db'
@@ -131,13 +130,11 @@ def test_t6_claude_tombstone_reads_history_by_id_and_key(copies, capsys):
 
 
 def test_t7_opencode_history_by_id_key_program_workers_and_search(copies, monkeypatch, capsys):
-    class WF:
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def read_note(self, handle):
-            return 'program', '```yaml\nprogram_interface:\n  sessions:\n    - number: 1\n      opencode_session_id: ' + SID + '\n```'
-    monkeypatch.setattr(peek, 'Workflowy', WF)
-    monkeypatch.setattr(peek, 'claude_live_checker', lambda: lambda sid: False)
+    import oc_meta
+    from test_engine_meta import meta_over
+    registry = [{'number': 1, 'opencode_session_id': SID}]   # its only row: trimmed, so History holds it
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta_over(
+        roots={'[ap:ABC123]': {'name': '[ap:ABC123] program', 'note': '', 'registry': registry}}))
     for args in (peek_args(SID), peek_args(OC), peek_args(None, program='[ap:ABC123]')):
         assert asyncio.run(peek.run(args)) == 0
         assert 'uniquely archived steer' in capsys.readouterr().out

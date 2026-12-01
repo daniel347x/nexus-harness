@@ -48,11 +48,8 @@ from oc_claude_view import archived_sessions, conversation, CopyUnavailable
 from oc_client import msg_tools, tool_output_text
 from oc_common import (
     AP_RE,
-    Workflowy,
     WorkflowyHTTP,
-    claude_live_checker,
     row_backend,
-    row_session_id,
     extract_yaml_block,
     hms,
     model_ref_str,
@@ -62,13 +59,11 @@ from oc_common import (
     msg_text,
     msg_tokens,
     msg_type,
-    newest_live_row,
     note_json,
     oc_messages,
     oc_sessions,
     oc_status,
     pick_workers,
-    registry_rows,
     resolve_sid_prefix,
     run_bounded,
     sessions_by_id,
@@ -322,20 +317,30 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
         return [resolve_sid_prefix(args.sid, history_only())]
     if not args.program:
         raise SystemExit("give a program handle (with optional --worker) or --sid")
+    # The Conductor is Meta's one answer, read now (oc_meta.program_now through rules.acting_conductor: the newest
+    # registry row whose session is live); nobody live: the newest registry row (Meta's tenures) whose session
+    # History holds; UNKNOWN (a newer row's backend cannot be read): refused, never an older row.
+    import oc_meta
+    from engine.meta import NoSuchProgram
+    from engine.meta.rules import acting_conductor
     by_id = sessions_by_id(sessions)
-    async with Workflowy() as wf:
-        _, root_note = await wf.read_note(args.program)
-    rows = registry_rows(root_note)
-    row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
+    try:
+        view = await oc_meta.program_now(args.program)
+    except NoSuchProgram as error:
+        raise SystemExit(f"{args.program}: {error} — use --sid") from None
+    current, why = acting_conductor(view)
+    if current is None and why.startswith("UNKNOWN"):
+        raise SystemExit(f"{args.program}: {why} — use --sid")
     historical = []
-    if not row or row_session_id(row) not in by_id or args.worker:
+    if not current or current["session"] not in by_id or args.worker:
         historical = history_only()
     history_by_id = sessions_by_id(historical)
-    if not row:
-        row = newest_live_row(rows, history_by_id, claude_live=lambda sid: sid in history_by_id)
-    if not row:
-        raise SystemExit(f"{args.program}: no registry row has a live or History session (rows: {len(rows)}) — use --sid")
-    sid = row_session_id(row)
+    sid = current["session"] if current else next(
+        (t["session"] for t in sorted(view.tenures, key=lambda t: int(t.get("number") or 0), reverse=True)
+         if t.get("session") in history_by_id), None)
+    if not sid:
+        raise SystemExit(f"{args.program}: no registry row has a live or History session (rows: {len(view.tenures)}) "
+                         "— use --sid")
     conductor = by_id.get(sid) or history_by_id.get(sid) or {'id': sid}
     if not args.worker:
         return [conductor]

@@ -193,3 +193,37 @@ def test_wait_steer_main_routes_to_read_only_wait_with_the_absolute_deadline(mon
     assert calls == [(ROOT, STEER, DEADLINE)] and DEADLINE.utcoffset() == timedelta(0)
     with pytest.raises(oc_peek.argparse.ArgumentTypeError):
         oc_peek.utc_deadline("2026-11-22T12:50:00")
+
+
+# ------------------------------------------------------------------------------------ peek --program (spec VXED27 §5 C6)
+
+def test_peek_by_program_reads_the_conductor_meta_names(monkeypatch):
+    """The Conductor peek reads is Meta's (the real Meta on in-memory adapters, read on a thread), never a rule of its
+    own: the newest live row; with nobody live, the newest registry row whose session History holds; and UNKNOWN past
+    a newer row whose backend cannot be read: refused, never the older row."""
+    import argparse
+    import asyncio
+    import oc_meta
+    from test_engine_meta import card, meta_over
+    p, oc1, cc2 = "[ap:PROG01]", "ses_one000000000000000001", "cc-22222222-0000-0000-0000-000000000002"
+    registry = [{"number": 1, "execution": {"backend": "opencode", "id": oc1}},
+                {"number": 2, "execution": {"backend": "claude", "id": cc2}}]
+    roots = {p: {"name": f"{p} 🧰 PROGRAM: Demo", "note": "", "registry": registry}}
+    old = {"id": oc1, "title": f"{p}-001 · Demo", "metadata": {"program": p}}
+    args = argparse.Namespace(sid=None, program=p, worker=None)
+    monkeypatch.setattr(oc_peek, "archived_sessions", lambda live_ids, **_: [])
+
+    def peek(sessions, **world):
+        monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta_over(roots=roots, **world))
+        return asyncio.run(oc_peek.select_sessions(args, sessions, {}))
+    # -002 runs on Claude: named, though this run's OpenCode list holds only the older -001
+    assert peek([old], opencode=[old], claude=[card(cc2, program=p)]) == [{"id": cc2}]
+    # nobody live (-002 gone from the host, -001 gone from the server): the newest row History holds
+    kept = {"id": cc2, "title": f"{p}-002 · Demo"}
+    monkeypatch.setattr(oc_peek, "archived_sessions", lambda live_ids, **_: [kept])
+    assert peek([]) == [kept]
+    # a newer OpenCode row (-003) while OpenCode is silent: UNKNOWN, refused
+    roots[p]["registry"] = [*registry, {"number": 3, "execution": {"backend": "opencode", "id": "ses_three"}}]
+    with pytest.raises(SystemExit) as refused:
+        peek([], claude=[card(cc2, program=p)], silent=("opencode",))
+    assert "UNKNOWN: row -003 (ses_three)" in str(refused.value.code) and "use --sid" in str(refused.value.code)
