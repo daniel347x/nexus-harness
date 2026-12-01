@@ -1695,7 +1695,8 @@ class Runtime:
         import oc_seat
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay",
                                    row={"step-up implementer": "IMPL.step_up", "finder": "AUDIT_IMPL.findings",
-                                        "adjudicator": "AUDIT_IMPL.adjudicator"}.get(role, "IMPL.primary"))
+                                        "adjudicator": "AUDIT_IMPL.adjudicator",
+                                        "piece checker": "AUDIT_IMPL.piece_check"}.get(role, "IMPL.primary"))
 
     def find_session(self, socket) -> Evidence:
         import oc_seat
@@ -1729,7 +1730,8 @@ class Runtime:
         import oc_seat
         import oc_backend
         args = ResumeNamespace(on_scope, sid=leg["session"], socket=leg["socket"],
-            row="IMPL.step_up" if leg["header"]["role"] == "step-up implementer" else "IMPL.primary",
+            row={"step-up implementer": "IMPL.step_up", "piece checker": "AUDIT_IMPL.piece_check"}.get(
+                leg["header"]["role"], "IMPL.primary"),
             timeout=540, force=False, check_only=False, extend=False, no_wait=False,
             window=None, land_by=None, model=None, variant=None, message=message, sender=("oc_relay", "script"))
         done, answer, output = threading.Event(), {}, io.StringIO()
@@ -2045,13 +2047,14 @@ def step_up_agents(value: str | None) -> list[str]:
 def cast_from_args(args) -> dict:
     return {"step_down": agent_list(args.agent), "step_up": step_up_agents(args.step_up_agent),
             "implementer": quick_cast_agent(args.implementer_agent), "finder": quick_cast_agent(args.finder_agent),
-            "adjudicator": quick_cast_agent(args.adjudicator_agent)}
+            "adjudicator": quick_cast_agent(args.adjudicator_agent),
+            "piece_check": step_up_agents(getattr(args, "piece_check_agent", None))}
 
 
 def validate_cast(cast: dict, runtime: Runtime) -> None:
     from oc_backend import SeatError
     singles = [cast[key] for key in ("implementer", "finder", "adjudicator") if cast[key] is not None]
-    for agent in dict.fromkeys(cast["step_down"] + cast["step_up"] + singles):
+    for agent in dict.fromkeys(cast["step_down"] + cast["step_up"] + cast.get("piece_check", []) + singles):
         try:
             runtime.validate_agent(agent)
         except (SystemExit, SeatError) as exc:
@@ -2098,6 +2101,8 @@ def validate_start(args, runtime: Runtime) -> dict:
     selected = next_seat(pieces, set())
     require(h["pieces"] == selected["pieces"] and h["role"] == selected["role"],
             "The first header's pieces and role must equal the next-seat run")
+    import relay_piece_checks
+    piece_check = relay_piece_checks.validate_piece_check_arming(args, runtime, parsed, prompt)
     cast = cast_from_args(args)
     require(cast["implementer"] is not None or not any(p["id"] == "P0" or p["route"] == "frontier"
                                                     for p in parsed["pieces"]),
@@ -2139,6 +2144,7 @@ def validate_start(args, runtime: Runtime) -> dict:
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
             "record_format": 2 if getattr(args, "records", None) == "compact" else 1,
             "cast": cast, "audit_sockets": audit_sockets,
+            "piece_check": piece_check, "piece_checks": [], "piece_check_phase": None,
             "base": head, "head": head, "credited_head": head,
             "initial_git": {"status": base.status, "detail": base.detail},
             "acceptance_baselines": baseline, "acceptance_recordings": recordings,
@@ -2673,7 +2679,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
             if leg.get("source_series"):
                 judgment[-1]["series"] = leg["source_series"]
     facts = state.get("series_git") or {}
-    return {"series_report": {
+    payload = {"series_report": {
         "series": {"program": state["program"], "unit": state["unit"], "n": state["n"],
                    "standing_prompt": state["standing_prompt"], "base": state["base"], "head": state["head"],
                    "credited_head": state["credited_head"],
@@ -2693,6 +2699,10 @@ def report_payload(state: dict, outcome: dict) -> dict:
         "acceptance_recordings": evidence_rows("acceptance_recordings"),
         "pending_hand_up": state["pending"], "unstarted_step_ups": state.get("unstarted_step_ups", []),
         "then": state["options"].get("then") or ""}}
+    if state.get("piece_check") or state.get("piece_checks"):
+        import relay_piece_checks
+        payload["series_report"]["piece_checks"] = relay_piece_checks.piece_check_rows(state)
+    return payload
 
 
 # @beacon[
@@ -3428,7 +3438,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate before choosing the next run.,
+#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     """Own leg starts, landed evaluations, same-seat repairs and the journaled close."""
@@ -3445,6 +3455,15 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             state = store.read()
             if state.get("closing"):
                 return close_series(store, runtime)
+            if (state.get("piece_check_phase") or {}).get("active"):
+                import relay_piece_checks
+                outcome = relay_piece_checks.advance_piece_checks(store, runtime)
+                if outcome["state"] == "pending":
+                    continue
+                if outcome["state"] == "continued":
+                    continue
+                return finish(store, runtime, outcome.get("reason", "check_due"),
+                              outcome.get("detail", ""), landing_stop=outcome.get("landing_stop", "held"))
             if not state["legs"]:
                 if (code := prepare_next(store, runtime)) is not None:
                     return code
@@ -3664,6 +3683,30 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     return close_series(store, runtime, reason="cap_reached", detail=result["detail"], code=3)
                 kind = ("held" if result["complete"] else
                         "destructive" if result["reason"] == "check_failed: destructive" else None)
+                if (kind == "held" and state.get("piece_check")
+                        and result.get("causes")
+                        and all(cause["id"] == "C14a" for cause in result["causes"])):
+                    # An exclusively C14a held cause set with an armed standing
+                    # delegation enters the automatic check phase; every other
+                    # held stop keeps its Conductor stop with all causes.
+                    held = [item["piece"] for cause in result["causes"] if cause["id"] == "C14a"
+                            for item in cause["data"]]
+                    order = [p["id"] for p in state["plan"]["pieces"]]
+                    queue = sorted(set(held), key=order.index)
+                    reasons = {item["piece"]: item["detail"] for cause in result["causes"]
+                               if cause["id"] == "C14a" for item in cause["data"]}
+
+                    def activate(current, queue=queue, reasons=reasons,
+                                 leg_number=leg["leg"], number=pending_eval["number"],
+                                 cause_detail=cause_lines(result["causes"])):
+                        if (current.get("piece_check_phase") or {}).get("active"):
+                            return
+                        current["piece_check_phase"] = {
+                            "active": True, "leg": leg_number, "evaluation": number,
+                            "queue": queue, "reasons": reasons, "cause_detail": cause_detail,
+                            "current": None, "resolved": []}
+                    store.update(activate)
+                    continue
                 return finish(store, runtime, result["reason"], result["detail"], landing_stop=kind)
     except Exception as exc:
         return finish(store, runtime, "internal error", str(exc), code=1)
@@ -3739,6 +3782,8 @@ def apply_seats(state: dict, args) -> None:
         state["cast"]["step_down"] = agent_list(args.agent)
     if getattr(args, "step_up_agent", None) is not None:
         state["cast"]["step_up"] = step_up_agents(args.step_up_agent)
+    if getattr(args, "piece_check_agent", None) is not None:
+        state["cast"]["piece_check"] = step_up_agents(args.piece_check_agent)
     for flag, key in (("implementer_agent", "implementer"), ("finder_agent", "finder"),
                       ("adjudicator_agent", "adjudicator")):
         value = getattr(args, flag, None)
@@ -3883,14 +3928,15 @@ def require_done_tests(runtime, state, plan, git, reopening):
 
 
 # @beacon[
-#   id=oc-relay@resume_admission,
+#   id=oc-relay@prepare_resume_inputs,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Admits a resume in gate order before changing state: owner and close, ruling, plan ids, acceptance bytes, done tests and orders.,
+#   comment=The non-owner resume admission: closing route, ruling requirements, refreshed plan ids, acceptance bytes, done tests and orders; the owning process rechecks its witness and the revision under the lock before applying them itself.,
 # ]
-def resume_admission(state, args, runtime: Runtime) -> dict | None:
-    """Check every owed admission item; return the inputs to apply only on success."""
-    require(not owner_alive(state), "The series owner is already running")
+def prepare_resume_inputs(state, args, runtime: Runtime) -> dict | None:
+    """Check every owed admission item except the live owner; return the inputs to
+    apply only on success. Public resume adds the owner-not-alive check; the relay's
+    own check transition rechecks its witness and revision under the series lock."""
     flags = args.orders or []
     if state.get("closing") or args.audit_deferred:
         orders = sorted({flag for flag, _ in flags} | ({"--acceptance-changed"} if args.acceptance_changed else set()))
@@ -3925,6 +3971,18 @@ def resume_admission(state, args, runtime: Runtime) -> dict | None:
     orders = checked_orders(flags, set(state["done"]), state["reopened"], planned)
     return {"plan": plan, "digest": prompt_sha256(prompt), "git": git,
             "baseline": baseline, "recording": recording, "orders": orders, "planned": planned}
+
+
+# @beacon[
+#   id=oc-relay@resume_admission,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Admits a public resume in gate order before changing state: the live-owner refusal first, then the factored prepare_resume_inputs checks.,
+# ]
+def resume_admission(state, args, runtime: Runtime) -> dict | None:
+    """Check every owed admission item; return the inputs to apply only on success."""
+    require(not owner_alive(state), "The series owner is already running")
+    return prepare_resume_inputs(state, args, runtime)
 
 
 def resume_legs(state: dict, args, admitted: dict) -> None:
@@ -3998,7 +4056,8 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
         state = store.read()
         admitted = resume_admission(state, args, runtime)
         cast_changed = any(getattr(args, flag, None) is not None
-                           for flag in ("agent", "step_up_agent", "finder_agent", "adjudicator_agent"))
+                           for flag in ("agent", "step_up_agent", "piece_check_agent",
+                                        "finder_agent", "adjudicator_agent"))
         if admitted is not None or cast_changed:
             apply_seats(state, args)
             validate_cast(state["cast"], runtime)
@@ -4481,7 +4540,7 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence; format 2 publishes the blind and open summaries beside their evidence items, and an owner close reuses its staged run after a lost acknowledgement.,
+#   comment=Builds pinned open and blind evidence; format 2 publishes the blind and open summaries beside their evidence items with the piece-check applications, attempts and unresolved causes, and an owner close reuses its staged run after a lost acknowledgement.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
@@ -4584,6 +4643,9 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
         sections[key] = {"status": "unknown" if any(part[key]["status"] == "unknown" for part in section_rows) else
                          "available" if any(part[key]["status"] == "available" for part in section_rows) else "n/a", "items": rows}
     final_departures = [row for part in section_rows for row in part["final_departures"]]
+    if state.get("piece_checks") or state.get("piece_check"):
+        import relay_piece_checks
+        sections["piece_checks"] = relay_piece_checks.piece_check_rows(state)
     base_value = facts.value["base"] if facts.status == "available" else base or records[0]["base"]
     head_value = facts.value["head"] if facts.status == "available" else head or state["head"]
     if manifest_path is not None:
@@ -4604,8 +4666,12 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
         note += "\n## Landing gate at the cap\n\n" + closing["detail"] + "\n"
         if "C14a · check_due · " in closing["detail"]:
             note += "\nTreat every piece held by C14a here as high risk for the audit.\n"
-    for title, key in (("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests"),
-                       ("Test integrity", "test_integrity"), ("What ran", "what_ran"), ("Departures", "departures"), ("Process", "process")):
+    headings = [("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests"),
+                ("Test integrity", "test_integrity"), ("What ran", "what_ran"), ("Departures", "departures"),
+                ("Process", "process")]
+    if "piece_checks" in sections:
+        headings.append(("Piece checks", "piece_checks"))
+    for title, key in headings:
         note += f"\n## {title}\n\n```yaml\n" + yaml.safe_dump({key: sections[key]}, sort_keys=False, allow_unicode=True) + "```\n"
     note += "\n```yaml\n" + yaml.safe_dump({"worktrees": evidence_record(trees)}, sort_keys=False, allow_unicode=True) + "```\n"
     title = f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}"
@@ -4659,6 +4725,10 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--then")
     arm.add_argument("--stall-minutes", type=float, default=20)
     arm.add_argument("--unknown-minutes", type=float, default=30)
+    arm.add_argument("--piece-check-ruling",
+                     help="The standing DECISION delegating plain accepts and the first cheap repair")
+    arm.add_argument("--piece-check-agent",
+                     help="Ordered comma-separated piece-check agents; required with --piece-check-ruling")
     arm.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
     observer = commands.add_parser("wait")
     observer.add_argument("--series", required=True)
@@ -4683,6 +4753,8 @@ def parser() -> argparse.ArgumentParser:
     changing.add_argument("--series", required=True)
     for command in (again, changing):
         command.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
+        command.add_argument("--piece-check-agent",
+                             help="Ordered comma-separated piece-check agents, or none")
         for flag in ("agent", "finder-agent", "adjudicator-agent"):
             command.add_argument(f"--{flag}")
     changing.add_argument("--implementer-agent")

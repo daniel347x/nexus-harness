@@ -21,13 +21,14 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
   [--implementer-agent frontier] [--legs 16] \
   (--audit "[ap:AUDIT]" --finder-agent finder --adjudicator-agent adjudicator \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
+  [--piece-check-ruling "[ap:DECISION]" --piece-check-agent checker-one,checker-two] \
   [--worktree PATH] [--scratch PATH] [--then "The next action"] \
   [--stall-minutes 20] [--unknown-minutes 30]
 
 bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--max 6900]
 bash scripts/oc.sh relay status [--series "[ap:SERIES]"] [--json]
 bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
-  [--agent LIST] [--step-up-agent LIST|none] \
+  [--agent LIST] [--step-up-agent LIST|none] [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT] \
   [--ruling "[ap:DECISION]"] [--audit-deferred] \
   [--reopen P1 --check "[ap:CHECK]" [--step-up-reason "why"]] \
@@ -35,6 +36,7 @@ bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
 bash scripts/oc.sh relay cancel --series "[ap:SERIES]"
 bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] [--implementer-agent AGENT] \
+  [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
 ```
@@ -47,6 +49,26 @@ Step-up legs try their own ordered list of GPT agents; neither they nor
 auditors fall back to the step-down list.
 A ladder name such as `opus55-max` may be used when its exact `quick-` twin is
 registered and agrees with any bare agent's model, effort and backend pin.
+
+`--piece-check-ruling` and `--piece-check-agent` arm the relay's own delegated
+piece check, and must be given together or not at all. The ruling names the
+standing DECISION whose `piece_check_delegation` block selects, per piece, the
+contract windows and binding standing lines the checker reads; `start` resolves
+and retains those selections in the series state. With them, a landing held
+only by C14a (a planned or doubted piece with undone dependants) no longer
+stops for the Conductor: the owner journals one check per held piece in plan
+order, captures a scoped packet socket, starts a fresh checker (the findings
+row, never the series finder) and applies the checker's one line under the
+standing DECISION. `accept` releases only that hold; a first `repair: cheap`
+re-opens the piece through the same transition `relay resume --reopen` uses and
+runs the repair alone on its own seat, with one second check before dependants
+start. Everything else — a frontier or contract verdict, a second non-accept,
+an unclear line after one follow-up, a checker that fails twice — stops for the
+Conductor with the checks' exact lines. Each plain action is recorded in a
+`Piece check application · SERIES · Pk · N` Anchor Point under the series, and
+applications, repairs, attempts and unresolved causes appear in the series
+report and the pre-screen. Without the two flags, every held stop keeps its
+Conductor stop unchanged.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
@@ -131,8 +153,11 @@ State is `~/.local/state/opencode-companion/relay/CORE.json`, beside `CORE.lock`
 The lock also journals the state; short locked updates let observers change
 future seats without holding a lock throughout a model wait. State retains
 each leg's attempts, addendum, evaluations, raw F session rows and projected
-facts, pending hand-ups, the closing phase and each auditor's session. A
-successor re-attaches with `wait`; a dead owner is continued with `resume`.
+facts, pending hand-ups, the closing phase and each auditor's session, and,
+when piece checks are armed, every check record and the delegated check phase.
+A successor re-attaches with `wait`; a dead owner is continued with `resume`,
+which recovers a journaled check by its id and socket and never starts a
+replacement check for an unobserved start.
 An audit wait uses the existing seat waiter and row W: 5 is an observation gap,
 not done or an immediate crash. It has no separate audit stall deadline.
 

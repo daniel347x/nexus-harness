@@ -3,9 +3,8 @@
 Each test drives the real serializer and publisher and their emitted notes,
 with only the external Workflowy/seat boundary replaced by a recording
 transport. Fixtures use explicit temporary roots, never a HOME assignment.
-U2's packet selector (relay_piece_checks.py) has not landed at this base, so
-the checker-selection test records the interface fixture and the integration
-test owed to U2/U4 integration, per §9.1's row.
+U2's packet selector (relay_piece_checks.py) has landed, so the
+checker-selection test drives its packet against this projection.
 """
 import copy
 import json
@@ -307,7 +306,18 @@ def test_packet_projection_keeps_check_lines_not_full_evidence(tmp_path, monkeyp
         "evaluation": 1, "leg": 9, "socket": "[ap:OLDLEG]", "status": "legacy"}
     with pytest.raises(R.FormError, match="no evaluation 2"):
         R.evaluation_check_selection(runtime, store.read(), store.read()["legs"][0], 2)
-    # U2's selector (relay_piece_checks.py) has not landed at this base; the
-    # integration test that drives it against this projection is owed to
-    # U2/U4 integration and recorded here per §9.1's row.
-    assert not os.path.exists(os.path.join(os.path.dirname(R.__file__), "relay_piece_checks.py"))
+    # U2's selector (relay_piece_checks.py) has landed: the packet consumes this
+    # projection, carrying the exact summary rows and the issue's closing
+    # excerpt with its evidence locator, never the raw claims body.
+    import relay_piece_checks
+    armed = store.read()
+    armed["piece_check"] = {"ruling": "[ap:DECISION]", "purpose": {"handle": "[ap:PROG]", "text": ""},
+                            "sources": {"P1": {"paragraph": "Build P1.",
+                                               "block": armed["plan"]["pieces"][0],
+                                               "bindings": [], "contract": []}}}
+    packet = relay_piece_checks.piece_check_packet(
+        armed, {**store.read()["legs"][0], "check_selection": selection}, "P1", 1)
+    assert "C8 · back · check_failed: claim" in packet["note"]
+    assert "P11.1" in packet["note"] and "exit 2" in packet["note"]
+    assert packet["pins"]["from"] == selection["base"] and packet["pins"]["to"] == selection["head"]
+    assert LONG not in packet["note"]  # the issue's excerpt only, never the raw claims body
