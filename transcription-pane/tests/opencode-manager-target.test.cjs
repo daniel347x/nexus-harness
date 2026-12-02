@@ -1121,6 +1121,184 @@ test('U41 P1 · an OpenCode launch begun during startup keeps its own fence', as
   }
 });
 
+// T47 drives startup and Refine failure continuations across a real New Manager launch.
+// The existing editor, journal, observer and Send owners run unchanged; only route replies wait.
+const u47Words = '  Send these exact words to the Manager I just launched 雪.\nKeep this second paragraph Ω.  ';
+const u47Browses = f => f.messages.map(message => message.data).filter(message =>
+  message.type === 'browse-session' || message.type === 'browse-opencode');
+function u47LaunchWorld(t, backend = 'opencode') {
+  const A = U41.manager('A', 410);
+  const C = backend === 'claude' ? U41.manager('C', 413) : {
+    backend:'opencode', sessionId:'ses_' + 'c'.repeat(12) + 'Y'.repeat(14),
+    witness:'c'.repeat(64), title:'Manager-Session-413',
+  };
+  const f = U41.editor(t, {records:[A, C]});
+  f.storage.set(f.api.K.backend, 'claude');
+  f.storage.set(f.api.K.claudeTarget, JSON.stringify(A));
+  f.box.value = u47Words; f.api.saveDraft();
+  return {A, C, f};
+}
+async function u47StartupFailure(t, backend = 'opencode') {
+  const world = u47LaunchWorld(t, backend), {A, f} = world;
+  const saved = f.hold(request => request.path === '/api/claude/target' &&
+    request.query.targetRef === A.targetRef);
+  const inventory = f.hold(request => request.path === '/api/claude/sessions');
+  const initializing = f.api.initializeTargetState();
+  await saved.entered;
+  saved.reject(new TypeError('The saved target validation failed on the network'));
+  await inventory.entered;
+  return {...world, inventory, initializing};
+}
+async function u47LaunchOpenCode(f, C) {
+  f.el('manager-new-runtime').value = 'opencode';
+  f.el('opencode-new-model').value = 'openai/fixture-model';
+  f.el('opencode-new-agent').value = 'manager';
+  let intent;
+  u45AnswerOnce(f, request => request.path === '/api/opencode/intent' &&
+    request.body.kind === 'launch', request => {
+    intent = U41.copy(request.body);
+    return {schemaVersion:1, backend:'opencode', operationId:intent.operationId,
+      kind:'launch', nativeId:C.sessionId, intent, state:'prepared', acknowledged:false};
+  });
+  u45AnswerOnce(f, request => request.path === '/api/opencode/launch-manager', request => ({
+    schemaVersion:1, backend:'opencode', operationId:request.body.operationId,
+    kind:'launch', nativeId:C.sessionId, intent, state:'created', acknowledged:true,
+  }));
+  assert.equal(await f.api.launchNewManager({name:C.title, opening:''}), true);
+  await U41.drain();
+}
+async function u47SendToOpenCode(t, f, C) {
+  const prepared = u41OpeningSendReplies(f);
+  await f.api.send();
+  const sends = f.requests.filter(request =>
+    request.path === '/api/opencode/send' || request.path === '/api/claude/send');
+  const intents = f.requests.filter(request => request.path === '/api/opencode/intent' &&
+    request.body.kind === 'send');
+  t.diagnostic(JSON.stringify({sends, sendIntents:intents.map(request => request.body)}));
+  assert.deepEqual(sends.map(request => ({path:request.path, method:request.method})),
+    [{path:'/api/opencode/send', method:'POST'}],
+    'The ordinary Send must use the launched Manager’s OpenCode journal, never saved Claude A');
+  assert.equal(intents.length, 1, 'The exact words are prepared once for the ordinary Send');
+  assert.deepEqual(intents[0].body.target, {
+    backend:'opencode', sessionId:C.sessionId, witness:C.witness,
+  });
+  assert.equal(intents[0].body.original, u47Words);
+  assert.equal(intents[0].body.submitted, u47Words.trim());
+  assert.equal(sends[0].body.operationId, intents[0].body.operationId);
+  assert.equal(prepared.get(sends[0].body.operationId).intent.original, u47Words);
+}
+
+test("U41 P1 · a startup failure's recovery never replaces a Manager launched meanwhile", async t => {
+  const {C, f, inventory, initializing} = await u47StartupFailure(t);
+  await u47LaunchOpenCode(f, C);
+  const selected = u41PublishedState(f), browses = u47Browses(f);
+  assert.deepEqual(selected, {authority:U41.intentOf(C), revision:1, words:u47Words});
+  assert.deepEqual(browses, [{schemaVersion:1, type:'browse-opencode', sessionId:C.sessionId}]);
+  inventory.release();
+  await initializing;
+  await U41.drain();
+  const after = u41PublishedState(f);
+  t.diagnostic(JSON.stringify({selected, after, browses:u47Browses(f),
+    status:f.el('status').textContent}));
+  assert.deepEqual(after, selected,
+    'Finishing the older startup failure must leave C selected at its published revision');
+  assert.deepEqual(u47Browses(f), browses, 'Recovery neither browses A nor publishes another browse');
+});
+
+test('U41 P1 · a Send after a startup failure reaches the Manager launched meanwhile', async t => {
+  const {C, f, inventory, initializing} = await u47StartupFailure(t);
+  await u47LaunchOpenCode(f, C);
+  assert.deepEqual(u41PublishedState(f), {authority:U41.intentOf(C), revision:1, words:u47Words});
+  assert.deepEqual(u47Browses(f), [{schemaVersion:1, type:'browse-opencode', sessionId:C.sessionId}]);
+  inventory.release();
+  await initializing;
+  await U41.drain();
+  t.diagnostic(JSON.stringify({beforeSend:u41PublishedState(f), status:f.el('status').textContent}));
+  assert.equal(f.box.value, u47Words, 'Startup keeps the full draft for the next deliberate Send');
+  await u47SendToOpenCode(t, f, C);
+});
+
+test('U41 P1 · startup failure finished before launch keeps the new Manager selected', async t => {
+  const {C, f, inventory, initializing} = await u47StartupFailure(t);
+  inventory.release();
+  await initializing;
+  const beforeLaunch = u41PublishedState(f);
+  await u47LaunchOpenCode(f, C);
+  const selected = u41PublishedState(f);
+  t.diagnostic(JSON.stringify({beforeLaunch, selected, browses:u47Browses(f)}));
+  assert.deepEqual(selected, {
+    authority:U41.intentOf(C), revision:beforeLaunch.revision + 1, words:u47Words,
+  });
+  assert.deepEqual(u47Browses(f), [{schemaVersion:1, type:'browse-opencode', sessionId:C.sessionId}]);
+  await u47SendToOpenCode(t, f, C);
+});
+
+test('U41 P1 · startup failure recovery keeps a Claude Manager launched meanwhile', async t => {
+  const {C, f, inventory, initializing} = await u47StartupFailure(t, 'claude');
+  f.el('manager-new-runtime').value = 'claude';
+  const reply = f.hold(request => request.path === '/api/claude/launch-manager');
+  const launching = f.api.launchNewManager({name:C.title, opening:''});
+  const request = await reply.entered;
+  C.uuid = request.body.nativeUuid; C.executionId = 'cc-' + C.uuid; f.register(C);
+  // Exact session replies avoid the generic actor's undefined-id fallback to saved A.
+  for (let i = 0; i < 3; i++) u45AnswerOnce(f, request =>
+    request.path === '/api/claude/target' && request.query.sessionRef === C.sessionRef,
+  () => U41.authority(C));
+  reply.release(U41.response({...C, hostStarted:false}));
+  assert.equal(await launching, true);
+  await U41.drain();
+  const selected = u41PublishedState(f);
+  assert.deepEqual(selected, {authority:U41.intentOf(C), revision:1, words:u47Words});
+  assert.deepEqual(u47Browses(f), [{schemaVersion:1, type:'browse-session', uuid:C.uuid}]);
+  inventory.release();
+  await initializing;
+  await U41.drain();
+  const after = u41PublishedState(f);
+  t.diagnostic(JSON.stringify({selected, after, browses:u47Browses(f)}));
+  assert.deepEqual(after.authority, U41.intentOf(C));
+  assert.equal(after.words, u47Words);
+  assert.deepEqual(u47Browses(f), [{schemaVersion:1, type:'browse-session', uuid:C.uuid}]);
+  // Same-Manager revalidation may advance the revision; only the retained destination is this control's oracle.
+  await f.api.send();
+  const sends = f.requests.filter(request =>
+    request.path === '/api/claude/send' || request.path === '/api/opencode/send');
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].path, '/api/claude/send');
+  assert.equal(sends[0].method, 'POST');
+  assert.equal(sends[0].body.targetRef, C.targetRef);
+  assert.equal(sends[0].body.executionId, C.executionId);
+  assert.equal(sends[0].body.original, u47Words);
+  assert.equal(sends[0].body.submitted, u47Words.trim());
+});
+
+test('U41 P1 · a target-loss recovery never replaces a Manager launched meanwhile', async t => {
+  const {A, C, f} = u47LaunchWorld(t);
+  await f.api.initializeTargetState();
+  assert.deepEqual(u41PublishedState(f).authority, U41.intentOf(A));
+  const context = f.hold(request => request.path === '/api/claude/context' &&
+    request.query.targetRef === A.targetRef);
+  const inventory = f.hold(request => request.path === '/api/claude/sessions');
+  const refining = f.api.refine();
+  await context.entered;
+  context.release(U41.response({schemaVersion:1, backend:'claude', status:'stale',
+    error:'The Manager handle expired after a server restart'}, 409));
+  await inventory.entered;
+  assert.equal(await refining, 'failed');
+  assert.equal(f.box.value, u47Words);
+  await u47LaunchOpenCode(f, C);
+  const selected = u41PublishedState(f), browses = u47Browses(f);
+  assert.deepEqual(selected, {authority:U41.intentOf(C), revision:1, words:u47Words});
+  assert.deepEqual(browses, [{schemaVersion:1, type:'browse-opencode', sessionId:C.sessionId}]);
+  inventory.release();
+  await U41.drain(); // Drain the real Refine failure's fire-and-forget recovery, not a product timer.
+  const after = u41PublishedState(f);
+  t.diagnostic(JSON.stringify({selected, after, browses:u47Browses(f),
+    status:f.el('status').textContent}));
+  assert.deepEqual(after, selected,
+    'The Refine target-loss continuation cannot replace the Manager launched after that loss');
+  assert.deepEqual(u47Browses(f), browses);
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
