@@ -1,4 +1,4 @@
-"""Memory-mapped per-level meaning lists in the shared Perplexity vector space.
+"""Memory-mapped per-level meaning lists, isolated by named embedding space.
 
 source(store, phrasings, levels, *, cfg=None) -> None | dict.
 The result dictionary has:
@@ -20,11 +20,12 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory import embed
+from memory.spaces import HOSTED, configured_space
 from memory.store import get_meta
 
 
 def cache_paths(cfg, level):
-    base = Path(cfg["cache_dir"]) / "vectors" / f"{embed.SPACE}-L{level}"
+    base = Path(cfg["cache_dir"]) / "vectors" / f"{configured_space(cfg).name}-L{level}"
     return Path(str(base) + ".npy"), Path(str(base) + ".ids.npy"), Path(str(base) + ".generation.json")
 
 
@@ -41,19 +42,21 @@ def file_stamp(path):
     return [stat.st_ino, stat.st_mtime_ns, stat.st_size]
 
 
-def load_matrix(paths, generation, identity):
+def load_matrix(paths, generation, identity, *, space=HOSTED):
     np = embed.numpy_module()
     matrix_path, ids_path, generation_path = paths
     try:
         metadata = json.loads(generation_path.read_text(encoding="utf-8"))
-        if metadata["generation"] != generation or metadata["index"] != identity:
+        if (metadata["generation"] != generation or metadata["index"] != identity
+                or metadata.get("space") != space.name or metadata.get("model") != space.model
+                or metadata.get("dimensions") != space.dimensions):
             return None
         before = [file_stamp(matrix_path), file_stamp(ids_path)]
         if before != metadata["files"]:
             return None
         matrix = np.load(matrix_path, mmap_mode="r", allow_pickle=False)
         ids = np.load(ids_path, mmap_mode="r", allow_pickle=False)
-        if (matrix.shape != (len(ids), embed.DIMENSIONS) or matrix.dtype != np.dtype("<f2")
+        if (matrix.shape != (len(ids), space.dimensions) or matrix.dtype != np.dtype("<f2")
                 or ids.dtype != np.dtype("<i8") or ids.ndim != 1
                 or before != [file_stamp(matrix_path), file_stamp(ids_path)]
                 or metadata != json.loads(generation_path.read_text(encoding="utf-8"))):
@@ -63,15 +66,15 @@ def load_matrix(paths, generation, identity):
         return None
 
 
-def build_matrix(db, paths, generation, identity, level):
-    """Write siblings, then rename; the generation manifest is published last."""
+def build_matrix(db, paths, generation, identity, level, *, space=HOSTED):
+    """Write this space's model rows, then publish their identity manifest last."""
     np = embed.numpy_module()
     matrix_path, ids_path, generation_path = paths
     matrix_path.parent.mkdir(parents=True, exist_ok=True)
     # Fetch one pinned read result, rather than mixing counts and rows across an ingest.
     rows = db.execute("""SELECT v.chunk_id,v.v FROM vec v JOIN chunks c USING(chunk_id)
-        WHERE c.level=? AND c.retrievable=1 AND v.space=? ORDER BY v.chunk_id""",
-        (level, embed.SPACE)).fetchall()
+        WHERE c.level=? AND c.retrievable=1 AND v.space=? AND v.model=? ORDER BY v.chunk_id""",
+        (level, space.name, space.model)).fetchall()
     temporary = []
     try:
         for path in paths:
@@ -79,11 +82,11 @@ def build_matrix(db, paths, generation, identity, level):
             os.close(fd)
             temporary.append(Path(name))
         # This is a rebuild only; searches thereafter read the files memory-mapped.
-        matrix = np.empty((len(rows), embed.DIMENSIONS), dtype="<f2")
+        matrix = np.empty((len(rows), space.dimensions), dtype="<f2")
         ids = np.empty(len(rows), dtype="<i8")
         for pos, row in enumerate(rows):
             vector = np.frombuffer(row["v"], dtype="<f2")
-            if vector.shape != (embed.DIMENSIONS,) or not np.isfinite(vector).all():
+            if vector.shape != (space.dimensions,) or not np.isfinite(vector).all():
                 raise embed.EmbeddingError("invalid stored vector")
             matrix[pos], ids[pos] = vector, row["chunk_id"]
         for path, array in zip(temporary, (matrix, ids)):
@@ -91,7 +94,8 @@ def build_matrix(db, paths, generation, identity, level):
                 np.save(out, array, allow_pickle=False)
         os.replace(temporary[0], matrix_path)
         os.replace(temporary[1], ids_path)
-        metadata = {"generation": generation, "index": identity,
+        metadata = {"generation": generation, "index": identity, "space": space.name,
+                    "model": space.model, "dimensions": space.dimensions,
                     "files": [file_stamp(matrix_path), file_stamp(ids_path)], "rows": len(rows)}
         temporary[2].write_text(json.dumps(metadata), encoding="utf-8")
         os.replace(temporary[2], generation_path)
@@ -101,15 +105,63 @@ def build_matrix(db, paths, generation, identity, level):
 
 
 def level_matrix(db, level, cfg):
+    space = configured_space(cfg)
     generation = get_meta(db, "vec_generation", "0")
     identity = database_identity(db)
     paths = cache_paths(cfg, level)
-    result = load_matrix(paths, generation, identity)
+    result = load_matrix(paths, generation, identity, space=space)
     if result is None:
-        build_matrix(db, paths, generation, identity, level)
-        result = load_matrix(paths, generation, identity)
+        build_matrix(db, paths, generation, identity, level, space=space)
+        result = load_matrix(paths, generation, identity, space=space)
     if result is None:
         raise embed.EmbeddingError("vector cache changed while loading")
+    return result
+
+
+# @beacon[
+#   id=opc-memory@maintain_vectors,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Rebuilds all six named-space matrices once on request and retires the legacy 1,024-space rows and cache files with byte receipts; source records and their labels are untouched.,
+# ]
+def maintain(db, cfg, *, rebuild=False, retire=None):
+    """The embed command's explicit post-fill matrix rebuild and legacy retirement."""
+    space = configured_space(cfg)
+    result = {"mode": get_meta(db, "embed_mode", "contextual")}
+    if rebuild:
+        generation, identity = get_meta(db, "vec_generation", "0"), database_identity(db)
+        levels = {}
+        for level in range(1, 7):
+            paths = cache_paths(cfg, level)
+            build_matrix(db, paths, generation, identity, level, space=space)
+            matrix, ids = load_matrix(paths, generation, identity, space=space)
+            levels[str(level)] = len(ids)
+            del matrix, ids
+        result["matrix_rows"] = levels
+    if retire:
+        if retire != "pplx-ctx-1024" or retire == space.name:
+            raise embed.EmbeddingError("retirement names the legacy embedding space only")
+        rows, payload = db.execute("SELECT count(*),coalesce(sum(length(v)),0) FROM vec WHERE space=?",
+                                   (retire,)).fetchone()
+        db.execute("DELETE FROM vec WHERE space=?", (retire,))
+        db.commit()
+        removed, freed = [], 0
+        root = Path(cfg["cache_dir"]) / "vectors"
+        for path in sorted(root.glob(retire + "-L*")):
+            # Include abandoned sibling .tmp files from a prior interrupted rebuild.
+            if path.is_file():
+                freed += path.stat().st_size
+                removed.append(path.name)
+                path.unlink()
+        db_path = db.execute("PRAGMA database_list").fetchone()[2]
+        before = Path(db_path).stat().st_size if db_path else 0
+        db.execute("VACUUM")
+        checkpoint = list(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+        after = Path(db_path).stat().st_size if db_path else 0
+        result["retired"] = {"space": retire, "rows": rows, "payload_bytes": payload,
+                             "cache_files": removed, "cache_bytes_freed": freed,
+                             "database_bytes_before": before, "database_bytes_after": after,
+                             "database_bytes_freed": max(0, before - after), "checkpoint": checkpoint}
     return result
 
 
@@ -117,23 +169,25 @@ def level_matrix(db, level, cfg):
 #   id=opc-memory@vector_source,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Loads generation-matched memory-mapped per-level matrices, embeds all query phrasings in the shared Perplexity space, and returns up to 200 cosine candidates per phrasing; missing or broken vectors leave keyword search available with a reason.,
+#   comment=Loads generation-matched matrices for the configured named space and checks the query's exact space identity before scoring up to 200 candidates per phrasing; hosted failure keeps keyword search available without a local fallback.,
 # ]
 def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None = None) -> dict | None:
-    """Search owns filters, fusion and labels; this adapter never fails its search."""
+    """Score only the selected model space; failure leaves filters, labels and edges intact."""
     result = {"lists": {}, "reason": None, "mode": get_meta(store, "embed_mode", "contextual")}
     try:
         np = embed.numpy_module()
-        if not levels or not store.execute("""SELECT 1 FROM vec v JOIN chunks c USING(chunk_id)
-                WHERE v.space=? AND c.retrievable=1 AND c.level IN (""" +
-                ",".join("?" for _ in levels) + ") LIMIT 1", (embed.SPACE, *levels)).fetchone():
-            result["reason"] = "no vectors yet: run oc.sh mem embed"
-            return result
         if cfg is None:
             cfg = getattr(store, "config", None) or {}
         if not cfg.get("cache_dir"):
             from memory.config import load
             cfg = {**load(), **cfg}
+        space = configured_space(cfg)
+        if not levels or not store.execute("""SELECT 1 FROM vec v JOIN chunks c USING(chunk_id)
+                WHERE v.space=? AND v.model=? AND c.retrievable=1 AND c.level IN (""" +
+                ",".join("?" for _ in levels) + ") LIMIT 1",
+                (space.name, space.model, *levels)).fetchone():
+            result["reason"] = "no vectors yet: run oc.sh mem embed"
+            return result
         matrices = {level: level_matrix(store, level, cfg) for level in levels}
         if not any(len(ids) for _, ids in matrices.values()):
             result["reason"] = "no vectors yet: run oc.sh mem embed"
@@ -143,7 +197,9 @@ def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None =
         if query.get("vectors") is None:
             return result
         queries = query["vectors"]
-        if queries.shape != (len(phrasings), embed.DIMENSIONS):
+        if query.get("space") != space.name:
+            raise embed.EmbeddingError("query embedding space mismatch")
+        if queries.shape != (len(phrasings), space.dimensions):
             raise embed.EmbeddingError("query vector count mismatch")
         for level, (matrix, ids) in matrices.items():
             if not len(ids):

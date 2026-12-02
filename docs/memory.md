@@ -12,6 +12,33 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+## Meaning search and historical questions
+
+All levels use Perplexity's contextual 9B at its native 2,048 dimensions, stored
+as normalized float16 vectors in `pplx-ctx-2048`. The named space determines
+the model and width for both documents and queries; equal widths alone never
+make different models compatible. DECISION [ap:DDPHW7] supersedes the spec's
+one-space and local-fallback wording.
+
+The hosted space has no automatic local fallback. If its embedder is unavailable,
+search still runs on keywords, level filters and evidence edges, and the footer
+says `keyword only` with the reason. `scripts/memory/embed_local.py` remains a
+standalone 0.6B runner in its separate 1,024-dimensional `pplx-local-ctx-1024`
+space; it is never called automatically for the hosted space or padded into it.
+Its microbatches bound padded token work, not just the sum of unpadded lengths.
+
+When looking for what Dan said or decided before (a quotation, an old session,
+or “I already told you”), also run `oc.sh mem search "…" --history`. That removes
+recency weighting so old words are not discounted. For what he wants now, keep
+recency. This is guidance for choosing a search, not a change to search defaults.
+
+`oc.sh mem embed` resumes pending chunks in the configured space. After a full
+space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
+matrices once. `oc.sh mem embed --retire-space pplx-ctx-1024` removes the old
+space's remaining rows and matrix files, compacts the derived index, and reports
+the bytes reclaimed. Hold `state_dir/ingest.lock` across deployment, conversion
+and maintenance so the timer skips ingest until the swap is complete.
+
 ## Words, replies and source context
 
 Level 1 contains Dan's turn words and his own App-note spans. Every Reply pill
@@ -98,6 +125,17 @@ The script checks exact substrings and complete coverage before admitting any
 own words. A failed partition is retried once; a second failure keeps the whole
 note at L3 and names it in the ingest report. No words are guessed into L1.
 The report includes notes classified, own spans admitted, agent parts and flags.
+
+An independent sealed Opus 5.5 high call per note then reads the whole note and its
+annotated message excerpt. It confirms each proposed own-word span and checks
+short first-person or evaluative boundary asides, including quoted fragments.
+Only confirmed exact substrings enter L1; all other text stays at L3, with each
+decision and reason in the span metadata. Unchanged checksum-covered writer
+labels still exempt Dan's labelled words. The check runs at ingest for new or
+changed notes and reuses successful content-bound receipts; a failed call stays
+at L3 until the next ingest retries it. Note rebuilds recheck incoming
+quotations and revoke and report unmappable edges rather than retain old,
+unconfirmed L1 words; History's existing migration behavior is unchanged.
 
 Dan's spans use the existing L1 paragraph classes and quotation check, kind
 `note`, author `dan`. Summaries and overviews are L3 `note-summary`, author

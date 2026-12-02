@@ -721,6 +721,14 @@ class FakeRuntime:
     def find_session(self, socket):
         return R.known(next((s["session"] for s in self.started if s["socket"] == socket), None))
 
+    def finish_first_input(self, sid):
+        # Every fixture session answers as already received: their starts are create-and-send by construction.
+        return {"session": sid, "backend": "opencode", "message_id": f"msg_{sid}",
+                "state": "delivered", "sent": False}
+
+    def first_input_witness(self, sid):
+        return {"present": True, "id": f"msg_{sid}", "read": "fixture"}
+
     def start_leg(self, agent, socket, program, role):
         assert not self.running, "Two legs were running at once"
         if self.refusal:

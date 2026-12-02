@@ -100,6 +100,10 @@ def build_parser():
     p.add_argument("--provider", choices=("openrouter", "local"))
     p.add_argument("--limit", type=int)
     p.add_argument("--probe", action="store_true")
+    p.add_argument("--rebuild-cache", action="store_true",
+                   help="rebuild all six derived matrices without embedding")
+    p.add_argument("--retire-space", choices=("pplx-ctx-1024",),
+                   help="retire legacy vectors and caches and compact the derived index")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("selftest")
     p.add_argument("--l1-day")
@@ -277,11 +281,15 @@ def cmd_verify(args, cfg):
 
 
 def status_data(db, cfg):
+    from memory.spaces import configured_space
+    space = configured_space(cfg)
     levels = {}
     for level in range(1, 7):
         docs = db.execute("SELECT count(*),max(event_ts) FROM docs WHERE level=?", (level,)).fetchone()
         chunks = db.execute("""SELECT count(*),sum(c.retrievable),count(v.chunk_id)
-            FROM chunks c LEFT JOIN vec v USING(chunk_id) WHERE c.level=?""", (level,)).fetchone()
+            FROM chunks c LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=?
+              AND v.model=? AND length(v.v)=? WHERE c.level=?""",
+            (space.name, space.model, space.dimensions * 2, level)).fetchone()
         levels[str(level)] = {"documents": docs[0], "chunks": chunks[0], "retrievable": chunks[1] or 0,
                               "vectors": chunks[2], "newest_event_ts": docs[1]}
     state = Path(cfg["state_dir"])
@@ -307,7 +315,8 @@ def status_data(db, cfg):
             timers = {"text": buffer.getvalue().strip(), "exit_code": result}
     return {"levels": levels, "watermarks": dict(db.execute("SELECT key,value FROM meta")),
             "last_runs": last, "pending_intent": json.loads(intent.read_text()) if intent.is_file() else None,
-            "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet")}
+            "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet"),
+            "embed_space": space.name, "embed_dimensions": space.dimensions}
 
 
 def cmd_status(args, cfg):
@@ -324,7 +333,8 @@ def cmd_status(args, cfg):
         print("last runs: " + json.dumps(data["last_runs"], ensure_ascii=False))
         print("pending intent: " + json.dumps(data["pending_intent"], ensure_ascii=False))
         print("timers: " + json.dumps(data["timers"], ensure_ascii=False))
-        print("embed mode: " + data["embed_mode"])
+        print(f"embed mode: {data['embed_mode']} · {data['embed_space']} · "
+              f"{data['embed_dimensions']} dimensions")
     return 0
 
 

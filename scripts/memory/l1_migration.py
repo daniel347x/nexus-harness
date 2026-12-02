@@ -45,23 +45,29 @@ def _reduce_verified_count(db, source_ref):
 #   id=opc-memory@remove_false_l1_source,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Removes a newly recognized agent message from L1 and revokes incoming false quotation and copy authority before delegating deletion to the shared store.,
+#   comment=Removes a newly recognized agent source from L1 and revokes incoming false quotation and copy authority; note rebuilds can also revoke and report every remaining unmappable reference.,
 # ]
-def remove_doc(db, key):
-    """A newly recognized agent message loses its false L1 quotation and copy authority."""
+def remove_doc(db, key, *, report_revoked=False):
+    """Revoke false L1 authority; note removals also report all unmappable incoming edges."""
     counts = {"invalidated": 0, "copies_rebuilt": 0}
+    if report_revoked:
+        counts["revoked"] = []
     incoming = [dict(row) for row in db.execute(
         "SELECT * FROM edges WHERE dst=? OR substr(dst,1,?)=?", (key, len(key) + 1, key + "¶"))]
     for edge in incoming:
-        if edge["rel"] == "copy_of" or (
-                edge["rel"] in ("quotes", "relays", "rests_on") and edge["how"] == "verified"):
+        authority = edge["rel"] == "copy_of" or (
+                edge["rel"] in ("quotes", "relays", "rests_on") and edge["how"] == "verified")
+        if authority or report_revoked:
             db.execute("DELETE FROM edges WHERE src=? AND rel=? AND dst=?",
                        (edge["src"], edge["rel"], edge["dst"]))
             if edge["rel"] == "copy_of":
                 counts["copies_rebuilt"] += 1
-            else:
+            elif authority:
                 counts["invalidated"] += 1
                 _reduce_verified_count(db, edge["src"])
+            if report_revoked:
+                counts["revoked"].append({"source": edge["src"], "destination": edge["dst"],
+                    "relation": edge["rel"], "why": "The note no longer has confirmed level 1 words."})
     db.execute("UPDATE chunks SET canonical_ref=NULL WHERE canonical_ref=? OR substr(canonical_ref,1,?)=?",
                (key, len(key) + 1, key + "¶"))
     store.delete_doc(db, key)
@@ -72,17 +78,21 @@ def remove_doc(db, key):
 #   id=opc-memory@replace_l1_references,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Replaces corrected L1 chunks atomically while rechecking incoming quoted spans and remapping exact references; copies are rebuilt and an unclear dependency keeps its old paragraphs with an explicit pending receipt.,
+#   comment=Replaces corrected L1 chunks and rechecks incoming quotations and exact references; History retains unclear old paragraphs by default while strict note rebuilds revoke and report unmappable edges instead.,
 # ]
-def replace_doc(db, doc):
+def replace_doc(db, doc, *, retain_unclear=True):
+    """Rebuild L1 with exact edge migration; strict notes never retain unconfirmed old words."""
     key = doc["key"]
     old = [dict(row) for row in db.execute("""SELECT c.* FROM chunks c JOIN docs d USING(doc_id)
         WHERE d.key=? ORDER BY c.seq""", (key,))]
     counts = {"remapped": 0, "reverified": 0, "invalidated": 0, "copies_rebuilt": 0, "pending": []}
+    if not retain_unclear:
+        counts["revoked"] = []
     if not old:
         return db.upsert_doc(doc, doc["chunks"], doc["edges"]), counts
     incoming = [dict(row) for row in db.execute(
-        "SELECT * FROM edges WHERE substr(dst,1,?)=?", (len(key) + 1, key + "¶"))]
+        "SELECT * FROM edges WHERE substr(dst,1,?)=?" + ("" if retain_unclear else " OR dst=?"),
+        (len(key) + 1, key + "¶") if retain_unclear else (len(key) + 1, key + "¶", key))]
     old_outgoing = [dict(row) for row in db.execute(
         "SELECT * FROM edges WHERE substr(src,1,?)=?", (len(key) + 1, key + "¶"))]
     old_by_ref = {f"{key}¶{c['seq']}": c for c in old}
@@ -113,19 +123,32 @@ def replace_doc(db, doc):
             if edge["rel"] in ("quotes", "relays", "rests_on") and edge["how"] == "verified":
                 span = quoted_span(db, edge)
                 if not span:
-                    raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact quoted span")
+                    if retain_unclear:
+                        raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact quoted span")
+                    counts["invalidated"] += 1
+                    _reduce_verified_count(db, edge["src"])
+                    counts["revoked"].append({"source": edge["src"], "destination": edge["dst"],
+                        "relation": edge["rel"], "why": "The incoming edge has no exact quoted span."})
+                    continue
                 found = quote.find(db, span, source_ref=key, classes=("said",))
                 counts["reverified"] += 1
                 if not found.found:
                     counts["invalidated"] += 1
                     _reduce_verified_count(db, edge["src"])
+                    if not retain_unclear:
+                        counts["revoked"].append({"source": edge["src"], "destination": edge["dst"],
+                            "relation": edge["rel"], "why": "The quotation is not in the confirmed own words."})
                     continue
                 target = found.ref
                 edge["ts"] = found.turn_ts
             else:
-                target = exact_map.get(edge["dst"])
+                target = key if edge["dst"] == key else exact_map.get(edge["dst"])
                 if not target:
-                    raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact surviving target")
+                    if retain_unclear:
+                        raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact surviving target")
+                    counts["revoked"].append({"source": edge["src"], "destination": edge["dst"],
+                        "relation": edge["rel"], "why": "The incoming edge has no exact surviving target."})
+                    continue
             counts["remapped"] += target != edge["dst"]
             edge["dst"] = target
             store.add_edges(db, [edge])

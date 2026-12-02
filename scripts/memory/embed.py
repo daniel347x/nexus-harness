@@ -25,12 +25,13 @@ from urllib import error, request
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory.store import get_meta, set_meta
+from memory.spaces import HOSTED, LOCAL, configured_space
 
 URL = "https://openrouter.ai/api/v1/embeddings"
-MODEL = "perplexity/pplx-embed-v2-context-9b"
-LOCAL_MODEL = "perplexity-ai/pplx-embed-v2-context-0.6b"
-SPACE = "pplx-ctx-1024"
-DIMENSIONS = 1024
+MODEL = HOSTED.model
+LOCAL_MODEL = LOCAL.model
+SPACE = HOSTED.name
+DIMENSIONS = HOSTED.dimensions
 RETRY_SECONDS = (5, 20, 60)
 # An estimate, not a budget: §12's 6.5 M tokens for approximately $0.80.
 ESTIMATED_DOLLARS_PER_MILLION_TOKENS = 0.12
@@ -76,8 +77,8 @@ def usage_counts(response: dict, texts: list[str]) -> dict:
             "tokens_estimated": not supplied_tokens, "dollars_estimated": not supplied_cost}
 
 
-def parse_vectors(response: dict, lengths: list[int]):
-    """Place either answer shape, truncate, normalize, then encode little endian f16."""
+def parse_vectors(response: dict, lengths: list[int], *, space=HOSTED):
+    """Place either answer shape, keep the named width, normalize and encode f16."""
     np = numpy_module()
     data = response.get("data")
     if not isinstance(data, list) or len(data) != sum(lengths):
@@ -101,16 +102,16 @@ def parse_vectors(response: dict, lengths: list[int]):
         if placed[pos] is not None:
             raise EmbeddingError("duplicate embedding indices")
         try:
-            vector = np.asarray(item["embedding"][:DIMENSIONS], dtype=np.float32)
+            vector = np.asarray(item["embedding"][:space.dimensions], dtype=np.float32)
             norm = np.linalg.norm(vector)
-            if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all() or not norm > 0:
+            if vector.shape != (space.dimensions,) or not np.isfinite(vector).all() or not norm > 0:
                 raise ValueError
             placed[pos] = (vector / norm).astype("<f2")
         except (KeyError, TypeError, ValueError, OverflowError):
             raise EmbeddingError("invalid embedding values") from None
     if any(vector is None for vector in placed):
         raise EmbeddingError("response vector count mismatch")
-    return np.stack(placed) if placed else np.empty((0, DIMENSIONS), dtype="<f2")
+    return np.stack(placed) if placed else np.empty((0, space.dimensions), dtype="<f2")
 
 
 class HostedClient:
@@ -118,7 +119,10 @@ class HostedClient:
 
     def __init__(self, cfg: dict, *, key_getter=None, opener=None, sleep=None):
         from oc_usage_api import active_api_key
-        self.model = cfg.get("embed", {}).get("model", MODEL)
+        self.space = configured_space(cfg)
+        if self.space.provider != "openrouter":
+            raise EmbeddingError("hosted embedder does not serve the named space")
+        self.model = self.space.model
         self.opener, self.sleep = opener or request.urlopen, sleep or time.sleep
         try:
             self._key, account = (key_getter or active_api_key)("openrouter")
@@ -162,14 +166,15 @@ class HostedClient:
     def embed(self, pages: list[list[str]], *, input_type="document", mode="contextual"):
         flat = [text for page in pages for text in page]
         nested = input_type == "document" and mode == "contextual"
-        payload = {"model": self.model, "input_type": input_type, "dimensions": DIMENSIONS,
+        payload = {"model": self.model, "input_type": input_type, "dimensions": self.space.dimensions,
                    "input": pages if nested else flat}
-        # Search §5.4 asks once, then falls back locally or to keywords immediately.
+        # Search asks once, then keeps keyword and edge retrieval without a local fallback.
         retries = RETRY_SECONDS if input_type == "document" else ()
         for attempt in range(len(retries) + 1):
             try:
                 response = self._once(payload)
-                matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)])
+                matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)],
+                                       space=self.space)
                 return matrix, usage_counts(response, flat)
             except EmbeddingError as exc:
                 if attempt == len(retries) or not (
@@ -206,16 +211,18 @@ class Page:
         self.weights.append(weight if weight is not None else max(1, len(text)))
 
 
-def pending_documents(db, args):
-    """Newest documents first; limit counts pending retrievable source chunks."""
-    terms, values = ["c.retrievable=1", "v.chunk_id IS NULL"], [SPACE]
+def pending_documents(db, args, *, space=HOSTED):
+    """Newest first; other spaces or wrong-width rows remain pending in this space."""
+    terms, values = ["c.retrievable=1", "v.chunk_id IS NULL"], [
+        space.name, space.model, space.dimensions * 2]
     for column, selected in (("level", getattr(args, "levels", None)),
                              ("kind", getattr(args, "kinds", None))):
         if selected:
             terms.append(f"d.{column} IN ({','.join('?' for _ in selected)})")
             values.extend(selected)
     sql = """SELECT c.chunk_id,c.doc_id FROM chunks c JOIN docs d USING(doc_id)
-        LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? WHERE """ + " AND ".join(terms)
+        LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? AND v.model=? AND length(v.v)=?
+        WHERE """ + " AND ".join(terms)
     sql += " ORDER BY d.event_ts DESC,d.doc_id DESC,c.seq"
     limit = getattr(args, "limit", None)
     if limit is not None:
@@ -336,18 +343,21 @@ def probe_client(db, client):
 
 def make_client(cfg, provider=None):
     provider = provider or cfg.get("embed", {}).get("provider", "openrouter")
+    space = configured_space(cfg)
+    if provider != space.provider:
+        raise EmbeddingError("provider does not serve " + space.name +
+                             "; local embeddings use " + LOCAL.name)
     if provider == "local":
-        # Added with B2; leaving the hosted path independent is intentional.
-        client_type = globals().get("LocalClient")
-        if client_type is None:
-            raise EmbeddingError("local embedder is not installed")
-        return client_type(cfg)
+        return LocalClient(cfg)
     return HostedClient(cfg)
 
 
-def save_vectors(db, batch, matrix, model, partials=None):
-    """One SQLite writer, a page witness, one durable commit for each HTTP request."""
+def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
+    """Commit witnessed chunks in their explicit model space, never inferred by width."""
     np = numpy_module()
+    if model != space.model or matrix.shape != (
+            sum(len(page.texts) for page in batch), space.dimensions):
+        raise EmbeddingError("embedding result does not match the named space")
     grouped = partials if partials is not None else {}
     for target, weight, vector in zip(
             [target for page in batch for target in page.targets],
@@ -365,7 +375,7 @@ def save_vectors(db, batch, matrix, model, partials=None):
             cur = db.execute("""INSERT OR REPLACE INTO vec(chunk_id,space,model,v)
                 SELECT c.chunk_id,?,?,? FROM chunks c JOIN docs d USING(doc_id)
                 WHERE c.chunk_id=? AND c.retrievable=1 AND d.key=? AND d.page_sha=? AND c.norm_sha=?""",
-                (SPACE, model, blob, target.chunk_id, target.key, target.page_sha, target.norm_sha))
+                (space.name, model, blob, target.chunk_id, target.key, target.page_sha, target.norm_sha))
             saved += cur.rowcount
             del grouped[target]
         if saved:
@@ -406,7 +416,7 @@ def probe(args, cfg) -> dict:
         numpy_module()
         client = make_client(cfg, getattr(args, "provider", None))
         result = probe_client(db, client)
-        record.update(result, model=client.model, account=client.binding)
+        record.update(result, model=client.model, account=client.binding, space=client.space.name)
         if not getattr(args, "json", False):
             print(f"probe: {result['mode']} · {result['dimensions']} values · {client.binding}")
     except Exception as exc:
@@ -421,17 +431,24 @@ def probe(args, cfg) -> dict:
 #   id=opc-memory@embed_pending,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Probes Perplexity contextual input and embeds newest pending pages with four workers; token-limit refusals split into smaller ordered requests with repeated opening context and each successful request commits from one writer; other failures stay pending.,
+#   comment=Embeds newest pending pages in the configured named space at its own width with four hosted workers and no local fallback; token-limit refusals split ordered requests and each success commits from one writer so a full space conversion resumes safely.,
 # ]
 def embed_pending(args, cfg) -> dict:
-    """Embed pending chunks, repacking token-limit refusals and recording measured usage."""
+    """Fill the named space resumably, or rebuild and retire its derived artifacts."""
     started, db, client = time.monotonic(), args.store, None
     record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
               "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
               "order": "newest documents first"}
     try:
         numpy_module()
-        documents = pending_documents(db, args)
+        space = configured_space(cfg)
+        record.update(space=space.name, dimensions=space.dimensions)
+        if getattr(args, "rebuild_cache", False) or getattr(args, "retire_space", None):
+            from memory.vectors import maintain
+            record.update(maintain(db, cfg, rebuild=getattr(args, "rebuild_cache", False),
+                                  retire=getattr(args, "retire_space", None)))
+            return finish_record(db, record, started, quiet=getattr(args, "json", False))
+        documents = pending_documents(db, args, space=space)
         record["selected"] = sum(map(len, documents.values()))
         if not documents:
             record.update(mode=get_meta(db, "embed_mode", "contextual"), reason="no pending chunks")
@@ -467,7 +484,8 @@ def embed_pending(args, cfg) -> dict:
                         try:
                             matrix, usage = future.result()
                             add_usage(record, usage)
-                            record["chunks"] += save_vectors(db, batch, matrix, client.model, partials)
+                            record["chunks"] += save_vectors(db, batch, matrix, client.model, partials,
+                                                             space=client.space)
                         except Exception as exc:
                             smaller = split_batch(batch) if (
                                 isinstance(exc, EmbeddingError) and exc.request_too_large) else []
@@ -481,7 +499,9 @@ def embed_pending(args, cfg) -> dict:
                         finish_record(db, record, started, quiet=True)
                         submit()
             record["remaining_selected"] = sum(1 for ids in documents.values() for cid in ids
-                if not db.execute("SELECT 1 FROM vec WHERE chunk_id=? AND space=?", (cid, SPACE)).fetchone())
+                if not db.execute("""SELECT 1 FROM vec WHERE chunk_id=? AND space=?
+                    AND model=? AND length(v)=?""",
+                    (cid, space.name, space.model, space.dimensions * 2)).fetchone())
     except Exception as exc:
         record.update(reason="embedding failed: " + failure_name(exc), exit_code=1)
     finally:
@@ -491,11 +511,12 @@ def embed_pending(args, cfg) -> dict:
 
 
 class LocalClient:
-    """One model process per command, JSON lines in and out, no server or extra deps."""
+    """Explicit standalone local space; never a backup for the hosted space."""
 
     def __init__(self, cfg: dict, *, runner=None, popen=None):
-        self.model = cfg.get("embed", {}).get("local_model", LOCAL_MODEL)
-        self.binding = "local Perplexity model · shared space " + SPACE
+        self.space = LOCAL
+        self.model = self.space.model
+        self.binding = "standalone local Perplexity model · " + self.space.name
         self._lock = threading.Lock()
         self._process = None
         self._popen = popen or subprocess.Popen
@@ -515,7 +536,7 @@ class LocalClient:
                 process = self._process
                 flat = [text for page in pages for text in page]
                 wire_pages = pages if mode == "contextual" else [[text] for text in flat]
-                payload = {"model": self.model, "input_type": input_type, "dimensions": DIMENSIONS,
+                payload = {"model": self.model, "input_type": input_type, "dimensions": self.space.dimensions,
                            "input": flat if input_type == "query" else wire_pages}
                 process.stdin.write(json.dumps(payload) + "\n")
                 process.stdin.flush()
@@ -526,8 +547,11 @@ class LocalClient:
                 response = json.loads(process.stdout.readline())
                 if not isinstance(response, dict) or response.get("error"):
                     raise EmbeddingError("local model could not embed")
+                if (response.get("space") != self.space.name or response.get("model") != self.model
+                        or response.get("dimensions") != self.space.dimensions):
+                    raise EmbeddingError("local response does not match its standalone space")
                 lengths = [len(p) for p in wire_pages] if input_type == "document" else [len(flat)]
-                matrix = parse_vectors(response, lengths)
+                matrix = parse_vectors(response, lengths, space=self.space)
                 return matrix, {"tokens": sum(estimated_tokens(text) for text in flat), "dollars": 0.0,
                                 "tokens_estimated": True, "dollars_estimated": False}
             except EmbeddingError:
@@ -558,35 +582,21 @@ class LocalClient:
 #   id=opc-memory@query_vectors,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Embeds all search phrasings in one hosted query request, falls back to the installed local Perplexity model in the same 1,024-value space, and returns a secret-free reason instead of failing keyword search.,
+#   comment=Embeds all search phrasings once in the configured named space at its model width; hosted failure returns a secret-free keyword-only reason and never calls or pads the standalone local embedder.,
 # ]
 def query_vectors(phrasings: list[str], *, cfg: dict | None = None, mode="contextual") -> dict:
-    """Return {vectors, model, mode, reason}; vectors is a normalized ndarray or None."""
+    """Return vectors and their space identity, or a reason for keyword-only search."""
     client = None
     try:
         numpy_module()
         if cfg is None:
             from memory.config import load
             cfg = load()
-        provider = cfg.get("embed", {}).get("provider", "openrouter")
-        try:
-            client = make_client(cfg, provider)
-            matrix, _ = client.embed([phrasings], input_type="query", mode="flat")
-        except Exception as exc:
-            reason = "query embedding failed: " + failure_name(exc)
-            if client is not None:
-                client.close()
-                client = None
-            if provider == "local":
-                return {"vectors": None, "reason": reason, "mode": mode}
-            try:
-                client = make_client(cfg, "local")
-                matrix, _ = client.embed([phrasings], input_type="query", mode="flat")
-            except Exception as local_error:
-                return {"vectors": None, "mode": mode, "reason": reason +
-                        "; local fallback unavailable: " + failure_name(local_error)}
-        return {"vectors": matrix, "model": client.model + " · " + mode,
-                "mode": mode, "reason": None}
+        space = configured_space(cfg)
+        client = make_client(cfg)
+        matrix, _ = client.embed([phrasings], input_type="query", mode="flat")
+        return {"vectors": matrix, "model": client.model + " · " + mode + " · " + space.name,
+                "space": client.space.name, "mode": mode, "reason": None}
     except Exception as exc:
         return {"vectors": None, "mode": mode, "reason": "query embedding failed: " + failure_name(exc)}
     finally:

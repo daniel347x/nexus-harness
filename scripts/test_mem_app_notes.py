@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from memory import app_notes as notes, note_parts as parts, quote, refs, store
+from memory import app_notes as notes, note_parts as parts, note_verification, quote, refs, store
 
 ITEM = "item:claude:cc-12345678-1234-1234-1234-123456789abc@msg_source"
 
@@ -21,8 +21,18 @@ def note(text="These are my own four original words.", **kwargs):
 
 
 def classified(text, spans=None, flagged=False):
-    return {"method": "model", "flagged": flagged,
-            "spans": parts.verify(text, spans or [{"kind": "dan", "all": True}])}
+    partition = {"method": "model", "flagged": flagged,
+                 "spans": parts.verify(text, spans or [{"kind": "dan", "all": True}])}
+    request = {"text": text, "partition": partition,
+               "candidates": note_verification.candidates(text, partition)}
+    decisions = {}
+    for candidate in request["candidates"]:
+        own = any(s["kind"] == "dan" and s["start"] <= candidate["start"] < s["end"]
+                  for s in partition["spans"])
+        decisions[candidate["id"]] = {"decision": "dan" if own else "agent",
+            "reason": "The independent fixture confirms the expected authorship.",
+            "own": [(candidate["start"], candidate["end"])] if own else []}
+    return note_verification.apply(request, decisions)
 
 
 @pytest.fixture

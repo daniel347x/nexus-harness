@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import time
 
-from memory import chunking, edges, l1_history, note_parts, refs, store
+from memory import chunking, edges, l1_history, note_parts, note_verification, refs, store
 from memory.l2_sessions import finish_doc, verified_page
 
 
@@ -199,16 +199,17 @@ def content_spans(spans, part):
 #   id=opc-memory@app_notes.documents,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds L1 note words through the existing paragraph classes and L3 agent note summaries from exact verified spans with unknown legacy dates and annotates note_summary summarizes edges.,
+#   comment=Builds independently confirmed L1 note words through existing paragraph classes and L3 agent summaries from exact source spans with per-span decisions reasons dates and annotation edges.,
 # ]
 def documents(db, note, partition):
-    """Only verified own spans reach the existing L1 paragraph classifier."""
-    verified = note_parts.verify(note.text, partition["spans"])
+    """Only independently confirmed own spans reach the existing L1 paragraph classifier."""
+    verified = note_verification.admitted(note.text, partition)
     common = {"source": "app-note", "source_key": note.source, "note_sha": note.sha,
               "store_path": note.path,
               "root_key": (note.source.removeprefix("view:recent:") if note.source.startswith("view:recent:")
                            else note.source.removeprefix("view:") if note.source.startswith("view:") else None),
-              "partition_version": note_parts.VERSION, "classification": partition["method"],
+               "partition_version": note_parts.VERSION, "classification": partition["method"],
+               "verification": partition.get("verification"),
               "flagged": partition["flagged"], "date_unknown": not bool(note.date),
               "noted": note.entry.get("noted"), "target": note.target,
               "root_handle": note.root_handle,
@@ -264,22 +265,50 @@ def coverage_key(source):
     return "app_note:" + store.digest(source)
 
 
+def source_excerpt(db, note):
+    """The App's anchored excerpt, or the indexed source when that excerpt is absent."""
+    excerpt = note.entry.get("excerpt")
+    if isinstance(excerpt, str) and excerpt.strip():
+        return excerpt
+    return db.doc_text(note.target)[:6000] if note.target else ""
+
+
+def inventory(db):
+    """Count all indexed note documents and substantive own-word source spans."""
+    rows = db.execute("SELECT level,meta_json FROM docs WHERE substr(key,1,9)='app-note:'").fetchall()
+    return {"l1_docs": sum(row["level"] == 1 for row in rows),
+            "l1_spans": sum(sum(s["kind"] == "dan" for s in json.loads(row["meta_json"]).get("spans", []))
+                            for row in rows if row["level"] == 1),
+            "l3_docs": sum(row["level"] == 3 for row in rows)}
+
+
 # @beacon[
 #   id=opc-memory@app_notes.ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Ingests App notes by content hash and checked authorship spans; removes obsolete own words before checking replacement summaries and reports L1 L3 changes flags and source edges without writing App stores.,
+#   comment=Ingests App notes with exact typing and an independent authorship check; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
 # ]
-def ingest(args, cfg, *, notes=None, classifier=None, resolver=None) -> dict:
-    """The CLI's ingest lock covers classification, coverage and index writes."""
+def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=None) -> dict:
+    """The CLI's ingest lock covers typing, independent verification and index writes."""
+    from memory.l1_migration import remove_doc, replace_doc
     db = args.store
     notes = read_sources() if notes is None else notes
     resolve_roots(db, notes, resolver=resolver)
     counts = {"notes": len(notes), "unchanged": 0, "classified": 0, "labelled": 0,
-              "changed": 0, "l1_spans": 0, "l3_parts": 0, "flagged": [],
+               "changed": 0, "l1_spans": 0, "l3_parts": 0, "flagged": [],
+               "before": inventory(db), "verified": 0, "verification_attempted": 0,
+               "spans_to_l1": 0, "spans_to_l3": 0,
+               "migration": {"remapped": 0, "reverified": 0, "invalidated": 0,
+                             "copies_rebuilt": 0, "pending": [], "revoked": []},
               "levels_changed": [],
               "unknown_dates": sum(not note.date for note in notes), "unresolved_targets": []}
     pending, partitions, coverage = [], {}, {}
+    def migrated(result):
+        for field, value in result.items():
+            if isinstance(value, list):
+                counts["migration"].setdefault(field, []).extend(value)
+            else:
+                counts["migration"][field] = counts["migration"].get(field, 0) + value
     for note in notes:
         if not note.target:
             counts["unresolved_targets"].append(note.source)
@@ -288,11 +317,24 @@ def ingest(args, cfg, *, notes=None, classifier=None, resolver=None) -> dict:
         fingerprint = store.digest(store.json_text({"sha": note.sha, "date": note.date, "target": note.target,
                                                     "session": note.session, "path": note.path}))
         coverage[note.source] = fingerprint
+        old_partition = previous.get("partition") or {}
+        old_check = old_partition.get("verification") or {}
+        checked = old_check.get("version") == note_verification.VERSION and not old_check.get("failure")
+        try:
+            needs_check = bool(previous.get("sha") == note.sha and old_partition and not checked
+                               and note_verification.candidates(note.text, old_partition))
+        except (note_parts.PartitionError, KeyError, TypeError):
+            old_partition = {}
+            previous = {}
+            needs_check = True
         if (not getattr(args, "full", False) and previous.get("version") == note_parts.VERSION
-                and previous.get("fingerprint") == fingerprint):
+                and previous.get("fingerprint") == fingerprint and not needs_check):
             counts["unchanged"] += 1
             if previous.get("flagged"):
                 counts["flagged"].append({"source": note.source, "why": previous.get("failure")})
+            if (old_partition.get("verification") or {}).get("failure"):
+                counts["flagged"].append({"source": note.source,
+                    "why": old_partition["verification"]["failure"], "stage": "verification"})
             continue
         # A note's timing or resolved target may change without changing text.
         if (previous.get("version") == note_parts.VERSION
@@ -315,20 +357,45 @@ def ingest(args, cfg, *, notes=None, classifier=None, resolver=None) -> dict:
         counts["classified"] = len(pending)
         counts["classification"] = receipt
         partitions.update(classified)
+    checking = [{"id": note.source, "text": note.text, "partition": partitions[note.source],
+                 "source_ref": note.target, "source_excerpt": source_excerpt(db, note)}
+                for note in notes if note.source in partitions
+                and ((partitions[note.source].get("verification") or {}).get("version") != note_verification.VERSION
+                     or (partitions[note.source].get("verification") or {}).get("failure"))]
+    if checking:
+        verified, receipt = (verifier or note_verification.verify)(checking, cfg=cfg)
+        partitions.update(verified)
+        counts["verification"] = receipt
+        counts["verification_attempted"] = len(checking)
+        counts["verified"] = sum(not (p.get("verification") or {}).get("failure") for p in verified.values())
     # Insert own words before summaries so their exact quotes can verify.
     for note in notes:
         partition = partitions.get(note.source)
         if not partition:
             continue
-        note_parts.verify(note.text, partition["spans"])
+        checked = note_verification.admitted(note.text, partition)
+        if any(request["id"] == note.source for request in checking):
+            counts["spans_to_l1"] += sum(s["kind"] == "dan" and s.get("typed_kind") in ("summary", "overview")
+                                         and bool(s["text"].strip()) for s in checked)
+            counts["spans_to_l3"] += sum(s["kind"] != "dan" and s.get("typed_kind") == "dan"
+                                         and bool(s["text"].strip()) for s in checked)
         if not any(span["kind"] == "dan" and span["text"].strip() for span in partition["spans"]):
             # A changed note that no longer contains own words must not verify
             # its new summary against the obsolete own-words revision.
-            store.delete_doc(db, refs.note_ref(note.source, "dan"))
+            own_key = refs.note_ref(note.source, "dan")
+            if db.chunk_by_ref(own_key):
+                migrated(remove_doc(db, own_key, report_revoked=True))
+                if 1 not in counts["levels_changed"]:
+                    counts["levels_changed"].append(1)
         expected = set()
         for doc, chunks, linked in documents(db, note, partition):
             expected.add(doc["key"])
-            changed = db.upsert_doc(doc, chunks, linked)
+            if doc["level"] == 1:
+                changed, migration = replace_doc(db, {**doc, "chunks": chunks, "edges": linked},
+                                                  retain_unclear=False)
+                migrated(migration)
+            else:
+                changed = db.upsert_doc(doc, chunks, linked)
             counts["changed"] += changed
             if changed and doc["level"] not in counts["levels_changed"]:
                 counts["levels_changed"].append(doc["level"])
@@ -345,6 +412,9 @@ def ingest(args, cfg, *, notes=None, classifier=None, resolver=None) -> dict:
                 store.delete_doc(db, key)
         if partition["flagged"]:
             counts["flagged"].append({"source": note.source, "why": partition.get("failure")})
+        if (partition.get("verification") or {}).get("failure"):
+            counts["flagged"].append({"source": note.source,
+                                      "why": partition["verification"]["failure"], "stage": "verification"})
         # Coverage stores offsets and exact text, not merely a model assertion.
         store.set_meta(db, coverage_key(note.source), store.json_text(
             {"version": note_parts.VERSION, "sha": note.sha, "fingerprint": coverage[note.source],
@@ -353,7 +423,13 @@ def ingest(args, cfg, *, notes=None, classifier=None, resolver=None) -> dict:
     present = {refs.note_ref(note.source, part) for note in notes for part in ("dan", "summary")}
     for row in db.execute("SELECT key FROM docs WHERE substr(key,1,9)='app-note:'").fetchall():
         if row[0] not in present:
-            store.delete_doc(db, row[0])
+            if row[0].endswith("#dan"):
+                migrated(remove_doc(db, row[0], report_revoked=True))
+            else:
+                store.delete_doc(db, row[0])
+    if counts["migration"]["copies_rebuilt"]:
+        edges.copy_of(db)
+    counts["after"] = inventory(db)
     store.set_meta(db, "app_notes_scan_at", int(time.time() * 1000))
     store.set_meta(db, "app_notes_last", store.json_text(counts))
     db.commit()
