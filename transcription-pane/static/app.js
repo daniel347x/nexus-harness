@@ -250,7 +250,7 @@ const state = {
   claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
-  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null,
+  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null, choiceEpoch: 0,
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
   managerMove: null,
@@ -609,15 +609,15 @@ async function blockClaudeTarget(error) {
 //   id=opc-pane@recoverClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only. It returns early while a Manager choice is pending, so no restoration runs below the pending choice.,
+//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only. A pending choice prevents recovery; a choice recorded during any recovery read ends it quietly, even after withdrawal.,
 // ]
 async function recoverClaudeTarget() {
   const hint = state.claudeTargetHint || state.claudeTarget;
   if (state.claudeRecovering || state.pendingTarget || state.targetValidationAbort || state.sending || state.refineAbort || state.claudeControlSending ||
       state.backend !== 'claude' || hint?.source !== 'host' || hint.role !== 'Manager') return;
   state.claudeRecovering = true;
-  const revision = state.targetRevision, recovery = state.claudeRecoveryRevision;
-  const current = () => state.backend === 'claude' && revision === state.targetRevision && recovery === state.claudeRecoveryRevision;
+  const revision = state.targetRevision, recovery = state.claudeRecoveryRevision, epoch = state.choiceEpoch;
+  const current = () => state.backend === 'claude' && revision === state.targetRevision && recovery === state.claudeRecoveryRevision && state.choiceEpoch === epoch;
   try {
     const row = await currentManagerRow(hint,current);
     if (!current()) return;
@@ -660,12 +660,12 @@ function refineTargetLost(frozen, error) {
 //   id=opc-pane@reselectCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched. A superseded reselect ends quietly, with no target block or status line.,
+//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched. A choice recorded anywhere during reselect, including inventory or authority reads, ends it quietly with no target block or status line, even after withdrawal.,
 // ]
 async function reselectCurrentManager() {
   if ((!state.claudeReselect && !state.claudeSuccessor) || state.sending || state.refineAbort || state.claudeControlSending) return;
-  const hint = state.claudeSuccessor || state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision;
-  const current = () => state.backend === 'claude' && state.targetRevision === revision && state.claudeRecoveryRevision === recovery;
+  const hint = state.claudeSuccessor || state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision, epoch = state.choiceEpoch;
+  const current = () => state.backend === 'claude' && state.targetRevision === revision && state.claudeRecoveryRevision === recovery && state.choiceEpoch === epoch;
   try {
     const row = await currentManagerRow(hint,current);
     if (!current()) return;
@@ -685,11 +685,11 @@ async function reselectCurrentManager() {
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys. A validation below the pending Manager choice is discarded as superseded, never blocks or writes a status, and publishing authority clears only the choice the call began under.,
+//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys. The captured choice and its epoch discard superseded validations even after withdrawal; publishing authority clears only the choice the call began under.,
 // ]
 async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
-  const choice = state.pendingTarget, mine = {backend:'claude', targetRef: ref};
-  const belongs = () => state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
+  const choice = state.pendingTarget, epoch = state.choiceEpoch, mine = {backend:'claude', targetRef: ref};
+  const belongs = () => state.choiceEpoch === epoch && state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
   if (!belongs()) throw supersededError();
   if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
   state.targetValidationAbort?.abort();
@@ -749,7 +749,7 @@ function revokeManagerAuthority() {
 //   id=opc-pane@opcTargetIntent,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The sessions frame's synchronous Manager-choice bridge: validates the caller's clientId, selectionRevision and backend-qualified target, records the one pending choice in memory and retires the previous Manager's Send authority when the choice differs (or withdraws the failed choice); never fetches, stores, ACKs, changes targetRevision or grants authority.,
+//   comment=The sessions frame's synchronous Manager-choice bridge: validates the caller's clientId, selectionRevision and backend-qualified target, records or withdraws the one pending choice in memory and advances its epoch so earlier validation or restoration stays superseded after withdrawal. A different choice retires the previous Manager's Send authority; never fetches, stores, ACKs, changes targetRevision or grants authority.,
 // ]
 function opcTargetIntent(intent) {
   const {clientId, selectionRevision, target} = intent && typeof intent === 'object' ? intent : {};
@@ -761,13 +761,15 @@ function opcTargetIntent(intent) {
     if (target === null) {
       if (!pending || pending.clientId !== clientId || pending.selectionRevision !== selectionRevision) return false;
       pending.failed = 'Target not applied: the selected Manager did not validate';
-      state.pendingTarget = null; state.nativeTargetStatus = pending.failed; renderTarget();
+      state.pendingTarget = null; state.choiceEpoch += 1;
+      state.nativeTargetStatus = pending.failed; renderTarget();
       return true;
     }
     const recorded = target && typeof target === 'object' ? (target.backend === 'claude' && targetRefValid(target.targetRef) ? {backend:'claude', targetRef:target.targetRef} :
       target.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(target.sessionId || '') ? {backend:'opencode', sessionId:target.sessionId} : null) : null;
     if (!recorded) return false;
     state.pendingTarget = {clientId, selectionRevision, target:recorded, failed:null, retry:null};
+    state.choiceEpoch += 1;
     const authority = state.ocManagerTarget ? {backend:'opencode', sessionId:state.ocManagerTarget.sessionId} :
       state.claudeTarget ? {backend:'claude', targetRef:state.claudeTarget.targetRef} : null;
     if (!sameIntent(authority, recorded)) revokeManagerAuthority();
@@ -1864,11 +1866,11 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, returning an older native launch's unsent opening to a draft before clearing its watch. A validation below the pending Manager choice is discarded as superseded, never blocks or writes a status, and publishing authority clears only the choice the call began under.,
+//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, returning an older native launch's unsent opening to a draft before clearing its watch. The captured choice and its epoch discard superseded validations even after withdrawal; publishing authority clears only the choice the call began under.,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null) {
-  const choice=state.pendingTarget, mine={backend:'opencode', sessionId:sid};
-  const belongs=()=>state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
+  const choice=state.pendingTarget, epoch=state.choiceEpoch, mine={backend:'opencode', sessionId:sid};
+  const belongs=()=>state.choiceEpoch === epoch && state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
   if(!belongs()) throw supersededError();
   if (expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
   state.targetValidationAbort?.abort();
