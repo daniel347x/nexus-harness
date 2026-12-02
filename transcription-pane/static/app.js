@@ -250,7 +250,7 @@ const state = {
   claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
-  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
+  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null,
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
   managerMove: null,
@@ -609,11 +609,11 @@ async function blockClaudeTarget(error) {
 //   id=opc-pane@recoverClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only.,
+//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only. It returns early while a Manager choice is pending, so no restoration runs below the pending choice.,
 // ]
 async function recoverClaudeTarget() {
   const hint = state.claudeTargetHint || state.claudeTarget;
-  if (state.claudeRecovering || state.targetValidationAbort || state.sending || state.refineAbort || state.claudeControlSending ||
+  if (state.claudeRecovering || state.pendingTarget || state.targetValidationAbort || state.sending || state.refineAbort || state.claudeControlSending ||
       state.backend !== 'claude' || hint?.source !== 'host' || hint.role !== 'Manager') return;
   state.claudeRecovering = true;
   const revision = state.targetRevision, recovery = state.claudeRecoveryRevision;
@@ -660,7 +660,7 @@ function refineTargetLost(frozen, error) {
 //   id=opc-pane@reselectCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched.,
+//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched. A superseded reselect ends quietly, with no target block or status line.,
 // ]
 async function reselectCurrentManager() {
   if ((!state.claudeReselect && !state.claudeSuccessor) || state.sending || state.refineAbort || state.claudeControlSending) return;
@@ -678,16 +678,19 @@ async function reselectCurrentManager() {
     if (!selectable || target.executionId !== hint.executionId || target.generation !== row.generation) throw new Error('Manager identity changed during reselect; not applied');
     await acceptClaudeTarget(target.targetRef,revision,current);
     status(isClaudeManager(target) ? 'Current Manager reselected here · generation '+target.generation+' · draft retained' : state.nativeTargetStatus,isClaudeManager(target) ? 'ok' : 'info');
-  } catch (e) { if (current()) await blockClaudeTarget(e); }
+  } catch (e) { if (!e?.superseded && current()) await blockClaudeTarget(e); }
 }
 
 // @beacon[
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys.,
+//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys. A validation below the pending Manager choice is discarded as superseded, never blocks or writes a status, and publishing authority clears only the choice the call began under.,
 // ]
 async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
+  const choice = state.pendingTarget, mine = {backend:'claude', targetRef: ref};
+  const belongs = () => state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
+  if (!belongs()) throw supersededError();
   if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
   state.targetValidationAbort?.abort();
   const generation = ++state.targetValidation, ctrl = new AbortController();
@@ -695,12 +698,15 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
   renderTarget();
   const timeout = setTimeout(() => ctrl.abort(), 12000);
   try {
-    const target = await fetchClaudeTarget(ref, ctrl.signal);
+    let target;
+    try { target = await fetchClaudeTarget(ref, ctrl.signal); }
+    catch (e) { if (!belongs() || generation !== state.targetValidation) throw supersededError(); throw e; }
+    if (!belongs()) throw supersededError();
     if (revalidate && state.claudeTargetHint?.source === 'host' && !hostSessionMatches(target,state.claudeTargetHint)) {
       throw new Error('host session generation/role/capabilities changed; reselect current Manager');
     }
     if (ctrl.signal.aborted || generation !== state.targetValidation || expectedRevision !== state.targetRevision || !currentAction()) {
-      throw new Error('newer target action won; not applied');
+      const e = new Error('newer target action won; not applied'); e.superseded = true; throw e;
     }
     if (!revalidate) {
       // Write both keys before publishing authority. No saved binding or arm.
@@ -715,6 +721,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       invalidateTarget(); state.backend = 'claude'; state.target = null;
     }
     state.ocManagerTarget = null; state.ocManager = null; state.ocManagerCatalog = null;
+    if (choice && state.pendingTarget === choice) state.pendingTarget = null;
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
     state.claudeTargetError = null; state.claudeReselect = null; state.claudeSuccessor = null; state.claudeRecoveryRevision++;
     selectClaudeJournals(target);
@@ -737,6 +744,44 @@ function revokeManagerAuthority() {
   state.claudeReselect = null; state.claudeSuccessor = null; state.claudeTargetError = null; state.claudeRecoveryRevision++;
   state.nativeTargetStatus = 'Selecting · Send waits until the newly selected Manager is confirmed';
   renderTarget();
+}
+// @beacon[
+//   id=opc-pane@opcTargetIntent,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The sessions frame's synchronous Manager-choice bridge: validates the caller's clientId, selectionRevision and backend-qualified target, records the one pending choice in memory and retires the previous Manager's Send authority when the choice differs (or withdraws the failed choice); never fetches, stores, ACKs, changes targetRevision or grants authority.,
+// ]
+function opcTargetIntent(intent) {
+  const {clientId, selectionRevision, target} = intent && typeof intent === 'object' ? intent : {};
+  try {
+    if (typeof clientId !== 'string' || !clientId || clientId.length > 128 ||
+        !Number.isSafeInteger(selectionRevision) || selectionRevision < 1) return false;
+    const pending = state.pendingTarget;
+    if (pending && pending.clientId === clientId && pending.selectionRevision !== null && pending.selectionRevision > selectionRevision) return false;
+    if (target === null) {
+      if (!pending || pending.clientId !== clientId || pending.selectionRevision !== selectionRevision) return false;
+      pending.failed = 'Target not applied: the selected Manager did not validate';
+      state.pendingTarget = null; state.nativeTargetStatus = pending.failed; renderTarget();
+      return true;
+    }
+    const recorded = target && typeof target === 'object' ? (target.backend === 'claude' && targetRefValid(target.targetRef) ? {backend:'claude', targetRef:target.targetRef} :
+      target.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(target.sessionId || '') ? {backend:'opencode', sessionId:target.sessionId} : null) : null;
+    if (!recorded) return false;
+    state.pendingTarget = {clientId, selectionRevision, target:recorded, failed:null, retry:null};
+    const authority = state.ocManagerTarget ? {backend:'opencode', sessionId:state.ocManagerTarget.sessionId} :
+      state.claudeTarget ? {backend:'claude', targetRef:state.claudeTarget.targetRef} : null;
+    if (!sameIntent(authority, recorded)) revokeManagerAuthority();
+    renderTarget();
+    return true;
+  } catch (_) { return false; }
+}
+globalThis.opcTargetIntent = opcTargetIntent;
+function sameIntent(a, b) {
+  return !!a && !!b && a.backend === b.backend &&
+    (a.backend === 'opencode' ? a.sessionId === b.sessionId : a.targetRef === b.targetRef);
+}
+function supersededError() {
+  const e = new Error('a newer Manager choice won; not applied'); e.superseded = true; return e;
 }
 async function handleTargetMessage(event) {
   const m = event.data;
@@ -786,6 +831,7 @@ async function handleTargetMessage(event) {
     } else status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
     ack(true, state.nativeTargetStatus);
   } catch (e) {
+    if (e?.superseded) return ack(false, e.message);
     if (m.automatic && m.backend !== 'opencode' && current()) {
       state.claudePendingSelection = {ref:m.targetRef,revision:m.targetRevision,current,ack};
       state.nativeTargetStatus = 'Connecting · checking the selected Manager again; draft retained';
@@ -816,7 +862,7 @@ async function initializeTargetState() {
       // Stored labels/binding never become live authority, even before the await.
       await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
     }
-  } catch (e) { await blockClaudeTarget(e); await recoverClaudeTarget(); }
+  } catch (e) { if (e?.superseded) { /* discarded: a newer choice owns the target */ } else { await blockClaudeTarget(e); await recoverClaudeTarget(); } }
   restoreLaunch();
   renderTarget();
 }
@@ -1818,17 +1864,23 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, returning an older native launch's unsent opening to a draft before clearing its watch.,
+//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, returning an older native launch's unsent opening to a draft before clearing its watch. A validation below the pending Manager choice is discarded as superseded, never blocks or writes a status, and publishing authority clears only the choice the call began under.,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null) {
+  const choice=state.pendingTarget, mine={backend:'opencode', sessionId:sid};
+  const belongs=()=>state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
+  if(!belongs()) throw supersededError();
   if (expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
   state.targetValidationAbort?.abort();
   const ctrl=new AbortController(), validation=++state.targetValidation;
   state.targetValidationAbort=ctrl; renderTarget();
   try {
-    const data=await openCodeManagerApi().validate(sid,ctrl.signal);
+    let data;
+    try { data=await openCodeManagerApi().validate(sid,ctrl.signal); }
+    catch(e) { if(!belongs() || validation !== state.targetValidation) throw supersededError(); throw e; }
+    if(!belongs()) throw supersededError();
     if (saved && !openCodeManagerApi().same(saved,data.target)) throw new Error('Saved OpenCode Manager witness changed; select it deliberately');
-    if (ctrl.signal.aborted || validation !== state.targetValidation || expectedRevision !== state.targetRevision || !current()) throw new Error('newer target action won; not applied');
+    if (ctrl.signal.aborted || validation !== state.targetValidation || expectedRevision !== state.targetRevision || !current()) { const e=new Error('newer target action won; not applied'); e.superseded=true; throw e; }
     if (!revalidate) {
       ls.set(K.managerTarget,JSON.stringify({backend:'opencode',target:data.target,selection:crypto.randomUUID()}));
       ls.set(K.backend,'claude'); invalidateTarget(); state.backend='claude'; state.target=null;
@@ -1837,6 +1889,7 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
         state.claudeLaunch=null; saveLaunch(null);
       } // explicit runtime selection wins over an older native launch
     }
+    if (choice && state.pendingTarget === choice) state.pendingTarget = null;
     state.ocManagerTarget=data.target; state.ocManager=data; state.ocManagerError=null; state.ocManagerCatalog=null;
     state.claudePendingSelection=null; state.claudeTargetError=null;
     state.nativeTargetStatus='Ready: sending directly to OpenCode Manager '+data.title;
@@ -2230,7 +2283,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once through shared recent choices then adopts that exact session unless a newer selection won; never repeats create. Missing pane receipts retire observation with creation unknown and return the opening once; adoption uses the one Send route.,
+//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once through shared recent choices then adopts that exact session unless a newer selection won; never repeats create. Missing pane receipts retire observation with creation unknown and return the opening once; adoption uses the one Send route. A superseded adoption writes no status line; the next poll settles the newer choice.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -2272,7 +2325,7 @@ async function adoptOpenCodeLaunch(given=null) {
     status('OpenCode Manager '+record.intent.name+' created and selected · '+(opening ? 'sending its first message' : 'no opening turn')+'; your draft is kept','ok');
     if (opening) void sendOpeningOpenCode(record.nativeId,opening);
   }
-  } catch (e) { newManagerStatus('OpenCode launch observation: '+e.message+' · no intent repeated',true); }
+  } catch (e) { if (!e?.superseded) newManagerStatus('OpenCode launch observation: '+e.message+' · no intent repeated',true); }
   finally { state.ocAdopting=false; }
 }
 // @beacon[
