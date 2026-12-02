@@ -175,7 +175,8 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const page=html.replace('<script>',()=>'<script>'+mock.replace(/<\/script/gi,'<\\/script')+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|boom|desk-history|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="'+S+f+'"');
+      // Keep every additive View loader on the fixture origin, including the shared question editor's dependencies.
+      .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,f)=>a+'="'+S+f+'"');
     loadView=async frame=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;const w=frame.contentWindow;await until(()=>w.opcGlimpseView?.state,'View started');return w;};
     vw=await loadView(document.getElementById('m-glimpse-frame'));vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);
     VD=sel=>vd.querySelector('#g-desk '+sel);VDA=sel=>[...vd.querySelectorAll('#g-desk '+sel)];
