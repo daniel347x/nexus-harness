@@ -868,6 +868,62 @@ def wait_mapping(code: int, *, text: str = "", unknown_since: float | None = Non
     return Check("W", "stop", "crashed", text or f"Seat wait returned exit {code}")
 
 
+START_ROWS = {"step-up implementer": "IMPL.step_up", "finder": "AUDIT_IMPL.findings",
+              "adjudicator": "AUDIT_IMPL.adjudicator", "piece checker": "AUDIT_IMPL.piece_check"}
+"""The seat row each relay role starts on (start_leg); the same map names a retained start's row in its detail."""
+
+
+# @beacon[
+#   id=oc-relay@classify_found_start,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=One decision for a session a relay start or resume finds on its socket: adopt only on the first-input owner's own receipt (oc_seat.finish_first_input sent or delivered/pending/acknowledged/accepted), or — after its SystemExit — on the read-only witness's accepted-input reading; an uncertain or withheld receipt, any other state, or any owner error retains the session for the one crashed stop. Calls the entry at most once; the call site records the answer and adopts or stops.,
+# ]
+def classify_found_start(runtime: Runtime, sid: str) -> dict:
+    """Decide a found session's start through the first-input owner → {"adopt", "answer", "witness"}. `answer` is
+    the entry's dict, or {"error": ‹type name›, "text": ‹str(exc)›} when it raised; `witness` is the read-only
+    accepted-input reading, taken only after the entry raised SystemExit (the owner refused to finish, but an
+    input — one sent by hand included — may be demonstrably there). An `uncertain` or `withheld` receipt never
+    adopts; `sent`, or a delivered/pending/acknowledged/accepted state, adopts; any other state retains; a
+    SystemExit adopts only on a present witness; any owner error retains without the witness and is never read as
+    proof that nothing arrived. Never touches the store and never calls the entry twice; each call site records
+    the answer in the leg's or run's state and then either adopts through its existing code or stops once."""
+    import oc_backend
+    try:
+        answer = runtime.finish_first_input(sid)
+    except SystemExit as exc:
+        witness = runtime.first_input_witness(sid)
+        return {"adopt": bool(witness.get("present")), "answer": {"error": "SystemExit", "text": str(exc)},
+                "witness": witness}
+    except oc_backend.SeatError as exc:
+        return {"adopt": False, "answer": {"error": "SeatError", "text": str(exc)}, "witness": None}
+    except Exception as exc:  # noqa: BLE001 — OpenCodeError, OSError (URLError, timeouts), any other failure
+        return {"adopt": False, "answer": {"error": type(exc).__name__, "text": str(exc)}, "witness": None}
+    state = str(answer.get("state") or "")
+    adopt = state not in ("uncertain", "withheld") and bool(answer.get("sent") or state in
+                                                            ("delivered", "pending", "acknowledged", "accepted"))
+    return {"adopt": adopt, "answer": answer, "witness": None}
+
+
+def first_input_stop_detail(sid: str, socket: str, role: str, agent: str | None,
+                            answer: dict, witness: dict | None) -> str:
+    """One fact per line for a retained found start (the `crashed` stop's detail): the session and backend, the
+    socket, the role, row and agent, the owner's answer or error, the witness reading if any, the two standing
+    facts (nothing was sent by the relay; resume calls the entry again on this same session), and — for an error —
+    that whether an earlier input reached the session is not known."""
+    lines = [f"session {sid} ({'claude' if sid.startswith('cc-') else 'opencode'}) on socket {socket}",
+             f"role {role}, row {START_ROWS.get(role, 'IMPL.primary')}, agent {agent}"]
+    if "error" in answer:
+        lines.append(f"the first-input owner raised {answer['error']}: {answer['text']}")
+        lines.append("whether an earlier input reached the session is not known")
+    else:
+        lines.append(f"the first-input owner answered {json.dumps(answer, ensure_ascii=False)}")
+    lines.append(f"witness: {witness['read'] if witness else 'not read (the owner answered)'}")
+    lines.append("the relay sent nothing itself and started no session")
+    lines.append("resume calls the entry again on this same session")
+    return "\n".join(lines)
+
+
 def opencode_stall(session: dict, messages: list[dict], active: dict, shells: list[dict],
                    *, now: float, minutes: float) -> dict:
     """W2's four OpenCode conditions; public message clocks are milliseconds."""
@@ -1693,9 +1749,7 @@ class Runtime:
     def start_leg(self, agent, socket, program, role) -> str:
         import oc_seat
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay",
-                                   row={"step-up implementer": "IMPL.step_up", "finder": "AUDIT_IMPL.findings",
-                                        "adjudicator": "AUDIT_IMPL.adjudicator",
-                                        "piece checker": "AUDIT_IMPL.piece_check"}.get(role, "IMPL.primary"))
+                                   row=START_ROWS.get(role, "IMPL.primary"))
 
     def find_session(self, socket) -> Evidence:
         import oc_seat
@@ -1711,6 +1765,49 @@ class Runtime:
             return known(newest.get("execution_id") or newest.get("id"))
         except Exception as exc:
             return Evidence("unknown", detail=f"Session lookup failed: {exc}")
+
+    def finish_first_input(self, sid) -> dict:
+        """The first-input owner's entry, its output captured and dropped, its exceptions passed through."""
+        import oc_seat
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            return oc_seat.finish_first_input(sid)
+
+    def first_input_witness(self, sid) -> dict:
+        """Read-only: does this session already hold an accepted input? → {"present", "id", "read"}. It never
+        sends and never raises; a failed read is `present: False`. OpenCode: accepted-input evidence only — an
+        inbox item or a history user message whose top-level id is a msg_ string (an inbox holds only admitted
+        prompts; being busy alone is no evidence). Claude: a recorded input (last_input_uuid, or a pending one)
+        while the adapter's phase reads running, waiting, recovering or done — an attention, unknown or starting
+        phase is not evidence."""
+        import oc_seat
+        try:
+            if sid.startswith("cc-"):
+                st = oc_seat.oc_claude.status(sid)
+                record = st.get("record") or {}
+                held = st.get("last_input_uuid") or record.get("last_input_uuid")
+                pending = record.get("pending_message_uuids") or []
+                mid = held or (pending[0] if isinstance(pending, list) and pending else None)
+                if (held or pending) and st.get("phase") in ("running", "waiting", "recovering", "done"):
+                    return {"present": True, "id": mid,
+                            "read": f"claude status: phase {st.get('phase')}, input {mid} accepted"}
+                return {"present": False, "id": None,
+                        "read": f"claude status: phase {st.get('phase')}, no accepted input"}
+            import oc_client
+            inbox = oc_seat.oc_inbox(sid)
+            for item in inbox if isinstance(inbox, list) else []:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].startswith("msg_"):
+                    return {"present": True, "id": item["id"], "read": f"opencode inbox holds {item['id']}"}
+            messages = oc_seat.oc_messages(sid)
+            for message in messages if isinstance(messages, list) else []:
+                if (isinstance(message, dict) and isinstance(message.get("id"), str)
+                        and message["id"].startswith("msg_") and oc_client.msg_type(message) == "user"):
+                    return {"present": True, "id": message["id"],
+                            "read": f"opencode history holds {message['id']}"}
+            return {"present": False, "id": None, "read": "no accepted input in the session's inbox or history"}
+        except Exception as exc:  # noqa: BLE001 — a witness read never raises and never sends
+            why = str(exc).splitlines()[0][:160] if str(exc) else "read failed"
+            return {"present": False, "id": None, "read": f"{type(exc).__name__}: {why}"}
 
     def wait_leg(self, sid) -> tuple[int, str]:
         import oc_seat
@@ -3009,7 +3106,10 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
 
 
 def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
-    """The existing start and wait adapters, with row W only and no new deadline."""
+    """The existing start and wait adapters, with row W only and no new deadline; a session found for a starting
+    or refused run is finished and adopted only through the first-input owner (classify_found_start), else
+    retained with one crashed stop, and a start that fails after its session existed is that session's recovery,
+    not a fresh start."""
     import oc_backend
     while True:
         state = store.read()
@@ -3028,8 +3128,22 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                     return finish(store, runtime, mapped.reason, mapped.detail)
                 time.sleep(1)
                 continue
-            run["session"] = found.value
-            if not run["session"]:
+            if found.value:
+                verdict = classify_found_start(runtime, found.value)
+                run["first_input"] = {"session": found.value, "answer": verdict["answer"],
+                                      "witness": verdict["witness"], "retained": not verdict["adopt"],
+                                      "at": utc_now()}
+                if verdict["adopt"]:
+                    run["session"] = found.value
+                else:
+                    run["phase"] = "starting"
+                    store.update(lambda current: current.update(audit_progress=progress))
+                    return finish(store, runtime, "crashed",
+                                  first_input_stop_detail(found.value, state["audit_sockets"][role], role,
+                                                          run.get("agent"), verdict["answer"],
+                                                          verdict["witness"]))
+            else:
+                run["session"] = None
                 run["phase"] = "prepared"
         if not run["session"]:
             # Read the cast at this start's intent, just as the leg owner does.
@@ -3046,9 +3160,47 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                     run["session"] = runtime.start_leg(run["agent"], state["audit_sockets"][role], state["program"], role)
             except (SystemExit, oc_backend.SeatError) as exc:
-                run.update(phase="refused", detail=output.getvalue() + str(exc))
-                store.update(lambda current: current.update(audit_progress=progress))
-                return finish(store, runtime, "start_refused", run["detail"])
+                run["detail"] = output.getvalue() + str(exc)
+                # A failure after its session existed is that session's recovery, never a fresh start: find the
+                # session, finish its recorded first message through the owner, and adopt or retain. An unknown
+                # outcome observes in place under the existing bound; a readable empty socket after a definite
+                # refusal is the pre-creation refusal it always was.
+                adopted = False
+                while True:
+                    found = runtime.find_session(state["audit_sockets"][role])
+                    empty = found.status != "unknown" and not found.value
+                    unknown = found.status == "unknown" or (isinstance(exc, oc_backend.SeatError)
+                                                            and exc.exit_code == oc_backend.EXIT_UNKNOWN and empty)
+                    if unknown:
+                        mapped = wait_mapping(5, text=run["detail"], now=time.time(),
+                                              unknown_since=run.get("unknown_since"),
+                                              unknown_minutes=state["options"]["unknown_minutes"])
+                        run["unknown_since"] = (mapped.data or {}).get("unknown_since", run.get("unknown_since"))
+                        store.update(lambda current: current.update(audit_progress=progress))
+                        if mapped.status == "stop":
+                            return finish(store, runtime, mapped.reason, mapped.detail)
+                        time.sleep(1)
+                        continue
+                    if empty:
+                        break                            # proved pre-creation refusal: the refused path below
+                    verdict = classify_found_start(runtime, found.value)
+                    run["first_input"] = {"session": found.value, "answer": verdict["answer"],
+                                          "witness": verdict["witness"], "retained": not verdict["adopt"],
+                                          "at": utc_now()}
+                    if verdict["adopt"]:
+                        run["session"] = found.value     # the lines after the try persist and wait, as today
+                        adopted = True
+                        break
+                    run["phase"] = "starting"
+                    store.update(lambda current: current.update(audit_progress=progress))
+                    return finish(store, runtime, "crashed",
+                                  first_input_stop_detail(found.value, state["audit_sockets"][role], role,
+                                                          run.get("agent"), verdict["answer"],
+                                                          verdict["witness"]))
+                if not adopted:
+                    run["phase"] = "refused"
+                    store.update(lambda current: current.update(audit_progress=progress))
+                    return finish(store, runtime, "start_refused", run["detail"])
             run["phase"] = "running"
             store.update(lambda current: current.update(audit_progress=progress))
         code, text = runtime.wait_leg(run["session"])
@@ -3298,10 +3450,13 @@ def leg_agents(cast: dict, role: str) -> list[str]:
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted.,
+#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted; a start that fails after its session existed is that session's recovery — finished and adopted through the first-input owner, retained with one crashed stop, or observed in place while the outcome is unknown — never the next agent's start.,
 # ]
 def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
-    """Step-down and step-up legs each try their own ordered list."""
+    """Step-down and step-up legs each try their own ordered list. A start that fails after its session existed
+    is that session's recovery, not the next agent's start: the created session is finished and adopted through
+    the first-input owner, retained with one crashed stop, or — while the outcome is unknown — observed in place
+    under the existing bound. Only a proved pre-creation refusal moves to the next agent, as before."""
     import oc_backend
     while True:
         state = store.read()
@@ -3340,8 +3495,52 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
                 leg["session"] = runtime.start_leg(leg["agent"], leg["socket"], state["program"], role)
         except (SystemExit, oc_backend.SeatError) as exc:
             leg["start_error"] = output.getvalue() + str(exc)
+            exit_code = getattr(exc, "exit_code", getattr(exc, "code", None))
+            # Keep the failure text and nothing else yet: a failure after its session existed is that session's
+            # recovery, never a fresh start. Unknown observes in place under the existing bound; a readable
+            # empty socket after a definite refusal is the pre-creation refusal it always was.
+            adopted = False
+            while True:
+                found = runtime.find_session(leg["socket"])
+                empty = found.status != "unknown" and not found.value
+                unknown = found.status == "unknown" or (isinstance(exc, oc_backend.SeatError)
+                                                        and exc.exit_code == oc_backend.EXIT_UNKNOWN and empty)
+                if unknown:
+                    mapped = wait_mapping(5, text=leg["start_error"], now=time.time(),
+                                          unknown_since=leg.get("unknown_since"),
+                                          unknown_minutes=state["options"]["unknown_minutes"])
+                    leg["unknown_since"] = (mapped.data or {}).get("unknown_since", leg.get("unknown_since"))
+                    leg["checks"] = [mapped.record()]
+                    if mapped.status != "stop":
+                        save_leg(store, leg)
+                        time.sleep(1)
+                        continue
+                    leg["attempts"][-1].update(detail=leg["start_error"], exit_code=exit_code)
+                    save_leg(store, leg)
+                    return finish(store, runtime, mapped.reason, mapped.detail)
+                prior = {s for s in (a.get("session") for a in leg.get("attempts", [])) if s} | set(
+                    leg.get("own_sessions", []))
+                if empty or (found.value and found.value in prior):
+                    break                                # proved pre-creation refusal: the refused path below
+                verdict = classify_found_start(runtime, found.value)
+                if verdict["adopt"]:
+                    leg["session"] = found.value         # the success path's assignments, run here instead
+                    leg["first_input"] = {"session": found.value, "answer": verdict["answer"],
+                                          "witness": verdict["witness"], "retained": False, "at": utc_now()}
+                    leg["attempts"][-1].update(session=found.value, status="running",
+                                               start_error=leg["start_error"])
+                    leg.setdefault("own_sessions", []).append(found.value)
+                    save_leg(store, leg)
+                    return None                          # agent_index does not move
+                leg["attempts"][-1].update(detail=leg["start_error"], exit_code=exit_code)
+                leg["first_input"] = {"session": found.value, "answer": verdict["answer"],
+                                      "witness": verdict["witness"], "retained": True, "at": utc_now()}
+                save_leg(store, leg)
+                return finish(store, runtime, "crashed",
+                              first_input_stop_detail(found.value, leg["socket"], role, leg.get("agent"),
+                                                      verdict["answer"], verdict["witness"]))
             leg["attempts"][-1].update(status="start_refused", detail=leg["start_error"],
-                                      exit_code=getattr(exc, "exit_code", getattr(exc, "code", None)), end=utc_now())
+                                       exit_code=exit_code, end=utc_now())
             leg["agent_index"] = index + 1
             save_leg(store, leg)
             continue
@@ -3445,10 +3644,12 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate, recording the credit on the retained evaluation entry; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken.,
+#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate, recording the credit on the retained evaluation entry; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken; a session found for a starting leg is adopted only through the first-input owner's own confirmation, else retained with one crashed stop.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
-    """Own leg starts, landed evaluations, same-seat repairs and the journaled close."""
+    """Own leg starts, landed evaluations, same-seat repairs and the journaled close. A session found for a
+    starting leg is adopted only through the first-input owner (classify_found_start), else retained with one
+    crashed stop."""
     runtime = runtime or Runtime()
     import oc_backend
     with store.locked() as lock:
@@ -3496,7 +3697,25 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                             return finish(store, runtime, mapped.reason, mapped.detail)
                         time.sleep(1)
                         continue
-                    leg["session"] = found.value
+                    prior = {s for s in (a.get("session") for a in leg.get("attempts", [])) if s} | set(
+                        leg.get("own_sessions", []))
+                    if found.value and found.value not in prior:
+                        # A session this start created: finished and adopted through the first-input owner,
+                        # or retained with one crashed stop. One this leg had before is not this start's.
+                        verdict = classify_found_start(runtime, found.value)
+                        leg["first_input"] = {"session": found.value, "answer": verdict["answer"],
+                                              "witness": verdict["witness"], "retained": not verdict["adopt"],
+                                              "at": utc_now()}
+                        if verdict["adopt"]:
+                            leg["session"] = found.value
+                        else:
+                            save_leg(store, leg)
+                            return finish(store, runtime, "crashed",
+                                          first_input_stop_detail(found.value, leg["socket"],
+                                                                  leg["header"]["role"], leg.get("agent"),
+                                                                  verdict["answer"], verdict["witness"]))
+                    else:
+                        leg["session"] = None
                 if not leg["session"]:
                     if (terminal := start_with_fallback(store, runtime, leg)) is not None:
                         return terminal
