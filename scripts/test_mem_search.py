@@ -66,12 +66,18 @@ def test_time_floor_history_and_copy_collapse(db):
     assert history.levels["1"][0]["time_weight"] == 1
 
 
-def test_climb_and_carried_into_and_labelled_json(db):
+def test_climb_and_carried_into_and_labelled_json(db, monkeypatch):
     original = add(db, "h:original#turn", "No shadow. Just bring it live.", session="Manager-Session-351")
     manager = add(db, "wf:manager", "Dan said there should be no shadow.", level=2,
                   meta={"quotes": {"spans": 1, "verified": 1}})
     db.add_edges([{"src": manager["ref"], "rel": "quotes", "dst": original["ref"],
                    "src_level": 2, "dst_level": 1, "how": "verified"}])
+    attach = search.attach_context
+    def with_notice(index, hit, now_ms):
+        enriched = attach(index, hit, now_ms)
+        enriched["newer_than"] = "CLM-20261201-001"
+        return enriched
+    monkeypatch.setattr(search, "attach_context", with_notice)
     answer = search.search(db, search.Query("shadow", levels=[1, 2], no_vectors=True, now_ms=NOW))
     one, two = answer.levels["1"][0], answer.levels["2"][0]
     assert one["carried_into"][0]["ref"] == manager["ref"]
@@ -80,8 +86,12 @@ def test_climb_and_carried_into_and_labelled_json(db):
     for block in wire["levels"].values():
         for hit in block:
             assert hit["label"].startswith("L") and hit["ref"] and hit["date"] and "age_days" in hit
+            assert set(hit) == set(("ref level label class author kind doc seq date event_ts age_days session "
+                "program ap title path text heading answering ranks score time_weight verified quotes_verified "
+                "effective_level state stale copies climbs_to carried_into").split())
     text = search.render_text(answer)
     assert "[L1·said]" in text and "EST" in text and "ref h:original#turn¶0" in text
+    assert "newer than CLM-20261201-001 on this" in text
     assert "meaning ✗ keyword only" in text and "disabled by --no-vectors" in text
 
 

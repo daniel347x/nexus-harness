@@ -285,7 +285,7 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Searches each authority level with protected RRF winners, copy collapse, recency and evidence climbs; exact normalized full-question matches lead their block by the Conductor's acceptance ruling, and live turns remain transient with labelled results.,
+#   comment=Searches each authority level with protected RRF winners, copy collapse, recency and evidence climbs; exact normalized full-question matches lead by the Conductor's ruling, live turns stay transient, and text notices add no fields to locked JSON hits.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Keyword search works even when piece B, its provider, or the live host is absent."""
@@ -413,8 +413,6 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
             rendered = labels.hit_json(enriched, now_ms=now_ms)
             headers[rendered["ref"]] = labels.hit_header(enriched, now_ms=now_ms)
             details[rendered["ref"]] = enriched
-            if enriched.get("newer_than"):
-                rendered["newer_than"] = enriched["newer_than"]
             blocks[str(level)].append(rendered)
     bar_result = None
     if bar is not None:
