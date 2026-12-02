@@ -419,7 +419,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads recent Manager transcripts through History's reducer after an observer host role check, returning only unindexed filtered turns as transient pages; an unavailable host only disables the live footer.,
+#   comment=Reads recent Manager transcripts through History's reducer and host role check; transient Reply context uses its named local or cross-session source and an unavailable host only disables the live footer.,
 # ]
 def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None) -> list[dict]:
     """Read live Manager words without writing them; injectable external seams for tests."""
@@ -456,7 +456,7 @@ def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=
                 continue
             session = by_id.get(eid, {"key": "claude:" + eid, "id": eid,
                                      "chosen_name": record.get("chosen_name") or record.get("title")})
-            for doc in documents(session, reducer(path).turns):
+            for doc in documents(session, reducer(path).turns, lookup=HistoryLookup()):
                 if db.execute("SELECT 1 FROM docs WHERE key=?", (doc["key"],)).fetchone() is None:
                     doc["live"] = True
                     result.append(doc)

@@ -273,6 +273,10 @@ def attach_context(db, hit, now_ms):
         hit["answering"] = row[0] if row else hit.get("answering")
         hit["context_relation"] = hit.get("meta", {}).get("context_relation") or (
             "annotates" if hit.get("kind") == "note" else "mechanical")
+        if hit.get("answering"):
+            wording = ("reply to the named message" if hit["context_relation"] == "explicit" else
+                       "annotated message" if hit["context_relation"] == "annotates" else "the message before his")
+            hit["answering"] = wording + ": " + hit["answering"]
         hit["carried_into"] = carried_into(db, hit)
         targets = [r[0] for r in db.execute("SELECT dst FROM edges WHERE src=? AND rel='mentions'", (hit["ref"],))]
         # Claims are few, and their declared topic/program links plus quoted sessions
@@ -376,6 +380,8 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
             target = edge["dst"] if edge["src"] in scope else edge["src"]
             linked = chunk_by_ref(db, target)
             if linked is None or linked["level"] not in levels or not passes(linked, query, cfg, now_ms):
+                continue
+            if query.exact and not live_keyword_score(linked["text"], query.exact, query.exact):
                 continue
             other = linked["chunk_id"]
             rows.setdefault(other, linked)
@@ -502,10 +508,7 @@ def render_text(answer: Answer) -> str:
             lines.extend("   " + line for line in hit["text"].splitlines())
             extras = []
             if hit.get("answering"):
-                relation = detail.get("context_relation", "mechanical")
-                wording = ("reply to the named message" if relation == "explicit" else
-                           "annotated message" if relation == "annotates" else "the message before his")
-                extras.append(wording + ": " + json.dumps(hit["answering"][:300], ensure_ascii=False))
+                extras.append(hit["answering"][:300])
             for item in detail.get("climbs_to", []):
                 wording = ("related Dan words at" if item.get("via") in (
                     "replies_to", "reply_context", "annotates", "note_summary") else "rests on")

@@ -284,6 +284,9 @@ def test_explicit_reply_links_retrieve_related_words_but_mechanical_links_do_not
     manager_hit = next(h for h in answer.levels["3"] if h["doc"] == assistant["doc_key"])
     assert manager_hit["effective_level"] == 3
     assert manager_hit["climbs_to"][0]["ref"] == explicit["ref"]
+    exact = search.search(db, search.Query("dropdown", levels=[1, 3], exact=["dropdown"],
+                                           no_vectors=True, now_ms=NOW))
+    assert exact.levels["1"] == []
     walked = oc_mem.walk_data(db, mechanical["ref"], depth=1)
     assert walked[0]["label"] == "the message before his"
     assert "answering" not in walked[0]["label"]
@@ -314,3 +317,25 @@ def test_undated_note_keeps_null_dates_and_neutral_recency_in_every_view(db, tmp
     assert shown["hit"]["date"] is None and shown["chunks"][0]["date"] is None
     assert oc_mem.cmd_verify(SimpleNamespace(store=db, quotation=words, source=key, session=None, json=False), {}) == 0
     assert "date unknown" in capsys.readouterr().out
+
+
+def test_json_and_text_call_a_mechanical_predecessor_only_the_message_before_his(db, capsys, monkeypatch):
+    from memory import l1_history, manager_turns
+    session = {"key": "claude:cc-fixture", "chosen_name": "Manager-Session-352"}
+    previous = {"seq": 1, "id": "previous", "role": "assistant", "text": "A different topic from the Manager."}
+    turn = {"seq": 2, "id": "own", "role": "user", "text": "My own new subject is a dropdown.", "ts": NOW}
+    doc = l1_history.make_doc(session, turn, previous)
+    db.upsert_doc(doc, doc["chunks"], doc["edges"])
+    answer = search.search(db, search.Query("dropdown", levels=[1], no_vectors=True, now_ms=NOW))
+    assert answer.levels["1"][0]["answering"].startswith("the message before his: ")
+    assert "answering the Manager" not in search.render_text(answer)
+    monkeypatch.setattr(manager_turns, "history_turns", lambda key: [previous, turn])
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["answering_sources"][0]["relation"] == "the message before his"
+    db.execute("UPDATE chunks SET text='Dan, old generated opening, answering the Manager:' "
+               "WHERE doc_id=? AND seq=0", (db.chunk_by_ref(doc["key"])["doc_id"],))
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
+    legacy = json.loads(capsys.readouterr().out)
+    assert "the message before his:" in legacy["chunks"][0]["text"]
+    assert "answering the Manager:" not in legacy["chunks"][0]["text"]

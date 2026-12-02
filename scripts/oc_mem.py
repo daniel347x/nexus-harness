@@ -327,7 +327,13 @@ def cmd_show(args, cfg):
         return 1
     rows = args.store.execute(store.JOINED + " WHERE c.doc_id=? AND c.seq BETWEEN ? AND ? ORDER BY c.seq",
         (hit["doc_id"], max(0, hit["seq"] - args.around), hit["seq"] + args.around))
-    chunks = [labels.hit_json(store.row_dict(r)) for r in rows]
+    chunks = []
+    for row in rows:
+        chunk = store.row_dict(row)
+        if (hit["level"] == 1 and chunk["class"] == "context" and chunk["seq"] == 0
+                and not hit.get("meta", {}).get("reply_targets")):
+            chunk["text"] = chunk["text"].replace("answering the Manager:", "the message before his:")
+        chunks.append(labels.hit_json(chunk))
     linked = [dict(e) for e in args.store.execute(
         "SELECT * FROM edges WHERE src IN (?,?) OR dst IN (?,?)",
         (hit["ref"], hit["doc_key"], hit["ref"], hit["doc_key"]))]
@@ -346,7 +352,7 @@ def cmd_show(args, cfg):
             row = args.store.chunk_by_ref(target)
             text = original.get("text") or (args.store.doc_text(target) if row else "")
             author = (row or {}).get("author") or (
-                "dan" if original.get("role") == "user" else "manager")
+                "source assistant, not Dan" if original.get("role") == "assistant" else "source author unknown")
             sources.append({"ref": target, "text": text[:6000], "author": author,
                             "relation": edges.relation_label(edge["rel"], edge["how"])})
         answering = "\n\n".join(s["text"] for s in sources if s["text"]) or None

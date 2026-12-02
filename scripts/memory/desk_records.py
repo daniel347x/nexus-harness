@@ -154,9 +154,8 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
     elif level == 4:
         claim_ok = (row.get("state") == "active" and not meta.get("unverified")
                     and not (meta.get("holds_until") and millis(meta["holds_until"]) < now_ms))
-        # Only a claim's quoted words climb, not its agent-written heading.
-        quoted_span = any(quote.check(text, q.get("text", "")) for q in meta.get("quotes", []))
-        effective = 1 if claim_ok and quoted_span and original.found else 4
+        # Declared quote metadata alone is not evidence that Dan said these words.
+        effective = 1 if claim_ok and original.found else 4
     ts = original.turn_ts if original.found and effective == 1 else row["event_ts"]
     undated = (original.turn_ts is None if original.found and effective == 1
                else bool(meta.get("date_unknown")))
