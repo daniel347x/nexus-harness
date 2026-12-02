@@ -1264,8 +1264,22 @@ async def _context(program, runtime):
             "interface": interface, "registry": registry}
 
 
+def _cast_rows(cast):
+    """Read-time rows of the accepted cast forms, without mutating the supplied policy: the
+    canonical list of role rows, a role→row-mapping, or a role→agent-string mapping. Any other
+    non-empty shape yields no rows, so the membership check fails closed on it."""
+    if isinstance(cast, dict):
+        return [row if isinstance(row, dict) else {"role": role, "agent": row} for role, row in cast.items()]
+    if isinstance(cast, list):
+        return [row for row in cast if isinstance(row, dict)]
+    return []
+
+
 def _dispatch_check(dispatch, policy, *, note=None):
-    """Mechanical DISPATCH SCHEMA checks; no prose authority or required-clause judgment."""
+    """Mechanical DISPATCH SCHEMA checks; no prose authority or required-clause judgment.
+    The declared cast is read at run time in its canonical list-of-role-rows form or the
+    accepted role→row and role→agent mapping forms; membership compares the dispatch's own
+    agent against registered row agents only (one agent may legitimately serve several roles)."""
     def check(number, condition, detail):
         _require(condition, f"DISPATCH SCHEMA check {number}: {detail}", code="dispatch_invalid")
     _mapping(dispatch, "dispatch")
@@ -1304,11 +1318,10 @@ def _dispatch_check(dispatch, policy, *, note=None):
     prompt_for = dispatch.get("prompt_for")
     if prompt_for:
         _dispatch_check(prompt_for, policy)
-    cast = policy.get("cast") or {}
+    cast = policy.get("cast")
     if cast:
-        choices = [v for v in cast.values() if isinstance(v, dict) and v.get("agent") == dispatch["agent"]]
-        choices += [v for v in cast.values() if v == dispatch["agent"]]
-        check(1, bool(choices), "The named agent is not in this program's cast.")
+        check(1, any(row.get("agent") == dispatch["agent"] for row in _cast_rows(cast)),
+              "The named agent is not in this program's cast.")
     if note is not None:
         check(15, REMINDER in note, "The dispatch is followed by the unchanged reminder.")
 
