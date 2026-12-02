@@ -2709,7 +2709,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes measured legs, landing holds, orders and acceptance recordings with the pre-screen and audit verdict; format 2 adopts the complete backing detail by payload digest before the decision-first summary.,
+#   comment=Publishes measured legs, landing holds, orders, acceptance recordings and retained piece-check rows with the pre-screen and audit verdict; format 2 adopts the complete backing detail by payload digest before the decision-first summary.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
@@ -2767,13 +2767,15 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
 
     exit, audit, clean, then, series_result; held checks and causes with the
     reopen, hand-up and acceptance rows, the pieces table, judgment lines and
-    totals; series/cast metadata and the pre-screen blind/open pointers; then
-    one logical leg row per source-series leg, with socket, seat/session,
-    landing/credit, head, confidence/flag, measured token/test totals,
-    reached-check statuses and evaluation locators — every evaluation of the
-    leg, not only the latest. A leg row never carries full check data,
-    command output, refresh bodies or complete test inventories: those stay
-    in the backing detail and the canonical evidence.
+    totals; series/cast metadata and the pre-screen blind/open pointers; the
+    retained piece-check rows, with their exact recorded fields and handles,
+    when the state carries them; then one logical leg row per source-series
+    leg, with socket, seat/session, landing/credit, head, confidence/flag,
+    measured token/test totals, reached-check statuses and evaluation
+    locators — every evaluation of the leg, not only the latest. A leg row
+    never carries full check data, command output, refresh bodies or complete
+    test inventories: those stay in the backing detail and the canonical
+    evidence.
     """
     report = detail["series_report"]
     legs = []
@@ -2795,18 +2797,20 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
     audit = dict(report["audit"])
     if state["audit"].get("covered_by"):
         audit["covered_by"] = state["audit"]["covered_by"]
-    return {"series_report": {
-        "exit": report["exit"], "audit": audit, "clean": report["clean"],
-        "then": report["then"], "series_result": report["series_result"],
-        "check_due": report["check_due"], "reopen_orders": report["reopen_orders"],
-        "ordered_hand_ups": report["ordered_hand_ups"],
-        "acceptance_recordings": report["acceptance_recordings"],
-        "pending_hand_up": report["pending_hand_up"], "unstarted_step_ups": report["unstarted_step_ups"],
-        "pieces": report["pieces"],
-        "judgment": report["judgment"], "totals": report["totals"],
-        "series": report["series"], "cast": report["cast"], "prescreen": prescreen,
-        "report": {"handle": detail_handle, "key": detail_key},
-        "legs": legs}}
+    fields = {"exit": report["exit"], "audit": audit, "clean": report["clean"],
+              "then": report["then"], "series_result": report["series_result"],
+              "check_due": report["check_due"], "reopen_orders": report["reopen_orders"],
+              "ordered_hand_ups": report["ordered_hand_ups"],
+              "acceptance_recordings": report["acceptance_recordings"],
+              "pending_hand_up": report["pending_hand_up"], "unstarted_step_ups": report["unstarted_step_ups"],
+              "pieces": report["pieces"],
+              "judgment": report["judgment"], "totals": report["totals"],
+              "series": report["series"], "cast": report["cast"], "prescreen": prescreen,
+              "report": {"handle": detail_handle, "key": detail_key}}
+    if "piece_checks" in report:
+        fields["piece_checks"] = report["piece_checks"]
+    fields["legs"] = legs
+    return {"series_report": fields}
 
 
 def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, outcome: dict,
@@ -3438,7 +3442,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken.,
+#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate, recording the credit on the retained evaluation entry; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken.,
 # ]
 def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
     """Own leg starts, landed evaluations, same-seat repairs and the journaled close."""
@@ -3663,6 +3667,12 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                         "P0", {}, baseline["value"] or {}, state["plan"]["series"]["acceptance_files"],
                         fields.get("credited_head"), after_landing=[leg["leg"], pending_eval["number"]])]
                 pending_eval["credited"] = True
+                # The retained history entry was copied before the credit was
+                # recorded; update it, so the published evaluation pointer
+                # reports the credit the owner just applied.
+                for entry in history:
+                    if entry["number"] == pending_eval["number"]:
+                        entry["credited"] = True
             fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
                 {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
             if facts.status == "available":
@@ -4259,13 +4269,35 @@ def departures_entries(text: str, declared: list) -> tuple[list[str], list]:
     return kept, missing
 
 
+def final_own_departures(note: str) -> dict:
+    """The final own Result's Departures section, bounded as `bounded_departures` bounds it.
+
+    The section is taken only from the leg note's final own `## Result` — the
+    last Result heading outside fences: a Departures heading that sits only in
+    an earlier Result is never used for the final published row. The bound
+    itself is unchanged; the evaluation addendum snapshots keep reading the
+    whole note.
+    """
+    rows = list(heading_rows(note))
+    results = [index for index, level, name in rows if name.casefold() == "result"]
+    if not results:
+        return {"status": "n/a", "detail": "No final own Result is present", "text": None}
+    lines = note.splitlines(keepends=True)
+    return bounded_departures("".join(lines[results[-1]:]))
+
+
 def final_departures_row(record: dict, leg: dict, runtime: Runtime) -> dict:
     """One published departures row per source-series leg: its final own addendum and bounded lines.
 
     A carried or older evaluation's declaration is not a second final
     departure: earlier snapshots stay at their canonical evaluation evidence
-    handles. An unreadable source keeps its unknown and reason; a valid final
-    addendum declaring none with no lines shows that absence explicitly.
+    handles. Every declared entry of the final addendum with no matching
+    id-bearing line is exposed in `missing_lines`, including when there is no
+    Departures section at all. The published `lines` keeps its status, detail
+    and any unknown reason, and any text it carries is exactly the kept
+    entries with their continuations — never unfiltered section prose. An
+    unreadable source keeps its unknown and reason; a valid final addendum
+    declaring none with no lines shows that absence explicitly.
     """
     prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
     evaluations = leg.get("evaluations") or []
@@ -4275,10 +4307,13 @@ def final_departures_row(record: dict, leg: dict, runtime: Runtime) -> dict:
     kept, missing = [], []
     try:
         _, note = runtime.read(leg["socket"])
-        bounded = bounded_departures(note)
-        if bounded["status"] == "available" and bounded["text"]:
-            kept, missing = departures_entries(bounded["text"], declared)
-        lines = bounded
+        bounded = final_own_departures(note)
+        if bounded["status"] == "available":
+            kept, missing = departures_entries(bounded["text"] or "", declared)
+        else:
+            missing = list(declared)
+        lines = {key: bounded[key] for key in ("status", "detail")}
+        lines["text"] = "\n".join(kept) if kept else None
     except Exception as exc:
         lines = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}", "text": None}
     row = {**prefix, "evaluation": final.get("number"),
@@ -4402,6 +4437,21 @@ def located_rows(rows: list, evidence: str, section_name: str) -> list:
             for row in rows]
 
 
+def piece_check_located_rows(rows: list, evidence: str) -> list:
+    """Piece-check rows with each row's locator into the open evidence.
+
+    The locator's key is the row's own stable identity — its series, piece and
+    check, plus the session that distinguishes two attempts on one check.
+    """
+    located = []
+    for row in rows:
+        key = {"series": row.get("series"), "piece": row.get("piece"), "check": row.get("check")}
+        if row.get("session") is not None:
+            key["session"] = row["session"]
+        located.append({**row, "evidence": {"handle": evidence, "section": "piece_checks", "key": key}})
+    return located
+
+
 def evaluation_reference(record: dict, leg: dict, evaluation: dict) -> dict:
     """A reference to one evaluation's canonical body, never a second pasted copy.
 
@@ -4452,8 +4502,11 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
     the done-when trace, the base tests, test integrity and worktree
     availability; its evidence holds those sections complete. The open page
     holds the gate at the cap, what ran, the final-only departures, the
-    process facts and pointers; its evidence holds those complete plus
-    references to every evaluation's canonical body. A lost acknowledgement is
+    process facts, the piece-check applications, repairs, attempts and
+    unresolved causes when the state carries them, and pointers; its evidence
+    holds those complete plus references to every evaluation's canonical
+    body. The piece-check rows are open material only: the blind pages never
+    carry a piece-check row, field or handle. A lost acknowledgement is
     recovered by key and exact staged body, and an identical summary capture is
     adopted, never duplicated.
     """
@@ -4484,6 +4537,8 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
                      if any(row["status"] == "available" for row in final_departures) else "n/a"),
                      "items": final_departures}})
                  + fenced_note({"test_integrity": {"evaluations": evaluation_refs}}))
+    if "piece_checks" in sections:
+        open_body += fenced_note({"piece_checks": sections["piece_checks"]})
     blind_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · blind",
                                            blind_record, blind_body)
     open_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · open",
@@ -4503,12 +4558,16 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
                       "items": located_rows(final_departures, open_evidence, "departures")}})
                   + "\n## Process\n\n" + fenced_note({"process": {"status": sections["process"]["status"],
                                                                    "items": located_rows(sections["process"]["items"],
-                                                                                         open_evidence, "process")}})
-                  + "\n## Pointers\n\n" + fenced_note({"pointers": {
-                      "open_evidence": {"handle": open_evidence, "key": open_key},
-                      "legs": [{"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
-                               for record in records for leg in record["legs"]],
-                      "report": state.get("report")}}))
+                                                                                         open_evidence, "process")}}))
+    if "piece_checks" in sections:
+        open_note += ("\n## Piece checks\n\n" + fenced_note({"piece_checks": {
+            name: piece_check_located_rows(rows, open_evidence)
+            for name, rows in sections["piece_checks"].items()}}))
+    open_note += ("\n## Pointers\n\n" + fenced_note({"pointers": {
+        "open_evidence": {"handle": open_evidence, "key": open_key},
+        "legs": [{"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
+                 for record in records for leg in record["legs"]],
+        "report": state.get("report")}}))
     open_title = f"🔓 Pre-screen · S{state['n']} · open · base {base_value}..head {head_value}"
     open_handle = capture_recovering(runtime, state["series"], open_title, open_note)
     blind_note = (fenced_note({"paths": paths})

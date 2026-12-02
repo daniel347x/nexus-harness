@@ -327,10 +327,10 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
           "S3: SECOND-FINAL-ENTRY kept though undeclared\n"
           "Trailing unrelated prose that must not be ingested.\n"
           + fenced({"facts": {"record_format": 2, "leg": 1, "evaluation": 2}})
-        + "\n## Relay · BACK C8\n\na later BACK section the bound must stop before\n"
-        + "\n## Result\n" + fenced({"addendum": final}) + "\n")
+        + "\n## Relay · BACK C8\n\na later BACK section the bound must stop before\n")
     result = R.build_prescreen(state, runtime)
     open_note = runtime.notes[result["open_handle"]]
+    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
 
     rows = fence_value(open_note, "departures")["items"]
     assert len(rows) == 1  # one final published row per leg, never one per evaluation
@@ -340,11 +340,20 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
     assert "    the indented continuation" in row["departures"]
     assert "S3: SECOND-FINAL-ENTRY kept though undeclared" in row["departures"]  # retained, not discarded
     assert row["missing_lines"] == ["P9.1 declared but absent"]
+    assert "1 declared entries unmatched" in row["extraction"]
     assert row["done_when_unsure"] == []
     assert "OLDER-DECLARED-ONLY" not in row["lines"]["text"]      # no other Result's departures
     assert "fix this, rewrite your addendum" not in row["lines"]["text"]  # no BACK text
     assert "record_format" not in row["lines"]["text"]            # the facts fence bounds the section
-    assert "Trailing unrelated prose" not in row["departures"]    # prose after entries is not ingested
+    # The published lines carry exactly the kept entries with their continuations:
+    # no fenced fake heading, no trailing prose — and neither appears anywhere
+    # on the open note or the open evidence.
+    assert row["lines"]["text"] == ("S2: FINAL-ENTRY the final reason\n"
+                                    "    the indented continuation\n"
+                                    "S3: SECOND-FINAL-ENTRY kept though undeclared")
+    for run_on in ("Trailing unrelated prose", "## Fenced fake heading"):
+        assert run_on not in row["departures"] and run_on not in row["lines"]["text"]
+        assert run_on not in open_note and run_on not in open_evidence
     # The internal projection still carries every addendum, and clean is unchanged.
     internal = result["sections"]["departures"]["items"][0]
     assert [entry["departures"] for entry in internal["addenda"]] == [
@@ -356,7 +365,6 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
     legacy_result = R.build_prescreen(legacy, legacy_runtime)
     assert R.series_clean(state, result) == R.series_clean(legacy, legacy_result)
     # Older declarations remain at their canonical evidence references.
-    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
     refs = fence_value(open_evidence, "test_integrity")["evaluations"]
     assert [ref["evaluation"] for ref in refs] == [1, 2]
     assert refs[0]["evidence"]["handle"] == "[ap:EVOLD]"
@@ -369,6 +377,78 @@ def test_final_departures_are_bounded_and_once_per_leg(tmp_path, monkeypatch):
     absent = fence_value(runtime2.notes[result2["open_handle"]], "departures")["items"][0]
     assert absent["status"] == "n/a"
     assert absent["detail"] == "The final addendum declares no departures and no Departures lines are present"
+
+
+def test_final_departures_come_only_from_the_final_own_result(tmp_path, monkeypatch):
+    """WO-3 selection and missing lines: the row is built from the leg note's
+    final own `## Result` only, and a declared entry with no id-bearing line is
+    exposed as missing even when there is no Departures section at all."""
+    root, git, commit = relay_repo(tmp_path)
+    base = commit("source.txt", "base\n")
+    head = commit("source.txt", "head\n")
+    state = records_state(root, base, head)
+    state["plan"]["pieces"][0]["tests"] = []
+    state["plan"]["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "review", "text": "Review"}]
+    # Leg 1: an older Result with a Departures entry, a BACK, then a newer
+    # Result without one (the probe's first situation).
+    older = addendum(departures=["S1: An older departure"])
+    final = addendum()
+    leg_one = {"leg": 1, "socket": "[ap:LEGONE]", "session": "ses_one", "header": header(), "addendum": final,
+               "evaluations": [evaluation_record(ledger_fixture(root), facts_fixture(), older, "[ap:EVOLD]", number=1),
+                               evaluation_record(ledger_fixture(root), facts_fixture(), final, "[ap:EVNEW]", number=2)]}
+    # Leg 2: a final addendum that declares an entry while the note has no
+    # Departures section at all (the probe's second situation).
+    declaration = "S2: The declared line has no prose entry"
+    declared = addendum(departures=[declaration])
+    leg_two = {"leg": 2, "socket": "[ap:LEGTWO]", "session": "ses_two", "header": header(leg=2, pieces=["P2"]),
+               "addendum": declared, "evaluations": [
+                   evaluation_record(ledger_fixture(root), facts_fixture(), declared, "[ap:EVDEC]", number=1)]}
+    state["legs"] = [leg_one, leg_two]
+    stage_state(tmp_path, monkeypatch, state)
+    runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    runtime.notes["[ap:LEGONE]"] = (
+        R.leg_note(header(), [])
+        + "\n## Result\n" + fenced({"addendum": older})
+        + "\n### Departures\nS1: An older departure\n"
+        + "\n## Relay · BACK C8\n\nRepair the landing.\n"
+        + "\n## Result\n" + fenced({"addendum": final}))
+    runtime.notes["[ap:LEGTWO]"] = (R.leg_note(header(leg=2, pieces=["P2"]), [])
+                                    + "\n## Result\n" + fenced({"addendum": declared}))
+    result = R.build_prescreen(state, runtime)
+    open_note = runtime.notes[result["open_handle"]]
+    open_evidence = runtime.notes[result["open_evidence"]["handle"]]
+
+    rows = fence_value(open_note, "departures")["items"]
+    assert [row["leg"] for row in rows] == [1, 2]  # one final row per leg
+    reused, missing = rows
+    # A Departures heading that sits only in an earlier Result is not used for
+    # the final row; the older entry appears nowhere on the open pages.
+    assert reused["evaluation"] == 2
+    assert reused["departures"] == [] and reused["missing_lines"] == []
+    assert reused["status"] == "n/a"
+    assert reused["lines"] == {"status": "n/a", "detail": "No Departures section is present", "text": None}
+    for note in (open_note, open_evidence):
+        assert "S1: An older departure" not in note
+    # A declared entry with no matching id-bearing line is listed in
+    # missing_lines, with the count in the extraction, never "all matched".
+    assert missing["departures"] == []
+    assert missing["missing_lines"] == [declaration]
+    assert missing["status"] == "available"
+    assert missing["lines"]["status"] == "n/a"
+    assert "1 declared entries unmatched" in missing["extraction"]
+    evidence_rows = fence_value(open_evidence, "departures")["items"]
+    assert evidence_rows[1]["missing_lines"] == [declaration]
+    # The internal projection still carries every addendum, and clean is unchanged.
+    internal = result["sections"]["departures"]["items"]
+    assert [entry["departures"] for entry in internal[0]["addenda"]] == [["S1: An older departure"], []]
+    assert internal[1]["addenda"][0]["departures"] == [declaration]
+    legacy = copy.deepcopy(state)
+    legacy.pop("record_format")
+    legacy_runtime = RecordingRuntime(worktree=root, tmp=tmp_path)
+    legacy_runtime.notes["[ap:LEGONE]"] = runtime.notes["[ap:LEGONE]"]
+    legacy_runtime.notes["[ap:LEGTWO]"] = runtime.notes["[ap:LEGTWO]"]
+    legacy_result = R.build_prescreen(legacy, legacy_runtime)
+    assert R.series_clean(state, result) == R.series_clean(legacy, legacy_result)
 
 
 def test_integrity_method_is_honest_and_count_semantics_unchanged(tmp_path, monkeypatch):

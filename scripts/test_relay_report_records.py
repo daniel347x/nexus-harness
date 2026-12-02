@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 import oc_relay as R
+from test_relay_prescreen_records import fence_value
 from test_relay_records import (RecordingRuntime, addendum, arm, evaluation_payload, fenced,
                                 git_repo, header, landed_leg, piece, plan, summary_fences)
 
@@ -321,3 +322,158 @@ def test_packet_projection_keeps_check_lines_not_full_evidence(tmp_path, monkeyp
     assert "P11.1" in packet["note"] and "exit 2" in packet["note"]
     assert packet["pins"]["from"] == selection["base"] and packet["pins"]["to"] == selection["head"]
     assert LONG not in packet["note"]  # the issue's excerpt only, never the raw claims body
+
+
+def test_piece_check_records_survive_compact_publication(tmp_path, monkeypatch, closed_series):
+    """WO-1: the compact pages carry U2's piece-check record.
+
+    A compact series with a retained application and repair publishes the
+    piece-check rows — with their exact recorded fields and the application
+    and check handles — on the open companion (each row with a locator into
+    the open evidence), in the open evidence, and in the compact report
+    summary before legs. The blind pages carry no piece-check row, field or
+    handle. A series with neither state field publishes none of it.
+    """
+    import relay_piece_checks
+    store, runtime, marker = closed_series
+    state = store.read()
+    # A series without delegation: no Piece checks section and no piece_checks key.
+    closed_open = runtime.notes[state["prescreen_run"]["open_handle"]]
+    closed_open_evidence = runtime.notes[state["prescreen_run"]["open_evidence"]["handle"]]
+    closed_summary = report_summary(runtime, state["report"])
+    assert "## Piece checks" not in closed_open and "piece_checks" not in closed_open
+    assert "piece_checks" not in closed_open_evidence
+    assert "piece_checks" not in closed_summary
+    assert "piece_checks" not in report_detail(runtime, closed_summary)["series_report"]
+    # The retained record: one applied check with its application, repair and attempt.
+    record = {"id": "PC-SERIES-P1-1", "piece": "P1", "leg": 1, "evaluation": 1, "number": 1,
+              "kind": "build", "phase": "applied", "action": "reopen",
+              "application": "[ap:APPLICATION]", "socket": "[ap:CHECK]",
+              "verdict": {"verdict": "repair: cheap", "reason": "A reproduced mismatch"},
+              "attempts": [{"agent": "quick-sol61-max", "session": "ses_check", "status": "done",
+                            "start": 1, "end": 2}]}
+    store.update(lambda current: current.update(
+        piece_check={"ruling": "[ap:DELEGATION]"}, piece_checks=[record]))
+    state = store.read()
+    expected = relay_piece_checks.piece_check_rows(state)
+    assert expected["applications"][0]["socket"] == "[ap:APPLICATION]"
+    assert expected["applications"][0]["check_socket"] == "[ap:CHECK]"
+    assert expected["repairs"][0]["check"] == "[ap:CHECK]"
+    screen = R.build_prescreen(state, runtime)
+    report_handle = R.write_report(store, runtime, {"reason": "series_done",
+                                                    "detail": "The piece-check fixture closed", "code": 0})
+    summary = report_summary(runtime, report_handle)
+    detail = report_detail(runtime, summary)
+    # The compact report carries the same rows and handles before legs, in the detail too.
+    assert summary["piece_checks"] == expected
+    assert list(summary).index("piece_checks") < list(summary).index("legs")
+    assert detail["series_report"]["piece_checks"] == expected
+    # The open companion: a Piece checks section whose rows carry the exact
+    # recorded fields and handles, each with a locator into the open evidence.
+    open_note = runtime.notes[screen["open_handle"]]
+    assert "## Piece checks" in open_note
+    evidence_handle = screen["open_evidence"]["handle"]
+
+    def located(row, key):
+        return {**row, "evidence": {"handle": evidence_handle, "section": "piece_checks", "key": key}}
+
+    rows = fence_value(open_note, "piece_checks")
+    assert rows["applications"] == [located(expected["applications"][0],
+                                            {"series": "[ap:SERIES]", "piece": "P1", "check": "PC-SERIES-P1-1"})]
+    assert rows["repairs"] == [located(expected["repairs"][0],
+                                       {"series": "[ap:SERIES]", "piece": "P1", "check": "[ap:CHECK]"})]
+    assert rows["attempts"] == [located(expected["attempts"][0],
+                                        {"series": "[ap:SERIES]", "piece": "P1", "check": "PC-SERIES-P1-1",
+                                         "session": "ses_check"})]
+    assert rows["unresolved"] == []
+    # The open evidence contains the same complete piece_checks value.
+    assert fence_value(runtime.notes[evidence_handle], "piece_checks") == expected
+    # The blind summary and blind evidence contain no piece-check row, field or handle.
+    blind = runtime.notes[screen["handle"]]
+    blind_evidence = runtime.notes[screen["blind_evidence"]["handle"]]
+    for note in (blind, blind_evidence):
+        assert "## Piece checks" not in note and "piece_checks" not in note
+        assert "[ap:APPLICATION]" not in note and "[ap:CHECK]" not in note
+        assert "repair: cheap" not in note
+
+
+def test_owner_records_credit_on_the_evaluation_pointer(tmp_path, monkeypatch, closed_series):
+    """WO-2: every evaluation the owner credits reports `credited: true`.
+
+    The retained `leg["evaluations"]` entry and the published evaluation
+    pointers carry the credit on every path that credits — an ordinary
+    continue, a BACK followed by the credited repair landing, a held stop with
+    resume, and an owner re-entering a pending evaluation after a mid-landing
+    death. A sent-back evaluation keeps `credited: false`.
+    """
+    # (i) An ordinary two-leg series: both landings credited, both pointers say so.
+    store, runtime, marker = closed_series
+    state = store.read()
+    report = report_summary(runtime, state["report"])
+    for leg, row in zip(state["legs"], report["legs"]):
+        assert leg["credited"] is True
+        assert leg["evaluations"][-1]["credited"] is True
+        assert row["credited"] is True
+        assert row["evaluations"][-1]["credited"] is True
+        for pointer in row["evaluations"]:
+            assert pointer["written"] is True and pointer["abandoned"] is False
+
+    # (ii) A BACK and then a credited landing on one leg: only the credited
+    # evaluation's pointer says credited; the sent-back one stays false.
+    command = "printf 'receipt: would-be-fake.json\\n' >&2; test -f scripts/repaired.py"
+    pieces = [piece("P1", done_when=[{"id": "P1.1", "kind": "test", "run": command,
+                                      "expect": {"exit": 0}}]),
+              piece("P2"), piece("P3")]
+    back_root = tmp_path / "back"
+    back_work = git_repo(back_root)
+    back_runtime = RecordingRuntime(pieces, worktree=back_work, tmp=back_root)
+    back_store = arm(back_root, monkeypatch, back_runtime, real_prescreen=True)
+    assert R.owner(back_store, runtime=back_runtime) == 0
+    back_state = back_store.read()
+    first = back_state["legs"][0]
+    assert first["credited"] is True and len(first["evaluations"]) == 2
+    assert not first["evaluations"][0].get("credited")  # the sent-back evaluation
+    assert first["evaluations"][1]["credited"] is True  # the credited repair landing
+    back_report = report_summary(back_runtime, back_state["report"])
+    assert back_report["legs"][0]["credited"] is True
+    assert [pointer["credited"] for pointer in back_report["legs"][0]["evaluations"]] == [False, True]
+
+    # (iii) A held stop, then a resume that continues the series: the held
+    # landing's credit is on its evaluation pointer too.
+    held_pieces = [piece("P1", check="after"), piece("P2", after=["P1"]), piece("P3")]
+    held_root = tmp_path / "held"
+    held_work = git_repo(held_root)
+    held_runtime = RecordingRuntime(held_pieces, worktree=held_work, tmp=held_root)
+    held_store = arm(held_root, monkeypatch, held_runtime, real_prescreen=True)
+    assert R.owner(held_store, runtime=held_runtime) == 3  # the C14a held stop
+    held_state = held_store.read()
+    assert held_state["outcome"]["landing_stop"] == "held"
+    assert held_state["legs"][0]["credited"] is True
+    assert held_state["legs"][0]["evaluations"][-1]["credited"] is True
+    held_report = report_summary(held_runtime, held_state["report"])
+    assert held_report["legs"][0]["evaluations"][-1]["credited"] is True
+    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:DECISION]"]),
+             runtime=held_runtime)
+    assert R.owner(held_store, runtime=held_runtime) == 0
+    resumed = held_store.read()
+    resumed_report = report_summary(held_runtime, resumed["report"])
+    for leg, row in zip(resumed["legs"], resumed_report["legs"]):
+        assert leg["credited"] is True
+        assert row["evaluations"][-1]["credited"] is True
+
+    # (iv) An owner that re-enters a pending evaluation after a mid-landing
+    # death: the credit lands on the retained entry as well.
+    death_root = tmp_path / "reentry"
+    death_work = git_repo(death_root)
+    death_runtime = RecordingRuntime(worktree=death_work, tmp=death_root)
+    death_store = arm(death_root, monkeypatch, death_runtime, real_prescreen=True)
+    death_runtime.fail_append = True  # the owner dies after the evidence capture, before the summary
+    assert R.owner(death_store, runtime=death_runtime) == 1  # the internal error finish
+    assert not death_store.read()["legs"][0].get("evaluations")  # the history entry never landed
+    assert R.owner(death_store, runtime=death_runtime) == 0   # the same owner re-enters
+    recovered = death_store.read()
+    assert recovered["legs"][0]["credited"] is True
+    assert recovered["legs"][0]["evaluations"][-1]["credited"] is True
+    recovered_report = report_summary(death_runtime, recovered["report"])
+    assert recovered_report["legs"][0]["credited"] is True
+    assert recovered_report["legs"][0]["evaluations"][-1]["credited"] is True
