@@ -132,3 +132,104 @@ def test_only_memory_and_root_readme(repo, tmp_path, path):
 def test_root_readme_is_permitted(repo, tmp_path):
     sha = writer(repo, tmp_path).commit({"README.md": b"updated root line"}, "memory · README")
     assert names(repo, sha) == ["README.md"]
+
+
+# seats
+from memory import seats
+
+
+@pytest.mark.parametrize("kind", ["desk", "proxy", "claim-writer"])
+def test_start_seat_composes_live_prompt_labels_role_and_id(tmp_path, kind):
+    from claude_headless.context import RUNTIME
+
+    agents = tmp_path / "repo/agents/memory"
+    agents.mkdir(parents=True)
+    agent = agents / f"{kind}.md"
+    agent.write_text("You are the memory seat.\n")
+    calls = []
+    choices = []
+    receipt = {"execution_id": "cc-test", "generation": 1, "message_uuid": "message",
+               "acknowledged": True, "receipt": {"accepted": True}}
+
+    def start(**kwargs):
+        calls.append(kwargs)
+        return receipt
+
+    def choice(**kwargs):
+        choices.append(kwargs)
+        return {"model": "claude-opus-5-5", "effort": "high"}
+
+    kwargs = dict(model="anthropic/claude-opus-5-5", effort="high", context_target=0.6,
+                  extra_labels={"run": "DK-20261202-111800", "desk": "Desk-014"},
+                  repo_root=tmp_path / "repo", start=start,
+                  new_execution_id=lambda: "cc-test", launch_choice=choice)
+    result = seats.start_seat(kind, tmp_path / "run", "Read this batch.", **kwargs)
+    assert result is receipt
+    assert choices == [{"model": "anthropic/claude-opus-5-5", "variant": "high"}]
+    assert calls == [{
+        "model": "claude-opus-5-5", "effort": "high",
+        "system_prompt": "You are the memory seat.\n\n\n---\n\n" + RUNTIME,
+        "prompt": f"You are the {kind} (session cc-test).\n\nRead this batch.",
+        "role": "worker", "cwd": str(tmp_path / "run"), "execution_id": "cc-test",
+        "context_target": 0.6,
+        "labels": {"kind": kind, "memory_role": kind, "run": "DK-20261202-111800", "desk": "Desk-014"},
+    }]
+    agent.write_text("Updated at call time.")
+    seats.start_seat(kind, tmp_path / "run", lambda eid: f"Use --parent-seat {eid}.", **kwargs)
+    assert calls[-1]["system_prompt"] == "Updated at call time.\n\n---\n\n" + RUNTIME
+    assert "Use --parent-seat cc-test." in calls[-1]["prompt"]
+    assert "cc-test" not in calls[-1]["system_prompt"]
+
+
+def test_start_seat_propagates_start_failure(tmp_path):
+    class FakeSeatError(RuntimeError):
+        pass
+
+    agent = tmp_path / "agents/memory/desk.md"
+    agent.parent.mkdir(parents=True)
+    agent.write_text("Desk prompt.")
+
+    def fail(**kwargs):
+        raise FakeSeatError("quota refused")
+
+    with pytest.raises(FakeSeatError, match="quota refused"):
+        seats.start_seat("desk", tmp_path / "run", "First message.",
+                         model="anthropic/claude-opus-5-5", effort="xhigh", context_target=0.6,
+                         repo_root=tmp_path, start=fail, new_execution_id=lambda: "cc-failed",
+                         launch_choice=lambda **kw: {"model": "claude-opus-5-5", "effort": "xhigh"})
+
+
+@pytest.mark.parametrize(("who", "record", "expected"), [
+    ({"conversation": None, "kind": "unknown"}, None, "terminal"),
+    ({"conversation": "cc-manager", "kind": "manager", "backend": "claude"}, None, "manager"),
+    ({"conversation": "ses_manager", "kind": "manager", "backend": "opencode"}, None, "manager"),
+    ({"conversation": "cc-desk", "kind": "worker", "backend": "claude"},
+     {"labels": {"kind": "desk", "run": "DK-example"}}, "desk"),
+    ({"conversation": "cc-proxy", "kind": "worker", "backend": "claude"},
+     {"labels": {"kind": "proxy"}}, "proxy"),
+    ({"conversation": "cc-writer", "kind": "worker", "backend": "claude"},
+     {"labels": {"kind": "claim-writer"}}, "claim-writer"),
+    ({"conversation": "cc-other", "kind": "worker", "backend": "claude"},
+     {"labels": {"kind": "future-kind"}}, "future-kind"),
+    ({"conversation": "cc-missing", "kind": "worker", "backend": "claude"}, None, "other"),
+    ({"conversation": "cc-unlabelled", "kind": "worker", "backend": "claude"}, {}, "other"),
+    ({"conversation": "ses_worker", "kind": "worker", "backend": "opencode"},
+     {"labels": {"kind": "desk"}}, "other"),
+])
+def test_caller_categories_and_run_label(who, record, expected):
+    reads = []
+
+    def read(backend, cid):
+        reads.append((backend, cid))
+        return record
+
+    kwargs = {"identity_reader": lambda: who, "record_reader": read}
+    details = seats.caller_details(**kwargs)
+    assert details["category"] == expected
+    assert details["identity"] is who
+    assert details["run"] == ("DK-example" if expected == "desk" else None)
+    assert seats.caller_category(**kwargs) == expected
+    if who.get("conversation") and who.get("kind") != "manager" and who.get("backend") == "claude":
+        assert reads == [("claude", who["conversation"])] * 2
+    else:
+        assert reads == []
