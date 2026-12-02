@@ -149,8 +149,8 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
     """The daily's real client consumes a small SSE file receipt, not a 17 MiB in-band child body.
 
     Replaces test_daily_seal_child_read_keeps_the_whole_large_sse_reply. The file row uses the real daemon's
-    cp/completedAt shape (no synthetic completed field), with depth-capped descendants and complete child notes.
-    A reopened child has explicit cp=False even if its old completedAt timestamp remains in the cached export.
+    cp/completedAt shape, with depth-capped descendants and complete child notes. The live export can retain stale
+    derived completed/completedAt fields after completion changes; the raw cp boolean owns both directions.
     """
     import oc_common
     import oc_seal
@@ -165,7 +165,7 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
         {"id": "large", "name": "Large finished record", "note": note, "completedAt": None, "cp": False,
          "children": [], "children_status": "truncated_by_depth"},
         {"id": "completed", "name": "Completed record", "note": "Still present in the file.",
-         "completedAt": 123, "cp": True},
+         "completedAt": 123, "cp": True, "completed": False},
         {"id": "uncompleted", "name": "Reopened record", "note": "Explicitly uncompleted.",
          "completedAt": 122, "cp": False},
         {"id": "legacy", "name": "Legacy completed record", "note": "No explicit completion boolean.",

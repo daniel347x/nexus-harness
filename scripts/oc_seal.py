@@ -457,10 +457,10 @@ async def read_node(wf, handle: str) -> dict:
 #   id=oc-seal@root_children,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Read live direct-child notes through the existing scry file transport and owned-artifact cleanup so a large live subtree is not one MCP response. Explicit completed or raw cp booleans decide filtering before a completedAt fallback; this preserves reopened children with a stale cached timestamp and keeps completed artifact lists readable when requested. The specific archived-file-output refusal retains the existing in-band archived read through SealClient.,
+#   comment=Read live direct-child notes through the existing scry file transport and owned-artifact cleanup so a large live subtree is not one MCP response. The raw cp boolean wins over derived completed and completedAt fields; legacy rows fall back to completed then the timestamp. Explicit inclusion keeps completed artifact lists readable. The specific archived-file-output refusal retains the existing in-band archived read through SealClient.,
 # ]
 async def root_children(wf, core: str, *, include_completed=False) -> list[dict]:
-    """Live notes use the file reader; archives retain their in-band read. Explicit completion booleans win."""
+    """Live notes use the file reader; archives retain their in-band read. The raw completion boolean wins."""
     from oc_archive_cut import scry_source
     try:
         reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
@@ -484,8 +484,8 @@ async def root_children(wf, core: str, *, include_completed=False) -> list[dict]
         children = terrain["nodes"]
 
     def completed(child):
-        # File exports use cp; a cached completedAt can survive an explicit uncomplete.
-        for key in ("completed", "cp"):
+        # Raw cp tracks both acts; derived completed/completedAt can survive a later state change in the cache.
+        for key in ("cp", "completed"):
             if isinstance(child.get(key), bool):
                 return child[key]
         return bool(child.get("completedAt"))
