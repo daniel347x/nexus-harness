@@ -75,8 +75,9 @@
       f.leg9={ackCleanup:{note:op()?.note,problem:node('composer-problem')?.textContent,sendDisabled:node('send').disabled,
         box:node('draft').value,marker:!!op()?.uncleared,posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)}};
       const before=f.sends.length;
+      const questionUp=()=>!!node('composer-question')&&!node('composer-question').hidden;
       const second=f.api.send();
-      await until(()=>f.sends.length>before||!node('composer-question')?.hidden,'the resend question or an unasked second POST');
+      await until(()=>f.sends.length>before||questionUp(),'the resend question or an unasked second POST');
       f.leg9.ackCleanup.questionShown=!!node('composer-question')&&!node('composer-question').hidden;
       f.leg9.ackCleanup.secondTap={posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)};
       check('Leg 9: an ordinary Send of delivered unchanged words never POSTs without asking',
@@ -85,12 +86,12 @@
       check('Leg 9: No sends nothing and the delivered words stay in the box',
         f.sends.length===before&&node('draft').value===delivered);
       const third=f.api.send();
-      await until(()=>!node('composer-question')?.hidden,'the question asks again on every tap');
+      await until(questionUp,'the question asks again on every tap');
       node('question-yes').click(); const resent=await third;
       check('Leg 9: an explicit Yes re-sends exactly once, as a new message with a new UUID',
         f.sends.length===before+1&&f.sends.at(-1).messageUuid!==f.sends[before-1].messageUuid&&f.sends.at(-1).submitted===delivered.trim());
       const fourth=f.api.send();
-      await until(()=>!node('composer-question')?.hidden,'the question for a dismissal');
+      await until(questionUp,'the question for a dismissal');
       frame.contentWindow.document.body.dispatchEvent(new frame.contentWindow.Event('pointerdown',{bubbles:true}));
       const dismissed=await fourth;
       check('Leg 9: dismissing the question (a tap outside it) sends nothing',f.sends.length===before+1);
@@ -156,7 +157,7 @@
         f.sends.length===1&&f.sends[0].messageUuid===uuid&&node('draft').value===words);
       const before=f.sends.length,queries=(f.receiptQueries=f.receiptQueries||[]).length;
       const again=f.api.send();
-      await until(()=>!node('composer-question')?.hidden,'the question protects the delivered words');
+      await until(()=>!!node('composer-question')&&!node('composer-question').hidden,'the question protects the delivered words');
       node('question-no').click(); await again;
       check('Leg 9: the re-tap asks instead of posting again',f.sends.length===before);
       await f.api.pollReceipts();
