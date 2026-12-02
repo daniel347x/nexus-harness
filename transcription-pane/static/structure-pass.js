@@ -161,7 +161,7 @@
   //   id=opc-pane@opcStructure.lane,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One structure lane per host over its drafts: existing idle limits busy exclusions anchored edits skipped counts timing and Undo stay unchanged. Final passes wait for any in-flight pass then use the whole draft. An optional caller-owned request context is carried across that wait into o.request without interpretation so a phone finish keeps its captured Manager. No context changes scheduling wording guards or apply rules.,
+  //   comment=One structure lane per host over its drafts with existing idle limits anchors wording checks and Undo. Final passes retain caller context across the queue. A held apply whose write throws resolves failed and reports the persistence cause even when released by a timer; it cannot strand the final-pass promise or its Send wait.,
   // ]
   function lane(o) {
     const timers = o.timers || globalThis, now = o.now || (() => Date.now()), say = o.say || (() => {});
@@ -245,7 +245,11 @@
         return h.resolve({ outcome: 'none', skipped, result: h.result });
       }
       const out = apply(current, edits);
-      o.write(h.id, out.text, out.map);
+      try { o.write(h.id, out.text, out.map); }
+      catch (error) {
+        say('🧱 Structure pass could not save its result: ' + (error?.message || error) + '. Keep the draft open and copy its words before reloading.', true);
+        return h.resolve({ outcome: 'failed', error });
+      }
       p.record = { before: current, after: out.text }; p.doneText = current === h.text ? out.text : null;
       base(p, out.text, out.text.length - Math.max(0, current.length - h.text.length));  // text after the pass's input still counts as new
       o.applied?.(h.id, { edits, skipped, ranges: out.ranges, summary: summary(edits), result: h.result, final: h.final });

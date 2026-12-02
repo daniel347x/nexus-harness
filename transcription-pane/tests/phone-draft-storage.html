@@ -67,9 +67,14 @@
       type('A complete new message after storage recovery.');
       await f.api.refine();
       check('Leg 7: Refine applies after the full-origin reload',f.api.drafts().get(id).mark==='refined');
-      const clean=node('draft').value;f.api.drafts().swapAlt(id);f.api.switchDraft(id);
+      const clean=node('draft').value;
+      const swap=()=>{
+        node('drafts').querySelector('[data-id="'+id+'"]').dispatchEvent(new frame.contentWindow.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+        frame.contentWindow.document.querySelector('.dr-menu button').click();
+      };
+      swap();
       check('Leg 7: one-level Undo Refine still restores the complete original',node('draft').value==='A complete new message after storage recovery.');
-      f.api.drafts().swapAlt(id);f.api.switchDraft(id);
+      swap();
       check('Leg 7: Use Refine result restores the clean text',node('draft').value===clean);
       const kept=node('draft').value;await reload();
       check('Leg 7: all newly saved words survive the next reload',node('draft').value===kept);
