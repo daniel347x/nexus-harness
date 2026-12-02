@@ -251,6 +251,17 @@ def lane3_provider(switchboard):
     return getattr(module, class_name)(switchboard)
 
 
+def _series_state(series: str) -> dict:
+    """The relay series' own state (the child and pass read it through the one store owner)."""
+    from oc_relay import SeriesStore
+    return SeriesStore(series).read()
+
+
+def _series_owner_alive(state) -> bool:
+    from oc_relay import owner_alive
+    return bool(owner_alive(state))
+
+
 def _policy_map(program: str):
     """The program's policy mapping, read fresh here in the action child through U1's own lookup
     (``conductor_bookkeeping._context``: the quick policy, else the root note's ``policy:``, else the page
@@ -636,42 +647,100 @@ class ReturnLanes:
 
     def step(self, now: float, events: list[dict], world: dict | None = None) -> dict:
         """The pass's returns part (contract §6.11): a lane-2 delivery held on UNKNOWN is re-routed after
-        ``RETRY_AFTER`` through its own child — UNKNOWN is never a death and never a bare-resolve wake; relay targets'
-        SeriesStore reads land with the relay observations piece."""
+        ``RETRY_AFTER`` through its own child — UNKNOWN is never a death and never a bare-resolve wake; a relay
+        target's SeriesStore is read here (never ``relay wait`` in the keeper): an active check or repair is running
+        work, not a return; only its exposed stop or finished series is the external return; a dead owner's recovery
+        routes to its Conductor, never ``relay start`` again."""
         said = []
         for w in watches.live(self.store):
             if w.get("rule") != RETURN_WATCH_RULE or watches.on_duty(w) or w.get("mode") != "deliver":
                 continue
             hold = (w.get("episode") or {}).get("hold") or {}
-            if hold.get("kind") != "unknown" or now - float(hold.get("at") or 0) < RETRY_AFTER:
-                continue
-            row = actions.intend(self.store, "route_return", event=None, rule=f"watch:{w['id']}",
-                                 program=w.get("program"), target=str(w.get("target")), now=now)
-            if row is None:
-                continue                                   # its child or the settler owns the key already
-            watches.update(self.store, w["id"], episode={**(w.get("episode") or {}), "hold": None,
-                                                         "state": "claimed"})
-            row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
-            if row is None:
-                continue
-            return_actions.intend_once(self.store, row)
-            self._spawn(row, now=now)
-            said.append(f"{w.get('program')}: {w.get('target')}'s held delivery re-routes (UNKNOWN is not death)")
+            if hold.get("kind") == "unknown" and now - float(hold.get("at") or 0) >= RETRY_AFTER:
+                said += self._reroute_hold(w, now)
+            target = w.get("return_target") or {}
+            if target.get("kind") == "relay" and target.get("series"):
+                said += self._relay(w, target["series"], now, world or self.sb.world)
         return {"did": said, "errors": []}
 
+    def _reroute_hold(self, w: dict, now: float) -> list[str]:
+        row = actions.intend(self.store, "route_return", event=None, rule=f"watch:{w['id']}",
+                             program=w.get("program"), target=str(w.get("target")), now=now)
+        if row is None:
+            return []                                   # its child or the settler owns the key already
+        watches.update(self.store, w["id"], episode={**(w.get("episode") or {}), "hold": None, "state": "claimed"})
+        row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
+        if row is None:
+            return []
+        return_actions.intend_once(self.store, row)
+        self._spawn(row, now=now)
+        return [f"{w.get('program')}: {w.get('target')}'s held delivery re-routes (UNKNOWN is not death)"]
+
+    def _relay(self, w: dict, series: str, now: float, world: dict) -> list[str]:
+        """One relay target's observation (contract §6.11): the series' own state decides — an exposed stop or a
+        finished series is the external return, once; running work (a check or a repair among them) is not a return;
+        a dead owner routes its existing recovery to the Conductor, once per stop generation, never a second start."""
+        program = w.get("program")
+        episode = w.get("episode") or {}
+        if episode.get("state") in ("claimed", "routing", "handled", "fired", "rearmed", "waking"):
+            return []
+        try:
+            state = (world.get("series_state") or _series_state)(series)
+            alive = (world.get("series_owner_alive") or _series_owner_alive)(state)
+        except Exception as error:  # noqa: BLE001 — an unreadable state decides nothing
+            return [f"{program}: {series}'s state could not be read ({type(error).__name__}: "
+                    f"{' '.join(str(error).split())[:120]}); nothing decided"]
+        if not state:
+            return []
+        if state.get("outcome") and state.get("ended"):
+            row = actions.intend(self.store, "route_return", event=None, rule=f"watch:{w['id']}",
+                                 program=program, target=str(w.get("target")), now=now)
+            if row is None:
+                return []
+            watches.update(self.store, w["id"], episode={"event": None, "claimed_at": now, "state": "claimed",
+                                                         "series": series, "outcome": state.get("outcome")})
+            row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"],
+                                                                          "series": series})
+            if row is None:
+                return []
+            return_actions.intend_once(self.store, row)
+            self._spawn(row, now=now)
+            return [f"{program}: {series} stopped ({state.get('outcome')}): its routing child took the episode"]
+        if not state.get("outcome") and alive is False:
+            mark = w.get("mark") or {}
+            generation = str(state.get("ended") or state.get("stop_generation") or "unknown")
+            if mark.get("relay_recovery") == generation:
+                return []                               # told once per stop generation
+            watches.update(self.store, w["id"], mark={**mark, "relay_recovery": generation})
+            digest.add(self.store, program, f"{series}'s owner is gone with no outcome; its recovery is with its "
+                                            f"Conductor (the relay is not started again).", now=now)
+            return [f"{program}: {series}: its dead owner's recovery routed to its Conductor"]
+        return []                                       # running work, a check or a repair among them: not a return
+
     def clock(self, rule, program: str, fired: int, now: float, world: dict) -> list[str]:
-        """``return_clock``'s own timer case (contract §6.8): each due stored item fires once through its own detached
-        child, keyed by the scheduled key — a restart, missed passes, off/on and a Manager's suspension preserve one
-        scheduled key. No due item means no action child."""
+        """``return_clock``'s own timer case (contract §6.8): each due stored item fires once through its own child,
+        keyed by the scheduled key — a restart, missed passes, off/on and a Manager's suspension preserve one
+        scheduled key. A start item fires through its armed commitment's own checks (an admission, cap or P9 failure
+        reaches lane 2 with the failed check and receipt); no due item means no action child."""
         said = []
         for item in due_items(self.store, program, now):
-            kind = "run_page" if (item.get("action") or {}).get("kind") == "page" else "run_return_start"
-            row = actions.intend(self.store, kind, event=None, rule=f"clock:{item['key']}", program=program,
+            action = item.get("action") or {}
+            if action.get("kind") == "start":
+                c = commitments.armed_on(self.store, action.get("socket") or item.get("target"))
+                if c is None or c.get("rule") not in RETURN_COMMITMENT_RULES:
+                    digest.add(self.store, program, f"{program}'s scheduled start {item['key']} has no armed "
+                                                    f"commitment on its socket; nothing was started.", now=now)
+                    continue
+                said += self.fire_start(c, {"id": fired, "kind": "timer.fired"}, {"id": fired}, now, world)
+                continue
+            kind = "run_page" if action.get("kind") == "page" else "route_return"
+            row = actions.intend(self.store, "run_page" if kind == "run_page" else "route_return", event=None,
+                                 rule=f"clock:{item['key']}", program=program,
                                  target=str(item.get("target") or ""), now=now)
             if row is None:
                 continue                                   # its child or the settler owns the key already
-            w = watches.update(self.store, item["watch"],
-                               scheduled={**(self._scheduled(item["watch"]) or {}), **{item["key"]:
+            watches.update(self.store, item["watch"],
+                           scheduled={**(self._scheduled(item["watch"]) or {}), **{item["key"]:
                                            {**item, "state": "fired", "fired_at": now}}})
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "scheduled": item["key"]})
             if row is not None:

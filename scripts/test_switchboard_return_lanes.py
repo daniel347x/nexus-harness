@@ -526,6 +526,98 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
         os.environ.pop("OC_SB_COMMITMENT", None)
 
 
+# ---------------------------------------------------------------- them: the clock and the relay
+
+def test_clock_start_once_across_restart(lanes_board, child_on_lanes_board, monkeypatch):
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    got = sb.returns.arm(arm_request(), by=COND, now=T0)       # the watch the schedule lives on
+    watch_id = got["watches"][0]
+    sb.returns.schedule(P, "at-120", {"at": T0 + 120, "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"},
+                                      "target": S}, now=T0)
+    # before the instant: the timer ticks, nothing is due, no action child
+    sb.step(T0 + 100)
+    assert not [s for s in spawns if s["rule"] == "clock:at-120"]
+    # at the instant, and on the missed passes after it: one key, one child
+    sb.step(T0 + 125)
+    fired = [s for s in spawns if s["rule"] == "clock:at-120"]
+    assert len(fired) == 1
+    fired_watch = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
+    assert fired_watch["scheduled"]["at-120"]["state"] == "fired"
+    sb.step(T0 + 131)
+    sb.step(T0 + 140)
+    assert len([s for s in spawns if s["rule"] == "clock:at-120"]) == 1   # never once per missed pass
+    # a restart reads the same rows: the same key stays fired, nothing fires again
+    sb2 = Switchboard(store, sb.seats, sb.meta, world=sb.world)
+    sb2.step(T0 + 150)
+    assert len([s for s in spawns if s["rule"] == "clock:at-120"]) == 1
+    # while off: the armed row stays, nothing starts
+    sb.off(by="test", why="quiet", program=P, now=T0 + 160)
+    sb.returns.schedule(P, "at-200", {"at": T0 + 200, "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"},
+                                      "target": S}, now=T0 + 160)
+    sb.step(T0 + 210)
+    assert not [s for s in spawns if s["rule"] == "clock:at-200"]
+    sb.on(by="test", why="back", program=P, now=T0 + 220)
+    sb.step(T0 + 230)
+    assert len([s for s in spawns if s["rule"] == "clock:at-200"]) == 1
+    # a Manager's word suspends the schedule: a later item does not fire
+    store.event("meta", "steer.arrived", at=T0 + 240, program=P, session=COND, cause="manager")
+    sb.returns.schedule(P, "at-300", {"at": T0 + 300, "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"},
+                                      "target": S}, now=T0 + 240)
+    sb.step(T0 + 310)
+    assert not [s for s in spawns if s["rule"] == "clock:at-300"]
+    # a scheduled start whose admission would fail reaches lane 2 with the failed check
+    S7 = "[ap:WORK07]"
+    meta.sockets[S7] = {"status": "dispatched"}
+    c = commitments.make(store, program=P, socket=S7, watch=None, agent="quick-opus55-max",
+                         command=["quick", "--agent", "quick-opus55-max", "--socket", S7, "--program", P,
+                                  "--no-wait"], made_by=COND, rule="return_start",
+                         body={"after": "ses_worker", "author_socket": None}, now=T0 + 320)
+    sb.returns.schedule(P, "at-400", {"at": T0 + 400, "action": {"kind": "start", "socket": S7},
+                                      "target": S7}, now=T0 + 320)      # the socket holds no prompt: prepared fails
+    before = len([s for s, _ in adapter.sent])
+    sb.step(T0 + 410)
+    assert len(adapter.sent) == before + 1 and "did not start" in adapter.sent[-1][1]   # lane 2, once
+
+
+def test_relay_check_phase_is_not_an_external_stop(lanes_board):
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    SERIES = "[ap:SERIES01]"
+    states = {"running": {"outcome": None, "ended": None, "owner": {"pid": 1, "start": 2}},
+              "stopped": {"outcome": "done", "ended": T0 + 500},
+              "dead": {"outcome": None, "ended": None}}
+    current = {"state": states["running"]}
+    sb.world["series_state"] = lambda series: current["state"]
+    sb.world["series_owner_alive"] = lambda state: state is states["running"]
+    got = sb.returns.arm(arm_request(
+        targets=[{"job": "main", "label": "job:main", "kind": "relay", "series": SERIES, "max_s": 6900}]),
+        by=COND, now=T0)
+    # an active check or repair is running work: no return, no episode, no wake
+    sb.step(T0 + 10)
+    sb.step(T0 + 20)
+    assert spawns == [] and digest.queued(store, P) == []
+    # an exposed stop is the external return, exactly once
+    current["state"] = states["stopped"]
+    sb.step(T0 + 30)
+    routed = [s for s in spawns if s["kind"] == "route_return"]
+    assert len(routed) == 1
+    row, = [w for w in watches.live(store) if w.get("rule") == "return_route"]
+    assert row.get("episode", {}).get("state") == "claimed"
+    sb.step(T0 + 40)
+    assert len([s for s in spawns if s["kind"] == "route_return"]) == 1    # one episode, never two
+    # a dead owner with no outcome, on a watch whose episode is not claimed: its recovery routes to the Conductor
+    # once per stop generation, never relay start
+    sb.returns.arm(arm_request(operation="op-relay2", input_sha256="7" * 64,
+                               targets=[{"job": "main", "label": "job:main", "kind": "relay", "series": "[ap:SERIES02]",
+                                         "max_s": 6900}]), by=COND, now=T0 + 45)
+    current["state"] = states["dead"]
+    sb.step(T0 + 50)
+    assert "not started again" in digest.queued(store, P)[-1]["text"]
+    assert all(s["kind"] in ("route_return",) for s in spawns)             # no relay start, no second owner
+    sb.step(T0 + 60)
+    lines = [d for d in digest.queued(store, P) if "not started again" in d["text"]]
+    assert len(lines) == 1                                                 # told once per generation
+
+
 # ---------------------------------------------------------------- them: the qualified current address at the send
 
 def address_meta(tenures, *, sealed=None, coverage=None):
