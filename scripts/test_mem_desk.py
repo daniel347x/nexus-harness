@@ -474,3 +474,15 @@ def test_rule_send_failure_is_recorded_without_retry(tmp_path, cfg, db, draft):
     assert len(sent) == 1
     assert oc_desk.read_run(cfg, run["run"])[1]["items"][0]["sent"] == "failed"
     assert len(oc_desk.read_rulings(cfg)) == 1
+
+
+def test_main_bad_yaml_is_exit_two_and_proxy_writes_are_refused(tmp_path, cfg, monkeypatch):
+    monkeypatch.setattr(oc_desk.config, "load", lambda: cfg)
+    monkeypatch.setattr(oc_desk.seats, "caller_category", lambda: "terminal")
+    directory, run, _ = launch(tmp_path, cfg)
+    file = directory / "drafts/bad.yaml"
+    file.write_text("item: [not finished")
+    monkeypatch.setattr(oc_desk.seats, "caller_details", caller())
+    assert oc_desk.main(["rule", "--run", run["run"], "--file", str(file)]) == 2
+    monkeypatch.setattr(oc_desk.seats, "caller_details", caller("proxy"))
+    assert oc_desk.main(["rule", "--run", run["run"], "--file", str(file)]) == 1
