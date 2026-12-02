@@ -5964,7 +5964,7 @@
         archive:archived(s)?(s.key.startsWith('opencode:')?'opencode':'claude'):null,
         manager:managerConversation(s) && (!state.scope || state.scope.label==='main')};
     }
-    // What the owner asks of this shell: nodes, the tracker, tasks, the outline's epoch and target, its pages and repaint.
+    // What the owner asks of this shell: ledger and outline facts, repaint, Undo, exact Show, and the existing whole reader.
     function roundsHostFacts() {
       return {nodeOf:key=>views.get(key)?.node || null,tracker:seen,
         tasks:()=>{const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;return tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[];},
@@ -5974,6 +5974,13 @@
         validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
         keepReading:()=>!!state.roundsShown,
         changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();},
+        show:t=>{const own=[...state.rows.values()].find(r=>t.uuid?rowUuid(r)===t.uuid:r.seq===t.seq)?.node,any=own?.isConnected?own:snapshot().order.map(key=>rowView(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);return turn?showTurn({...turn,seq:t.seq,uuid:t.uuid || null,call:null,...(t.uuid?{}:{epoch:t.epoch})}).then(r=>r===true):Promise.resolve(false);},
+        closePopup:()=>{if(!state.roundsDocked)roundsPanel(false);},
+        popup:()=>!state.roundsDocked,
+        focusRow:li=>li.querySelector('.round-jump')?.focus?.({preventScroll:true}),
+        rememberOpened:id=>{if(id!=='live')state.roundsOpened={key:roundsKey(),id};},
+        wholeText:(item,p)=>roundSource(item),
+        readWhole:o=>globalThis.opcItemStars?.readWhole?.({host:$('item-stars'),text:o.text,star:o.item.star,entry:{role:o.item.role,time:o.item.time,seq:o.item.seq,uuid:o.item.uuid},back:'Back to the rounds list (Escape)',onClose:o.onClose}),
         offerUndo:(button,o)=>globalThis.opcSeenLatest?.offerUndo?.(doc,button,o) || null};
     }
     // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
@@ -6206,30 +6213,20 @@
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
       if(state.roundsPlace==='note')aimRounds();
     }
-    // A round clicked in the list: the pop-up closes (the pane stays) and showTurn shows the round's row (its final reply; without one its last
-    // row; the round under way: its first reply row), or, for one of your message rows (message: {seq, uuid}), that
-    // message. Resident destinations scroll in place; otherwise the model extends the run. No read mark changes.
-    function jumpRound(id,message=null) {
-      const s=state.rounds || NO_ROUNDS,entry=id==='live'?null:s.rounds.find(e=>e.id===id),at=message || (id==='live'?s.live:entry?.info);
-      const node=(id==='live'?s.live?.node:entry?.node) || null;
-      if(id!=='live')state.roundsOpened={key:roundsKey(),id};  // the list's ↩ last opened (page memory, this conversation)
-      roundsPanel(false);
+    // The command owner freezes the row and records ↩ before awaiting Show; only its current landing closes the pop-up.
+    // Repaint ↩ in place immediately, retaining the docked list's rows, scroll and focus. No read mark changes.
+    function jumpRound(id,message=null,item=null) {
+      void roundsOwner?.jump({id,message,item});
       if(state.roundsShown){state.roundsAim=false;paintRoundsPanel();} // ↩ in place, with no rebuild, re-placement or focus change
-      if(!state.session || !at)return;
-      const any=node?.isConnected?node:snapshot().order.map(key=>rowView(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
-      if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
     }
     // @beacon[
     //   id=opc-pane@historyRoundWhole,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text comes through roundSource, shared with the Rounds menu: the resident row's current words (row.event, never its held DOM), else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
+    //   comment=Delegates the rounds row's hold or right-click to the command owner's Whole: the existing ★ reader over the unchanged list, with current words through roundSource or one ordinary position read checked by uuid. Only a reader close requesting refocus returns focus to a connected pop-up row; the docked pane never takes it.,
     // ]
     function roundWhole(target) {
-      const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item;
-      if(!state.session || !stars?.readWhole || !host || !item)return;
-      stars.readWhole({host,text:roundSource(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
-        back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
+      roundsOwner?.readWhole({item:target?.item,li:target?.li});
     }
     // The rounds list's Copy text source (seen-latest.js paintRounds' rowSource): that row's whole message by roundWhole's
     // own text rule, the resident row's current event text (never held paint) or one ordinary page read from its position.

@@ -2,7 +2,8 @@
    their C2 facts, its reads the round-reads store the conversation watches, its ledger the shared engine's. The desktop
     viewer and both Programs shells feed it, and nothing else does. Mark all read captures the tap boundary and writes
     through the existing round-reads client, with truthful discovery status and receipt-based late Undo until submitted
-    writes settle; no DOM, timer, storage or request of its own. */
+     writes settle. Jump and Whole share one display press; only a current successful jump closes the pop-up.
+     No DOM, timer, storage or request of its own. */
 (function (root) {
   'use strict';
   // The row projection, read lazily: the browser's loaded conversation-row.js, else the module beside this file.
@@ -28,7 +29,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, completion retained once discovery finishes even after leaving, captured receipts restored and Undo offered until submitted writes settle and through its final close window); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
+  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, completion retained once discovery finishes even after leaving, captured receipts restored and Undo offered until submitted writes settle and through its final close window); one display press for frozen-target jump and Whole, current successful pop-up close and requested pop-up row refocus only; desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -37,7 +38,7 @@
     let orderFacts = null, positions = new Map(), sent = null, seam = null, placeable = true;
     const changed = new Set(), removed = new Map();
     const outlines = new Map(), outlineState = new WeakMap();
-    let lastLedger = null, lastLedgerKey = null, operationId = 0;
+    let lastLedger = null, lastLedgerKey = null, operationId = 0, presses = 0;
     const running = new Set(), operationState = new WeakMap();
     let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null, latestCoverage = null;
     const count = {value: null, partial: true, refreshing: false, unsupported: false,
@@ -413,6 +414,37 @@
       pump(op, ledger);
       return op;
     }
+    // Display intent is separate from mark completion; Mark all read neither takes nor cancels a press.
+    function press() { return {n: ++presses, key: descriptor()?.key.join('|') ?? null, epoch: host.epoch?.() ?? null}; }
+    function isCurrent(p) { return p.n === presses && descriptor()?.key.join('|') === p.key; }
+    async function land(frozen, id, p) {
+      host.rememberOpened?.(id);
+      const landed = await host.show(frozen);
+      if (landed === true && isCurrent(p)) host.closePopup();
+    }
+    // @beacon[
+    //   id=opc-conversation@jump,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Freezes the ledger reply or supplied message row under one display press; the host lands it without marking, and only its still-current successful landing closes the pop-up.,
+    // ]
+    function jump({id, message = null, item = null}) {
+      const p = press(), entry = lastLedger?.rounds.find(entry => entry.id === id);
+      const at = message || (id === 'live' ? lastLedger?.live : entry?.info.reply) || item;
+      if (!at) return Promise.resolve();
+      return land({seq: at.seq, uuid: at.uuid, epoch: p.epoch}, id, p);
+    }
+    // @beacon[
+    //   id=opc-conversation@readWhole,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Opens the host's existing whole-message reader synchronously from one display press; requested refocus returns only to a connected pop-up row, never to the docked pane.,
+    // ]
+    function readWhole({item, li = null}) {
+      const p = press();
+      host.readWhole({item, text: host.wholeText(item, p),
+        onClose: ({refocus} = {}) => { if (refocus && host.popup?.() && li?.isConnected) host.focusRow(li); }});
+    }
     function total() {
       const d = descriptor();
       selectTotalKey(d);
@@ -473,7 +505,7 @@
         if (count.value !== before) host.changed?.();
       }
     }
-    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh, markAllRead,
+    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh, markAllRead, jump, readWhole,
       reset() { cleared = true; sent = seam = null; placeable = false; }, dispose() { off?.(); }});
   }
 

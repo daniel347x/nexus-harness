@@ -1268,7 +1268,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Copy text and hold remain host callbacks; no conversation scroll or body request is owned here.,
+  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Jump receives the row's whole-message item as its reset-time fallback; Copy text and hold remain host callbacks. No conversation scroll or body request is owned here.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
@@ -1343,7 +1343,7 @@
         gap.textContent = '⋯'; gap.setAttribute('aria-hidden', 'true'); end.append(doc.createElement('span'));
         head.append(wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button); li.jumpButton = button;
         // The click a hold already answered (it opened the whole message) jumps nowhere.
-        button.addEventListener('click', () => { if (!held(list)) jump(li.dataset.round, li.message || null); });
+        button.addEventListener('click', () => { if (!held(list)) jump(li.dataset.round, li.message || null, li.whole); });
       }
       li.dataset.round = id; li.at = {seq: message ? message.seq : info.seq, epoch: info.epoch ?? null}; li.whole = whole;
       const button = li.jumpButton, [wake, meta] = button.firstChild.children, unread = fresh(state);
