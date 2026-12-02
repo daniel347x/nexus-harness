@@ -4502,6 +4502,18 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
   runs a tool question on this program, bypassing the Manager; the Manager's draft and target stay untouched. The
   answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
+  The window also offers, before Send, a **model and thinking level** for the boom's **answering agent** and its
+  **question gatherer**: one select per role, options grouped by model with the agent name as each value, **Default**
+  preselected and labelled with the default the CLI would resolve right now. The offered entries and the defaults come
+  from the server's read-only `cast` mode, built from the CLI's own registry and standing rulings: GPT-6.2 aliases
+  (Dan's ruling [ap:TP7NN2]) and retired agent files are neither offered nor accepted on any program, and a
+  restricted/company-facing program (rule:no_chinese) is offered no Chinese-provider model. Choosing nothing sends no cast flags, so
+  the CLI's own defaults and environment overrides decide, exactly as before; a forbidden or retired environment
+  default is refused with its explanation before any child starts, and an explicit permitted choice still works. A
+  choice is never silently dropped or swapped. It applies to a new question only: the same words answered within the
+  hour, a question already building, or a `--wait-on` re-attach keeps its original cast, as the window says beside the
+  pickers; the same words with a different cast are a new operation, never a silent recast of the old one. Stored
+  answers carry no agent fields, so reopening one shows none.
 - **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
   program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
   without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
@@ -4523,7 +4535,10 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No server-side poller,
   durable store or child deadline; the browser never names a flag, path or model. Additive `questions` and `answer` modes wrap the CLI's
   `--asked --limit 0 --json` array and program-scoped `--answer RUN --json` record. `ask` and `rebuild` take a stable
-  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`.
+  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`,
+  and may carry `answerAgent` / `researchAgent`, each validated (as is each role's resolved Default) against the CLI's
+  registry and standing rulings before any child starts. The read-only `cast` mode answers one program's permitted
+  agents and each role's resolved default, computed fresh per request, with no child and no reuse.
   The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
   without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
   account was ready. Company-facing builds use the CLI's own identity predicate and carry `--no-chinese`; history reads
