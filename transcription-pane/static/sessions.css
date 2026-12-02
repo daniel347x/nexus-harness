@@ -925,6 +925,12 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 #history-rounds-list > li > .round-more { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0;
   border:0; border-radius:0 8px 0 6px; background:transparent; color:var(--text-dim); font-size:15px; line-height:1; cursor:pointer; user-select:none; }
 #history-rounds-list > li > .round-more:is(:hover,:focus-visible,[aria-expanded=true]) { background:var(--surface-3); color:var(--text); }
+/* The row's 🔊 (seen-latest.js paintRounds' aloud callback): over the jump's top right like the ⋯, a sibling never inside
+   it, left of the ⋯ when there is one; its head keeps room for both so the preview, the dot and the ☆ never move. */
+#history-rounds-list > li > .round-aloud { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0; border:0; border-radius:6px; background:transparent; color:var(--text-dim); font-size:14px; line-height:1; cursor:pointer; user-select:none; }
+#history-rounds-list > li > .round-aloud:has(+ .round-more) { margin-right:26px; }
+#history-rounds-list > li > .round-aloud:is(:hover,:focus-visible) { background:var(--surface-3); color:var(--text); }
+#history-rounds-list > li:has(> .round-aloud + .round-more) .round-head { padding-right:42px; }
 #history-rounds-list .round-wake { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #history-rounds-list .round-meta { flex:none; font-size:var(--fs-small); color:var(--text-dim); font-variant-numeric:tabular-nums; }
 /* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very

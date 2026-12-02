@@ -6203,7 +6203,10 @@
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
-        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource}):0;
+        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource,
+        // B1 listening: each readable row's 🔊 and its ⋯'s first Read aloud open that exact message through the one rounds
+        // owner (no mark, no jump). Without the player loaded there is no icon and no menu action.
+        aloud:globalThis.opcReadAloud?item=>void roundsOwner?.readAloud({uuid:item.uuid,seq:item.seq,time:item.time,kind:item.role==='user'?'user':'assistant',star:item.star}):null}):0;
       // Mark all read: only with a store; it acts from the tap and never waits for the outline.
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !s.total;}
       $('history-rounds-empty').hidden=shown>0;roundsHead(s);

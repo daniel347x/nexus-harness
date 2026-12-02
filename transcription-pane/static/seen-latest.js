@@ -1247,7 +1247,8 @@
   function samePaint(a, b) { return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]); }
   // Everything one Rounds-list entry is drawn from: the row and its round, the message or reply text and place, the wake
   // label, the tools and times, the opened round, its ☆, and the store, marks, menus, hold, width and note the body reads.
-  // ROW_PAINT_WIDTH is where the list's width sits in the result (the note text stays last: step 7 compares it there).
+  // ROW_PAINT_WIDTH is where the list's width sits in the result (the note text stays last: step 7 compares it there;
+  // the painter's aloud slot sits right after the width).
   const ROW_PAINT_WIDTH = 39;
   function rowPaintKey(row, ctx) {
     const {round: {id, info, state, read}, message, key, item, whole} = row;
@@ -1261,6 +1262,7 @@
       ctx.opened != null && ctx.opened === id,
       !!ctx.store && !!item && ctx.store.isStarred(item.key),
       !!ctx.store, ctx.notes, ctx.menus, !!ctx.marks, !!ctx.press.open, ctx.you, ctx.width,
+      ctx.aloud,
       ctx.tags && item ? ctx.tags.appearance(item.key) : '',
       ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null];
   }
@@ -1268,9 +1270,9 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Jump receives the row's whole-message item as its reset-time fallback; Copy text and hold remain host callbacks. No conversation scroll or body request is owned here.,
+  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. An optional aloud callback gives every row whose whole message has a string uuid one 🔊 before its ⋯ (or where the ⋯ would sit) that reads that exact message and never jumps, holds or marks; its one boolean paint slot sits just after the width. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Jump receives the row's whole-message item as its reset-time fallback; Copy text and hold remain host callbacks. No conversation scroll or body request is owned here.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null, aloud = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
@@ -1280,7 +1282,7 @@
       key: li => li.noteItem?.key, title: li => li.what || 'this turn', phone: list.id === 'm-rounds-list',
       changed(keys, all) {
         if (!all && ![...list.children].some(li => keys.has(li.noteItem?.key))) return;
-        paintRounds(list, rounds, {shown, jump, stars, reads, opened, you, hold, onNoteLayout, rowSource});
+        paintRounds(list, rounds, {shown, jump, stars, reads, opened, you, hold, onNoteLayout, rowSource, aloud});
         onNoteLayout?.();
       },
     });
@@ -1305,7 +1307,7 @@
     // The pass's plan, from the paint keys alone: an entry whose key is unchanged is reused with no DOM call of any kind.
     const view = list.getBoundingClientRect?.(), width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    const ctx = {store, notes, menus, marks, press, opened, you, width, tags};
+    const ctx = {store, notes, menus, marks, press, opened, you, width, tags, aloud: !!aloud};
     const plan = rows.filter(row => shown.has(row.key)).map(row => {
       const li = keep.get(row.key) || null, sig = rowPaintKey(row, ctx);
       return {row, li, sig, reuse: !!li && samePaint(li.paintKey, sig)};
@@ -1435,12 +1437,29 @@
       }
       // The row's ⋯ (item-stars.js itemMenu): the ★ list's own entry menu for this row's item, at the jump's top right, a
       // sibling never inside it (a press on it is never the row's hold or jump): its note, its star (the ☆'s own toggle,
-      // never asked: one conversation's view), ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and
-      // Delete note. Only with the real store, on a row with a starrable item, as its ☆.
+      // never asked: one conversation's view), 🔊 Read aloud first where the host supplies the aloud callback and this row's
+      // whole message is readable, ↩ Reply, Copy, ⤢ Large view (this row's own press-and-hold reader) and Delete note. Only
+      // with the real store, on a row with a starrable item, as its ☆.
       if (menus && item) {
-        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', tags: true, large: press.open ? () => press.open?.(li) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
+        if (!li.more) { li.more = store.itemMenu(() => li.noteItem, () => li.noteHint, {className: 'round-more', tags: true, large: press.open ? () => press.open?.(li) : null, aloud: aloud ? () => (li.whole?.uuid ? () => aloud(li.whole) : null) : null, copyText: rowSource ? () => (li.whole ? rowSource(li.whole) : Promise.resolve(null)) : null}); li.append(li.more); }
         else store.paint?.(li.more, li.noteItem);
       } else if (li.more) { li.more.remove(); li.more = null; }
+      // The row's 🔊 (the host's aloud callback): reads this exact whole message through the page's one rounds command
+      // owner, a sibling like the ⋯ (never inside the jump), immediately before the ⋯ or where it would sit. One button
+      // per row, kept by this painter: a repaint rewrites, moves or removes it and never adds a second. Only a row whose
+      // whole message carries a string uuid gets one; a press is never the row's hold or jump and writes no mark.
+      if (typeof aloud === 'function' && whole && typeof whole.uuid === 'string' && whole.uuid) {
+        if (!li.aloud) {
+          li.aloud = doc.createElement('button');
+          li.aloud.type = 'button'; li.aloud.className = 'round-aloud';
+          li.aloud.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); li.aloudFn?.(li.whole); });
+        }
+        li.aloudFn = aloud;
+        li.aloud.title = 'Read this message aloud'; li.aloud.setAttribute('aria-label', 'Read this message aloud');
+        text(li.aloud, '🔊');
+        const at = li.more || null;
+        if (at ? li.aloud.nextSibling !== at : li.lastChild !== li.aloud) li.insertBefore(li.aloud, at);
+      } else if (li.aloud) { li.aloud.remove(); li.aloud = null; li.aloudFn = null; }
       if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;
       li.paintKey = sig;
       rewritten.push({li, before: before || null});

@@ -1143,7 +1143,7 @@
   //   id=opc-pane@opcItemStars.menuControls,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Builds the shared item menu from caller-owned handlers: Read aloud for a speakable Starred entry, Edit/Add note, Tags where the caller supplies the one tags panel, star, Reply, exact Copy text, annotated Copy for Manager, Large view and Delete note. Starred alone supplies removeBoth for its one-confirmation combined action. Missing handlers omit actions and titles overrides hover text; no action implies another mark.,
+  //   comment=Builds the shared item menu from caller-owned handlers: Read aloud where the caller supplies it (a speakable Starred entry, or a rounds row's own message), Edit/Add note, Tags where the caller supplies the one tags panel, star, Reply, exact Copy text, annotated Copy for Manager, Large view and Delete note. Starred alone supplies removeBoth for its one-confirmation combined action. Missing handlers omit actions and titles overrides hover text; no action implies another mark.,
   // ]
   function menuControls(el, {note = '', starred = true, again = false, call = false, listen = null, edit = null, tags = null, star = null, reply = null, waiting = false, copy = null, copyText: copyTextAction = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
     const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
@@ -1237,10 +1237,10 @@
   //   id=opc-pane@opcItemStars.itemMenu,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared entry menu for a conversation or rounds row, addressed by its stamped item key rather than a lit star. Actions are built at opening from current facts: note where saveable, the row's star toggle and Reply, exact Copy text where supplied, Copy for Manager, Large view where supplied and asked Delete note. A rounds caller may enable Tags through the one tags module, on never-starred items too. The native menu mounts in the row so its presses never jump or inspect.,
+  //   comment=The shared entry menu for a conversation or rounds row, addressed by its stamped item key rather than a lit star. Actions are built at opening from current facts: note where saveable, the row's star toggle and Reply, exact Copy text where supplied, Copy for Manager, Large view where supplied and asked Delete note. A rounds caller may enable Tags through the one tags module, on never-starred items too, and may supply aloud so 🔊 Read aloud leads the menu for that row's readable message. The native menu mounts in the row so its presses never jump or inspect.,
   // ]
-  function itemMenu(star, hint = null, {className = '', reply = null, large = null, tags = false, copyText: copySource = null} = {}) {
-    const node = document.createElement('button'), entry = {node, star, hint, reply, large, tags, copySource, seen: false};
+  function itemMenu(star, hint = null, {className = '', reply = null, large = null, tags = false, aloud = null, copyText: copySource = null} = {}) {
+    const node = document.createElement('button'), entry = {node, star, hint, reply, large, tags, aloud, copySource, seen: false};
     node.type = 'button'; node.className = 'opc-item-more' + (className ? ' ' + className : ''); node.hidden = true; node.textContent = '⋯';
     node.title = 'This entry’s actions: its note, its star, ↩ Reply, ' + (copySource ? 'Copy text, ' : '') + 'Copy for Manager';
     const panel = entryMenu(node, () => itemControls(entry), node.ownerDocument, {mount: menu => (node.closest('article, li') || node.parentElement)?.append(menu)});
@@ -1256,6 +1256,7 @@
     const key = star.key, held = stars.get(key) || retainedNoted.get(key), record = held && !held.pending ? held : describe(entry);
     const note = noteOf(key), starred = isStarred(key), replies = replyView(), doc = entry.node.ownerDocument, text = entry.hint?.()?.text || '';
     return menuControls(maker(doc), {note, starred, call: record.kind === 'call',
+      listen: entry.aloud?.() || null,
       edit: noteEditor() && (starred || !!note) ? () => editFrom(entry) : null,
       tags: entry.tags && tagging()?.offered() ? () => tagging().edit(key, entry.node, record.excerpt || '') : null,
       star: () => { const now = entry.star(); if (validStar(now)) void set(now, !isStarred(now.key)); },
