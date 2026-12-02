@@ -149,7 +149,8 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
     """The daily's real client consumes a small SSE file receipt, not a 17 MiB in-band child body.
 
     Replaces test_daily_seal_child_read_keeps_the_whole_large_sse_reply. The file row uses the real daemon's
-    completedAt shape (no synthetic completed field), with depth-capped descendants and complete child notes.
+    cp/completedAt shape (no synthetic completed field), with depth-capped descendants and complete child notes.
+    A reopened child has explicit cp=False even if its old completedAt timestamp remains in the cached export.
     """
     import oc_common
     import oc_seal
@@ -160,10 +161,15 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
     note = "x" * (17 * 1024 * 1024) + "\nEnd of the complete child note."
     terrain = {"export_root_id": "root", "export_root_name": "[ap:PRG001] Program",
                "export_root_note": "The complete root note.", "export_root_children_status": "complete",
-               "original_ids_seen": ["root", "large", "grandchild", "completed", "last"], "nodes": [
-        {"id": "large", "name": "Large finished record", "note": note, "completedAt": None,
+               "original_ids_seen": ["root", "large", "grandchild", "completed", "uncompleted", "legacy", "last"], "nodes": [
+        {"id": "large", "name": "Large finished record", "note": note, "completedAt": None, "cp": False,
          "children": [], "children_status": "truncated_by_depth"},
-        {"id": "completed", "name": "Completed record", "note": "Still present in the file.", "completedAt": 123},
+        {"id": "completed", "name": "Completed record", "note": "Still present in the file.",
+         "completedAt": 123, "cp": True},
+        {"id": "uncompleted", "name": "Reopened record", "note": "Explicitly uncompleted.",
+         "completedAt": 122, "cp": False},
+        {"id": "legacy", "name": "Legacy completed record", "note": "No explicit completion boolean.",
+         "completedAt": 121},
         {"id": "last", "name": "Last child", "note": "The end of the child list.", "completedAt": None},
     ]}
     peer = Peer(sse=True)
@@ -190,7 +196,7 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
         keystone.write_bytes(body)
         outputs.append((path, keystone))
         receipt = {"success": True, "mode": "file", "terrain_file": str(path),
-                   "node_count": 5, "depth": 1, "keystone_backup_path": str(keystone)}
+                   "node_count": 7, "depth": 1, "keystone_backup_path": str(keystone)}
         receipts.append(receipt)
         return receipt
 
@@ -199,12 +205,12 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
     async def archive_batch(wf, args, export_pending):
         assert isinstance(wf, oc_seal.SealClient)
         children = await oc_seal.root_children(wf, "PRG001")
-        assert [child["id"] for child in children] == ["large", "last"]
+        assert [child["id"] for child in children] == ["large", "uncompleted", "last"]
         assert children[0]["note"] == note
         assert children[-1]["note"] == "The end of the child list."
         seen.extend(children)
         complete = await oc_seal.root_children(wf, "PRG001", include_completed=True)
-        assert [child["id"] for child in complete] == ["large", "completed", "last"]
+        assert [child["id"] for child in complete] == ["large", "completed", "uncompleted", "legacy", "last"]
         assert complete[1]["note"] == "Still present in the file."
         return {"archives": [], "sealed_summary": ""}
 
@@ -218,7 +224,7 @@ def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path,
         monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
         monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
         assert asyncio.run(D.daily(args)) == 0
-    assert len(seen) == 2
+    assert len(seen) == 3
     assert peer.effects == [("node", "scry", {"root_handle": "[ap:PRG001]", "depth": 1,
                                             "size_limit": 2 ** 63 - 1, "allow_anchor_dock": True,
                                             "output_file": str(path)}) for path, _ in outputs]
