@@ -594,8 +594,33 @@ def test_group_precedence_seal_owed_keep_question_and_no_card():
 def test_quiet_grace_and_resumed_result(age, expected):
     with patch('program_cards.time.time', return_value=AT + 1000):
         for card in (card_for_group(result=None), card_for_group(resumed_at=AT + 61)):
-            assert pc.group(card, live=False, quiet_since=AT + 1000 - age, sealed=True, mark='keep')[0] == expected
+            quiet = {'live': False, 'quiet_since': AT + 1000 - age}
+            assert pc.group(card, **quiet, sealed=False, mark='keep')[0] == expected
+            # R8: a completed seal ends the liveness questions: Keep still outranks it, never stuck or running
+            assert pc.group(card, **quiet, sealed=True, mark='keep') == ('needs_you', 'kept')
+            assert pc.group(card, **quiet, sealed=True, mark=None) == ('forgettable', 'sealed completed')
         assert pc.group(card_for_group(result=None), live=None, quiet_since=0, sealed=False, mark=None)[0] == 'running'
+
+
+def test_a_completed_seal_ends_the_liveness_questions_but_never_hides_an_obligation():
+    """R8 (b), (d), (g) of [ap:R8L9XH], [ap:EZYJDO]'s cases: a completed seal makes a superseded or missing Result
+    neither stuck nor running; an Owed item still shows whoever it names (legacy seal prose is never reinterpreted by
+    code: it stays owed until re-issued as the typed request); a current halt still outranks the seal; a stopped seal
+    is unchanged."""
+    with patch('program_cards.time.time', return_value=AT + 5000):
+        quiet = {'live': False, 'quiet_since': AT, 'mark': None}
+        superseded = card_for_group(resumed_at=AT + 61)
+        assert pc.group(superseded, **quiet, sealed=False) == ('needs_you', 'stuck')                 # today's
+        assert pc.group(superseded, **quiet, sealed='completed') == ('forgettable', 'sealed completed')
+        assert pc.group(card_for_group(result=None), live=True, quiet_since=None, mark=None,
+                        sealed='completed') == ('forgettable', 'sealed completed')
+        for owed in ('Manager: seal the program', 'Dan: review'):
+            card = card_for_group(**parts(result='Done', owed=owed), resumed_at=AT + 61)
+            assert pc.group(card, **quiet, sealed='completed') == ('needs_you', 'owed')
+        halt = card_for_group(**parts(result='Ask', state='halted'),
+                              state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
+        assert pc.group(halt, **quiet, sealed='completed') == ('needs_you', 'halted · Which?')
+        assert pc.group(superseded, **quiet, sealed='stopped') == ('forgettable', 'sealed · stopped')
 
 
 def test_quick_done_without_result_and_full_promotion():

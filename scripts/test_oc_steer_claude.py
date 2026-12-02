@@ -707,57 +707,24 @@ def test_expiry_notice_does_not_reopen_an_ended_manager(steer_env, monkeypatch, 
 
 # ------------------------------------------------------------------------------------ the seal, both backends
 
-def seal_env(env, monkeypatch):
-    monkeypatch.setattr(oc_seal, "oc_sessions", lambda: env.sessions)
-    monkeypatch.setattr(oc_seal, "oc_status", lambda: (True, dict(env.status)))
-
-
-def test_seal_counts_the_programs_claude_seats_and_their_helpers(env, monkeypatch):
-    seal_env(env, monkeypatch)
+def test_a_seal_refused_for_a_busy_claude_seat_names_the_hosts_own_reasons(env, monkeypatch):
+    """Program Core decides which member is busy (test_oc_seal); the refusal's words for a busy Claude member are the
+    host's own, read from its record (oc_claude.busy_reasons), a scheduled recovery's cancel line included; a host that
+    does not answer then leaves the verdict standing without them."""
     eid, rec = conductor(env)
-    rows = oc_common.registry_rows(env.wf.note)
     seat = live(11, role="worker", program=PROG, owning_conductor=eid, last_input_uuid="m1",
                 native_session_state="running")
-    helper = live(12, role="helper", program=None, parent=seat["execution_id"], last_input_uuid="m2")
-    stranger = live(13, role="worker", program="[ap:OTHER1]", native_session_state="running")
-    manager = live(14, role="Manager", native_session_state="running")
-    for r in (seat, helper, stranger, manager):
-        env.host.records[r["execution_id"]] = r
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and len(blockers) == 1 and seat["execution_id"] in blockers[0]
-    seat.update(native_session_state="idle")
-    helper.update(background_tasks={"t": {}})                                # the helper is found through its parent
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and helper["execution_id"] in blockers[0]
-    helper.update(background_tasks={}, pending_recovery="rec-3")             # a recovery would wake it later
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and "seat cancel" in blockers[0]
-    helper.update(pending_recovery=None, pending_escalations=["inc-1"])
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert clear, blockers
-    assert any("2 Claude Code session(s) of the program, all quiet" in n and "escalation" in n for n in notes)
-
-
-def test_seal_refuses_blind_when_the_claude_host_does_not_answer(env, monkeypatch, tmp_path):
-    seal_env(env, monkeypatch)
-
-    def down(*a, **k):
-        raise oc_backend.SeatError("❌ no answer", oc_backend.EXIT_UNKNOWN)
-    monkeypatch.setattr(oc_claude, "connect", down)
-    sock = tmp_path / "live.sock"
-    sock.write_text("")
-    monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(sock))
-    rows = oc_common.registry_rows(env.wf.note)                   # an OpenCode-only program
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and "not sealing blind" in blockers[0]
-    sock.unlink()                                            # a missing socket is UNKNOWN too: a live seat can outlive it
+    env.host.records[seat["execution_id"]] = seat
+    member = SimpleNamespace(id=seat["execution_id"], backend="claude")
+    assert "native turn running" in oc_seal._why_busy(member)
+    seat.update(native_session_state="idle", pending_recovery="rec-3")       # a recovery would wake it later
+    assert "seat cancel" in oc_seal._why_busy(member) and "rec-3" in oc_seal._why_busy(member)
+    assert oc_seal._why_busy(SimpleNamespace(id="ses_x", backend="opencode")) == ""
 
     def absent(*a, **k):
         raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
     monkeypatch.setattr(oc_claude, "connect", absent)
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and blockers and "not sealing blind" in blockers[0]
-    assert not any("no Claude Code session can exist" in n for n in notes)   # never "no session exists" from a gap
+    assert oc_seal._why_busy(member) == ""
 
 
 # ------------------------------------------------------------------------------------ the preflight

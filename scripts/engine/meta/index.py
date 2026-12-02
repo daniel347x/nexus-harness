@@ -98,7 +98,8 @@ def session(store, sid: str) -> dict | None:
     return _row(rows[0]) if rows else None
 
 
-def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None) -> list[dict]:
+def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
+             parents=None) -> list[dict]:
     where, args = [], []
     if phase is not None:
         where.append("phase=?")
@@ -109,6 +110,12 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
             return []
         where.append(f"id IN ({','.join('?' * len(ids))})")
         args.extend(ids)
+    if parents is not None:      # the sessions these ones started (each row's parent link)
+        parents = list(parents)
+        if not parents:
+            return []
+        where.append(f"parent IN ({','.join('?' * len(parents))})")
+        args.extend(parents)
     if program is not None:
         where.append("program=?")
         args.append(program)

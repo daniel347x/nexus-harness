@@ -240,6 +240,8 @@ program missing its Result can still owe Dan something. Otherwise, in order:
    the quiet grace; **needs_you / stuck** after **600 seconds** known not live.
    `quiet_since` is epoch seconds from the caller's evidence; None/unknown is
    not evidence of a death. A superseded Result never supplies the old question.
+   A completed seal skips this step: liveness after a seal is moot, so the
+   program goes on to steps 2–5 and is never read as running or stuck (R8).
 2. Current Result halted: needs_you (with the observed halt question, if any).
 3. Owed has items: needs_you, even after a seal.
 4. Mark keep: needs_you / kept.

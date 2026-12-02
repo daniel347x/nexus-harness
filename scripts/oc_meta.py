@@ -32,7 +32,7 @@ import os
 import sys
 
 COMPARE = ("conductor", "newest", "ledger", "kind", "peek", "socket", "members", "telemetry", "doorbells", "history",
-           "search", "role", "blocks", "bysocket", "nowkind", "findkind", "workersocket")
+           "search", "role", "blocks", "bysocket", "nowkind", "findkind", "workersocket", "seal")
 
 
 def _at(ts) -> str:
@@ -80,6 +80,25 @@ def members(handles, *, meta=None) -> tuple[set, list]:
     """(the member ids of these programs, ``[[handle], …]`` for each program Meta could not answer whole) from ``meta``
     (default: ``open_meta()``), on a worker thread."""
     return _gather(handles, meta, "program")
+
+
+# @beacon[
+#   id=oc-meta@members_now,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=Who is in this program and how each one is now, for a reader about to act on the answer (the seal's quiescence, spec VXED27 §5 M7): Meta's program(p, fresh=True) (its members: both backends' sessions under its key, its registry's, the ones its index links to them, the sessions History pruned) and sessions(members and also, fresh=True) (each read from its backend now), asked on a worker thread so a caller inside a running event loop is safe. → (ProgramView, {id: SessionView}); raises as the questions do.,
+# ]
+def members_now(handle, also=(), *, meta=None):
+    """(``program(handle, fresh=True)``, ``sessions(its members and also, fresh=True)``) from ``meta`` (default:
+    ``open_meta()``), on a worker thread."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask():
+        m = meta or open_meta()
+        view = m.program(handle, fresh=True)
+        return view, m.sessions(list(dict.fromkeys([*view.members, *(s for s in also if s)])), fresh=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(ask).result()
 
 
 # @beacon[
@@ -224,9 +243,17 @@ def show_session(v) -> str:
 def show_program(v, *, now: bool = False) -> str:
     from engine.meta.rules import acting_conductor
     c, why = acting_conductor(v)
-    out = [f"Program {v.handle} · {v.name or 'name unavailable'} · {v.kind} · {v.status}",
+    life = v.lifecycle or {}
+    asked = life.get("seal_requested")
+    out = [f"Program {v.handle} · {v.name or 'name unavailable'} · {v.kind} · {v.status}"
+           + (f" · {v.activity}" if v.activity and v.activity != v.status else ""),
            f"  Conductor: " + (f"-{int(c.get('number') or 0):03d} {c.get('session')} ({c.get('state')})" if c
                                else f"none · {why}")]
+    if life.get("sealed") or asked:
+        out.append("  Lifecycle: " + (f"sealed {life['sealed']} · {life.get('seal') or '—'} · {_at(life.get('sealed_at'))}"
+                                      if life.get("sealed") else "open")
+                   + (f" · seal requested by {asked.get('by') or '?'} {_at(asked.get('at'))}"
+                      + (" (fulfilled)" if asked.get("fulfilled") else "") if asked else ""))
     out.append(f"  Running ({len(v.running)}):" if v.running else "  Running: nothing")
     for r in v.running:
         out.append(f"    {r.line or '(no line)'} · Leg {r.leg or '?'} · {r.socket} · {r.worker or '—'} · since "
@@ -516,6 +543,134 @@ def _light_workflowy():
     return Workflowy(lightweight=True)
 
 
+_SEAL: list = []
+
+
+def _seal_read():
+    """The ``seal`` compare's live reads before M1-seal (once per process, every handle the same read): OpenCode's whole
+    session list and its active set, and the Claude host's observer call."""
+    if not _SEAL:
+        import oc_claude
+        from oc_claude_view import observer_call
+        from oc_common import oc_sessions, oc_status
+        ok, status = oc_status()
+        if not ok:
+            raise RuntimeError("/api/session/active did not answer")
+        _SEAL.extend([oc_sessions(), status, observer_call(oc_claude.connect(require_seats=False, wait=False))])
+    return _SEAL
+
+
+def _old_quiescence(rows, program) -> tuple[bool, list[str], set]:
+    """``oc_seal.quiescence`` before M1-seal (its own walk, kept here only as the ``seal`` compare's old side) → (clear,
+    blockers, the sessions it checked): every Claude registry row on the host; each live OpenCode registry row and every
+    descendant of it (a walk over the whole list); the program's top-level forks by their stamp; and its Claude members
+    by program core, then by parent to closure (``oc_claude_view.program_members``), less its registry rows."""
+    import oc_backend
+    import oc_claude
+    from oc_claude_view import program_members
+    from oc_common import ap_core, children_of, row_backend, row_session_id
+    sessions, status, call = _seal_read()
+    by_id = {s.get("id"): s for s in sessions}
+    blockers, checked = [], set()
+
+    def descendants(sid):
+        seen, out, todo = {sid}, [], [sid]
+        while todo:
+            for kid in children_of(todo.pop(), sessions):
+                if kid.get("id") not in seen:
+                    seen.add(kid["id"])
+                    out.append(kid)
+                    todo.append(kid["id"])
+        return out
+    for row in [r for r in rows if row_backend(r) == "claude"]:
+        cid = row_session_id(row)
+        checked.add(cid)
+        try:
+            st = oc_claude.status(cid)
+        except Exception as e:  # noqa: BLE001
+            if not ("no Claude session" in str(e) or "unknown exact execution ID" in str(e)):
+                blockers.append(f"{cid}: the Claude host cannot say whether it is idle — not sealing blind")
+            continue
+        if st["busy"]:
+            blockers.append(f"{cid} busy")
+    live_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id]
+    for row in live_rows:
+        sid = row_session_id(row)
+        checked.add(sid)
+        if status.get(sid, "idle") != "idle":
+            blockers.append(f"{sid} busy")
+            continue
+        for kid in descendants(sid):
+            checked.add(kid["id"])
+            if status.get(kid["id"], "idle") != "idle":
+                blockers.append(f"{kid['id']} busy")
+    core = ap_core(program) or program
+    forks = [s for s in sessions if not s.get("parentID")
+             and (ap_core(str((s.get("metadata") or {}).get("program") or "")) == core)]
+    for s in forks:
+        checked.add(s["id"])
+        if status.get(s["id"], "idle") != "idle":
+            blockers.append(f"{s['id']} busy")
+    program_ids = {row_session_id(r) for r in rows if row_session_id(r)} | {s["id"] for s in forks}
+    for sid in [row_session_id(r) for r in live_rows]:
+        program_ids |= {k["id"] for k in descendants(sid)}
+    row_ids = {row_session_id(r) for r in rows if row_backend(r) == "claude"}
+    found = program_members(call, core, set(program_ids) | row_ids)
+    for eid, r in found.items():
+        if eid in row_ids:
+            continue
+        checked.add(eid)
+        if oc_backend.seat_busy(r):
+            blockers.append(f"{eid} busy")
+    return not blockers, blockers, {c for c in checked if c}
+
+
+# @beacon[
+#   id=oc-meta@_seal_compare,
+#   slice_labels=opc-engine,opc-history,
+#   kind=ast,
+#   comment=oc.sh meta compare seal ‹handle…› (spec VXED27 §5 M7, M1-seal: shown equal first): the seal's quiescence before (_old_quiescence, its own live walk) beside now (oc_seal.quiet_verdict over Program Core's members_now), over the program's whole registry read once: the sessions each checks that still exist (read now through Meta: ended ones set apart), the verdicts and the busy sessions; equal when both live sets and both verdicts agree. History's pruned members and every ended one are counted beside, never a difference.,
+# ]
+def _seal_compare(meta, handle) -> dict:
+    """The seal's quiescence, old and new, for one program, read now from the live fleet; both read-only."""
+    import oc_seal
+    from engine.meta.feeds import WorkflowyRecords
+    from engine.meta.rules import program_handle
+    from oc_common import row_session_id
+    p = program_handle(handle) or handle
+    records = WorkflowyRecords()
+    root = records.root(p)
+    if root is None:
+        raise LookupError(f"{p}: the root does not read")
+    rows = records.registry(p, root.get("note") or "")
+    old_clear, old_blockers, old_ids = _old_quiescence(rows, p)
+    view, said = members_now(p, [row_session_id(r) for r in rows if row_session_id(r)], meta=meta)
+    new_clear, _notes, new_blockers = oc_seal.quiet_verdict(rows, view, said)
+    readings = {sid: v.state.value for sid, v in said.items()}
+    missing = sorted(old_ids - set(readings))
+    if missing:     # the old side's sessions Meta does not name: read now too, so both sides are judged alike
+        readings.update({sid: v.state.value for sid, v in meta.sessions(missing, fresh=True).items()})
+    try:
+        pruned = {r["id"] for r in meta.feeds["history"].pruned(p)} if meta.feeds.get("history") else set()
+    except Exception:  # noqa: BLE001 — History unread: its count reads none, said by the coverage
+        pruned = set()
+    old_live = {s for s in old_ids if readings.get(s) != "ended"}
+    new_live = {s for s in readings if s not in missing and readings[s] != "ended"}
+    busy_old = sorted(b.split()[0] for b in old_blockers if b.endswith(" busy"))
+    busy_new = sorted(s for s, state in readings.items() if state == "busy" and s not in missing)
+    return {"reader": "seal", "handle": handle, "old": sorted(old_live), "meta": sorted(new_live),
+            "equal": old_live == new_live and old_clear == new_clear,
+            "only_old": [f"{s} ({readings.get(s)})" for s in sorted(old_live - new_live)],
+            "only_meta": [f"{s} ({readings.get(s)})" for s in sorted(new_live - old_live)],
+            "verdict": {"old": "clear" if old_clear else "blocked", "meta": "clear" if new_clear else "blocked"},
+            "busy": {"old": busy_old, "meta": busy_new},
+            "blockers": {"old": old_blockers[:5], "meta": new_blockers[:5]},
+            "ended": {"old": len(old_ids) - len(old_live), "meta": len(said) - len(new_live),
+                      "history_pruned": len(pruned & set(said))},
+            "coverage": {k: v for k, v in (view.coverage or {}).items() if k in ("claude", "opencode", "workflowy",
+                                                                                  "linked", "history")}}
+
+
 def compare(meta, reader: str, handle: str) -> dict:
     """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only.
 
@@ -783,6 +938,8 @@ def compare(meta, reader: str, handle: str) -> dict:
         new = sorted({r.get("execution_id") for r in oc_doorbells.related_records(call, [], programs=[p], meta=meta)})
         return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new,
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old))}
+    elif reader == "seal":
+        return _seal_compare(meta, handle)
     else:
         raise ValueError(f"no reader {reader!r} to compare (one of {', '.join(COMPARE)})")
     return {"reader": reader, "handle": handle, "old": old, "meta": new, "equal": old == new}
@@ -930,6 +1087,10 @@ def main(argv=None) -> int:
                 if "index_equal" in row:
                     said += (f"\n  index {'equal' if row['index_equal'] else 'DIFFERS'}: only index {row['only_index']}"
                              f" · not in index {row['not_in_index']}")
+                if "verdict" in row:
+                    said += (f"\n  live {len(row['old'])} old · {len(row['meta'])} meta · verdict old "
+                             f"{row['verdict']['old']} · meta {row['verdict']['meta']} · busy old {row['busy']['old']} "
+                             f"· meta {row['busy']['meta']} · ended {row['ended']} · {row['coverage']}")
                 print(json.dumps(row, default=str) if args.json else
                       f"{row['reader']} {row['handle']}: {'equal' if row['equal'] else 'DIFFERS'}"
                       + (f" ({row['error']})" if row.get("error") else "") + said, flush=True)

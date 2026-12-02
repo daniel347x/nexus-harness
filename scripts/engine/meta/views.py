@@ -115,9 +115,15 @@ class ProgramView:
     coverage: dict = field(default_factory=dict)
     version: int = 0
     # the root's records a ring reads (R7 of [ap:2QSGA4]): {quick: {state, result, question} | None (a full program),
-    # card: {state, at, text, owed, resumed_at} | None (the 📇 card's Result part), why: [a record unread], read_at};
-    # None until the step has read the root
+    # card: {state, at, text, owed, resumed_at, seal_request} | None (the 📇 card's Result part and its typed seal
+    # request), seal: the root's seal pointer, why: [a record unread], read_at}; None until the step has read the root
     records: dict | None = None
+    # its lifecycle from the seal records (R8 of [ap:R8L9XH], rules.lifecycle): {sealed: completed | stopped | None,
+    # seal, sealed_at, seal_requested: {by, at, why, fulfilled} | None, problems}
+    lifecycle: dict | None = None
+    # what it is doing now ([ap:JRXE4M], rules.program_activity): sealed · working · waiting · resting · no live
+    # Conductor · UNKNOWN; a reading, never stored
+    activity: str | None = None
 
 
 @dataclass(frozen=True)

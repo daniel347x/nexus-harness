@@ -446,20 +446,23 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
+#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); a completed seal ends the liveness questions (R8 of R8L9XH: no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
 
     `sealed` is the seal's outcome from oc_seal_ledger.outcome ('completed',
     'stopped' or None; True still means completed). A stopped seal goes to
-    Finished and forgettable whatever the card says, unless Kept. No card and
-    quick done-without-Result fall back to unjudged only after the applicable
-    Owed/Keep/completed-seal rules. A current running Result is progress, not a
-    stop: Owed, Keep and a completed seal still outrank it, and a Result older
-    than resumed_at stays superseded; like no current Result, it turns stuck
-    once the program is quiet past the grace. Unknown liveness never proves a
-    death, and liveness never overrules a current done or halted Result.
+    Finished and forgettable whatever the card says, unless Kept. A completed
+    seal ends the liveness questions (R8): a superseded or missing Result is
+    neither running nor stuck once sealed, while a current halt, Owed and Keep
+    still outrank the seal. No card and quick done-without-Result fall back to
+    unjudged only after the applicable Owed/Keep/completed-seal rules. A
+    current running Result is progress, not a stop: Owed, Keep and a completed
+    seal still outrank it, and a Result older than resumed_at stays
+    superseded; like no current Result, it turns stuck once the program is
+    quiet past the grace. Unknown liveness never proves a death, and liveness
+    never overrules a current done or halted Result.
     """
     outcome = 'completed' if sealed is True else (sealed or None)
     if outcome == 'stopped':
@@ -476,10 +479,12 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     seen = card.get('state_seen') or {}
     done_without_result = (result is None and card.get('kind') == 'quick' and seen.get('value') == 'done'
                            and not (resumed and resumed > (seen.get('at') or 0)))
-    if (result is None and not done_without_result) or (result and resumed is not None and result['at'] < resumed):
+    superseded = bool(result and resumed is not None and result['at'] < resumed)
+    if not sealed and ((result is None and not done_without_result) or superseded):
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'
         return 'running', 'resumed; previous Result superseded' if result else 'no result yet'
+    result = None if superseded else result          # sealed completed: a superseded Result is no verdict
     if result and result.get('state') == 'halted':
         question = seen.get('question') if seen.get('value') == 'halted' else None
         return 'needs_you', f'halted · {question}' if question else 'halted'

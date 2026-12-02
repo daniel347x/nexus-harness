@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """oc_seal.py — seal, finish, seal again or unseal a program; list unsealed programs. One script for the Manager and
-the Manager App: quiescence checked live over every registry row (archived history included), the seal note written
+the Manager App: quiescence checked live through Program Core (every member Meta names, every registry row with
+archived history included, the sessions History pruned, each read from its backend now), the seal note written
 under the root (or, for a Workflowy-archived root, in the 🔒 Seals of archived programs Dock), the root pointer set,
 the Library seal index appended, and the root's remaining session rows closed into the writable sessions archive.
 
@@ -101,18 +102,12 @@ import oc_seal_ledger
 import oc_seal_status
 import oc_history_settings
 from oc_common import (
-    ap_core,
-    children_of,
     find_yaml_key,
     load_config,
     note_json,
-    oc_sessions,
-    oc_status,
     program_short_name,
     read_text_source,
-    row_backend,
     row_session_id,
-    sessions_by_id,
     today,
     verify_manager_session,
     normalize_session_id,
@@ -143,153 +138,87 @@ def session_number(args: argparse.Namespace) -> str:
 # @beacon[
 #   id=auto-beacon@quiescence-wmts,
 #   role=quiescence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Seal quiescence, live: every registry session and every OpenCode descendant (a walk), the program's forks, and every Claude Code session of the program must be quiet; a server or host that cannot answer blocks as "can't tell" (not sealing blind).,
+#   comment=Seal quiescence through Program Core (Meta; spec VXED27 §5 M7, M1-seal): who is in the program is Meta's program(p, fresh=True).members (both backends' sessions under its key, its registry's, the index's linked ones, the sessions History pruned) with the seal's own registry read, and whether each is quiet is Meta's sessions(…, fresh=True), every one read from its backend now (oc_meta.members_now). A busy member blocks, with the host's reasons for a Claude one; a member Meta cannot read now (UNKNOWN), a backend or the records silent, or an index that is not current (its linked sessions unread) blocks as "can't tell", never sealing blind; History unread is a note (a pruned session cannot run).,
 # ]
-def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[str]]:
-    """→ (clear, notes, blockers). Live status for every registry session AND every descendant of it (a walk, not one
-    level), and for every top-level seat, helper or warm whose metadata names this program (a fork is never a child
-    of its conductor). A blocker saying `cannot verify` or `not sealing blind` means "can't tell", not "busy"."""
+def quiescence(rows: list[dict], program: str, *, meta=None) -> tuple[bool, list[str], list[str]]:
+    """→ (clear, notes, blockers). Who is in this program comes from Program Core (Meta's ``program(p, fresh=True)``:
+    the sessions both backends hold under its key, its registry's bindings, the sessions its index links to them (a
+    child by its parent, a helper by its seat) and the sessions History pruned), together with every session the seal's
+    own registry read (``rows``, archived rows included) binds; whether each is quiet is Meta's ``sessions(…,
+    fresh=True)``, read from its backend now (``quiet_verdict``). A blocker saying `cannot verify` or `not sealing
+    blind` means "can't tell", not "busy". ``meta``: the Meta to ask (default ``oc_meta.open_meta()``)."""
+    import oc_meta
+    bound = [row_session_id(r) for r in rows if row_session_id(r)]
+    try:
+        view, said = oc_meta.members_now(program, bound, meta=meta)
+    except Exception as error:  # noqa: BLE001 — Program Core unread (no source has the root: a seal never sees one)
+        return False, [], [f"Program Core could not read {program} ({type(error).__name__}: "
+                           f"{' '.join(str(error).split())[:160]}) — cannot verify quiescence; not sealing blind"]
+    return quiet_verdict(rows, view, said)
+
+
+def quiet_verdict(rows: list[dict], view, said: dict) -> tuple[bool, list[str], list[str]]:
+    """The seal's verdict over one Program Core answer (``oc_meta.members_now``: the program's view, each member's
+    reading now) → (clear, notes, blockers); ``rows`` label the registry's sessions by their numbers."""
+    from engine.meta import UNKNOWN as UNREAD
+    bound = {row_session_id(r): int(r.get("number") or 0) for r in rows if row_session_id(r)}
     notes: list[str] = []
     blockers: list[str] = []
-    try:
-        sessions = oc_sessions()
-    except Exception as e:  # noqa: BLE001
-        return False, notes, [f"OpenCode unavailable — cannot verify quiescence: {str(e)[:160]}"]
-    by_id = sessions_by_id(sessions)
-    ok, status = oc_status()
-    if not ok:
-        return False, notes, ["/api/session/active unavailable — cannot tell idle from busy; not sealing blind"]
-
-    busy_total = [sid for sid, st in status.items() if st and st != "idle"]
-    if not busy_total:
-        notes.append("no busy sessions anywhere on the server")
-    else:
-        notes.append(f"{len(busy_total)} session(s) busy on the server (checked against the program's own below)")
-
-    # A Claude Code Conductor's row (`execution: {backend: claude, …}`) is checked on the Claude host: busy, recovering
-    # or ownership unknown blocks, and so does a host that cannot answer. The program's other Claude sessions: below.
-    for row in [r for r in rows if row_backend(r) == "claude"]:
-        cid, num = row_session_id(row), int(row.get("number") or 0)
-        try:
-            import oc_claude
-            st = oc_claude.status(cid)
-        except Exception as e:  # noqa: BLE001  — SeatError, or the host gone: never seal blind
-            if "no Claude session" in str(e) or "unknown exact execution ID" in str(e):
-                notes.append(f"registry -{num:03d} {cid}: the Claude host no longer has it (gone)")
-            else:
-                blockers.append(f"registry -{num:03d} {cid}: the Claude host cannot say whether it is idle "
-                                f"({str(e).splitlines()[0][:160]}) — not sealing blind")
-            continue
-        if st["busy"]:
-            blockers.append(f"registry -{num:03d} {cid} (Claude Code) is {st['phase']}: {'; '.join(st['reasons'])[:200]}"
-                            " — a conductor working now cannot be sealed")
-        else:
-            notes.append(f"registry -{num:03d} {cid} (Claude Code) idle · {st['phase']}")
-    live_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id]
-    if not live_rows:
-        notes.append("no registry row has a live OpenCode session on the server")
-    for row in live_rows:
-        sid = row_session_id(row)
-        num = int(row.get("number") or 0)
-        st = status.get(sid, "idle")
-        label = f"registry -{num:03d} {sid}"
-        if st != "idle":
-            blockers.append(f"{label} is {st} — a conductor working now cannot be sealed")
-            continue
-        kids = descendants_of(sid, sessions)
-        live_kids = [k for k in kids if status.get(k["id"], "idle") != "idle"]
-        if live_kids:
-            blockers.append(f"{label} idle but {len(live_kids)} worker(s) still live: "
-                            + ", ".join(k["id"][:20] for k in live_kids))
-        else:
-            notes.append(f"{label} idle · {len(kids)} worker(s) all idle")
-    core = ap_core(program) or program
-    forks = [s for s in sessions if not s.get("parentID")
-             and (ap_core(str((s.get("metadata") or {}).get("program") or "")) == core)]
-    busy_forks = [s for s in forks if status.get(s["id"], "idle") != "idle"]
-    if busy_forks:
-        blockers.append(f"{len(busy_forks)} seat/helper session(s) of the program still busy: "
-                        + ", ".join(f"{s['id'][:20]} ({(s.get('metadata') or {}).get('kind') or '?'})" for s in busy_forks))
-    elif forks:
-        notes.append(f"{len(forks)} seat/helper/warm session(s) of the program, all idle")
-    program_ids = {row_session_id(r) for r in rows if row_session_id(r)} | {s["id"] for s in forks}
-    for sid in [row_session_id(r) for r in live_rows]:
-        program_ids |= {k["id"] for k in descendants_of(sid, sessions)}
-    c_notes, c_blockers = claude_quiescence(rows, program, program_ids)
-    notes += c_notes
-    blockers += c_blockers
+    coverage = view.coverage or {}      # the fresh read's: each source as read now, the index, History
+    words = {"opencode": "OpenCode", "claude": "the Claude host", "workflowy": "Workflowy (the program's records)"}
+    silent = {source for source in words if str(coverage.get(source) or "").startswith("silent")}
+    for source in sorted(silent):
+        blockers.append(f"{words[source]} cannot be read now ({coverage[source]}): the program's sessions there "
+                        "cannot be ruled out — cannot verify quiescence; not sealing blind")
+    linked = str(coverage.get("linked") or "ok")
+    if linked != "ok":
+        blockers.append(f"Program Core's index is not current ({linked}): a session it knows only by a link (a child "
+                        "by its parent) cannot be ruled out — check the keeper (`oc.sh engine status`) and seal again; "
+                        "not sealing blind")
+    if str(coverage.get("history") or "").startswith("silent"):
+        notes.append(f"History's pruned sessions could not be read ({coverage['history']}): none of them can run, "
+                     "so the count below is a lower bound")
+    counts: dict[str, int] = {}
+    unread: list[str] = []
+    for sid, v in said.items():
+        state = v.state.value
+        counts[state] = counts.get(state, 0) + 1
+        label = (f"registry -{bound[sid]:03d} {sid}" if sid in bound else
+                 f"{'Claude Code' if v.backend == 'claude' else 'OpenCode'} {v.role or 'session'} {sid}")
+        if state == "busy":
+            blockers.append(f"{label} of the program is busy now{_why_busy(v)} — a session of the program working "
+                            "now cannot be sealed")
+        elif state == UNREAD:
+            if v.backend not in silent:      # a silent source is one blocker above, never one per session
+                unread.append(label)
+        elif sid in bound:
+            notes.append(f"{label} {state}")
+    if unread:
+        blockers.append(f"{len(unread)} session(s) of the program Program Core cannot read now ({', '.join(unread[:3])}"
+                        f"{', …' if len(unread) > 3 else ''}) — cannot verify quiescence; not sealing blind")
+    notes.insert(0, f"Program Core: {len(said)} session(s) of the program read now ({len(bound)} by its registry): "
+                    + " · ".join(f"{counts[s]} {s}" for s in sorted(counts)) if said else
+                    "Program Core: no session of the program on either backend")
     return not blockers, notes, blockers
 
 
-# @beacon[
-#   id=oc_seal@claude_quiescence,
-#   slice_labels=opc-basic,opc-claude-seats,
-#   kind=ast,
-#   comment=Seal quiescence asked, never read off every record: the program's Claude members by program core then by parent to closure (oc_claude_view.program_members) must be quiet; busy/background work, scheduled recovery, unknown ownership and a silent or missing host block; the host-wide busy count comes from v1 live. One fast attempt per page, never a restart's wait.,
-# ]
-def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple[list[str], list[str]]:
-    """→ (notes, blockers) for the program's Claude Code sessions OTHER than its registry rows (those are checked one by
-    one above): quick workers, cast workers, lead seats, helpers and any unbound Conductor launch. A record belongs to
-    the program when its program core (rules.program_of) names it, or when its parent is one of the program's sessions
-    (`program_ids`: registry sessions, their OpenCode children and forks) or one of its Claude sessions found so far (a
-    helper under a Claude seat): oc_claude_view.program_members asks `inventory by program`, then `by parent`, until
-    nothing new. Not quiet = oc_backend.seat_busy: launching, a turn or an accepted input, background tasks, a native
-    retry, a scheduled recovery (it would wake the seat later) or unknown ownership; every busy record is one v1 `list
-    live` holds (busy implies kept), so the host-wide count reads that set. A host that cannot be read — a missing
-    socket included — blocks: not sealing blind (§10.3)."""
-    import oc_backend
-    import oc_claude
-    from claude_headless.client import HostError, list_all
-    from oc_claude_view import observer_call, program_members
-    notes: list[str] = []
-    blockers: list[str] = []
-    core = ap_core(program) or program
-    row_ids = {row_session_id(r) for r in rows if row_backend(r) == "claude"}
+def _why_busy(view) -> str:
+    """A busy Claude member's reasons in the host's own words (``oc_claude.busy_reasons`` over its record), for the
+    refusal; Program Core already decided it is busy. Empty for OpenCode, or when the host does not answer now."""
+    if view.backend != "claude":
+        return ""
     try:
-        host = oc_claude.connect(require_seats=False, wait=False)   # a seal check: one fast attempt, never a wait
-        call = observer_call(host)
-        found = program_members(call, core, set(program_ids) | row_ids)   # any age: a program may outlive a window
-        live = list_all(call, live=True, summary=True)
-    except (oc_backend.SeatError, HostError) as e:
-        blockers.append(f"the Claude host does not answer ({str(e).splitlines()[0][:160]}): the program's Claude "
-                        f"Code seats cannot be ruled out — start it (`{oc_backend.HOST_START}`) and seal again; "
-                        "not sealing blind")
-        return notes, blockers
-    mine = {eid: r for eid, r in found.items() if eid not in row_ids}
-    busy_anywhere = [r for r in live if r.get("role") != "Manager" and oc_backend.seat_busy(r)]
-    notes.append(f"{len(busy_anywhere)} Claude Code session(s) busy on the host (checked against the program's own)")
-    busy = [r for r in mine.values() if oc_backend.seat_busy(r)]
-    for r in busy:
-        eid = r.get("execution_id")
-        why = "; ".join(oc_claude.busy_reasons(r)) or (
-            f"automatic recovery {r['pending_recovery']} scheduled (it would wake the seat later: "
-            f"`oc.sh seat cancel {eid} --note …` if it is not wanted)" if r.get("pending_recovery")
-            else f"state {r.get('state')}, owner {r.get('owner')}")
-        title = (r.get("labels") or {}).get("title") or r.get("agent") or ""
-        blockers.append(f"Claude Code {r.get('role')} {eid} of the program is not quiet: {why[:200]}"
-                        + (f" · {title[:60]}" if title else ""))
-    quiet = [r for r in mine.values() if not oc_backend.seat_busy(r)]
-    if quiet:
-        escalated = [r for r in quiet if r.get("pending_escalations")]
-        notes.append(f"{len(quiet)} Claude Code session(s) of the program, all quiet"
-                     + (f" · ⚠️ {len(escalated)} with an escalation still open (`oc.sh seat info …`)" if escalated else ""))
-    elif not busy:
-        notes.append("no other Claude Code session of the program on the host")
-    return notes, blockers
-
-
-def descendants_of(sid: str, sessions: list[dict]) -> list[dict]:
-    """Every descendant of a session (children, their children, …), each once."""
-    seen, out, todo = {sid}, [], [sid]
-    while todo:
-        for kid in children_of(todo.pop(), sessions):
-            if kid.get("id") not in seen:
-                seen.add(kid["id"])
-                out.append(kid)
-                todo.append(kid["id"])
-    return out
+        import oc_claude
+        record = oc_claude.status(view.id).get("record") or {}
+        why = "; ".join(oc_claude.busy_reasons(record)) or (
+            f"automatic recovery {record['pending_recovery']} scheduled (it would wake the seat later: "
+            f"`oc.sh seat cancel {view.id} --note …` if it is not wanted)" if record.get("pending_recovery")
+            else f"state {record.get('state')}, owner {record.get('owner')}")
+    except Exception:  # noqa: BLE001 — the reasons are words for the refusal; the verdict stands without them
+        return ""
+    return f": {why[:200]}"
 
 
 # ----------------------------------------------------------------------------- the reply, the lock, the classes

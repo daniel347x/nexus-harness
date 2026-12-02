@@ -10,7 +10,9 @@ The authority table (§4), and the function that decides each row:
 |---|---|---|
 | a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
 | its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
-| its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it (R9 as amended, [ap:S0QDQS]; a sealed program's none arrives with M1-seal) | ``conductor_now`` |
+| its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
+| its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer, and the 📇 card's typed seal request, fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
+| its status and activity | sealed from the lifecycle; running while a leg is open or a member busy; halted or done from the card's current Result, else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]) | ``program_status``, ``program_activity`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``, its stamped Conductor's tenure, a Conductor title | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
@@ -506,12 +508,15 @@ class ConductorUnknown(LookupError):
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a program's newest registry row bound to a session (a row with no session holds no seat), if its backend reports that session live; not live → none, never an older row; its backend cannot say (live → None) → UNKNOWN. A row's closed state does not enter it, so a Conductor stopped at a HALT and a finished program's last Conductor stay reachable by the root while their sessions live; a hand-over binds the successor's newer row, so a predecessor is never chosen again. Meta's answer (program().conductor), acting_conductor and current_conductor all decide through it. → (tenure or None, why).,
+#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a sealed program has none (its lifecycle's sealed, R8: it takes nothing); otherwise its newest registry row bound to a session (a row with no session holds no seat), if its backend reports that session live; not live → none, never an older row; its backend cannot say (live → None) → UNKNOWN. A row's closed state does not enter it, so a Conductor stopped at a HALT and a finished program's last Conductor stay reachable by the root while their sessions live; a hand-over binds the successor's newer row, so a predecessor is never chosen again. Meta's answer (program().conductor), acting_conductor and current_conductor all decide through it. → (tenure or None, why).,
 # ]
-def conductor_now(tenures, live=None) -> tuple[dict | None, str]:
+def conductor_now(tenures, live=None, *, sealed=None) -> tuple[dict | None, str]:
     """→ (the tenure ``{number, session, state, …}`` of the Conductor now, "") or (None, why); ``why`` starts
     ``UNKNOWN:`` when the newest bound row's backend cannot be read. ``live(session) → True | False | None`` (None: its
-    backend cannot say); without it each tenure's own ``live`` is read (Meta's views carry it)."""
+    backend cannot say); without it each tenure's own ``live`` is read (Meta's views carry it). ``sealed``: the
+    program's lifecycle (``lifecycle()['sealed']``, completed or stopped): a sealed program has none."""
+    if sealed:
+        return None, f"the program is sealed ({sealed}): a sealed program takes nothing"
     rows = sorted((t for t in tenures or () if isinstance(t, dict) and t.get("session")),
                   key=lambda t: int(t.get("number") or 0), reverse=True)
     if not rows:
@@ -537,6 +542,7 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
     client, registry reader and the two backends' session readers), so every caller and every test double sees one
     reader; the Claude host imports the name through ``oc_common`` (C1, kept)."""
     import oc_common
+    import oc_seal_ledger
     async with (workflowy or oc_common.Workflowy)() as wf:
         _, note = await wf.read_note(program)
     try:
@@ -549,7 +555,8 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
         if backend_of(session) == "claude":
             return claude(session)
         return None if on_server is None else session in on_server
-    found, why = conductor_now(tenures(oc_common.registry_rows(note)), live)
+    sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]), seal_pointer(note))["sealed"]
+    found, why = conductor_now(tenures(oc_common.registry_rows(note)), live, sealed=sealed)
     if found:
         return str(found["session"]), int(found.get("number") or 0)
     if why.startswith("UNKNOWN"):
@@ -571,10 +578,11 @@ def acting_conductor(view) -> tuple[dict | None, str]:
     if current:
         return dict(current), ""
     tenures = getattr(view, "tenures", None) or ()
+    sealed = (getattr(view, "lifecycle", None) or {}).get("sealed")
     records = str((getattr(view, "coverage", None) or {}).get("workflowy") or "")
-    if not tenures and records.startswith("silent"):
+    if not tenures and records.startswith("silent") and not sealed:
         return None, f"UNKNOWN: its registry could not be read (Workflowy {records})"
-    return None, conductor_now(tenures)[1]
+    return None, conductor_now(tenures, sealed=sealed)[1]
 
 
 def acting_row(view, rows: list[dict]) -> tuple[dict | None, str]:
@@ -1012,15 +1020,89 @@ def quick_records(root_note: str | None) -> dict | None:
 
 
 def card_records(card: dict | None) -> dict | None:
-    """The 📇 card's Result part as a ring reads it: ``{state, at, text, owed, resumed_at}`` (``owed`` its Owed items);
+    """The 📇 card's Result part as a ring reads it: ``{state, at, text, owed, resumed_at, seal_request}`` (``owed`` its
+    Owed items; ``seal_request`` its typed request that the Manager seal it, ``{by, at, why}``, R8: never an Owed line);
     None when the card holds no Result. Whether it is stale (older than a resume or a watch) is the reader's question."""
     result = card.get("result") if isinstance(card, dict) else None
     if not isinstance(result, dict):
         return None
     owed = card.get("owed")
+    asked = card.get("seal_request")
     return {"state": result.get("state"), "at": result.get("at") or 0,
             "text": " ".join(str(result.get("text") or "").split()),
-            "owed": (owed or {}).get("items") if isinstance(owed, dict) else None, "resumed_at": card.get("resumed_at")}
+            "owed": (owed or {}).get("items") if isinstance(owed, dict) else None, "resumed_at": card.get("resumed_at"),
+            "seal_request": asked if isinstance(asked, dict) else None}
+
+
+# ------------------------------------------------------------------------------ a program's lifecycle (R8), its status
+
+def seal_pointer(root_note: str | None) -> str | None:
+    """The root's ``program_interface.seal`` pointer (``[ap:…]``), the root note unescaped first; None when unset."""
+    from oc_common import registry_from_note
+    interface, _ = registry_from_note(html.unescape(root_note or ""), history=False)
+    return _ap_in((interface or {}).get("seal")) if interface else None
+
+
+# @beacon[
+#   id=engine-meta@lifecycle,
+#   slice_labels=opc-engine,opc-history,
+#   kind=ast,
+#   comment=A program's lifecycle, the one reading (R8 of R8L9XH): sealed (completed or stopped; None while unsealed) from the Program Seal record, the Library's seal index line (oc_seal_ledger.outcome: a reopen unseals; no outcome is completed), with its seal note and time; the card's typed seal request read as seal_requested, fulfilled by derivation (sealed now, or a seal recorded since the request), never written at or after the seal; a root pointer the index lacks is a problem (a seal to finish), never a pick. Never a word of Owed prose.,
+# ]
+def lifecycle(line: dict | None, pointer: str | None = None, request: dict | None = None) -> dict:
+    """→ ``{sealed, seal, sealed_at, seal_requested, problems}``. ``line``: the program's latest seal index line
+    (``oc_seal_ledger.latest()``, a reopen line included); ``pointer``: the root's ``program_interface.seal``;
+    ``request``: the 📇 card's typed seal request (``{by, at, why}``)."""
+    import oc_seal_ledger
+    sealed = oc_seal_ledger.outcome(line)
+    at = float(line["sealed_at"]) / 1000 if line and line.get("sealed_at") else None
+    problems = []
+    if pointer and not line:
+        problems.append(f"the root points at seal {pointer}, but the seal index has no line for it: a seal to finish "
+                        "(oc.sh seal), never read as sealed or open")
+    asked = None
+    if isinstance(request, dict) and request.get("at"):
+        asked = {"by": request.get("by"), "at": request["at"], "why": request.get("why"),
+                 "fulfilled": bool(sealed) or bool(at is not None and at >= float(request["at"]))}
+    return {"sealed": sealed, "seal": (line or {}).get("seal") if sealed else None,
+            "sealed_at": at if sealed else None, "seal_requested": asked, "problems": problems}
+
+
+# @beacon[
+#   id=engine-meta@program_status,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M): sealed from its lifecycle (liveness after a seal is moot); running while a leg is open or a member is busy; halted or done from the 📇 card's current Result (a resume after it supersedes it), else the root's quick_state; UNKNOWN otherwise.,
+# ]
+def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | None = None,
+                   quick_state: str | None = None) -> str:
+    """sealed · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the root's."""
+    if (lifecycle_ or {}).get("sealed"):
+        return "sealed"
+    if open_work:
+        return "running"
+    if card and card.get("state") in ("done", "halted") and not (
+            card.get("resumed_at") is not None and (card.get("at") or 0) < card["resumed_at"]):
+        return card["state"]
+    return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
+
+
+# @beacon[
+#   id=engine-meta@program_activity,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=What a program is doing now, a reading over its status, its Conductor and its sessions' readings (JRXE4M; never stored): sealed; working (a member busy); waiting (its Conductor's turn ended on its own work, nothing busy); resting (its Conductor idle, a leg open or not); no live Conductor (nobody home, R9); UNKNOWN when its Conductor or a backend cannot be read.,
+# ]
+def program_activity(status: str, conductor: dict | None, why: str, *, busy: bool) -> str:
+    """sealed · working · waiting · resting · no live Conductor · UNKNOWN. ``conductor``: the view's (``{session,
+    number, state}``) or None with ``why`` (``conductor_now``'s); ``busy``: whether any member reads busy."""
+    if status == "sealed":
+        return "sealed"
+    if busy or (conductor or {}).get("state") == "busy":
+        return "working"
+    if conductor is None:
+        return "UNKNOWN" if why.startswith("UNKNOWN") else "no live Conductor"
+    return {"waiting": "waiting", "idle": "resting"}.get(conductor.get("state"), "UNKNOWN")
 
 
 def is_manager(session: dict) -> bool:

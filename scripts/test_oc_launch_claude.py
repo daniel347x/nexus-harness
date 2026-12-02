@@ -1083,21 +1083,6 @@ def test_oc_steer_targets_a_claude_current_conductor_and_never_falls_back(env, m
     assert "no Claude session" in str(e.value.code) and "nothing sent" in str(e.value.code)
 
 
-def test_oc_seal_quiescence_asks_the_host_about_a_claude_conductor(env, monkeypatch):
-    assert launch()[0] == 0
-    rows = oc_common.registry_rows(env.wf.note)
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
-    monkeypatch.setattr(oc_seal, "oc_sessions", lambda: [])
-    monkeypatch.setattr(oc_seal, "oc_status", lambda: (True, {}))
-    rec = env.host.records[eid2]
-    rec.update(state="ready", setting_control_pending=False, native_session_state="running")
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert not clear and any(eid2 in b and "Claude Code" in b for b in blockers)
-    rec.update(native_session_state="idle", pending_message_uuids=[])
-    clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert clear and any(eid2 in n for n in notes)
-
-
 def test_wait_shows_a_conductors_last_word_from_its_background_wake_up(tmp_path):
     """A Claude Conductor ends its first turn waiting in the background; its doorbell turn has no input of its own, so
     its result is a host `synthetic_result`. `wait` shows the ignition's result and then that last word, labelled."""

@@ -632,7 +632,8 @@ class Meta:
                "name": _name(root.get("name")) or old.get("name"), "kind": rules.program_kind(note),
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
-               "records": {"quick": rules.quick_records(note), **self._card(handle), "read_at": now}}
+               "records": {"quick": rules.quick_records(note), **self._card(handle), "seal": rules.seal_pointer(note),
+                           "read_at": now}}
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
         row["conductor"], row["conductor_n"] = self._remembered(old, tenures)
         before = {t["number"]: t for t in index.tenures(self.store, handle)}
@@ -828,14 +829,15 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Question 1 for many sessions at once (a reader that shows thousands: the snapshot): the index read in chunks of BATCH, the coverage and the four standing holders read once, never one session() per session (each reads the holders); an id the index does not hold answers place and state UNKNOWN with its coverage (never a cold read per session, never idle). fresh=True (a reader about to act on a session's state: a delete's last look) reads each backend's busy now, OpenCode's active set once and a Claude session by id; a backend unread then reads silent, so its sessions read UNKNOWN. → {id: SessionView}.,
+    #   comment=Question 1 for many sessions at once (a reader that shows thousands: the snapshot): the index read in chunks of BATCH, the coverage and the four standing holders read once, never one session() per session (each reads the holders); an id the index does not hold answers place and state UNKNOWN with its coverage (never a cold read per session, never idle). fresh=True (a reader about to act on a session's state: a delete's last look, the seal's quiescence) reads every asked session from its backend now: an indexed one's busy (OpenCode's active set once, a Claude session by id), one the index lacks read whole by id (place UNKNOWN; ended when no backend has it, as for a session History pruned); a backend unread then reads silent, so its sessions read UNKNOWN. → {id: SessionView}.,
     # ]
     def sessions(self, ids, *, fresh: bool = False) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
         read of the coverage and of the standing holders for the whole batch, the index in chunks. An id the index does
         not hold reads place and state UNKNOWN, its coverage saying so (``session(id)`` reads such a one fresh, one by
-        one). ``fresh``: each indexed session's busy read from its backend now (OpenCode's active set, a Claude session
-        by id), the coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
+        one). ``fresh``: every asked session read from its backend now (an indexed one's busy: OpenCode's active set, a
+        Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended when no backend has it), the
+        coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
         coverage, holds, rows = self._coverage(), self._holds(), {}
         for at in range(0, len(wanted), BATCH):
@@ -851,29 +853,40 @@ class Meta:
         return out
 
     def _busy_now(self, ids, rows: dict) -> dict:
-        """``sessions(fresh=True)``: each indexed session's busy read from its backend now, ``rows`` updated in place
-        (a Claude session its host no longer knows is gone) → each backend's read, ``ok: read now`` or ``silent: why``."""
+        """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place: an
+        indexed one's busy (a Claude session its host no longer knows is gone), one the index lacks read whole by id
+        (its place UNKNOWN: no ladder here; gone when no backend has it) → each backend's read, ``ok: read now`` or
+        ``silent: why``."""
         read = {}
         for backend in ("opencode", "claude"):
-            mine = [sid for sid in ids if sid in rows and rules.backend_of(sid) == backend]
+            mine = [sid for sid in ids if rules.backend_of(sid) == backend]
             if not mine:
                 continue
             try:
+                now = {}
                 if backend == "opencode":
                     active = set(self.feeds["opencode"].active())
-                    now = {sid: {"busy": 1 if sid in active else 0} for sid in mine}
+                    for sid in mine:
+                        if sid in rows:
+                            now[sid] = {"busy": 1 if sid in active else 0}
+                            continue
+                        found = self.feeds["opencode"].session(sid)
+                        now[sid] = {**_opencode_row(found, active), "place": UNKNOWN} if found else _gone(sid, backend)
                 else:
-                    now = {}
                     for sid in mine:
                         card = self.feeds["claude"].session(sid)
-                        now[sid] = ({"busy": 1 if card.get("busy") else 0, "archived": 1 if card.get("archived") else 0}
-                                    if card else {"busy": 0, "phase": "gone"})
+                        if sid not in rows:
+                            now[sid] = {**_claude_row(card), "place": UNKNOWN} if card else _gone(sid, backend)
+                        else:
+                            now[sid] = ({"busy": 1 if card.get("busy") else 0,
+                                         "archived": 1 if card.get("archived") else 0}
+                                        if card else {"busy": 0, "phase": "gone"})
             except Exception as error:  # noqa: BLE001 — that backend unread now: its sessions read UNKNOWN (§3)
                 read[backend] = f"silent: {type(error).__name__}"
                 continue
             read[backend] = "ok: read now"
             for sid, said in now.items():
-                rows[sid] = {**rows[sid], **said}
+                rows[sid] = {**rows.get(sid, {}), **said}
         return read
 
     def socket(self, handle: str) -> SocketView:
@@ -917,6 +930,12 @@ class Meta:
                           leg.get("worker") or (sessions[-1].id if sessions else None), sessions, tuple(problems),
                           coverage, leg.get("marker"), leg.get("human"))
 
+    # @beacon[
+    #   id=engine-meta@program,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=Question 3 (spec VXED27 §3): one program from the index, or read fresh from its sources (fresh=True, or a program the index lacks). Its members on both paths: the index's, those a fresh read finds now, and the sessions History pruned from their backends (Meta's History adapter, M8; coverage history). A cold read's sessions known only through a link (a child by its parent) come from the index, so its coverage linked says whether that index is current (ok · stale since T · silent: never read): the seal reads it before trusting the members whole.,
+    # ]
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False) -> ProgramView:
         p = rules.program_handle(handle) or str(handle)
         row = None if fresh else index.program(self.store, p)
@@ -924,12 +943,45 @@ class Meta:
         if row is None:
             snapshot = self._fresh_program(p)
             coverage = {**coverage, **snapshot["read"], "index": "read fresh from its sources now" if fresh else
-                        "not indexed: read fresh from its sources now"}
+                        "not indexed: read fresh from its sources now", "linked": self._linked(coverage)}
         else:
             snapshot = {"row": row, "legs": index.legs(self.store, p), "tenures": index.tenures(self.store, p),
                         "members": index.sessions(self.store, program=p)}
-        # its members come from the index on both paths (a fresh read joins the index's to those stamped now)
+        # its members come from the index on both paths (a fresh read joins the index's to those stamped now), and the
+        # sessions History pruned from their backends (no backend lists them any more)
+        pruned = self._pruned(p, snapshot)
+        if pruned is not None:
+            coverage = {**coverage, "history": pruned}
         return self._program_view(p, snapshot, self._listing(coverage), shape=shape)
+
+    def _linked(self, coverage: dict) -> str:
+        """A cold read's ``linked`` coverage: the sessions it knows only through the index (a child by its parent link,
+        a session a link ties to one it found) are whole only while the index is current: ``ok``; else the index's own
+        reading of the backends it links (``stale since T`` or ``silent …``; ``silent: never read …`` with no index)."""
+        if not index.present(self.store):
+            return "silent: never read (no index on this store: the keeper's Meta step has not run on it)"
+        said = [str(coverage.get(b) or "") for b in ("claude", "opencode")]
+        return (next((s for s in said if s.startswith("silent")), None)
+                or next((s for s in said if s.startswith("stale")), None) or "ok")
+
+    def _pruned(self, handle: str, snapshot: dict) -> str | None:
+        """History's pruned sessions of this program (Meta's History adapter) joined to the snapshot's members, each a
+        session no backend holds (ended); a member already listed keeps its own row → the ``history`` coverage (``ok``
+        or ``silent: why``), None with no History adapter (a store's tests without one)."""
+        port = self.feeds.get("history")
+        if port is None:
+            return None
+        try:
+            rows = port.pruned(handle)
+        except Exception as error:  # noqa: BLE001 — History unread: coverage, never an exception (§3)
+            return f"silent: {type(error).__name__}"
+        have = {m["id"] for m in snapshot.get("members") or []}
+        snapshot["members"] = [*(snapshot.get("members") or []), *(
+            {"id": r["id"], "backend": r.get("backend") or rules.backend_of(r["id"]), "program": handle,
+             "kind": r.get("kind"), "title": r.get("title"), "created": r.get("created"), "archived": 1, "busy": 0,
+             "phase": "gone", "phase_at": r.get("pruned_at"), "history": "pruned", "facts": {"title": r.get("title")}}
+            for r in rows if r.get("id") and r["id"] not in have)]
+        return "ok"
 
     def overview(self) -> Overview:
         coverage = self._listing(self._coverage())
@@ -1008,8 +1060,16 @@ class Meta:
             named = md.get("conductor_sid")
             if named and registry and named not in registry and md.get("conductor_n") is not None:
                 problems.append(f"{m['id']} names a Conductor {named} the registry lacks")
+        # its lifecycle from the seal records (R8): the seal index line read now (a local file), the root's pointer and
+        # the card's typed request as the step last read them
+        records = row.get("records") or {}
+        lifecycle = rules.lifecycle(_quiet(self.feeds["records"].seal, handle) if hasattr(self.feeds["records"], "seal")
+                                    else None, records.get("seal"), (records.get("card") or {}).get("seal_request"))
+        problems.extend(lifecycle["problems"])
+        if row.get("status") == "sealed" and not lifecycle["sealed"]:
+            problems.append("its quick_state says sealed, but no seal record does: read as not sealed")
         conductor = None
-        found, _ = rules.conductor_now(tenures)
+        found, why = rules.conductor_now(tenures, sealed=lifecycle["sealed"])
         if found:
             c = read.get(found["session"]) or index.session(self.store, found["session"])
             conductor = {"session": found["session"], "number": found["number"],
@@ -1031,11 +1091,12 @@ class Meta:
         on_legs = {_core(leg["socket"]) for leg in legs}
         support = tuple(m["id"] for m in members if m["id"] != row.get("conductor") and m["id"] not in registry
                         and m.get("socket") not in on_legs)
-        status = row.get("status")
-        if running or any(m.get("busy") for m in members):
-            status = "running"
-        elif status not in ("running", "halted", "done", "sealed"):
-            status = UNKNOWN
+        busy = any(m.get("busy") for m in members)
+        status = rules.program_status(lifecycle, open_work=bool(running) or busy, card=records.get("card"),
+                                      quick_state=row.get("status"))
+        if status == "sealed" and busy:
+            problems.append("a member of this sealed program is busy: " + ", ".join(
+                m["id"] for m in members if m.get("busy"))[:200])
         view_shape = None
         if shape:
             from . import fold
@@ -1045,7 +1106,8 @@ class Meta:
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
-                           int(row.get("version") or 0), row.get("records"))
+                           int(row.get("version") or 0), row.get("records"), lifecycle,
+                           rules.program_activity(status, conductor, why, busy=busy))
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 
@@ -1081,7 +1143,7 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its children's titles (the legs), and its members judged by the same ladder as the index (point 2 of XIQ2GU): the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first) and the index's own members, through _owners with this registry read now; only a session the ladder gives this program is a member. Nothing is written.,
+    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its children's titles (the legs), and its members judged by the same ladder as the index (point 2 of XIQ2GU): the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Nothing is written.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its children's titles (the legs), and its members:
@@ -1126,6 +1188,16 @@ class Meta:
                 known = (_claude_row(got) if backend == "claude" else _opencode_row(got, set())) if got else None
             if known:     # an unstamped Conductor is a member by its binding, as on the index
                 rows[sid] = known
+        # the sessions the index links to these (a child by its parent, transitively): the step judged a child once,
+        # when it was first seen, perhaps before its parent's binding was read; this read's ladder judges it again
+        frontier = set(rows)
+        for _ in range(LINK_DEPTH):
+            found = [r for at in range(0, len(frontier), BATCH)
+                     for r in index.sessions(self.store, parents=sorted(frontier)[at:at + BATCH]) if r["id"] not in rows]
+            if not found:
+                break
+            rows.update((r["id"], r) for r in found)
+            frontier = {r["id"] for r in found}
         owners = self._owners(rows, roots={handle: row.get("registry") or []} if root is not None else None,
                               fetch=True)
         members = {sid: _own(r, owners.owner(sid)) for sid, r in rows.items()}
@@ -1249,6 +1321,11 @@ def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=()) ->
         row.get("id") if row["program"] and rules.CONDUCTOR_RE.match(str(facts.get("title") or "")) else None)
     row["tracked"] = 1 if (row["program"] or row["place"] != "UNPLACED" or row.get("id") in watched) else 0
     return row
+
+
+def _gone(sid: str, backend: str) -> dict:
+    """A session no backend holds now (``sessions(fresh=True)`` of one the index lacks): ended, its place UNKNOWN."""
+    return {"id": sid, "backend": backend, "place": UNKNOWN, "busy": 0, "archived": 0, "phase": "gone", "facts": {}}
 
 
 def _state(row: dict | None, coverage: dict | None = None) -> Reading:

@@ -777,30 +777,120 @@ def archive_of(env):
     return env.wf.nodes.get(interface.get('sessions_archive'), {}).get('note', '')
 
 
+def opencode_session(sid, parent=None, program=None, kind=None):
+    from test_engine_meta import T0
+    return {'id': sid, 'title': sid, 'parentID': parent, 'time': {'created': T0 * 1000, 'updated': T0 * 1000},
+            'metadata': {k: v for k, v in (('program', program), ('kind', kind)) if v}}
+
+
+def program_core(monkeypatch, **facts):
+    """The real Program Core (Meta) over these facts, indexed as the keeper's step indexes them, handed to the seal
+    through oc_meta.open_meta (the conftest fence refuses the live one)."""
+    import oc_meta
+    from test_engine_meta import meta_indexed
+    meta = meta_indexed(**facts)
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    return meta
+
+
 def test_quiescence_sees_archived_rows_and_their_descendants(env, capsys, monkeypatch):
-    """A row that left the root still owns its session tree: a live descendant blocks the seal."""
+    """A row that left the root still owns its session tree: Program Core links a child to the archived row that
+    started it (by its parent), so a busy descendant blocks the seal; every session quiet, the same seal goes through."""
     env.wf.add('[ap:ARCH01]', '🗃️ Conductor sessions archive',
                archive_note(row_text(2, sid='ses_arch'), row_text(3, sid='ses_arch3')), env.root)
     env.wf.nodes[env.root]['note'] = with_archive(root_note())
-    monkeypatch.setattr(oc_seal, 'quiescence', env.real_quiescence)       # the real OpenCode half
-    monkeypatch.setattr(oc_seal, 'claude_quiescence', lambda rows, program, ids: ([], []))
-    sessions = [{'id': 'ses_arch', 'parentID': None}, {'id': 'ses_kid', 'parentID': 'ses_arch'},
-                {'id': 'ses_arch3', 'parentID': None}]
-    monkeypatch.setattr(oc_seal, 'oc_sessions', lambda: sessions)
-    monkeypatch.setattr(oc_seal, 'oc_status', lambda: (True, {'ses_arch': 'idle', 'ses_kid': 'busy',
-                                                              'ses_arch3': 'idle'}))
+    monkeypatch.setattr(oc_seal, 'quiescence', env.real_quiescence)
+    registry = [{'number': n, 'opencode_session_id': sid} for n, sid in ((1, 'ses_x'), (2, 'ses_arch'), (3, 'ses_arch3'))]
+    meta = program_core(monkeypatch, roots={env.root: {'name': 'Test program', 'note': root_note(),
+                                                         'registry': registry}},
+                        opencode=[opencode_session('ses_arch'), opencode_session('ses_kid', parent='ses_arch'),
+                                  opencode_session('ses_arch3')])
+    meta.feeds['opencode'].busy = {'ses_kid'}                       # turned busy since the keeper's last pass
     assert env.run() == 1
     r = reply(capsys)
     assert r['refusal']['class'] == 'running'
-    assert 'registry -002 ses_arch idle but 1 worker(s) still live' in r['message'] and 'ses_kid' in r['message']
+    assert 'ses_kid' in r['message'] and 'busy now' in r['message']
     assert env.wf.writes == [] and index() is None
-    # every session quiet: the same seal goes through
-    monkeypatch.setattr(oc_seal, 'oc_status', lambda: (True, {'ses_arch': 'idle', 'ses_kid': 'idle',
-                                                              'ses_arch3': 'idle'}))
+    meta.feeds['opencode'].busy = set()                             # every session quiet: the same seal goes through
     assert env.run() == 0
     r = reply(capsys)
     assert r['result'] == 'sealed'
-    assert any(n.startswith('registry -003 ses_arch3 idle') for n in r['notes'])   # the archived row was checked
+    assert 'registry -003 ses_arch3 idle' in r['notes'] and 'registry -001 ses_x ended' in r['notes']
+
+
+def test_the_seal_asks_program_core_who_is_in_the_program_and_whether_each_is_quiet(monkeypatch):
+    """M1-seal (spec VXED27 §5 M7): the members are Program Core's (a seat by its stamp, a helper by its seat, a child
+    by its parent, a session History pruned), each read from its backend now: a busy seat or a busy helper blocks, a
+    session History pruned is listed and ended, never a blocker; all quiet, the program is clear."""
+    from test_engine_meta import C1, H1, W1, card
+    prog = f'[ap:{CORE}]'
+    registry = [{'number': 1, 'execution': {'backend': 'claude', 'id': C1}}]
+    meta = program_core(monkeypatch, roots={prog: {'name': 'Test program', 'note': root_note(), 'registry': registry}},
+                        claude=[card(C1, program=prog, title=f'{prog}-001 · Test'),
+                                card(W1, program=prog, parent=C1, role='worker'),
+                                card(H1, program=None, parent=W1, role='helper', labels={'parent_seat': W1})],
+                        opencode=[opencode_session('ses_fork', program=prog, kind='seat')],
+                        history={prog: [{'id': 'ses_gone', 'backend': 'opencode', 'kind': 'session'}]})
+    rows = [{'number': 1, 'execution': {'backend': 'claude', 'id': C1}}]
+    meta.feeds['claude'].put(card(W1, program=prog, parent=C1, role='worker', busy=True))
+    clear, notes, blockers = oc_seal.quiescence(rows, prog)
+    assert not clear and len(blockers) == 1 and W1 in blockers[0] and 'busy now' in blockers[0]
+    assert notes[0].startswith('Program Core: 5 session(s) of the program read now (1 by its registry)')
+    assert 'registry -001 ' + C1 + ' idle' in notes
+    meta.feeds['claude'].put(card(W1, program=prog, parent=C1, role='worker'))
+    meta.feeds['opencode'].busy = {'ses_fork'}
+    clear, notes, blockers = oc_seal.quiescence(rows, prog)
+    assert not clear and 'ses_fork' in blockers[0]
+    meta.feeds['opencode'].busy = set()
+    clear, notes, blockers = oc_seal.quiescence(rows, prog)
+    assert clear, blockers
+    assert '1 ended' in notes[0] and '4 idle' in notes[0]            # ses_gone: History's, no backend holds it
+
+
+def test_an_app_press_on_a_done_card_with_only_a_typed_seal_request_records_completed():
+    """R8 (c), (e) of [ap:R8L9XH] (a pin): the program's request that the Manager seal it is typed on the card, never an
+    Owed line, so Dan's App press (auto) on a done card that owes nothing else records completed; a real Owed item
+    still makes it stopped."""
+    args = oc_seal.parser().parse_args([CORE, '--via', 'app:phone'])
+    reply = oc_seal.Reply('seal', CORE, 'app:phone', True)
+    card = {'result': {'state': 'done', 'at': 100, 'text': 'done'}, 'owed': {'items': []},
+            'seal_request': {'by': 'Conductor -001', 'at': 101, 'why': 'finished'}}
+    parsed = {'kind': 'quick', 'quick_state': {'state': 'done'}}
+    assert oc_seal.resolve_outcome(args, parsed, card, reply) == ('completed', True)
+    owing = {**card, 'owed': {'items': ['Dan: review the report']}}
+    assert oc_seal.resolve_outcome(args, parsed, owing, reply)[0] == 'stopped'
+
+
+def test_the_seal_never_seals_blind_through_program_core(monkeypatch):
+    """A source Program Core cannot read now (the Claude host, OpenCode, the records), or an index that is not current
+    (the sessions it links), is "can't tell": every such blocker says not sealing blind. History unread is a note: a
+    pruned session cannot run."""
+    import oc_meta
+    from test_engine_meta import C1, card, meta_over
+    prog = f'[ap:{CORE}]'
+    registry = [{'number': 1, 'execution': {'backend': 'claude', 'id': C1}}]
+    roots = {prog: {'name': 'Test program', 'note': root_note(), 'registry': registry}}
+    claude = [card(C1, program=prog, title=f'{prog}-001 · Test')]
+    rows = [{'number': 1, 'execution': {'backend': 'claude', 'id': C1}}]
+    for silent, word in ((('claude',), 'the Claude host'), (('opencode',), 'OpenCode'), (('records',), 'Workflowy')):
+        program_core(monkeypatch, roots=roots, claude=claude)
+        meta = oc_meta.open_meta()
+        for verb in ('select', 'session', 'active', 'root', 'registry', 'children', 'socket'):
+            for name in silent:
+                if hasattr(meta.feeds[name], verb):
+                    monkeypatch.setattr(meta.feeds[name], verb, lambda *a, **k: (_ for _ in ()).throw(OSError('down')))
+        clear, notes, blockers = oc_seal.quiescence(rows, prog)
+        assert not clear and blockers and all('not sealing blind' in b for b in blockers), (silent, blockers)
+        assert any(b.startswith(word) for b in blockers), (silent, blockers)
+    cold = meta_over(roots=roots, claude=claude)                     # no index: its linked sessions unread
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: cold)
+    clear, notes, blockers = oc_seal.quiescence(rows, prog)
+    assert not clear and len(blockers) == 1 and "index is not current" in blockers[0]
+    assert 'not sealing blind' in blockers[0]
+    meta = program_core(monkeypatch, roots=roots, claude=claude, history={prog: []})
+    monkeypatch.setattr(meta.feeds['history'], 'pruned', lambda *a, **k: (_ for _ in ()).throw(OSError('down')))
+    clear, notes, blockers = oc_seal.quiescence(rows, prog)
+    assert clear and any(n.startswith("History's pruned sessions could not be read") for n in notes)
 
 
 def test_a_seal_leaves_root_sessions_empty_and_history_keeps_every_row(env, capsys):

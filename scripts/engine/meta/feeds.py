@@ -17,6 +17,9 @@ in-memory adapter (tests and the budgets).
   ``file:offset`` cursor, across the month's file boundary.
 - **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note, its 📇 card
   (the Library's local file): the reads a journal line (or a fresh question) triggers.
+- **History** (``History``, spec §5 M8, §30.8): the sessions History pruned from their backends, each under the program
+  it archived them under (``pruned(handle)``): the members no backend can list any more. Read by a program question,
+  never by the step.
 
 ``read_claude`` · ``read_opencode`` · ``read_backfill`` · ``read_journal`` hold the cursor rules; each returns a ``FeedRead``. A feed
 that raises is the caller's to mark ``silent`` (it decides nothing). Nothing here writes anywhere.
@@ -270,6 +273,7 @@ class MemoryRecords:
         self.roots: dict[str, dict] = {}
         self.sockets: dict[str, dict] = {}
         self.cards: dict[str, dict] = {}
+        self.seals: dict[str, dict] = {}     # the seal index's latest line by program (a reopen line included)
         self.reads = 0
         self.card_reads = 0
 
@@ -279,6 +283,9 @@ class MemoryRecords:
         if isinstance(found, Exception):
             raise found
         return found
+
+    def seal(self, handle: str) -> dict | None:
+        return self.seals.get(_handle(handle))
 
     def root(self, handle: str) -> dict | None:
         self.reads += 1
@@ -295,6 +302,16 @@ class MemoryRecords:
     def socket(self, handle: str) -> dict | None:
         self.reads += 1
         return self.sockets.get(_handle(handle))
+
+
+class MemoryHistory:
+    """History's pruned sessions by program (``{handle: [{id, backend, kind, title, created, pruned_at}]}``)."""
+
+    def __init__(self, pruned=None):
+        self.rows = {_handle(h): list(rows) for h, rows in (pruned or {}).items()}
+
+    def pruned(self, handle: str) -> list[dict]:
+        return list(self.rows.get(_handle(handle)) or [])
 
 
 # ------------------------------------------------------------------ production adapters (read-only, lazy imports)
@@ -533,6 +550,12 @@ class WorkflowyRecords:
             self._cards = ProgramCards()
         return self._cards.load(handle)
 
+    def seal(self, handle: str) -> dict | None:
+        """The program's latest line in the Library's seal index (``oc_seal_ledger.latest()``: a reopen line kept; the
+        file is mtime-cached and never touches Workflowy); None when it has none."""
+        import oc_seal_ledger
+        return oc_seal_ledger.latest().get(_core(handle))
+
     def _run(self, work):
         import asyncio
         from oc_common import Workflowy
@@ -582,10 +605,35 @@ class WorkflowyRecords:
         return self.root(handle)
 
 
+# @beacon[
+#   id=engine-meta@LibraryHistory,
+#   slice_labels=opc-engine,opc-history,
+#   kind=ast,
+#   comment=Meta's History adapter (spec VXED27 §5 M8, §30.8): the sessions History pruned from their backends (pruned_at set, not restored), each under the program History archived it under, read-only from the Library's History archive; the members of a program no backend can list any more. An archive absent or unreadable raises: the caller's coverage reads history silent.,
+# ]
+class LibraryHistory:
+    """History's archive in the Manager Library (``oc_history``, opened read-only, never migrated)."""
+
+    def pruned(self, handle: str) -> list[dict]:
+        import oc_history
+        import oc_history_settings
+        core = _core(handle)
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        if con is None:
+            raise FileNotFoundError("History's archive is absent")
+        try:
+            rows = con.execute("SELECT id, backend, kind, title, created_at, pruned_at FROM sessions WHERE "
+                               "program_core=? AND pruned_at IS NOT NULL AND id IS NOT NULL", (core,)).fetchall()
+        finally:
+            con.close()
+        return [{"id": r[0], "backend": r[1], "kind": r[2], "title": r[3], "created": (r[4] or 0) / 1000 or None,
+                 "pruned_at": (r[5] or 0) / 1000 or None} for r in rows]
+
+
 def production() -> dict:
-    """The live adapters: {claude, opencode, journal, records}."""
+    """The live adapters: {claude, opencode, journal, records, history}."""
     return {"claude": HostClaude(), "opencode": ServerOpenCode(), "journal": LibraryJournal(),
-            "records": WorkflowyRecords()}
+            "records": WorkflowyRecords(), "history": LibraryHistory()}
 
 
 def _core(value) -> str | None:

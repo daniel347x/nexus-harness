@@ -283,32 +283,6 @@ def test_program_members_equal_the_closure_over_every_record(seed, asked):
 
 
 @pytest.mark.parametrize("seed", range(6))
-def test_the_seals_blockers_and_busy_count_equal_todays(seed, monkeypatch, asked):
-    import oc_seal
-    rows = records(seed)
-    asked(rows)
-    registry_claude = rows[2]["execution_id"]
-    rows[-1]["parent"] = "ses_child"
-    host = Host(rows)
-    monkeypatch.setattr(oc_claude, "connect", lambda **kw: host)
-    registry = [{"number": 1, "execution": {"backend": "claude", "id": registry_claude}}]
-    notes, blockers = oc_seal.claude_quiescence(registry, "[ap:PROGAA]", {"ses_child"})
-    mine = {eid: r for eid, r in old_closure(rows, "PROGAA", {"ses_child", registry_claude}).items()
-            if eid != registry_claude}
-    assert sorted(b.split()[3] for b in blockers) == sorted(e for e, r in mine.items() if oc_backend.seat_busy(r))
-    anywhere = sum(1 for r in rows if r.get("role") != "Manager" and oc_backend.seat_busy(r))
-    assert notes[0] == f"{anywhere} Claude Code session(s) busy on the host (checked against the program's own)"
-    assert not whole_reads(host)
-
-
-def test_a_seal_never_seals_blind(monkeypatch):
-    import oc_seal
-    monkeypatch.setattr(oc_claude, "connect", absent)
-    notes, blockers = oc_seal.claude_quiescence([], "[ap:PROGAA]", set())
-    assert notes == [] and len(blockers) == 1 and "not sealing blind" in blockers[0]
-
-
-@pytest.mark.parametrize("seed", range(6))
 def test_the_freezes_claude_sessions_equal_todays(seed, monkeypatch, asked):
     import oc_freeze
     import oc_view_now

@@ -10,7 +10,7 @@ import time
 import pytest
 
 from engine.meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, index, rules
-from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+from engine.meta.feeds import MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import FILE_NAME, Store
 
 T0 = 1_800_000_000.0
@@ -49,13 +49,16 @@ def kinds(meta, since=0):
     return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
 
 
-def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0):
+def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=None):
     """The real Meta on in-memory adapters holding these facts, for a rewired reader's own tests (never a stubbed
     answer): ``roots`` {handle: {name, note, registry, children}}, ``opencode`` the server's session dicts, ``claude``
-    cards (``card()``'s shape: the host's records as the Catalog shows them), ``silent`` the sources whose every read
-    raises (``claude`` · ``opencode`` · ``records``), so Meta's coverage reads them silent."""
+    cards (``card()``'s shape: the host's records as the Catalog shows them), ``history`` History's pruned sessions
+    by program ({handle: [{id, backend, …}]}; None: no History adapter), ``silent`` the sources whose every read raises
+    (``claude`` · ``opencode`` · ``records`` · ``history``), so Meta's coverage reads them silent."""
     feeds = {"claude": MemoryClaude(claude), "opencode": MemoryOpenCode(opencode), "journal": MemoryJournal(),
              "records": MemoryRecords()}
+    if history is not None:
+        feeds["history"] = MemoryHistory(history)
     for handle, root in (roots or {}).items():
         feeds["records"].roots[rules.program_handle(handle) or handle] = {"id": f"root-{handle}", "children": [],
                                                                           **root}
@@ -64,7 +67,7 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0):
         raise ConnectionError("this source is down")
     for name in silent:
         for verb in ("select", "session", "page", "active", "changes", "inputs", "phase", "root", "registry",
-                     "children", "socket", "card"):
+                     "children", "socket", "card", "pruned"):
             if hasattr(feeds[name], verb):
                 setattr(feeds[name], verb, down)
     # The production records adapter (feeds.WorkflowyRecords._run) runs each Workflowy read in its own event loop, so
@@ -78,11 +81,11 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0):
     return Meta(Store.memory(), None, feeds=feeds, clock=lambda: now)
 
 
-def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0):
+def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0, history=None):
     """``meta_over``'s real Meta with its index built: the keeper's step run over these facts until every root it can
     read is indexed (one first-seen root a pass), so ``overview()`` lists the programs and every answer reads the index,
     as a display reader on the live store does. ``busy``: the OpenCode sessions in the active set at the step."""
-    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now)
+    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now, history=history)
     meta.seats = seats
     meta.feeds["opencode"].busy = set(busy)
     for _ in range(len(roots or {}) + 1):
@@ -129,6 +132,132 @@ def test_sessions_is_question_one_for_many_at_once_reading_the_holders_and_cover
     unread = meta.sessions(["ses_one", C1], fresh=True)
     assert unread["ses_one"].state.value == "UNKNOWN" and unread["ses_one"].coverage["opencode"].startswith("silent")
     assert unread[C1].state.value == "busy"                                              # Claude was read: known
+
+
+def test_a_programs_members_join_the_sessions_history_pruned_and_a_cold_read_says_whether_its_links_are_current():
+    """M1-seal (spec VXED27 §5 M7, §30.8): ``program(p).members`` joins the sessions History pruned from their
+    backends (Meta's History adapter; coverage ``history``), on the index and on a fresh read alike; a member a backend
+    still lists keeps its own row. A cold read's ``linked`` coverage says whether the index its linked sessions come
+    from is current: ``ok`` indexed and current, ``stale since T`` past the keeper's heartbeat, ``silent: never read``
+    with no index. History unread is coverage, never an exception, and its members are then simply not listed."""
+    roots = {P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE,
+                 "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}]}}
+    pruned = {P: [{"id": "ses_gone1", "backend": "opencode", "kind": "session", "title": "an old seat",
+                   "created": T0 - 9e5, "pruned_at": T0 - 8e5},
+                  {"id": C1, "backend": "claude", "kind": "session", "title": "restored since", "pruned_at": T0 - 8e5}]}
+    claude = [card(C1, title=f"{P}-001 · Demo", busy=True)]
+    cold = meta_over(roots=roots, claude=claude, history=pruned)
+    view = cold.program(P, fresh=True)
+    assert set(view.members) == {C1, "ses_gone1"} and view.coverage["history"] == "ok"
+    assert view.coverage["linked"].startswith("silent: never read")                 # no index on this store
+    assert view.status == "running" and view.conductor["session"] == C1             # C1 keeps the host's own row
+    indexed = meta_indexed(roots=roots, claude=claude, history=pruned)
+    assert indexed.program(P, fresh=True).coverage["linked"] == "ok"
+    assert set(indexed.program(P).members) == {C1, "ses_gone1"}                     # the index path joins them too
+    with indexed.store.write("engine") as tx:                                        # the keeper stopped long ago
+        tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 9, ?, ?)",
+                   (T0 - 900, T0 - 900))
+    assert indexed.program(P, fresh=True).coverage["linked"].startswith("stale since")
+    down = meta_over(roots=roots, claude=claude, history=pruned, silent=("history",))
+    view = down.program(P, fresh=True)
+    assert view.coverage["history"].startswith("silent") and set(view.members) == {C1}
+    assert "history" not in meta_over(roots=roots, claude=claude).program(P).coverage   # no History adapter at all
+
+
+def test_a_fresh_read_of_sessions_reads_every_one_now_indexed_or_not():
+    """``sessions(ids, fresh=True)``, the acting reader's last look (the seal's quiescence, a delete): a session the
+    index lacks is read whole from its backend now (busy or idle, its place UNKNOWN), one no backend holds reads ended
+    (a session History pruned), never UNKNOWN while its backend answers; a backend that cannot be read leaves its
+    sessions UNKNOWN."""
+    opencode = [{"id": "ses_old", "title": "an old seat", "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                 "metadata": {"program": P, "kind": "seat"}}]
+    meta = meta_over(opencode=opencode, claude=[card(W1, busy=True)])
+    said = meta.sessions(["ses_old", W1, "ses_pruned", "cc-55555555-0000-0000-0000-000000000005"], fresh=True)
+    assert {sid: v.state.value for sid, v in said.items()} == {
+        "ses_old": "idle", W1: "busy", "ses_pruned": "ended", "cc-55555555-0000-0000-0000-000000000005": "ended"}
+    assert said["ses_old"].place == "UNKNOWN" and said["ses_old"].coverage["opencode"] == "ok: read now"
+    meta.feeds["opencode"].busy = {"ses_old"}
+    assert meta.sessions(["ses_old"], fresh=True)["ses_old"].state.value == "busy"
+    assert meta.sessions(["ses_old"])["ses_old"].state.value == "UNKNOWN"            # not fresh: the index alone
+    blind = meta_over(opencode=opencode, silent=("opencode",))
+    assert blind.sessions(["ses_old"], fresh=True)["ses_old"].state.value == "UNKNOWN"
+
+
+def line(*, outcome=None, state=None, at=T0):
+    """One seal index line (``oc_seal_ledger``'s shape) for P."""
+    out = {"core": "PROG01", "sealed_at": at * 1000, "seal": "[ap:SEAL01]", "by": "oc_seal", "at": at * 1000}
+    return {**out, **({"outcome": outcome} if outcome else {}), **({"state": state} if state else {})}
+
+
+def test_a_programs_lifecycle_comes_from_the_seal_records_and_a_sealed_program_has_no_conductor():
+    """R8 ([ap:R8L9XH]) and R9's sealed clause ([ap:S0QDQS]): the lifecycle is read from the Program Seal record (the
+    seal index line: completed, or stopped; a reopen unseals) on the index and on a fresh read alike; a sealed program
+    reads status sealed, activity sealed, and has no Conductor (the acting answer says why), while its last Conductor
+    stays the program's Conductor again once it is reopened (the newest bound row, live). A root pointer the index
+    lacks is a problem, never a pick."""
+    roots = {P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE,
+                 "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}]}}
+    meta = meta_indexed(roots=roots, claude=[card(C1, title=f"{P}-001 · Demo")])
+    view = meta.program(P)
+    assert view.lifecycle["sealed"] is None and view.conductor["session"] == C1 and view.activity == "resting"
+    meta.feeds["records"].seals[P] = line()
+    for view in (meta.program(P), meta.program(P, fresh=True)):
+        assert (view.status, view.activity, view.conductor) == ("sealed", "sealed", None)
+        assert (view.lifecycle["sealed"], view.lifecycle["seal"], view.lifecycle["sealed_at"]) == (
+            "completed", "[ap:SEAL01]", T0)
+        assert rules.acting_conductor(view) == (None, "the program is sealed (completed): a sealed program takes nothing")
+    meta.feeds["records"].seals[P] = line(outcome="stopped")
+    assert meta.program(P).lifecycle["sealed"] == "stopped"
+    meta.feeds["records"].seals[P] = line(state="reopened")                   # Unseal: its last Conductor again
+    view = meta.program(P)
+    assert view.lifecycle["sealed"] is None and view.conductor["session"] == C1 and view.status != "sealed"
+    del meta.feeds["records"].seals[P]
+    meta.feeds["records"].roots[P]["note"] = ('```yaml\nprogram_interface:\n  schema_version: 1\n'
+                                              '  seal: "[ap:SEAL01]"\n```\n' + QUICK_NOTE)
+    view = meta.program(P, fresh=True)
+    assert view.lifecycle["sealed"] is None and view.records["seal"] == "[ap:SEAL01]"
+    assert any("points at seal [ap:SEAL01]" in p for p in view.problems)
+    assert rules.conductor_now([{"number": 1, "session": C1, "live": True}], sealed="stopped")[0] is None
+
+
+def test_the_cards_typed_seal_request_is_fulfilled_by_a_seal_and_status_reads_the_cards_current_result():
+    """R8 (c) and the status of [ap:JRXE4M]: the 📇 card's typed seal request (never an Owed line) reads as
+    seal_requested, unfulfilled until a seal is recorded at or after it, then fulfilled with nothing written; a full or
+    quick program's status reads done or halted from the card's current Result, and a resume after it supersedes it."""
+    roots = {P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE,
+                 "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}]}}
+    meta = meta_over(roots=roots, claude=[card(C1, title=f"{P}-001 · Demo")])
+    meta.feeds["records"].cards[P] = {"result": {"state": "done", "at": T0, "text": "done"}, "owed": {"items": []},
+                                      "seal_request": {"by": "Conductor -001", "at": T0 + 10, "why": "finished"}}
+    view = meta.program(P, fresh=True)
+    assert view.status == "done" and view.lifecycle["seal_requested"] == {
+        "by": "Conductor -001", "at": T0 + 10, "why": "finished", "fulfilled": False}
+    assert view.records["card"]["owed"] == []                                  # the request is not an Owed item
+    meta.feeds["records"].seals[P] = line(at=T0 + 20)
+    view = meta.program(P, fresh=True)
+    assert view.lifecycle["seal_requested"]["fulfilled"] is True and view.status == "sealed"
+    meta.feeds["records"].seals[P] = line(at=T0 + 20, state="reopened")       # reopened: still fulfilled by that seal
+    assert meta.program(P, fresh=True).lifecycle["seal_requested"]["fulfilled"] is True
+    del meta.feeds["records"].seals[P]
+    meta.feeds["records"].cards[P] = {"result": {"state": "halted", "at": T0, "text": "a question"}}
+    assert meta.program(P, fresh=True).status == "halted"
+    meta.feeds["records"].cards[P] = {"result": {"state": "done", "at": T0, "text": "done"}, "resumed_at": T0 + 5}
+    assert meta.program(P, fresh=True).status == "running"                    # superseded: quick_state says running
+
+
+def test_a_programs_activity_is_a_reading_over_its_status_conductor_and_sessions():
+    """[ap:JRXE4M]: activity is read, never stored: sealed; working while anyone is busy; waiting while its Conductor's
+    turn ended on its own work; resting while its Conductor is idle, a leg open or not; no live Conductor (R9's
+    nobody home); UNKNOWN while its Conductor's backend cannot be read."""
+    conductor = {"session": C1, "number": 1}
+    assert rules.program_activity("sealed", None, "the program is sealed", busy=True) == "sealed"
+    assert rules.program_activity("running", {**conductor, "state": "idle"}, "", busy=True) == "working"
+    assert rules.program_activity("running", {**conductor, "state": "busy"}, "", busy=False) == "working"
+    assert rules.program_activity("running", {**conductor, "state": "waiting"}, "", busy=False) == "waiting"
+    assert rules.program_activity("running", {**conductor, "state": "idle"}, "", busy=False) == "resting"
+    assert rules.program_activity("done", None, "the newest bound row -001 has no live session",
+                                  busy=False) == "no live Conductor"
+    assert rules.program_activity("running", None, "UNKNOWN: row -001 …", busy=False) == "UNKNOWN"
 
 
 def test_the_five_questions_answer_from_one_place():
@@ -559,7 +688,7 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     records = meta.program(P).records
     assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None}
     assert records["card"] == {"state": "running", "at": T0 - 60, "text": "Leg 1 is building.",
-                               "owed": ["the Manager's call on the backup"], "resumed_at": None}
+                               "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None}
     assert records["why"] == [] and meta.socket("[ap:SOCK01]").marker is None
     start = meta.changes().cursor
     f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "id": "sock-uuid", "note":
@@ -583,7 +712,7 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "card-uuid", "parent": "root-uuid"})
     meta.step(T0 + 15)
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 12, "text": "Done. For the human → "
-                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600}
+                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None}
     assert f["records"].reads == reads and f["records"].card_reads == card_reads + 1   # the local file only
     f["records"].roots[P]["note"] = QUICK_RESULT.replace("state: running", "state: halted\n  question: May I deploy?")
     f["records"].cards[P] = OSError("the Library is not mounted")
