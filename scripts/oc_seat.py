@@ -1967,11 +1967,54 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 
 
 # @beacon[
+#   id=oc-seat@helper_seat,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=A quick helper's seat under its program's allocator line (🎛️ closed: binds at helper start): the asked agent unless the program's closed families (oc_seat_posture.closed_families: the allocator's look and the line its Conductor records) include its family; then the next open rung of the helpers ladder [ap:UM3CSW] (step_down; company-facing programs: its company_facing order), printed in one line, never a refusal. An unreadable line or ladder starts as asked with one warning; every rung closed stops loudly. Only helper starts come here; OC_SEAT_POSTURE=off skips it.,
+# ]
+def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
+                program: str | None = None) -> tuple[str, str | None, str | None]:
+    """(agent, model, variant) a quick helper of `program` starts on. Unchanged unless the program's allocator line
+    closes the asked seat's family; then the next open rung's quick agent, with its own model and level (an explicit
+    model or variant belonged to the closed seat). Raises SystemExit only when no rung of the ladder is open."""
+    import oc_seat_posture as posture
+    if not program or posture.disabled():
+        return agent, model, variant
+    families = posture.call_families()
+    family = posture.family_of(model or posture.model_of_agent(agent), families)
+    if not family:
+        return agent, model, variant
+    closure = posture.closed_families(program)
+    if family not in closure.families:
+        if closure.warning:
+            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    where = ", ".join(closure.where[family])
+    ladders, source = posture.read_ladders()
+    if not ladders:
+        print(f"⚠️🎛️ {program}'s allocator line closes {family} ({where}), but the helpers ladder {source} could not be "
+              f"read: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    from oc_view_research import company_facing
+    rung = posture.step_down(agent, closure.families, ladders, families, model=model,
+                             company_facing=company_facing(program))
+    closed = ", ".join(sorted(closure.families))
+    if rung is None:
+        raise SystemExit(f"❌ {program}'s allocator line closes {family} ({where}), and no rung of the helpers ladder "
+                         f"{source} is on an open family (closed: {closed}): no helper seat is open, nothing started. "
+                         "Do the legwork yourself, or tell your lead.")
+    print(f"🎛️ {program}'s allocator line closes {family} ({where}): this helper starts on {rung.agent}, the next "
+          f"open rung of the helpers ladder {source} ({rung.family}), not {agent}"
+          + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "") + ".", flush=True)
+    return rung.agent, None, None
+
+
+# @beacon[
 #   id=oc-seat@start_quick,
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged. Its metadata comes from engine.meta.vocab, its line (--line, else its socket's title) on it and on the first message's send stamp. Before anything is created it chooses the session id and the first message's id and records both with the message (record_first_input), then creates and sends under exactly those ids, so finish_first_input can complete an interrupted start.,
+#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. A helper (--helper or --parent-seat) has its lead read once and its program's closed families bound before the backend is chosen (helper_seat: the next open rung of the helpers ladder, never a refusal); a worker's start is unchanged. Its metadata comes from engine.meta.vocab, its line (--line, else its socket's title) on it and on the first message's send stamp. Before anything is created it chooses the session id and the first message's id and records both with the message (record_first_input), then creates and sends under exactly those ids, so finish_first_input can complete an interrupted start.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1997,21 +2040,28 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     on either backend (quick_prompt); None or blank leaves every byte of the start as it was. `line` (--line) is the
     line its work is on, else the line its socket's title names (from the title read the start already makes); its
     relationship keys are written through engine.meta.vocab.
+    A helper's lead is read once (quick_parent), before the backend is chosen, and its program (--program, else the
+    lead's) binds its seat: a family the program's allocator line closes moves it to the next open rung of the helpers
+    ladder (helper_seat), which may be on the other backend. A worker never comes there.
     Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
+    helper = bool(parent_seat) or helper
+    parent = quick_parent(parent_seat) if parent_seat else None   # the one read of the lead, for either backend
+    if helper:
+        agent, model, variant = helper_seat(agent, model=model, variant=variant,
+                                            program=program or (parent[1] if parent else None))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
                                   force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
                                   map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
-                                  attachment=attachment, line=line)
-    helper = bool(parent_seat) or helper
+                                  attachment=attachment, line=line, parent=parent)
     parent_program = None
     if parent_seat:
-        parent_seat, parent_program = quick_parent(parent_seat)
+        parent_seat, parent_program = parent
     if helper and not default_row:
         default_row = _HELPER_ROWS.get(parent_seat, "HELPER")
     run_number = None if helper else SocketRunNumber(socket)
@@ -2103,14 +2153,15 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps and an optional attachment (appended verbatim after a blank line: the boom's brief and material) reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-…. Labels and record fields through engine.meta.vocab, with the line (--line, else its socket's title). Its preallocated cc- id and the first message's UUID are recorded with that message before the launch (record_first_input), and the message goes under that UUID, so finish_first_input can complete an interrupted start.,
+#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps and an optional attachment (appended verbatim after a blank line: the boom's brief and material) reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-…. Labels and record fields through engine.meta.vocab, with the line (--line, else its socket's title). A helper's lead comes as start_quick read it (parent), never read twice; its seat was already bound there (helper_seat). Its preallocated cc- id and the first message's UUID are recorded with that message before the launch (record_first_input), and the message goes under that UUID, so finish_first_input can complete an interrupted start.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
                        parent_seat: str | None = None, helper: bool = False, force: bool = False,
                        lookup_conductor: bool = True, conductor_n: int | None = None,
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
-                       default_row: str | None = None, attachment: str | None = None, line: str | None = None) -> str:
+                       default_row: str | None = None, attachment: str | None = None, line: str | None = None,
+                       parent: tuple[str, str | None] | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2120,14 +2171,15 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     (quick_prompt); the labels never carry it. The launch stamp, the line and the relationship keys join its labels
     through engine.meta.vocab, as start_quick's metadata. Before the launch the preallocated id, the first message, its
     stamp and its pinned UUID are recorded (record_first_input), and deliver sends it under that UUID, so a start cut
-    off after the launch, or whose send's reply is lost, is finished by finish_first_input, never repeated."""
+    off after the launch, or whose send's reply is lost, is finished by finish_first_input, never repeated.
+    `parent`: the lead as start_quick already read it (quick_parent's (id, program)); None reads it here."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
     helper = bool(parent_seat) or helper
     parent_program = None
     if parent_seat:
-        parent_seat, parent_program = quick_parent(parent_seat)
+        parent_seat, parent_program = parent or quick_parent(parent_seat)
     if helper and not default_row:
         default_row = _HELPER_ROWS.get(parent_seat, "HELPER")
     run_number = None if helper else SocketRunNumber(socket)

@@ -12,6 +12,10 @@ Go, Command Code and Open Design use the posture's stored ledger estimates; a po
 (including OpenRouter cash) has no band and counts as open.
 
 Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
+
+A helper's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
+program's allocator line closes, and `step_down` gives the next rung of the helpers ladder on an open family, the rung
+a helper whose own family is closed starts on (oc_seat.helper_seat; the engine's admission for a helper commitment).
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +37,11 @@ TIERS = ("preferred", "acceptable", "last_resort")
 POSTURE_TIMEOUT_S = 25
 LADDERS_READ_S = 8
 ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
+HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
+CLOSED_READ_S = 10         # a helper start's one bounded read of its program's line in force (root note, then state)
+FAMILY_WORDS = {"gpt": "chatgpt", "z.ai": "glm", "opencode go": "go", "command code": "cmdcode",
+                "open design": "opendesign"}   # spoken names a line may use, beside the family and provider names
+CLOSED_FIELD = re.compile(r"·\s*closed:\s*([^·]*?)\s*(?=·|$)")
 
 sys.path.insert(0, str(HERE))
 
@@ -270,3 +279,171 @@ def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
         return None
     m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
     return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------------------------------------- closed families
+
+def family_words(value) -> set[str]:
+    """The families a `closed:` value names (`go`, `Go, Claude`, `[go, glm]`, `none`): each word lower-cased and read as
+    its family (a family name, a provider or meter account name, or one of FAMILY_WORDS); `none` names none."""
+    from oc_posture import CALL_FAMILIES, METER_FAMILIES
+    names = {**CALL_FAMILIES, **METER_FAMILIES, **FAMILY_WORDS,
+             **{f: f for f in (*CALL_FAMILIES.values(), *METER_FAMILIES.values())}}
+    words = value if isinstance(value, (list, tuple, set)) else re.split(r",|;|&|\band\b", str(value or ""))
+    found = set()
+    for word in words:
+        word = " ".join(str(word or "").strip().strip("[]'\"").lower().split())
+        if word and word != "none":
+            found.add(names.get(word, word))
+    return found
+
+
+def line_closed(block) -> set[str]:
+    """The families one recorded allocator block closes (a ConductorState's `allocator:`, a quick program's
+    `quick_state.allocator`): its `closed:` list, else the `closed:` field of its `last_line` (the newest line applied,
+    verbatim); `set_aside` never counts. No block, or neither field: none."""
+    if not isinstance(block, dict):
+        return set()
+    if block.get("closed") is not None:
+        return family_words(block["closed"])
+    found = CLOSED_FIELD.search(str(block.get("last_line") or "").split(" · why: ", 1)[0])
+    return family_words(found.group(1)) if found else set()
+
+
+def look_closed(program: str | None) -> set[str]:
+    """The families the allocator's last look closes for `program`: its rule's `hard` and `closed_routes` accounts in
+    state.json (admission.read's own source), each read as its meter family. No look (no state.json): none."""
+    from oc_allocator_compile import state_dir
+    from oc_posture import METER_FAMILIES
+    try:
+        state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
+        rule = ((state.get("programs") or {}).get(program) or {}).get("rule") or {}
+        accounts = set(rule.get("hard") or ()) | set(rule.get("closed_routes") or {})
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+    return {f for f in (METER_FAMILIES.get(str(a).split(":", 1)[0]) for a in accounts) if f}
+
+
+async def _recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
+    """[(where, allocator block)] from the program's own records: the root note's `quick_state` (a quick program), then
+    the ConductorState its `program_interface.state` names. Raises when the root names neither, or a state is unreadable."""
+    import html
+    from oc_common import WorkflowyHTTP, extract_yaml_block
+    found = []
+    async with WorkflowyHTTP() as wf:
+        note = html.unescape((await wf.read_note(program))[1] or "")
+        quick = (extract_yaml_block(note, "quick_state") or {}).get("quick_state")
+        if isinstance(quick, dict):
+            found.append((f"{program} quick_state", quick.get("allocator")))
+        interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface")
+        pointer = interface.get("state") if isinstance(interface, dict) else None
+        if pointer:
+            state = html.unescape((await wf.read_note(str(pointer)))[1] or "")
+            record = (extract_yaml_block(state, "conductor_state") or {}).get("conductor_state")
+            if not isinstance(record, dict):
+                raise ValueError(f"its ConductorState {pointer} does not parse")
+            found.append((f"ConductorState {pointer}", record.get("allocator")))
+    if not found:
+        raise ValueError(f"{program}'s root names no quick_state and no ConductorState")
+    return found
+
+
+def recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
+    """_recorded_blocks, bounded by CLOSED_READ_S (a helper start never hangs on it)."""
+    from oc_common import run_bounded
+    return run_bounded(lambda: _recorded_blocks(program), CLOSED_READ_S)
+
+
+@dataclass(frozen=True)
+class Closure:
+    """What a program's allocator line closes now: each closed family → where it was read; `warning` says why the
+    recorded line could not be read (None when it was)."""
+    where: dict = field(default_factory=dict)
+    warning: str | None = None
+
+    @property
+    def families(self) -> frozenset:
+        return frozenset(self.where)
+
+
+# @beacon[
+#   id=oc-seat-posture@closed_families,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The families closed to a program now, for a helper start: the union of the allocator's last look (state.json's rule hard and closed_routes, admission.read's source, absent while the loop is retired) and the line in force as its Conductor records it (ConductorState allocator:, a quick program's quick_state.allocator: its closed: list, else its last_line's closed: field; set_aside never counts). The Workflowy read is bounded; unreadable is a warning, never a refusal.,
+# ]
+def closed_families(program: str | None, *, recorded=None) -> Closure:
+    """The union of the allocator's look (`look_closed`) and the program's recorded line in force (`recorded_blocks`, or
+    `recorded(program)`), as a Closure. A read that fails or times out closes nothing and is named in `warning`."""
+    where: dict = {}
+    for family in sorted(look_closed(program)):
+        where.setdefault(family, []).append("the allocator's look")
+    warning = None
+    try:
+        blocks = (recorded or recorded_blocks)(program) if program else []
+    except Exception as error:  # noqa: BLE001 — an unreadable line closes nothing: the start goes on as asked
+        warning = (f"{program}'s allocator line in force could not be read "
+                   f"({' '.join(str(error).split())[:160] or type(error).__name__})")
+        blocks = []
+    for source, block in blocks:
+        for family in sorted(line_closed(block)):
+            where.setdefault(family, []).append(source)
+    return Closure(where, warning)
+
+
+@dataclass(frozen=True)
+class Rung:
+    agent: str               # the quick agent started there
+    seat: str                # the ladder's own name for it
+    family: str
+    passed: tuple = ()       # each rung passed over: "seat (why)"
+
+
+def helper_rungs(ladders: dict, *, company_facing: bool = False) -> list[str]:
+    """The helpers ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
+    ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat."""
+    ladder = (ladders or {}).get(HELPERS)
+    if not isinstance(ladder, dict):
+        return []
+    if company_facing and isinstance(ladder.get("company_facing"), dict):
+        ladder = ladder["company_facing"]
+    seats: list[str] = []
+    for tier in TIERS:
+        listed = ladder.get(tier) or []
+        listed = [listed] if isinstance(listed, str) else listed if isinstance(listed, (list, tuple)) else []
+        seats += [s.strip() for s in listed if isinstance(s, str) and s.strip()]
+    return seats
+
+
+# @beacon[
+#   id=oc-seat-posture@step_down,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=The rung a helper starts on when its own family is closed: the helpers ladder (company-facing: its company_facing order) walked from the rung after the asked seat (its own rung, else its family's first rung), then the rungs above it, to the first whose quick agent file has a known family that is not closed. None when every rung is closed or unreadable: the caller stops loudly, never invents a seat.,
+# ]
+def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
+              model: str | None = None, agents: Path = AGENTS) -> Rung | None:
+    """The next open rung for a helper asked on `agent` (or `model`) whose family is in `closed` → a Rung, or None."""
+    def quick(seat: str) -> str:
+        return seat if seat.startswith("quick-") else f"quick-{seat}"
+
+    def family(seat: str) -> tuple[str | None, str | None]:
+        name = quick(seat)
+        try:
+            found = model_of_agent(name, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", name) else None
+        except (OSError, UnicodeError):
+            found = None
+        return found, family_of(found, families)
+
+    seats = helper_rungs(ladders, company_facing=company_facing)
+    own = family_of(model or model_of_agent(agent, agents), families)
+    at = next((i for i, s in enumerate(seats) if agent in (s, quick(s))), None)
+    if at is None and own:
+        at = next((i for i, s in enumerate(seats) if family(s)[1] == own), None)
+    passed = []
+    for seat in (seats[at + 1:] + seats[:at] if at is not None else seats):
+        found, fam = family(seat)
+        if fam and fam not in closed:
+            return Rung(quick(seat), seat, fam, tuple(passed))
+        passed.append(f"{seat} ({f'{fam} closed' if fam else 'family unknown' if found else 'no quick agent file'})")
+    return None

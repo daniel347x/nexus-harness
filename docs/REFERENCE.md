@@ -1898,7 +1898,12 @@ worker that is not a helper) print one `🎛️ posture` line: each seat's subsc
 naming the next seat on that role's seat ladder ([ap:UM3CSW], read live; else the allocator's cached copy) whose
 family is open, with the flag that asks for it. It warns and never refuses; an unreadable posture is one line, and
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
-Kimi, but an explicit Kimi choice is allowed. Separately, Kimi Code launches and idle-seat resumes refuse at four
+Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) is bound by its program's
+allocator line instead: a family its `closed:` names (the allocator's look, unioned with the line in force its
+Conductor records in ConductorState `allocator:` or `quick_state.allocator`) moves the start to the next rung of the
+helpers ladder on an open family, with one `🎛️` line (`oc_seat.helper_seat`); an unreadable line or ladder starts it
+as asked with one `⚠️🎛️` line, and only a ladder with no open rung stops it. A worker's start is never retargeted.
+Separately, Kimi Code launches and idle-seat resumes refuse at four
 open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
 Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a
 non-stopped live registry row of an unsealed program that is not done or halted; idle workers/helpers/bases and
