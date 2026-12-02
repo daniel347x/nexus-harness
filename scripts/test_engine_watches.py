@@ -129,11 +129,12 @@ class World:
     ``turn`` queues what happens (an input with its send stamp, the turn's phase, the program's facts), and each pass
     hands it to Meta's one look, whose journal events the watches then take (``step``). Every ring is recorded."""
 
-    def __init__(self, target=COND, program=PROG):
+    def __init__(self, target=COND, program=PROG, *, full=False):
         self.target, self.program, self.reasons, self.conductor = target, program, [], None
         self.facts = facts()
         self.rings, self.queue, self.meta, self.cursor = [], [], None, 0
         self.applied, self.seated, self.n, self.clock, self.feeds = None, None, 1, T0, None
+        self.full, self.unpublished = full, []   # a full program (no quick_state); oc.sh card's files not yet published
 
     @property
     def root(self):
@@ -146,6 +147,14 @@ class World:
         self.queue.append(("phase", phase))
         if fact_changes:
             self.facts = facts(**{**self.facts_args, **fact_changes})
+        return self
+
+    def card(self, state, written, text="", *, late=False):
+        """``oc.sh card`` writes the 📇 card's Result (program_cards.ProgramCards.write): an edit of the card node, which
+        the write journal records as production does (no parent; the root above it in its ancestors), then the Library
+        file, published after that edit (``late``: only after the look that read the line). A later fact change
+        rewrites the card from the facts."""
+        self.queue.append(("card", state, written, text, late))
         return self
 
     @property
@@ -172,6 +181,9 @@ class World:
         if self.conductor and self.conductor != self.seated:
             self._seat(at)
         self.meta.step(at)
+        for written in self.unpublished:              # oc.sh card's file, published after the look that read its edit
+            self.feeds["records"].cards[self.program] = written
+        self.unpublished = []
         events = [e for e in sb.store.events() if e["id"] > self.cursor]
         self.cursor = max([self.cursor] + [e["id"] for e in events])
         return sb.step(at, events, world=world or self.world())
@@ -229,7 +241,7 @@ class World:
         f, records = self.facts, self.feeds["records"]
         more = (f"  result: '{f['result']}'\n" if f["result"] else "") + (
             f"  question: \"{f['question']}\"\n" if f["question"] else "")
-        records.roots[self.program]["note"] = QUICK.format(state=f["state"], more=more)
+        records.roots[self.program]["note"] = "" if self.full else QUICK.format(state=f["state"], more=more)
         card_ = {"result": {"state": f["card"]["state"], "at": f["card"]["at"], "text": ""},
                  "owed": {"items": list(f["card"]["owed"])}}
         records.cards[self.program] = OSError(f["why"][0]) if f["why"] else card_
@@ -240,6 +252,16 @@ class World:
             records.sockets[f["result"]] = {"name": f"{f['result']} Result #prog-result", "note": note}
         self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": self.root, "parent": None})
         self.applied = dict(f)
+
+    def _card(self, at, state, written, text, late):
+        node = f"card-{self.program}"
+        record = {"result": {"state": state, "at": written, "text": text}, "owed": {"items": []}}
+        self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": node, "parent": None,
+                                      "ancestors": ["dock", self.root, node], "tags": ["prog-card"]})
+        if late:
+            self.unpublished.append(record)
+        else:
+            self.feeds["records"].cards[self.program] = record
 
     def _seat(self, at):
         """A successor Conductor bound in the registry (a self-resume): Meta reads the root and journals it."""
