@@ -1,0 +1,320 @@
+"""Pure Markdown/YAML formats for claims, rulings, horizon and Desk input (§2).
+
+Python times in these file records are ISO strings, not datetime objects. A claim
+dict has its YAML fields plus ``heading``. A topic is ``{title, header, claims}``,
+where header is the exact blockquote text. A ruling has its YAML fields plus
+``title`` and ``notes``. The notes are structured versions of their printed lines;
+quoted notes keep the parenthesized date/session/turn as ``date_text``.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+import re
+from typing import Any
+import unicodedata
+
+import yaml
+
+
+class FormatError(ValueError):
+    """A file's record or a desk-batch/1 required field cannot be read."""
+
+
+class _StringTimesLoader(yaml.SafeLoader):
+    pass
+
+
+_StringTimesLoader.yaml_implicit_resolvers = {
+    key: [(tag, regex) for tag, regex in entries if tag != "tag:yaml.org,2002:timestamp"]
+    for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def _load(text: str):
+    return yaml.load(text, Loader=_StringTimesLoader)
+
+
+def _dump(value) -> str:
+    return yaml.safe_dump(value, allow_unicode=True, sort_keys=False, width=1000)
+
+
+def _record(value) -> dict:
+    if not isinstance(value, dict):
+        raise FormatError("a YAML record must be a mapping")
+    return value
+
+
+def _fences(text: str):
+    """Yield each yaml fence with its preceding text and its ending offset."""
+    pattern = re.compile(r"^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
+    for match in pattern.finditer(text):
+        yield text[:match.start()], match.group(1), match.end()
+
+
+def _instant(value: str | int | float | datetime) -> datetime:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc)
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+# @beacon[
+#   id=memory-formats@render_claim,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Renders a claim heading and its authoritative YAML record preserving optional fields and never storing computed stale state.,
+# ]
+def render_claim(claim: Mapping[str, Any], heading: str | None = None) -> str:
+    """Render one §2.4 claim; heading is metadata, not Dan's quotation."""
+    record = {key: value for key, value in claim.items() if key not in {"heading", "stale"}}
+    sentence = claim.get("heading", "") if heading is None else heading
+    return f"## {record['id']} · {sentence}\n\n```yaml\n{_dump(record)}```\n"
+
+
+def render_topic_file(topic: Mapping[str, Any]) -> str:
+    """Render {title, header, claims}; header is literal blockquote Markdown."""
+    preamble = f"# {topic['title']}\n"
+    if topic.get("header"):
+        preamble += "\n" + topic["header"].rstrip("\n") + "\n"
+    claims = [render_claim(claim) for claim in topic.get("claims", [])]
+    return preamble + ("\n" + "\n".join(claims) if claims else "")
+
+
+# @beacon[
+#   id=memory-formats@parse_topic_file,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Reads only YAML fences governed by claim headings and preserves the topic title thread header and every claim field.,
+# ]
+def parse_topic_file(text: str) -> dict:
+    """Return {title, header, claims}, ignoring prose and unrelated YAML."""
+    title = re.search(r"^# (.*)$", text, re.M)
+    first = re.search(r"^## CLM-", text, re.M)
+    prefix = text[:first.start()] if first else text
+    header = "\n".join(line for line in prefix.splitlines() if line.startswith(">"))
+    claims = []
+    for before, body, _ in _fences(text):
+        headings = list(re.finditer(r"^## (.*)$", before, re.M))
+        if not headings:
+            continue
+        match = re.fullmatch(r"(CLM-\d{8}-\d+) · (.*)", headings[-1].group(1))
+        if not match:
+            continue
+        record = _record(_load(body))
+        claims.append({**record, "heading": match.group(2)})
+    return {"title": title.group(1) if title else "", "header": header, "claims": claims}
+
+
+def _checked_text(value: str) -> str:
+    stamp = _instant(value)
+    # The sample has minute precision; retain seconds and fractions when present.
+    clock = stamp.strftime("%H:%M")
+    if stamp.second or stamp.microsecond:
+        clock += stamp.strftime(":%S")
+        if stamp.microsecond:
+            clock += f".{stamp.microsecond:06d}".rstrip("0")
+    return stamp.strftime("%Y-%m-%d ") + clock + " UTC"
+
+
+def _checked_iso(value: str) -> str:
+    stamp = datetime.fromisoformat(value.removesuffix(" UTC")).replace(tzinfo=timezone.utc)
+    return stamp.isoformat().replace("+00:00", "Z")
+
+
+def render_grill_note(note: Mapping[str, Any]) -> str:
+    """Render §2.5's one-line note, including its pointer/date and quoted ref."""
+    basis = note["basis"]
+    tags = [basis]
+    if basis == "quoted" and note.get("level") is not None:
+        tags.append(f"L{note['level']}")
+    if note.get("load_bearing"):
+        tags.append("load-bearing")
+    answer = note["a"]
+    if note.get("quote") is not None:
+        answer += f' "{note["quote"]}"'
+    line = f"{note['n']}. [{' · '.join(tags)}] {note['q']} — {answer}"
+    if basis == "fact" and note.get("pointer") is not None:
+        pointer = note["pointer"]
+        if note.get("checked_at"):
+            pointer += ", read " + _checked_text(note["checked_at"])
+        line += f" (pointer: {pointer})"
+    elif note.get("date_text") is not None:
+        line += f" ({note['date_text']})"
+    if note.get("ref") is not None:
+        line += f" ref {note['ref']}"
+    return line
+
+
+def parse_grill_note(line: str) -> dict:
+    """Read one §2.5 note; date_text is kept verbatim rather than guessed."""
+    match = re.fullmatch(r"(\d+)\. \[([^\]]+)\] (.*?) — (.*)", line)
+    if not match:
+        raise FormatError(f"cannot read grill note: {line}")
+    number, tags, question, answer = match.groups()
+    labels = tags.split(" · ")
+    note = {"n": int(number), "basis": labels[0], "load_bearing": "load-bearing" in labels,
+            "q": question}
+    for label in labels[1:]:
+        if re.fullmatch(r"L\d+", label):
+            note["level"] = int(label[1:])
+    if " ref " in answer and note["basis"] == "quoted":
+        answer, note["ref"] = answer.rsplit(" ref ", 1)
+    annotation = re.fullmatch(r"(.*) \((.*)\)", answer)
+    if annotation:
+        answer, detail = annotation.groups()
+        if detail.startswith("pointer: "):
+            pointer = detail[len("pointer: "):]
+            if ", read " in pointer:
+                pointer, checked = pointer.rsplit(", read ", 1)
+                note["checked_at"] = _checked_iso(checked)
+            note["pointer"] = pointer
+        else:
+            note["date_text"] = detail
+    if note["basis"] == "quoted":
+        quote = re.fullmatch(r'(.*?) "(.*)"', answer)
+        if quote:
+            answer, note["quote"] = quote.groups()
+    note["a"] = answer
+    return note
+
+
+# @beacon[
+#   id=memory-formats@render_ruling,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Renders all ruling YAML fields and structured grill notes in the locked level-five Markdown format.,
+# ]
+def render_ruling(ruling: Mapping[str, Any]) -> str:
+    """Render YAML fields plus title and notes; notes exist only as lines."""
+    record = {key: value for key, value in ruling.items() if key not in {"title", "notes"}}
+    notes = "\n".join(render_grill_note(note) for note in ruling.get("notes", []))
+    return (f"# {record['id']} · {ruling['title']}\n\n```yaml\n{_dump(record)}```\n\n"
+            f"## Grill notes\n{notes}\n")
+
+
+def parse_ruling_file(text: str) -> dict:
+    """Return YAML fields plus title and structured notes from §2.5."""
+    heading = re.search(r"^# (DR-\d{8}-\d+) · (.*)$", text, re.M)
+    if heading is None:
+        raise FormatError("ruling title is missing")
+    fence = next(_fences(text), None)
+    if fence is None:
+        raise FormatError("ruling YAML is missing")
+    record = _record(_load(fence[1]))
+    notes = []
+    section = re.search(r"^## Grill notes[ \t]*$", text[fence[2]:], re.M)
+    if section:
+        tail = text[fence[2] + section.end():]
+        tail = re.split(r"^## ", tail, maxsplit=1, flags=re.M)[0]
+        for line in tail.splitlines():
+            if re.match(r"^\d+\. \[", line):
+                notes.append(parse_grill_note(line))
+    return {**record, "title": heading.group(2), "notes": notes}
+
+
+HORIZON_SECTIONS = (
+    "Right now", "Decided, do not ask again", "Standing rules",
+    "Time-bounded (each with the day it lapses)", "Plans across programs",
+)
+HORIZON_CAP = 15_360
+
+
+# @beacon[
+#   id=memory-formats@render_horizon,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Purely compiles active nonstale claims into ordered horizon sections and drops oldest lines from the longest section to meet the byte cap.,
+# ]
+def render_horizon(claims: Iterable[Mapping[str, Any]], now: str | int | float | datetime) -> str:
+    """Compile §2.4's horizon, with explicit now and a 15,360-byte UTF-8 cap."""
+    instant = _instant(now)
+    active = [claim for claim in claims if claim.get("state") == "active"]
+    stale = [claim for claim in active if claim.get("holds_until") and _instant(claim["holds_until"]) < instant]
+    sections = [[] for _ in HORIZON_SECTIONS]
+    for claim in sorted(active, key=lambda row: _instant(row["said_at"]), reverse=True):
+        if claim.get("holds_until") and _instant(claim["holds_until"]) < instant:
+            continue
+        kind = claim.get("kind")
+        if kind in {"circumstance", "priority"}:
+            section = 0
+        elif kind == "decision":
+            section = 1
+        elif kind == "rule" and claim.get("scope") == "standing":
+            section = 2
+        elif claim.get("holds_until"):
+            section = 3
+        elif kind == "plan":
+            section = 4
+        else:
+            continue
+        line = f"- {claim['heading']} · said {_instant(claim['said_at']):%Y-%m-%d}"
+        if claim.get("holds_until"):
+            line += f" · until {_instant(claim['holds_until']):%Y-%m-%d}"
+        sections[section].append(line + f" · {claim['id']}")
+
+    omitted = 0
+
+    def document():
+        header = (
+            "# Horizon · what Dan currently cares about, compiled from his claims\n\n"
+            f"*Compiled {instant:%Y-%m-%d %H:%M UTC} from {len(active)} active claims "
+            f"({len(stale)} stale not shown; {omitted} left out by cap). "
+            "Orientation only, never evidence: cite the claim's quotation, never this page. "
+            "Every line ends in its claim id.*\n"
+        )
+        for title, lines in zip(HORIZON_SECTIONS, sections):
+            header += f"\n## {title}\n" + "".join(line + "\n" for line in lines)
+        return header
+
+    text = document()
+    while len(text.encode("utf-8")) > HORIZON_CAP:
+        longest = max(range(len(sections)), key=lambda index: len(sections[index]))
+        sections[longest].pop()
+        omitted += 1
+        text = document()
+    return text
+
+
+def read_modes(text: str) -> dict:
+    """Read desk-modes YAML, preserving default and all optional fields."""
+    return _record(_load(text))
+
+
+def write_modes(modes: Mapping[str, Any]) -> str:
+    """Render desk-modes YAML without disk IO."""
+    return ("# The level bar and the Grill Me mode per program. A program not listed takes `default`.\n"
+            + _dump(dict(modes)))
+
+
+def validate_desk_batch(batch: dict) -> dict:
+    """Return the original batch; require only desk-batch/1's named fields."""
+    missing = []
+    if batch.get("format") != "desk-batch/1":
+        missing.append("format (desk-batch/1)")
+    if "items" not in batch:
+        missing.append("items")
+    for index, item in enumerate(batch.get("items", [])):
+        for key in ("ref", "text"):
+            if key not in item:
+                missing.append(f"items[{index}].{key}")
+        if not item.get("program") and not item.get("reply"):
+            missing.append(f"items[{index}].program or reply")
+    if missing:
+        raise FormatError("missing required fields: " + ", ".join(missing))
+    return batch
+
+
+def ruling_slug(title: str) -> str:
+    """The title's first six words in kebab case, at most forty characters."""
+    words = title.split()[:6]
+    ascii_title = unicodedata.normalize("NFKD", " ".join(words)).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", ascii_title.lower()).strip("-")[:40].rstrip("-")
+
+
+def ruling_path(ruling_id: str, program: str | None, title: str) -> str:
+    """Return the §2.5 repository-relative path using the ruling's UTC id day."""
+    day = ruling_id.split("-")[1]
+    core = program.removeprefix("[ap:").removesuffix("]") if program else "none"
+    return f"memory/rulings/{day[:4]}/{day[4:6]}/{day[6:8]}/{ruling_id}--{core}--{ruling_slug(title)}.md"
