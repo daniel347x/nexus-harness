@@ -51,6 +51,7 @@ def test_rrf_protects_each_list_winner(db, monkeypatch):
     assert {h["doc"] for h in answer.levels["1"]} == {"h:first#turn", "h:meaning#turn"}
     assert next(h for h in answer.levels["1"] if h["doc"] == "h:first#turn")["ranks"]["keyword"] == 1
     assert answer.footer["meaning"]
+    assert answer.footer["meaning_reason"] is None
 
 
 def test_time_floor_history_and_copy_collapse(db):

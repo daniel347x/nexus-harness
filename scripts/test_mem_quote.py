@@ -170,3 +170,19 @@ def test_only_allowed_classes_verify(index):
              classes=["relayed"])
     assert quote.find(index, FIX).found is True
     assert quote.find(index, FIX, classes=("said",)).found is False
+
+
+def test_said_then_pasted_ellipsis_never_verifies(index):
+    own = "These are truly Dan's original words."
+    pasted = "This copied passage was written by an agent."
+    key = "h:claude:cc-mixed#turn"
+    add_turn(index, key, paragraphs=[own, pasted], classes=["said", "pasted"])
+    quotation = own + " ... " + pasted
+    # Bare text has no author metadata; find supplies the mandatory class check.
+    assert quote.check(quotation, index.doc_text(key))
+    result = quote.find(index, quotation)
+    assert not result.found and result.lead == key + "¶1"
+    assert result.class_ == "said"  # The wire field still describes the first piece.
+    assert not quote.find(index, quotation, source_ref=key).found
+    assert not quote.find(index, own + " " + pasted, source_ref=key).found
+    assert not quote.find(index, pasted, source_ref=key, classes=("pasted",)).found

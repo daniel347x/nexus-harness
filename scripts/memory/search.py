@@ -285,7 +285,7 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Searches each authority level with protected RRF winners, copy collapse, recency and evidence climbs; exact normalized full-question matches lead by the Conductor's ruling, live turns stay transient, and text notices add no fields to locked JSON hits.,
+#   comment=Searches each authority level with protected RRF winners, copies, recency and evidence climbs; exact full-question matches lead by the Conductor's ruling, text notices preserve locked JSON hits, and the footer reports vector availability honestly.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Keyword search works even when piece B, its provider, or the live host is absent."""
@@ -431,7 +431,8 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     reason = "disabled by --no-vectors" if query.no_vectors else (
         meaning_failure or (meaning or {}).get("reason") or "not built yet (piece B)")
     footer = {"searched": levels, "keyword": True, "meaning": bool(meaning_lists),
-              "meaning_model": (meaning or {}).get("model"), "meaning_reason": reason,
+              "meaning_model": (meaning or {}).get("model"),
+              "meaning_reason": None if meaning_lists else reason,
               "embed_mode": (meaning or {}).get("mode") or get_meta(db, "embed_mode", "not built yet"),
               "live": live_info, "index": {key: get_meta(db, key) for key in (
                   "l1_archived_at", "l2_scan_at", "l3_commit", "l45_commit")},

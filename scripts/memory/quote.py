@@ -3,8 +3,8 @@
 Both sides are normalized the same way, the quotation is cut into pieces at every ellipsis, and the
 check passes only when every piece occurs, in order, in one turn of Dan's. ``find`` locates the
 newest level-1 turn that holds the words; its candidates come from an FTS5 phrase query on the
-longest piece over ``fts_l1``. A paragraph whose class is not allowed (a pasted block, say) is
-reported as not found with a lead, never as a pass.
+longest piece over ``fts_l1``. Every paragraph touched by every piece must have an allowed class;
+a pasted block is reported as not found with a lead, never as a pass.
 """
 from __future__ import annotations
 
@@ -93,10 +93,10 @@ def _check_parts(parts: Sequence[str], source_text: str) -> bool:
 #   id=memory-quote@check,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=The exactness test: every normalized piece of a quotation must occur, in order, in the normalized source; a piece under four words fails the whole quotation and a near match is never a pass.,
+#   comment=The pure text exactness test: every normalized piece must occur in order and have four words; a near match never passes, while find adds the mandatory paragraph-class checks when metadata is available.,
 # ]
 def check(quote: str, source_text: str) -> bool:
-    """True only when every piece of ``quote`` occurs, in order, in ``source_text``."""
+    """Check exact text and order; ``find`` additionally checks paragraph classes."""
     parts = pieces(quote)
     if not _usable(parts) or not source_text:
         return False
@@ -182,25 +182,49 @@ def _turn(store, doc_id: int) -> list[sqlite3.Row]:
     return store.execute(_TURN_SQL, (doc_id,)).fetchall()
 
 
-def _locate(turn: Sequence[sqlite3.Row], first_piece: str,
-             key: str) -> tuple[sqlite3.Row, str] | None:
-    """The paragraph holding the first occurrence, including a cross-paragraph piece."""
-    norms = [normalize(row["text"]) for row in turn]
-    joined = " ".join(norms)
-    idx = joined.find(first_piece)
-    if idx < 0:
-        return None
-    start = 0
-    for row, norm in zip(turn, norms):
-        if start <= idx < start + len(norm):
-            return row, _ref_of(key, row["seq"])
+def _locate(turn: Sequence[sqlite3.Row], parts: Sequence[str], key: str,
+            allowed: tuple[str, ...]) -> tuple[tuple | None, tuple | None, bool]:
+    """Match every piece in order, allowing only spans whose paragraphs may verify.
+
+    Return the first piece's location, an offending paragraph when one was seen,
+    and whether every piece passed. A piece crossing a class boundary checks all
+    paragraphs it touches. An earlier pasted copy does not hide a later original.
+    """
+    normalized = [(row, normalize(row["text"])) for row in turn]
+    normalized = [(row, text) for row, text in normalized if text]
+    joined = " ".join(text for row, text in normalized)
+    ranges, start = [], 0
+    for row, norm in normalized:
+        ranges.append((start, start + len(norm), row))
         start += len(norm) + 1
-    return None
+    first, blocked, cursor = None, None, 0
+    for number, part in enumerate(parts):
+        pos = joined.find(part, cursor)
+        matched = False
+        while pos >= 0:
+            covered = [row for lo, hi, row in ranges if lo < pos + len(part) and hi > pos]
+            if covered:
+                location = (covered[0], _ref_of(key, covered[0]["seq"]))
+                if number == 0 and first is None:
+                    first = location
+                bad = next((row for row in covered if row["class"] not in allowed), None)
+                if bad is None:
+                    if number == 0:
+                        first = location
+                    cursor = pos + len(part)
+                    matched = True
+                    break
+                if blocked is None:
+                    blocked = (bad, _ref_of(key, bad["seq"]))
+            pos = joined.find(part, pos + 1)
+        if not matched:
+            return first, blocked, False
+    return first, None, True
 
 
 def _scan(store, parts: Sequence[str], candidates: Sequence[dict],
           allowed: tuple[str, ...]) -> QuoteResult:
-    """Check each candidate's whole turn; the newest paragraph whose class is allowed wins."""
+    """Check every piece's paragraph classes; the newest wholly allowed turn wins."""
     nearest: str | None = None
     disallowed: tuple[str, str] | None = None
     best: QuoteResult | None = None
@@ -210,17 +234,13 @@ def _scan(store, parts: Sequence[str], candidates: Sequence[dict],
         turn = _turn(store, cand["doc_id"])
         if not turn:
             continue
-        joined = "\n\n".join(row["text"] for row in turn)
-        if not _check_parts(parts, joined):
-            continue
-        located = _locate(turn, parts[0], cand["key"])
-        if located is None:
+        located, blocked, passed = _locate(turn, parts, cand["key"], allowed)
+        if not passed or located is None:
+            if blocked is not None and disallowed is None:
+                first_class = located[0]["class"] if located else blocked[0]["class"]
+                disallowed = (blocked[1], first_class)
             continue
         row, ref = located
-        if row["class"] not in allowed:
-            if disallowed is None:
-                disallowed = (ref, row["class"])
-            continue
         ts = cand["event_ts"] or 0
         if best is None or ts > (best.turn_ts or 0):
             best = QuoteResult(True, ref=ref, doc=cand["key"], turn_ts=cand["event_ts"],
@@ -248,18 +268,12 @@ def _find_in_ref(store, parts: Sequence[str], source_ref: str,
     if not turn:
         return QuoteResult(False, lead=source_ref, doc=doc["key"], turn_ts=doc["event_ts"],
                            session=doc["session"])
-    joined = "\n\n".join(row["text"] for row in turn)
-    if not _check_parts(parts, joined):
-        return QuoteResult(False, lead=source_ref, doc=doc["key"], turn_ts=doc["event_ts"],
-                           session=doc["session"])
-    located = _locate(turn, parts[0], doc["key"])
-    if located is None:
-        return QuoteResult(False, lead=source_ref, doc=doc["key"], turn_ts=doc["event_ts"],
-                           session=doc["session"])
+    located, blocked, passed = _locate(turn, parts, doc["key"], allowed)
+    if not passed or located is None:
+        return QuoteResult(False, lead=blocked[1] if blocked else source_ref, doc=doc["key"],
+                           turn_ts=doc["event_ts"], session=doc["session"],
+                           class_=located[0]["class"] if located else None)
     row, ref = located
-    if row["class"] not in allowed:
-        return QuoteResult(False, lead=ref, doc=doc["key"], turn_ts=doc["event_ts"],
-                           session=doc["session"], class_=row["class"])
     return QuoteResult(True, ref=ref, doc=doc["key"], turn_ts=doc["event_ts"],
                        session=doc["session"], class_=row["class"])
 
@@ -268,11 +282,11 @@ def _find_in_ref(store, parts: Sequence[str], source_ref: str,
 #   id=memory-quote@find,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Finds the newest level-1 turn of Dan's whose whole text holds every piece, class-checked so pasted text never verifies as his; an FTS5 phrase query on the longest piece over fts_l1 supplies the candidates, source_ref tests one named turn, and session searches that session's turns first and all of L1 only when they hold nothing.,
+#   comment=Finds the newest level-1 turn holding every exact piece in order, checking every paragraph each piece touches so pasted text cannot enter through an ellipsis; source_ref tests one turn and session searches locally before all of L1.,
 # ]
 def find(store, quote: str, *, source_ref: str | None = None, session: str | None = None,
          classes: tuple[str, ...] = ("said", "relayed")) -> QuoteResult:
-    """Locate a verified quotation at level 1.
+    """Locate a verified quotation at level 1, checking every piece's paragraph classes.
 
     ``store`` is an opened index (``memory.store.open_index``): its connection, with ``docs``,
     ``chunks`` and ``fts_l1`` as the spec builds them.
@@ -282,7 +296,7 @@ def find(store, quote: str, *, source_ref: str | None = None, session: str | Non
         return QuoteResult(False)
     if not hasattr(store, "execute"):
         raise TypeError("quote.find(store, …) needs the opened index (memory.store.open_index), not the store module")
-    allowed = tuple(classes)
+    allowed = tuple(cls for cls in classes if cls in ("said", "relayed"))
     if source_ref:
         return _find_in_ref(store, parts, source_ref, allowed)
     first = _scan(store, parts, _candidates(store, parts, session=session), allowed)
