@@ -495,10 +495,15 @@ class ReturnLanes:
     def event(self, w: dict, e: dict, now: float, world: dict) -> list[str]:
         """One U2 watch's completion event (contract §6.1): one handling claim per established episode, then its own
         detached routing child. A crash between the action's intent and the claim replays harmlessly: the claim and
-        the once key keep it to one child."""
+        the once key keep it to one child. An episode a provider action owns claims nothing again — a repeated
+        event for the same completion, even under a new event id, is still that return; its owner settles it."""
         episode = w.get("episode") or {}
-        if episode.get("event") == e["id"] or episode.get("state") in ("routing", "claimed"):
-            return []
+        if episode.get("event") == e["id"] \
+                or episode.get("state") in ("routing", "claimed", "owned") \
+                or (e.get("kind") == "action.done" and "watch:%d" % w["id"] in str(e.get("subject") or "")
+                    and episode.get("state") == "waking"):
+            return []   # a claimed, routed or owned episode is never claimed again; nor by its own route child's
+                        # action.done while its notice is pending — but a newer seat.ended routes as the new completion
         rule_tag = f"watch:{w['id']}"
         row = actions.intend(self.store, "route_return", event=e["id"], rule=rule_tag, program=w.get("program"),
                              target=str(w.get("target")), now=now)
@@ -682,7 +687,7 @@ class ReturnLanes:
         a dead owner routes its existing recovery to the Conductor, once per stop generation, never a second start."""
         program = w.get("program")
         episode = w.get("episode") or {}
-        if episode.get("state") in ("claimed", "routing", "handled", "fired", "rearmed", "waking"):
+        if episode.get("state") in ("claimed", "routing", "owned", "handled", "fired", "rearmed", "waking"):
             return []
         try:
             state = (world.get("series_state") or _series_state)(series)
@@ -698,7 +703,8 @@ class ReturnLanes:
             if row is None:
                 return []
             watches.update(self.store, w["id"], episode={"event": None, "claimed_at": now, "state": "claimed",
-                                                         "series": series, "outcome": state.get("outcome")})
+                                                         "series": series, "outcome": state.get("outcome"),
+                                                         "ended": state.get("ended")})
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"],
                                                                           "series": series})
             if row is None:
@@ -776,6 +782,23 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
     if current:
         got = sb._wake(f"conductor:{program}", text, event=event, rule=rule, program=program, now=now,
                        session=current["session"], again=again)
+        if got is not None:
+            state = (got.get("receipt") or {}).get("state")
+            if state in ("delivered", "pending"):
+                return {"delivered": current["session"], "wake": got, "number": current.get("number")}
+            if state in ("refused", "uncertain", "failed"):
+                # nothing delivered: refused sent nothing (the key is free, ``again`` may retry it), an uncertain
+                # or failed wake is never replayed — the digest stays queued and the return stays pending
+                return {"refused": current["session"], "wake": got, "why": f"its wake is {state}"}
+        rows = sb.store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
+                             (event, rule))
+        state = rows[0]["state"] if rows else None
+        if state == "refused":
+            return {"refused": current["session"], "why": "its wake was refused before; nothing was sent yet"}
+        if state == "intended":
+            # another child is mid-send under the same key: hold on UNKNOWN — the retry re-resolves, never a
+            # second message (the once key carries the send)
+            return _hold(sb, watch_id, "unknown", "its wake is already in flight under its own key", now=now)
         return {"delivered": current["session"], "wake": got, "number": current.get("number")}
     if why.startswith("UNKNOWN"):
         return _hold(sb, watch_id, "unknown", why, now=now)
@@ -798,17 +821,34 @@ def _hold(sb, watch_id: int | None, kind: str, why: str, *, now=None) -> dict:
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the
     exact awaited input, the current output note, and its gate records — absence stays unavailable, never an empty
-    success. The P2 extraction snapshot's shape (``conductor_return_rules``)."""
+    success. The claim's own completion witness rides in ``identity`` (the stable return id is read from U1's
+    existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``, an
+    OpenCode closing idle marker's id with the newest user message before it. The P2 extraction snapshot's shape
+    (``conductor_return_rules``)."""
     session = ((w.get("return_target") or {}).get("session")) or w.get("target")
     turn = _turn_end(str(session)) if session and not str(session).startswith("[ap:") else None
     native = {"phase": "unobserved", "messages": [], "input_id": None}
+    identity = None
     if turn is not None:
         ended = {"done": "ended", "attention": "ended", "failed": "ended"}.get(turn.phase, turn.phase or "unknown")
+        evidence = getattr(turn, "evidence", None) or {}
         native = {"phase": ended, "raw_phase": turn.phase, "error": turn.error, "reasons": list(turn.reasons),
                   "messages": _final_messages(turn), "input_id": _input_id(turn)}
+        if str(session).startswith("cc-"):
+            record = evidence.get("record") or {}
+            identity = {"kind": "seat", "backend": "claude", "input": record.get("last_input_uuid"),
+                        "cursor": (evidence.get("result") or {}).get("cursor")}
+        else:
+            idle = evidence.get("idle") or {}
+            messages = evidence.get("messages") or []
+            marker = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("id") == idle.get("id")),
+                          len(messages))
+            users = [m.get("id") for m in messages[:marker] if isinstance(m, dict) and m.get("type") == "user"]
+            identity = {"kind": "seat", "backend": "opencode", "idle": idle.get("id"),
+                        "last_user": users[-1] if users else None}
     handle = (w.get("return_target") or {}).get("socket") or w.get("target")
     note = _note(sb, str(handle)) if handle else ""
-    return {"native": native, "note": note, "note_prompt": None,
+    return {"native": native, "note": note, "note_prompt": None, "identity": identity,
             "gate_records": _gate_records(note), "episode": {"ended": now}}
 
 
@@ -834,6 +874,59 @@ def _input_id(turn) -> str | None:
     evidence = getattr(turn, "evidence", None) or {}
     record = evidence.get("record") or {}
     return record.get("last_input_uuid") or evidence.get("input_id")
+
+
+# @beacon[
+#   id=engine-sb@return_identity,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The completion episode's stable return id (contract YTGG90 §6.10; U1 identity rule GPD1Z1 §6.12): read in the route child from U1's existing owners (seat_return_evidence / relay_return_evidence) against the claim's own witness, persisted once on the claimed episode — U1's value unchanged, never re-derived; a mismatched or raising read is a qualified absence that can never support owned. U1's observations and U3's fork labels join on this id.,
+# ]
+def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None) -> dict:
+    """The completion episode's stable return id (contract §6.10; U1 identity rule GPD1Z1 §6.12), read in the child
+    from U1's existing owners — ``seat_return_evidence`` / ``relay_return_evidence`` — and persisted once on the
+    claimed episode. The claim's own witness (``_snapshot``'s ``identity``, or a relay claim's series, outcome and
+    ended clock) must name this exact completion or input generation: U1 reads the seat's *newest* turn, so a newer
+    turn is another episode, and its id is never used. → the episode fields to persist: ``return_id`` (U1's own
+    value, unchanged), or ``return_id_why`` — a qualified absence that can never support ``owned``."""
+    if (episode or {}).get("return_id"):
+        return {}                                    # a re-route or duplicate keeps the id it already carries
+    program = w.get("program")
+    target = w.get("return_target") or {}
+    try:
+        import conductor_bookkeeping as bookkeeping
+        if target.get("kind") == "relay":
+            series = target.get("series") or (episode or {}).get("series")
+            claimed = bookkeeping.relay_return_evidence(str(series), program=program,
+                                                        observed_at=(episode or {}).get("claimed_at") or now)
+            if claimed and str(claimed.get("series") or "") == str(series or "") \
+                    and claimed.get("ended") == (episode or {}).get("ended") \
+                    and claimed.get("outcome") == (episode or {}).get("outcome"):
+                return {"return_id": claimed["return_id"]}
+            return {"return_id_why": "the relay owner's stop identity is another episode or unreadable"}
+        session = target.get("session") or w.get("target")
+        if not session or str(session).startswith("[ap:"):
+            return {"return_id_why": "its target names no native session"}
+        claimed = bookkeeping.seat_return_evidence(str(session), program=program)
+        witness = (snapshot or {}).get("identity") or {}
+        armed_input = target.get("input_id")
+        if claimed is None:
+            return {"return_id_why": "U1's newest turn is another completion, or this one cannot be read"}
+        if witness.get("backend") == "claude":
+            same = claimed.get("completion_input_id") is not None \
+                and claimed.get("completion_input_id") == witness.get("input") \
+                and claimed.get("completion_cursor") == witness.get("cursor")
+            if same and armed_input and claimed.get("completion_input_id") != armed_input:
+                same = False                         # the arm named this exact awaited input
+        else:
+            same = claimed.get("completion_id") is not None and claimed.get("completion_id") == witness.get("idle")
+            if same and armed_input and witness.get("last_user") != armed_input:
+                same = False                         # the awaited input is not the newest user message before the marker
+        if same:
+            return {"return_id": claimed["return_id"]}
+        return {"return_id_why": "U1's identity names another completion than the claimed witness"}
+    except Exception as error:  # noqa: BLE001 — a failed or raising read is a qualified absence, never lane 2's stop
+        return {"return_id_why": f"the return identity could not be read ({type(error).__name__})"}
 
 
 _GATE = re.compile(r"```yaml\s*\n(gate_record:[\s\S]*?)```", re.I)
@@ -871,9 +964,11 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     if settle:
         return _settle_route(sb, store, row, act, w, now=now)
     program = w.get("program")
-    snapshot = _snapshot(sb, w, now=time.time() if now is None else now)
-    episode = {**(w.get("episode") or {}), "snapshot": snapshot,
-               "returned_at": time.time() if now is None else now}
+    now_now = time.time() if now is None else now
+    snapshot = _snapshot(sb, w, now=now_now)
+    identity = _establish_return_id(sb, w, w.get("episode") or {}, snapshot, now=now_now)   # before any provider,
+    episode = {**(w.get("episode") or {}), "snapshot": snapshot,                            # so the context can name it
+               "returned_at": now_now, **identity}
     watches.update(store, w["id"], episode=episode)
     w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])   # the row as it now stands
     ctx = checks.Ctx(store, sb.meta, now or time.time(), {"id": row.get("event"), "kind": "route_return"}, w,
@@ -939,7 +1034,8 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
                                rule=f"return:{rule_id}", now=now)
         if "delivered" not in got_delivery:
             _close(store, row, act, "done", {"rule": rule_id, "action": kind, **got_delivery}, now=now)
-            return f"{label}:{rule_id}: lane 2 held ({got_delivery.get('held')})"
+            why = got_delivery.get("held") or got_delivery.get("refused") or "unknown"
+            return f"{label}:{rule_id}: lane 2 held ({why}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
         watches.close_row(store, w["id"], now=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind, **got_delivery}, now=now)
         return f"{label}:{rule_id}: lane 2 to {got_delivery.get('delivered')} with its queue"
@@ -987,12 +1083,52 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
     return f"{kind} dispatched under {rule_tag} (action {fresh['id'] if fresh else '?'})"
 
 
+# @beacon[
+#   id=engine-sb@owned_return,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The ownership predicate of the no-rule boundary (contract YTGG90 §6.10; DECISION XFNOKE item 2) — the seam U3 P3 consumes: an owned answer is honoured only when the named action durably owns THIS exact return episode — would=0, this program's, intended-or-done, and its own evidence.returns naming {"watch": id, "return_id": the stable id} exactly as the ReturnContext gave them. Anything else is lane 2 with the failed condition.,
+# ]
+def owned_return(store: Store, action_id, program: str, watch_id: int, return_id: str | None) -> tuple[bool, str]:
+    """The ownership predicate of the no-rule boundary (contract §6.10; DECISION XFNOKE item 2) — **the seam U3 P3
+    consumes**: an ``owned`` answer is honoured only when the named action durably owns THIS exact return episode.
+    All four must hold, read from the store here in the route child: the id names an ``sb_actions`` row with
+    ``would = 0``; its ``program`` is this watch's program (the same ``[ap:CORE]``); its state is ``intended`` or
+    ``done`` (a failed or refused action owns nothing); and its own row durably names this exact return — its
+    ``evidence.returns`` is a list containing ``{"watch": ‹this watch id›, "return_id": ‹this episode's stable
+    return id›}`` exactly as the ReturnContext gave them, written by its owner before it answered. Anything else is
+    lane 2 with the failed condition: no such row, another program's action, an action naming another return or
+    watch, a failed one, or an episode with no established return id."""
+    rows = store.read("SELECT * FROM sb_actions WHERE id=?", (action_id,))
+    if not rows:
+        return False, "the owned action does not exist in the store"
+    row = return_actions._view(rows[0])
+    if row.get("would"):
+        return False, "the owned action is a would-have record, not a claim"
+    if _core(row.get("program")) != _core(program):
+        return False, "the owned action belongs to another program"
+    if row.get("state") not in ("intended", "done"):
+        return False, f"the owned action's state is {row.get('state')}: a failed or refused action owns nothing"
+    if not return_id:
+        return False, "this episode has no established return id"
+    returns = (row.get("evidence") or {}).get("returns")
+    named = isinstance(returns, list) and any(
+        isinstance(entry, dict) and entry.get("watch") == watch_id and entry.get("return_id") == return_id
+        for entry in returns)
+    if not named:
+        return False, "the owned action names another return or watch"
+    return True, ""
+
+
 def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot: dict, *, now=None,
               why: str | None = None) -> str:
     """The no-rule boundary (contract §§6.1, 6.10): the program's policy read fresh here through U1's own lookup;
-    ``off`` answered by ``lane3_off``; an installed provider routed with the §6.10 context, ``owned`` honoured only
-    for an existing action that durably owns this episode; everything else — no provider, a failure, an unowned
-    result, an unreadable policy — lane 2 with its reason."""
+    ``off`` answered by ``lane3_off``; an installed provider routed with the §6.10 context — ``owned`` honoured only
+    through ``owned_return``, the durable-ownership predicate, and then **no delivery at all**: the episode claim
+    records ``state: owned`` with ``owner: {action: ID}`` and the route closes done, its owner settling the return
+    (no later event, relay observation or held-delivery re-route claims it again). Everything else — no provider, a
+    failure, an unowned or unrelated action, an episode with no established return id, an unreadable policy — lane 2
+    with its reason."""
     now = time.time() if now is None else now
     program = w.get("program")
     policy, policy_why = _policy_map(program)
@@ -1023,12 +1159,21 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
                     got = {"route": "conductor", "reason": f"the fork provider returned an unowned result "
                                                            f"({got!r})"[:240]}
                 if got.get("route") == "owned":
-                    rows = store.read("SELECT state FROM sb_actions WHERE id=?", (got.get("action"),))
-                    if not rows:
-                        got = {"route": "conductor", "reason": "the owned action does not exist in the store"}
+                    holds, owned_why = owned_return(store, got.get("action"), program, w["id"],
+                                                    context.get("return_id"))
+                    if not holds:
+                        identity_why = (episode or {}).get("return_id_why")
+                        got = {"route": "conductor",
+                               "reason": owned_why + (f" ({identity_why})" if "return id" in owned_why
+                                                      and identity_why else "")}
                 route = got
     if why:
         route = {**route, "reason": f"{route.get('reason')}: {why}"}
+    if route.get("route") == "owned":
+        watches.update(store, w["id"], episode={**episode, "state": "owned", "owner": {"action": route["action"]},
+                                                "boundary": route, "hold": None})
+        _close(store, row, act, "done", {"boundary": route}, now=now)
+        return f"owned by action {route['action']}: nothing delivered; its owner settles this return"
     text = f"{w.get('target')} returned: {route.get('reason')}."
     watches.update(store, w["id"], episode={**episode, "state": "routing", "boundary": route})
     got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
@@ -1036,6 +1181,10 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
     if "delivered" in got_delivery:
         watches.close_row(store, w["id"], now=now)
         said = f"lane 2 to {got_delivery.get('delivered')} ({route.get('reason')})"
+    elif "refused" in got_delivery:
+        watches.update(store, w["id"], episode={**episode, "state": "waking", "boundary": route,
+                                                "delivery": got_delivery})   # pending: nothing sent; again= may retry
+        said = f"lane 2 held ({got_delivery.get('refused')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
     else:
         said = f"lane 2 held ({got_delivery.get('held')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
     _close(store, row, act, "done", {"boundary": route, **got_delivery}, now=now)
@@ -1087,15 +1236,131 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
 
 def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str:
     """A dead routing child's settlement, judged from the row's own receipts (contract §6.11): an episode already
-    handled or fired stays so; a claimed episode with no snapshot is re-routed once, its claim kept."""
+    handled, fired, re-armed or waking stays so; an owned episode is settled by checking the same ownership
+    predicate against the store, never a default delivery; a claimed episode whose snapshot is persisted re-routes
+    in place; a claimed episode with no snapshot yields its claim once; and a child interrupted around its lane-2
+    send settles by the durable Door identity (``_settle_route_delivery``), never a fresh send."""
     episode = w.get("episode") or {}
-    if episode.get("state") in ("handled", "fired", "rearmed", "waking"):
-        return _close(store, row, act, "done", {"settled": episode.get("state")}, now=now)
+    state = episode.get("state")
+    if state == "owned":
+        holds, why = owned_return(store, (episode.get("owner") or {}).get("action"), w.get("program"),
+                                  w["id"], episode.get("return_id"))
+        if holds:
+            return _close(store, row, act, "done", {"settled": "owned", "owner": episode.get("owner")}, now=now)
+        watches.update(store, w["id"], episode={**episode, "state": None})   # its owner no longer holds it
+        return _close(store, row, act, "done",
+                      {"settled": "its owned action no longer holds this return; the episode re-routes", "why": why},
+                      now=now)
+    if state in ("handled", "fired", "rearmed", "waking"):
+        return _close(store, row, act, "done", {"settled": state}, now=now)
     if not episode.get("snapshot"):
         watches.update(store, w["id"], episode={"state": None})   # its claim yields: the next event re-routes
         return _close(store, row, act, "done", {"settled": "its claim yielded; the episode re-routes"}, now=now)
+    if state == "routing":
+        return _settle_route_delivery(sb, store, row, act, w, episode, now=now)
+    if state == "claimed":
+        # its snapshot is durable but the child died before the boundary: this settlement re-routes it in place,
+        # so the episode is never stranded between its claim and its route
+        return route_action(store, row, act, now=now, settle=False)
     return _close(store, row, act, "done", {"settled": "its snapshot is persisted; the next pass routes it"},
                   now=now)
+
+
+def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: dict, *, now=None) -> str:
+    """The lane-2 send interrupted (contract §7): settle by the durable Door identity, never a fresh send. The
+    route's wake is the engine's ``wake`` action under its event and its ``return:`` rule, and the Door records the
+    message's exact id in the once record before it sends — so: an intent holding a message id is reconciled by
+    that same id, delivered or pending taking the digest and closing the watch, unknown or refused leaving the
+    digest queued and the return pending, never re-sent; only when no wake intent exists at all (the child died
+    before ``_wake``) may the route deliver, and then through that same key."""
+    now = time.time() if now is None else now
+    rule_tag = f"return:{row.get('rule')}"
+    rows = store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
+                      (row.get("event"), rule_tag))
+    wake = return_actions._view(rows[0]) if rows else None
+    if wake is None:
+        return _settle_route_send(sb, store, row, act, w, episode, None, now=now)
+    with store.once(wake["key"]) as once:
+        intent, outcome = once.intent, once.outcome
+    if outcome is not None or (intent or {}).get("message_id"):
+        return _settle_route_reconcile(sb, store, row, act, w, episode, wake, intent, now=now)
+    return _settle_route_send(sb, store, row, act, w, episode, wake, now=now)
+
+
+def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: dict, wake: dict, intent: dict,
+                            *, now=None) -> str:
+    """One wake intent: the Door reconciles it by its own message id (``receipt``), never a second message."""
+    now = time.time() if now is None else now
+    receipt = sb.seats.door.receipt(wake["key"])
+    state = receipt.state if receipt is not None else ((wake.get("receipt") or {}).get("state"))
+    if state in ("delivered", "pending"):
+        _take_attached(store, w.get("program"), wake["key"], intent)
+        watches.close_row(store, w["id"], now=now)
+        return _close(store, row, act, "done",
+                      {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state},
+                      now=now)
+    watches.update(store, w["id"], episode={**episode, "state": "waking", "delivery": {"receipt": state}})
+    return _close(store, row, act, "done",
+                  {"settled": f"its wake is {state or 'unknown'}: the digest stays queued, the return stays "
+                              f"pending, nothing was re-sent", "receipt": state}, now=now)
+
+
+def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict, wake: dict | None, *,
+                       now=None) -> str:
+    """No wake intent ever existed (or its row was intended but the Door never took it): the route delivers now,
+    through that same key — the existing row carried forward when there is one, never a second key."""
+    now = time.time() if now is None else now
+    route = episode.get("boundary") or {}
+    text = f"{w.get('target')} returned: {route.get('reason')}."
+    program = w.get("program")
+    state, delivered = None, False
+    if wake is not None and wake["state"] == "intended":
+        try:
+            view = sb.meta.program(program, fresh=True)
+        except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
+            return _close(store, row, act, "done", {"settled": f"its registry could not be read "
+                                                              f"({type(error).__name__})"}, now=now)
+        current, why = acting_conductor(view)
+        if not current:
+            return _close(store, row, act, "done", {"settled": f"its delivery holds ({why})"}, now=now)
+        message, taken = sb.digest.attach(current["session"], text, program=program)
+        got = actions.wake(store, sb.seats.door, wake, current["session"], message, now=now)
+        state = (got.get("receipt") or {}).get("state")
+        taken(state, wake["key"])
+    else:
+        got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
+                               rule=f"return:{row.get('rule')}", now=now)
+        if "delivered" in got_delivery:
+            state, delivered = ((got_delivery.get("wake") or {}).get("receipt") or {}).get("state"), True
+        else:
+            return _close(store, row, act, "done",
+                          {"settled": f"its delivery holds ({got_delivery.get('held') or got_delivery.get('refused')})"},
+                          now=now)
+    if delivered or state in ("delivered", "pending"):
+        watches.close_row(store, w["id"], now=now)
+        return _close(store, row, act, "done",
+                      {"settled": "its notice was delivered once, later, under the same key", "receipt": state},
+                      now=now)
+    return _close(store, row, act, "done",
+                  {"settled": f"its wake is {state}: the digest stays queued, the return stays pending",
+                   "receipt": state}, now=now)
+
+
+def _take_attached(store: Store, program: str, key: str, intent: dict | None) -> int:
+    """The digest lines that rode an interrupted message, taken under its key: the Door's once intent holds the
+    exact message the session was sent, so a line is taken only when its own text is in that message — lines a
+    later return queued stay queued for the next message."""
+    message = (intent or {}).get("message") or ""
+    if not message:
+        return 0
+    mine = digest.queued(store, program)
+    ids = [r["id"] for r in mine if r["text"] and r["text"] in message]
+    if not ids:
+        return 0
+    with store.write("sb") as tx:
+        marks = ",".join("?" * len(ids))
+        return tx.execute(f"UPDATE sb_digest SET taken_key=?, taken_at=? WHERE taken_key IS NULL AND id IN ({marks})",
+                          (str(key), time.time(), *ids)).rowcount
 
 
 def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None) -> str:
@@ -1113,7 +1378,7 @@ def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None
 #   id=engine-sb@return_start_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's armed-start child (contract YTGG90 §6.11): the one starter is the engine's own actions.start_seat with its exact OC_SB_COMMITMENT, run here in the child — never in the pass; a dead child's row is settled by that same owner's reconciliation (a session on the socket adopted, none recorded failed, an unreadable socket pending), never started a second time. runner/sessions_on (tests) replace the native boundaries.,
+#   comment=U2's armed-start child (contract YTGG90 §6.11): the one starter is the engine's own actions.start_seat with its exact OC_SB_COMMITMENT, run here in the child — never in the pass; a dead child's row is settled by that same owner's reconciliation — a recorded fresh quick start's first input is finished or classified first through oc_seat.finish_first_input (sent/delivered/pending/acknowledged/accepted adopts; uncertain/withheld is attention, told once; SystemExit/SeatError/read-error sent nothing and keeps the identity pending) — a session adopted, none recorded failed, an unreadable socket pending, never started a second time. runner/sessions_on (tests) replace the native boundaries.,
 # ]
 def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False, runner=None,
                  sessions_on=None) -> str:
@@ -1142,58 +1407,126 @@ def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False
 
 
 def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, now=None, why: str = "") -> str:
-    """A dead start child's settlement, through the one starter's own reconciliation (contract §6.11): a session on
-    its socket is adopted; none is recorded failed, never started again; a socket that cannot be listed whole stays
-    pending for the next pass."""
+    """A dead start child's settlement, through the one starter's own reconciliation (contract §6.11; the native
+    first-input owner IJ0E1A): a session on its socket is adopted; none is recorded failed, never started again; a
+    socket that cannot be listed whole stays pending for the next pass. For a recorded fresh quick start (a COMMITMENT whose command is ``seat.quick``) the
+    known session's first input is finished first through ``oc_seat.finish_first_input`` — the one native entry
+    ([ap:IJ0E1A]), in this settle child only: ``sent`` True or a delivered · pending · acknowledged · accepted
+    receipt adopts; ``uncertain`` or ``withheld`` is attention, the Conductor told once with the receipt, never an
+    adoption; ``SystemExit``, ``SeatError`` or a read error sent nothing, and the identity is kept, pending and
+    exposed. Any other start keeps today's adoption with its acceptance qualified."""
     start = actions.start_of(store, c["id"])
     if start is not None and start["state"] not in ("intended", "would"):
         return _close(store, row, act, "done", {"start": start["key"], **(start.get("evidence") or {})}, now=now)
     key = start["key"] if start is not None else f"sb:start_seat:-:{c['id']}"
+    command = c.get("command") or []
+    sessions_on = sessions_on or (lambda socket: actions._sessions_on(socket, proof=True))
+    sessions = None
+    if sessions_on is not None:
+        try:
+            sessions = sessions_on(f"[ap:{c['socket']}]")
+        except Exception as error:  # noqa: BLE001 — an unreadable socket proves nothing: the intent waits
+            return _close(store, row, act, "done", {"start": key, "outcome": "pending",
+                                                    "why": f"{type(error).__name__}: {error}"}, now=now)
+    first = None
+    if sessions and (command or [""])[0] == "quick":
+        known = sessions[0]
+        first = _classify_first_input(store, c, known, now=now)
+        if first is not None and first.get("nothing_sent"):
+            return _close(store, row, act, "done",
+                          {"start": key, "outcome": "pending", "identity": known, "first_input": first,
+                           "why": "its first input sent nothing: the identity is kept, pending and exposed"},
+                          now=now)
+    if first is not None and first.get("attention"):
+        sb = _child_board(store)
+        got = deliver(sb, c["program"], f"the started session {first.get('session')} on [ap:{c['socket']}] is "
+                                        f"adopted, but its recorded first input is unproved ({first.get('state')}); "
+                                        f"receipt: {json.dumps(first.get('receipt') or {})[:200]}. Nothing was "
+                                        f"resent and nothing was replaced.",
+                      event=None, rule=f"return:{c['label']}", now=now, fresh=True)
+        said_notice = ("its Conductor was told once, with the receipt"
+                       if "delivered" in got else f"its notice held ({got.get('held') or got.get('refused')})")
+        return _close(store, row, act, "done",
+                      {"start": key, "outcome": "pending", "identity": first.get("session"), "first_input": first,
+                       "notice": said_notice}, now=now)
+    if sessions and first is None:
+        first = {"qualified": "its first-input acceptance is unproved (no finished first-input classification)"}
     try:
         said = actions.settle_start(store, key, sessions_on=sessions_on, now=now)
     except Exception as error:  # noqa: BLE001 — an unreadable socket proves nothing: the intent waits
         return _close(store, row, act, "done", {"start": key, "outcome": "pending",
                                                 "why": f"{type(error).__name__}: {error}"}, now=now)
     state = "done" if "done" in said else "failed"
-    return _close(store, row, act, state, {"start": key, "settled": said, **({"why": why} if why else {})},
-                  now=now)
+    evidence = {"start": key, "settled": said, **({"first_input": first} if first else {}),
+                **({"why": why} if why else {})}
+    return _close(store, row, act, state, evidence, now=now)
+
+
+def _classify_first_input(store: Store, c: dict, known: str, *, now=None) -> dict | None:
+    """The recorded fresh quick start's first input, finished or classified through the one native entry
+    (``oc_seat.finish_first_input``), here in the settle child only → its exact classification, or None when this
+    start has no first-input record to finish (any other start keeps its acceptance qualified)."""
+    import oc_seat
+    try:
+        if not oc_seat.first_input_path(known).is_file():
+            return {"qualified": f"no first-input record for {known}: its acceptance is unproved"}
+    except Exception:  # noqa: BLE001 — an unreadable record is a qualified absence, never an adoption
+        return {"qualified": f"its first-input record could not be read: its acceptance is unproved"}
+    try:
+        got = oc_seat.finish_first_input(known, out=lambda *_: None)
+    except (SystemExit, Exception) as error:  # noqa: BLE001 — nothing was sent: keep today's retain-and-expose
+        why = error if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
+        return {"nothing_sent": " ".join(str(why).split())[:200], "session": known}
+    state = got.get("state")
+    if got.get("sent") or state in ("delivered", "pending", "acknowledged", "accepted"):
+        return {"sent": bool(got.get("sent")), "state": state, "session": known,
+                "receipt": {"message_id": got.get("message_id")}}
+    return {"attention": True, "state": state, "session": known,   # uncertain or withheld: attention, never adoption
+            "receipt": {"message_id": got.get("message_id")}}
 
 
 # @beacon[
 #   id=engine-sb@return_page_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): the stored U1 operation invoked ONCE through its own executor - never its start separately; each fan-out job's P9 identity reaches the launcher boundary as its own OC_SB_COMMITMENT, and one start_seat row per job (tagged page:operation:job) is intended first, so the engine's automatic-start counter sees them; a second-job failure retains the first id and its watch. run_operation (tests) replaces the U1 call.,
+#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): the stored U1 operation invoked ONCE through its own executor - never its start separately; each fan-out job's P9 identity reaches the launcher boundary as its own OC_SB_COMMITMENT, and one start_seat row per job (tagged page:operation:job) is intended first, so the engine's automatic-start counter sees them; a dead child's settlement re-invokes the SAME operation through execute_step — U1 resumes from its own journal, completed effects never run again — and every per-job start row is finished from U1's own per-job receipt: a running start with its native id is done with that id, a definite refusal is failed with one owned lane-2 notice, an unknown start stays pending with its identity, never replaced. run_operation (tests) replaces the U1 call.,
 # ]
 def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False, run_operation=None) -> str:
-    """The stored U1 operation, once, with its per-job P9 identities and per-job start rows."""
+    """The stored U1 operation, once, with its per-job P9 identities and per-job start rows; a dead child's
+    settlement re-invokes the same operation and finishes its per-job rows from U1's own receipts."""
     tag = str(row.get("rule") or "")
     operation = tag[len("page:"):] if tag.startswith("page:") else None
+    program = row.get("program")
+    arms, labels = _page_arms(store, program, operation)
     if settle:
-        return _close(store, row, act, "done",
-                      {"settled": "the operation is U1's own once-owner; the receipt names it"}, now=now)
+        page = ((row.get("evidence") or {}).get("process") or {}).get("page") or \
+            (next(iter(arms.values()), None) or {}).get("page")
+        started = _started_rows(store, operation)
+        if run_operation is not None:
+            receipt = run_operation(page, {"commitment_labels": labels, "jobs": started})
+        else:
+            try:
+                receipt = _invoke_operation(store, page, labels)   # the SAME operation, resumed from U1's journal
+            except Exception as error:  # noqa: BLE001 — U1's journal keeps its state; this settle closes, visibly
+                return _close(store, row, act, "done",
+                              {"settled": f"its operation could not be resumed ({type(error).__name__}: "
+                                          f"{' '.join(str(error).split())[:160]})", "operation": operation}, now=now)
+        _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
+        return _close(store, row, act, "done", {"settled": "the same U1 operation re-invoked from its journal",
+                                                "operation": operation, "jobs": started,
+                                                "operation_receipt": _receipt_line(receipt)}, now=now)
     evidence = row.get("evidence") or {}
     page = (evidence.get("process") or {}).get("page")
-    program = row.get("program")
-    arms = {}
-    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
-        w = watches.view(r)                      # closed rows too: the fired watch keeps its armed records
-        for key, record in (w.get("return_arms") or {}).items():
-            if record.get("operation") == operation and record.get("page"):
-                arms[key] = record
     arm = next(iter(arms.values()), None)
     page = page or (arm or {}).get("page")
     if not page:
         return _close(store, row, act, "failed", {"why": f"no armed page names operation {operation}"}, now=now)
     # the per-job P9 identities: every armed target socket's return_start commitment, and one start row per job
-    labels, job_sockets = {}, {}
+    job_sockets = {}
     for record in arms.values():
         t = record.get("target") or {}
         if t.get("socket"):
             job_sockets[t.get("job")] = t["socket"]
-            armed = commitments.armed_on(store, t["socket"])
-            if armed is not None and armed.get("rule") in tuple(RETURN_COMMITMENT_RULES) + ("author_to_worker",):
-                labels[t.get("job")] = armed["label"]
     started = []
     for job, socket in sorted(job_sockets.items()):
         start = actions.intend(store, "start_seat", event=None, rule=f"page:{operation}:{job}", program=program,
@@ -1204,24 +1537,114 @@ def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False,
     said = f"page {operation}: {len(started)} job(s) claimed"
     if run_operation is not None:
         receipt = run_operation(page, {"commitment_labels": labels, "jobs": started})
+        _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
         return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
                                                 "labels": labels, "receipt": receipt}, now=now)
-    import asyncio
-
-    def run():
-        from conductor_bookkeeping import BookkeepingRuntime, execute_step
-        from oc_seal import SealClient as Workflowy
-
-        async def go():
-            async with Workflowy() as wf:
-                runtime = BookkeepingRuntime(wf)
-                runtime.commitment_labels = labels
-                return await execute_step(page, runtime=runtime)
-        return asyncio.run(go())
     try:
-        receipt = run()
-        return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
-                                                "labels": labels, "operation_receipt": str(receipt)[:400]}, now=now)
+        receipt = _invoke_operation(store, page, labels)
     except Exception as error:  # noqa: BLE001 — U1's own receipts keep the effects; the action records the failure
         return _close(store, row, act, "failed", {"operation": operation, "page": page, "jobs": started,
                                                   "why": f"{type(error).__name__}: {error}"[:300]}, now=now)
+    _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
+    return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
+                                            "labels": labels, "operation_receipt": _receipt_line(receipt)}, now=now)
+
+
+def _page_arms(store: Store, program: str, operation: str | None) -> tuple[dict, dict]:
+    """The armed records naming this operation, and each job's P9 identity: its socket's armed commitment's label."""
+    arms, labels = {}, {}
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        w = watches.view(r)                      # closed rows too: the fired watch keeps its armed records
+        for key, record in (w.get("return_arms") or {}).items():
+            if record.get("operation") == operation and record.get("page"):
+                arms[key] = record
+    for record in arms.values():
+        t = record.get("target") or {}
+        if t.get("socket"):
+            armed = commitments.armed_on(store, t["socket"])
+            if armed is not None and armed.get("rule") in tuple(RETURN_COMMITMENT_RULES) + ("author_to_worker",):
+                labels[t.get("job")] = armed["label"]
+    return arms, labels
+
+
+def _invoke_operation(store: Store, page: str, labels: dict) -> dict:
+    """The real U1 executor over its own runtime: the Workflowy client and the runtime are the imports inside this
+    call, so a test replaces them without touching U1; the operation resumes from its own journal — completed
+    effects never run again."""
+    import asyncio
+    from conductor_bookkeeping import BookkeepingRuntime, execute_step
+    from oc_seal import SealClient as Workflowy
+
+    async def go():
+        async with Workflowy() as wf:
+            runtime = BookkeepingRuntime(wf)
+            runtime.commitment_labels = labels
+            return await execute_step(page, runtime=runtime)
+    return asyncio.run(go())
+
+
+def _started_rows(store: Store, operation: str | None) -> list[dict]:
+    """The per-job start rows already intended for this operation (its child claimed them before its effects)."""
+    rows = store.read("SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE ? ORDER BY id",
+                      (f"page:{operation}:%",))
+    return [{"job": (return_actions._view(r).get("rule") or "").split(":")[-1], "start": r["key"], "row_id": r["id"]}
+            for r in rows]
+
+
+def _receipt_line(receipt) -> str:
+    """One factual line of U1's own operation receipt — never a copy of its journal."""
+    if isinstance(receipt, dict):
+        return f"outcome {receipt.get('outcome')}: {str(receipt.get('next'))[:200]}"
+    return str(receipt)[:300]
+
+
+def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, program=None, now=None) -> list[str]:
+    """Each per-job ``start_seat`` row is finished from U1's own per-job start receipt (never a guessed refusal
+    from an exit code or output text): ``running`` with its native id is done with that id; ``failed`` is a
+    definite refusal — its row failed and one owned lane-2 notice; anything else is unproved — the row stays
+    pending with its identity, never replaced. A job U1 started with no row is recorded now, for the counter."""
+    now = time.time() if now is None else now
+    by_key = {job.get("job"): job for job in started or []}
+    receipts = (receipt or {}).get("starts") or {} if isinstance(receipt, dict) else {}
+    said = []
+    base_tag = str(row.get("rule") or "")
+    for job, job_receipt in sorted(receipts.items()):
+        if not isinstance(job_receipt, dict):
+            continue
+        held = by_key.get(job)
+        if held is None:                       # started while no row existed: record it now, for the counter
+            fresh = actions.intend(store, "start_seat", event=None, rule=f"{base_tag}:{job}", program=program,
+                                   target=str(job_receipt.get("target") or job), now=now)
+            if fresh is None:
+                continue
+            return_actions.intend_once(store, fresh)
+            held = {"job": job, "start": fresh["key"], "row_id": fresh["id"]}
+        rows = store.read("SELECT * FROM sb_actions WHERE key=?", (held["start"],))
+        if not rows:
+            continue
+        fresh = return_actions._view(rows[0])
+        if fresh["state"] != "intended":
+            continue                                   # already finished: never finished twice
+        status, target = job_receipt.get("status"), job_receipt.get("target")
+        with store.once(held["start"]) as job_act:
+            if status == "running" and target:
+                job_act.done("done", {"target": target, "status": status})
+                actions.finish(store, fresh, "done", evidence={"target": target, "status": status}, now=now)
+                said.append(f"{held['start']}: done with its native id {target}")
+            elif status == "failed":
+                why = job_receipt.get("error") or "the prepared start was definitely refused"
+                job_act.done("failed", {"status": status, "why": why})
+                actions.finish(store, fresh, "failed", evidence={"status": status, "why": why}, now=now)
+                sb = _child_board(store)
+                got = deliver(sb, program, f"a PAGE job's prepared start was refused ({job}); nothing was started "
+                                           f"for it and nothing was replaced: "
+                                           f"{' '.join(str(why).split())[:160]}",
+                              watch_id=None, event=None, rule=f"return:{base_tag}:{job}", now=now, fresh=True)
+                said.append(f"{held['start']}: failed; "
+                            + ("its Conductor told once" if "delivered" in got else "its notice held"))
+            else:
+                job_act.done("done", {"outcome": "unknown", "receipt": job_receipt})  # the settler's loop ends;
+                actions.finish(store, fresh, "intended",                                 # the row stays pending
+                               evidence={"outcome": "unknown", "receipt": job_receipt}, now=now)
+                said.append(f"{held['start']}: unproved ({status}); it stays pending with its identity")
+    return said

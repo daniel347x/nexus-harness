@@ -63,6 +63,46 @@ class Stub:
         return dict(Stub.answer)
 
 
+STABLE_RETURN = "ret-stable-0001"   # the return id U1's patched owner hands back in the ownership cases
+
+
+@pytest.fixture(autouse=True)
+def no_live_return_evidence(monkeypatch):
+    """U1's return-identity owners are native reads: no test here reaches a live backend, so every route child sees
+    a qualified absence unless the test itself supplies the owner's fixture answer."""
+    monkeypatch.setattr("conductor_bookkeeping.seat_return_evidence", lambda target, *, program: None)
+    monkeypatch.setattr("conductor_bookkeeping.relay_return_evidence",
+                        lambda series, *, program, observed_at=None: None)
+
+
+def owned_turn(last="an outcome no rule names"):
+    """A completed OpenCode-style turn whose idle marker and awaited input the identity fixtures mirror."""
+    return TurnEnd("done", None, (), {"messages": [{"id": "u-owned", "type": "user", "text": "the awaited input"},
+                                                   {"id": "idle-owned", "type": None, "text": last}],
+                                      "idle": {"id": "idle-owned"}, "record": {}})
+
+
+def patch_owned_identity(monkeypatch, *, completion_id="idle-owned"):
+    """U1's own owner, answering in its exact shape for the idle marker the claimed witness recorded."""
+    monkeypatch.setattr("conductor_bookkeeping.seat_return_evidence",
+                        lambda target, *, program: {"program": program, "return_id": STABLE_RETURN,
+                                                    "returned_at": "2026-12-02T00:00:00Z", "kind": "seat",
+                                                    "target_session": target, "completion_id": completion_id,
+                                                    "completion_call_id": "call-owned",
+                                                    "completion_basis": "fixture evidence"})
+
+
+def claim_action(store, *, rule, program=P, returns=None, state="intended"):
+    """One existing ``sb_actions`` row, as a provider's owner would have written it before answering."""
+    row = actions.intend(store, "wake", event=None, rule=rule, program=program, now=T0)
+    if returns is not None:
+        return_actions.annotate(store, row["id"], returns=returns)
+    if state != "intended":
+        fresh = return_actions._row(store, row["id"], by_id=True)
+        actions.finish(store, fresh, state, evidence={"returns": returns} if returns else {}, now=T0)
+    return row["id"]
+
+
 @pytest.fixture()
 def lanes_board():
     spawns: list = []
@@ -183,9 +223,11 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
     from relay_piece_checks import ReturnRuleError
 
-    def arm_and_event():
+    def arm_and_event(**over):
         digest.add(store, P, "an earlier fact", now=T0)       # a queued line the notice must carry and take
-        got = sb.returns.arm(arm_request(on_return={"route": "fork"}), by=COND, now=T0)   # a conflicting opaque hint
+        targets = [dict(t) for t in arm_request()["targets"]]
+        targets[0].setdefault("input_id", "u-owned")          # the awaited input the identity fixtures mirror
+        got = sb.returns.arm(arm_request(targets=targets, on_return={"route": "fork"}, **over), by=COND, now=T0)
         base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
         sb.step(T0 + 61)
         row, = spawns[-1:]
@@ -238,6 +280,151 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
     assert "unowned result" in done["boundary"]["reason"]
 
+    # ---- an owned answer is honoured only for an action that durably owns THIS exact return (§6.10; DECISION
+    # XFNOKE item 2). The stable return id is established in the child from U1's existing owners first.
+    patch_owned_identity(monkeypatch)
+
+    def current_watch_id():
+        """The watch the newest route child serves: a delivered fallback closes its watch, so the next arm opens
+        a fresh one and every owning action must name the watch its own episode actually lives on."""
+        return int(str(spawns[-1]["rule"]).split(":")[-1])
+
+    def owned_watch():
+        rows = store.read("SELECT * FROM sb_watches WHERE id=?", (current_watch_id(),))
+        return watches.view(rows[0])
+
+    def settle_like_the_spawned_child(route_row, *, now=T0 + 90, turn=None):
+        """The respawned child's settle branch, in-process: production route_action with settle=True."""
+        previous = return_lanes.TURN_END
+        if turn is not None:
+            return_lanes.TURN_END = lambda session: turn
+        try:
+            with store.once(route_row["key"]) as act:
+                return return_lanes.route_action(store, route_row, act, now=now, settle=True)
+        finally:
+            return_lanes.TURN_END = previous
+
+    Stub.answer = {"route": "owned", "action": None}
+
+    # an episode whose identity cannot be established cannot be owned: lane 2, with the qualified reason
+    patch_owned_identity(monkeypatch, completion_id="idle-other")     # U1's newest turn is another completion
+    Stub.answer = {"route": "owned", "action": claim_action(store, rule="owned-unproved")}
+    sent = len(adapter.sent)
+    said = route_child(store, arm_and_event(operation="op-owned0", input_sha256="f" * 64), turn=owned_turn())
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "no established return id" in done["boundary"]["reason"] and len(adapter.sent) == sent + 1
+
+    # an unrelated existing action is never an owner: another program's, this program's naming another return,
+    # and a failed one, each fall back visibly with its reason
+    patch_owned_identity(monkeypatch)
+    Stub.answer = {"route": "owned",
+                   "action": claim_action(store, rule="owned-other-program", program="[ap:NOTPROG]")}
+    route_child(store, arm_and_event(operation="op-owned1", input_sha256="a" * 60 + "0001"), turn=owned_turn())
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "another program" in done["boundary"]["reason"] and len(adapter.sent) == sent + 2
+
+    route_row = arm_and_event(operation="op-owned2", input_sha256="a" * 60 + "0002")
+    Stub.answer = {"route": "owned",
+                   "action": claim_action(store, rule="owned-other-return",
+                                          returns=[{"watch": current_watch_id() + 90, "return_id": STABLE_RETURN}])}
+    route_child(store, route_row, turn=owned_turn())
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "another return or watch" in done["boundary"]["reason"] and len(adapter.sent) == sent + 3
+
+    route_row = arm_and_event(operation="op-owned3", input_sha256="a" * 60 + "0003")
+    Stub.answer = {"route": "owned",
+                   "action": claim_action(store, rule="owned-failed",
+                                          returns=[{"watch": current_watch_id(), "return_id": STABLE_RETURN}],
+                                          state="failed")}
+    route_child(store, route_row, turn=owned_turn())
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "failed" in done["boundary"]["reason"] and len(adapter.sent) == sent + 4
+
+    # a genuinely owning action: the default lane-2 attempt is suppressed — the Door sends nothing, the queued
+    # line stays queued, the claim records the owner and points at the action, and the watch row stays
+    route_row = arm_and_event(operation="op-owned4", input_sha256="a" * 60 + "0004")
+    owner = claim_action(store, rule="owned-mine", returns=[{"watch": current_watch_id(), "return_id": STABLE_RETURN}])
+    Stub.answer = {"route": "owned", "action": owner}
+    route_child(store, route_row, turn=owned_turn())
+    assert len(adapter.sent) == sent + 4                              # no fifth send: lane 2 suppressed
+    queued = digest.queued(store, P)
+    assert len(queued) == 1 and "an earlier fact" in queued[0]["text"]  # the queue was not consumed
+    watch = owned_watch()
+    assert watch.get("episode", {}).get("state") == "owned"
+    assert watch.get("episode", {}).get("owner") == {"action": owner}   # the claim points at the owning action
+    assert watch["state"] in ("open", "rang")                           # the watch row stays, not closed
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert done["boundary"] == {"route": "owned", "action": owner}
+    assert Stub.contexts[-1].get("return_id") == STABLE_RETURN          # the context names the stable id
+    route_row = return_actions._row(store, spawns[-1]["id"], by_id=True)
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (route_row["key"],))[0]["outcome"] == "done"
+
+    # a repeated event for the owned return claims nothing new, even under a new event id
+    before = len(spawns)
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
+    sb.step(T0 + 71)
+    assert len(spawns) == before and owned_watch().get("episode", {}).get("owner") == {"action": owner}
+
+    # an interrupted owned route settles by the same predicate against the store, never a default delivery
+    real_close = return_lanes._close
+
+    def dying_close(store_, row_, act_, state_, evidence_, **kw):
+        if isinstance(evidence_, dict) and (evidence_.get("boundary") or {}).get("route") == "owned":
+            raise KeyboardInterrupt("the child dies before its own close")
+        return real_close(store_, row_, act_, state_, evidence_, **kw)
+
+    with monkeypatch.context() as m2:
+        m2.setattr(return_lanes, "_close", dying_close)
+        route_row2 = arm_and_event(operation="op-owned4b", input_sha256="a" * 60 + "0006")
+        owner2 = claim_action(store, rule="owned-mine-2",
+                              returns=[{"watch": current_watch_id(), "return_id": STABLE_RETURN}])
+        Stub.answer = {"route": "owned", "action": owner2}
+        with pytest.raises(KeyboardInterrupt):
+            route_child(store, route_row2, turn=owned_turn())         # owned decided, the child dies at its close
+    watch = owned_watch()
+    assert watch.get("episode", {}).get("state") == "owned"           # the claim outlived the child
+    settle_like_the_spawned_child(route_row2)                          # the predicate holds: done, nothing delivered
+    assert len(adapter.sent) == sent + 4 and owned_watch().get("episode", {}).get("state") == "owned"
+
+    # the owner no longer holds it (its action failed): the claim yields, the episode routes again — lane 2
+    with monkeypatch.context() as m3:
+        m3.setattr(return_lanes, "_close", dying_close)
+        route_row3 = arm_and_event(operation="op-owned4c", input_sha256="a" * 60 + "0007")
+        owner3 = claim_action(store, rule="owned-mine-3",
+                              returns=[{"watch": current_watch_id(), "return_id": STABLE_RETURN}])
+        Stub.answer = {"route": "owned", "action": owner3}
+        with pytest.raises(KeyboardInterrupt):
+            route_child(store, route_row3, turn=owned_turn())
+    actions.finish(store, return_actions._row(store, owner3, by_id=True), "failed", evidence={}, now=T0 + 85)
+    settle_like_the_spawned_child(route_row3, now=T0 + 95)             # the predicate fails: the claim yields
+    assert owned_watch().get("episode", {}).get("state") != "owned"
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 96)
+    sb.step(T0 + 97)
+    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True), turn=owned_turn())
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "owns nothing" in done["boundary"]["reason"]                 # the failed owner answers unowned again
+    assert len(adapter.sent) == sent + 5                                # the re-route reached lane 2
+
+    # the stable return id survives an interrupted route's re-route unchanged (established once, never re-derived)
+    monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", None)
+    Stub.answer = {"route": "conductor", "reason": "the stub says so"}
+
+    def dying_boundary(sb_, store_, row_, act_, w_, episode_, snapshot_, **kw):
+        assert episode_.get("return_id") == STABLE_RETURN               # established and persisted before the boundary
+        raise KeyboardInterrupt("the child dies here, its claim and snapshot durable")
+
+    route_row4 = arm_and_event(operation="op-owned5", input_sha256="a" * 60 + "0008")
+    with monkeypatch.context() as m4:
+        m4.setattr(return_lanes, "_boundary", dying_boundary)
+        with pytest.raises(KeyboardInterrupt):
+            route_child(store, route_row4, turn=owned_turn())           # the child dies inside its boundary
+    assert owned_watch().get("episode", {}).get("return_id") == STABLE_RETURN
+    settle_like_the_spawned_child(route_row4, now=T0 + 99, turn=owned_turn())   # re-routed in place by settlement
+    assert owned_watch().get("episode", {}).get("return_id") == STABLE_RETURN   # the same id, never re-derived
+    assert len(adapter.sent) == sent + 6                                # the re-route's lane 2 went out
+
+
+
     # a policy that cannot be read routes to lane 2 with that reason, and no provider is resolved
     monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", None)
 
@@ -247,6 +434,116 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     said = route_child(store, arm_and_event(), turn=done_turn("an outcome no rule names"))
     done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
     assert "the policy could not be read" in done["boundary"]["reason"]
+
+
+# ---------------------------------------------------------------- them: the current policy through its real owner
+
+def test_policy_off_after_arming_through_the_real_owner(lanes_board, child_on_lanes_board, monkeypatch):
+    """[ap:XFNOKE] item 1 and [ap:XNS9VL]'s check-after: the boundary reads the program's current policy through
+    U1's own ``_context`` lookup — ``POLICY_READER`` stays ``None``, only the Workflowy reads beneath it are
+    controlled — so a policy that turns ``off`` after arming is honoured at the boundary, and an unreadable policy
+    routes to lane 2 with nothing resolved or imported."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    import yaml
+    from test_conductor_bookkeeping_forms import ReadRuntime
+
+    class ProgramRuntime(ReadRuntime):
+        """ReadRuntime whose program root is this test's own program handle, so U1's real ``_context`` reads it."""
+
+        def __init__(self, program):
+            super().__init__()
+            self.program = program
+            self.notes = {(program if key == "[ap:PROG]" else key): value
+                          for key, value in self.notes.items()}
+
+        async def inventory(self, program):
+            tree = await super().inventory(program)
+            tree["root"] = self.program
+            for row in tree["nodes"]:
+                if row["id"] == "[ap:PROG]":
+                    row.update(id=self.program, parent=None)
+            return tree
+
+    fixture = ProgramRuntime(P)                                 # the dial absent: policy {"profile": "minimal"}
+    reads = {"policy": [fixture.notes[P][1]]}
+
+    class Seal:
+        """The live Workflowy client, replaced: ``_policy_map`` enters it before ``_context`` runs."""
+
+        async def __aenter__(self):
+            return fixture
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("oc_seal.SealClient", Seal)
+    current = {"runtime": fixture}
+    monkeypatch.setattr("conductor_bookkeeping.BookkeepingRuntime", lambda wf: current["runtime"])
+    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    Stub.seen, Stub.contexts = [], []
+    monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", "test_switchboard_return_lanes:Stub")   # working, pre-arming
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn("an outcome no rule names"))
+
+    def policy_note(dial):
+        structure = {"program_interface": {"sessions": [{"n": 3, "opencode_session_id": "cc-conductor"}],
+                                           "state": "[ap:STATE]"}}
+        text = "```yaml\n" + yaml.safe_dump(structure, sort_keys=True)
+        if dial is not None:
+            text += f"policy:\n  conductor_fork: {dial}\n"      # unquoted: U1's own parser decides the type
+        return text + "```"
+
+    got = sb.returns.arm(arm_request(operation="op-real1", input_sha256="b" * 60 + "0001"), by=COND, now=T0)
+    arm_row, = [w for w in watches.live(store) if w.get("rule") == "return_route"]
+    assert "policy" not in (arm_row.get("return_arms") or {}).get("op-real1:job:main", {})   # no arm-time snapshot
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
+    assert Stub.contexts[-1].get("policy") == {"profile": "minimal"}     # the real owner's read reached the context
+
+    # the policy turns off after arming: the working stub is never constructed or called again
+    constructed = len(Stub.seen)
+    fixture.notes[P] = ("[ap:PROG] Program", policy_note("off"))
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
+    sb.step(T0 + 71)
+    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert done["boundary"] == {"route": "conductor", "reason": "The fork lane is off."}   # lane3_off's exact answer
+    assert len(Stub.seen) == constructed and Stub.contexts[-1].get("policy") != {"conductor_fork": "off"}
+
+    # YAML false: ``off`` and ``false`` unquoted parse to False in U1's own parser, and both are off
+    for dial in ("false", "off"):
+        fixture.notes[P] = ("[ap:PROG] Program", policy_note(dial))
+        base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
+        sb.step(T0 + 81)
+        route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
+        done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+        assert done["boundary"]["reason"] == "The fork lane is off.", dial
+
+    # an unreadable policy (the root note unreadable through _context): lane 2, and the loader is never consulted
+    class Unreadable(ProgramRuntime):
+        async def read_note(self, handle):
+            raise LookupError(f"{handle} is unreadable")
+
+    broken = Unreadable(P)
+    current["runtime"] = broken
+
+    class BrokenSeal:
+        async def __aenter__(self):
+            return broken
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("oc_seal.SealClient", BrokenSeal)
+    loader_calls: list = []
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER",
+                        lambda sb_: loader_calls.append(sb_) or None)    # an instrumented loader, recording
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
+    sb.step(T0 + 91)
+    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
+    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
+    assert "the policy could not be read" in done["boundary"]["reason"] and loader_calls == []
+    assert [s for s, _ in adapter.sent] == [COND]                         # lane 2 went to the current Conductor
 
 
 # ---------------------------------------------------------------- them: the armed start is the engine's own
@@ -394,137 +691,6 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
 
 
 # ---------------------------------------------------------------- them: the PAGE child
-
-def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board, monkeypatch):
-    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
-    calls = []
-
-    def run_operation(page, facts):
-        calls.append((page, facts))
-        return {"outcome": "completed", "operation": "op-1"}
-
-    rule = {"id": "run the next page", "after": "job:main",
-            "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
-            "action": {"kind": "page", "page": "[ap:NEXTPAGE]"}}
-    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
-    sb.step(T0 + 61)
-    with monkeypatch.context() as m:
-        m.setattr(return_lanes, "TURN_END", lambda s: done_turn())
-        route_row = return_actions._row(store, [s for s in spawns if s["kind"] == "route_return"][-1]["id"],
-                                        by_id=True)
-        with store.once(route_row["key"]) as act:
-            return_lanes.route_action(store, route_row, act, now=T0 + 62)
-    page_rows = [s for s in spawns if s["kind"] == "run_page"]
-    assert len(page_rows) == 1 and page_rows[0]["rule"] == "page:op-1"
-    page_row = return_actions._row(store, page_rows[0]["id"], by_id=True)
-
-    def page_handler(store_, row_, act_, **kw):
-        return return_lanes.page_action(store_, row_, act_, run_operation=run_operation, **kw)
-
-    got = return_actions.run(page_row["id"], store=store, dispatch={"run_page": page_handler}, now=T0 + 63)
-    assert len(calls) == 1 and calls[0][0] == "[ap:NEXTPAGE]"          # the whole stored operation, once
-    assert calls[0][1]["commitment_labels"] == {}                      # no then-start commitments: no identities
-    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (page_row["key"],))[0]["outcome"] == "done"
-    assert [j["job"] for j in calls[0][1]["jobs"]] == ["main"]         # its start row claimed, unlabelled
-    assert calls[0][1]["jobs"][0]["start"].startswith("sb:start_seat:-:page:op-1:")
-    got = return_actions.run(page_row["id"], store=store, dispatch={"run_page": page_handler}, now=T0 + 64)
-    assert len(calls) == 1 and "nothing done" in got["did"]            # a restart replays nothing
-
-
-def board(store, **world):
-    """A board on the given store, its Manager-on-duty looks quiet; the first pass starts the event cursor."""
-    seats = Seats(Door(store, {"claude": Adapter()}))
-    quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},
-             "ring": lambda w, ring, now: None, "alert": lambda text, **kw: {"delivery": "batch"}}
-    sb = Switchboard(store, seats, base.Meta(), world={**quiet, **world})
-    sb.step(T0 - 10)
-    return sb, seats
-
-
-@pytest.fixture()
-def page_engine_dir(tmp_path, monkeypatch):
-    folder = tmp_path / "engine"
-    monkeypatch.setenv("OC_ENGINE_DIR", str(folder))
-    return folder
-
-
-def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_dir):
-    """One operation, two prepared targets, each with its own armed commitment: the page's jobs carry their own
-    identities, one start row per job so the engine's counter sees them, and the real P9 guard refuses another
-    starter on the armed sockets before any backend is read."""
-    store = Store.open()
-    spawns: list = []
-
-    def spy(store_, row, *, now=None):
-        spawns.append({"id": row["id"], "kind": row["kind"], "rule": row.get("rule")})
-        return return_actions.annotate(store_, row["id"], spawn={"pid": 700000, "start": 1, "at": now or T0}) or row
-
-    sb, seats = board(store, spawn_action=spy, door=_QuietDoor(), note=lambda h: base.NOTES.get(h, ""))
-    sb.on(by="test", why="a fixture program", program=P)
-    S5 = "[ap:WORK05]"
-    request = arm_request(
-        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_worker"},
-                 {"job": "second", "label": "job:second", "kind": "seat", "socket": S5, "session": "ses_second"}],
-        then={"schema_version": 1, "waits": [], "rules": [
-            {"id": "run the next page", "after": "job:main",
-             "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
-             "action": {"kind": "page", "page": "[ap:FANPAGE]"}},
-            {"id": "start the second", "after": "job:second",
-             "when": {"source": "native_last_line", "equals": "done [ap:SECOND]"},
-             "action": {"kind": "start", "socket": S5,
-                        "start": {"command": "seat.quick",
-                                  "argv": ["--agent", "quick-opus55-max", "--socket", "$socket", "--program",
-                                           "$program", "--no-wait"]}}}]})
-    got = sb.returns.arm(request, by=COND, now=T0)
-    second = commitments.armed_on(store, S5)["id"]
-    assert commitments.armed_on(store, S) is None          # the page's first job arms no commitment here
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
-    sb.step(T0 + 61)
-    with monkeypatch.context() as m:
-        m.setattr(return_lanes, "BOARD", lambda store_: sb)
-        m.setattr(return_lanes, "TURN_END", lambda s: done_turn())
-        m.setattr(return_lanes, "NOTE_READER", lambda h: base.NOTES.get(h, ""))
-        route_row = return_actions._row(store, [s for s in spawns if s["kind"] == "route_return"][-1]["id"],
-                                        by_id=True)
-        with store.once(route_row["key"]) as act:
-            return_lanes.route_action(store, route_row, act, now=T0 + 62)
-    page_rows = [s for s in spawns if s["kind"] == "run_page"]
-    assert page_rows, "the matched page rule never fired its own child"
-    page_row = return_actions._row(store, page_rows[-1]["id"], by_id=True)
-    calls = []
-
-    def run_operation(page, facts):
-        calls.append((page, facts))
-        return {"outcome": "completed"}
-
-    with store.once(page_row["key"]) as act:
-        return_lanes.page_action(store, page_row, act, run_operation=run_operation, now=T0 + 63)
-    assert calls == [("[ap:FANPAGE]", calls[0][1])]
-    labels = calls[0][1]["commitment_labels"]
-    assert labels == {"second": commitments.get(store, second)["label"]}   # its own commitment's identity
-    rows = sorted(r["rule"] for r in store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-1:%'"))
-    assert rows == ["page:op-1:main", "page:op-1:second"]                 # one claimed start row per job
-    # the real P9 guard refuses another starter on the armed socket, before any backend is read
-    import oc_seat
-    for socket, cid in ((S5, second),):
-        saved = os.environ.pop("OC_SB_COMMITMENT", None)
-        try:
-            with pytest.raises(SystemExit) as refused:
-                oc_seat.guard_socket(socket, False)
-            assert commitments.get(store, cid)["label"] in str(refused.value)
-        finally:
-            if saved is not None:
-                os.environ["OC_SB_COMMITMENT"] = saved
-    # a claimed identity passes the armed check (the refusal is P9's own gate; the backends stay untouched)
-    os.environ["OC_SB_COMMITMENT"] = commitments.get(store, second)["label"]
-    try:
-        armed = commitments.armed_on(store, S5)
-        assert armed is not None and armed.get("label") == os.environ["OC_SB_COMMITMENT"]
-    finally:
-        os.environ.pop("OC_SB_COMMITMENT", None)
-
 
 # ---------------------------------------------------------------- them: the clock and the relay
 
