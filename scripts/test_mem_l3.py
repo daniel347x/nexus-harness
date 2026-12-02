@@ -148,5 +148,120 @@ def test_stream_page_metadata_and_unchanged_skip(tmp_path):
     calls = len(wf.calls)
     second = l3.ingest(args(db), cfg, wf=wf)
     assert second["stream_documents"] == 0 and second["stream_unchanged"] == 4
-    assert all(verb == "scry" for _, verb, _ in wf.calls[calls:])
+    assert len(wf.calls[calls:]) == 3
+    assert all(verb == "export" for _, verb, _ in wf.calls[calls:])
+    db.close()
+
+
+# levels 4 and 5
+
+from memory import formats, l45_files as l45
+
+
+def claim_fixture(**kw):
+    return {"id": "CLM-20261202-001", "level": 4, "heading": "Bring the system live.",
+            "kind": "rule", "scope": "standing", "state": "active", "topic": "memory",
+            "said_at": "2026-12-02T06:00:00Z", "holds_until": None,
+            "programs": ["[ap:ROOTAP]"], "supersedes": ["CLM-20261201-001"],
+            "quotes": [{"ref": "h:fixture#turn¶0", "said_at": "2026-12-02T06:00:00Z",
+                        "session": "Manager-Session-351", "class": "said",
+                        "text": "Just bring the whole thing live."}], **kw}
+
+
+def ruling_fixture(**kw):
+    return {"id": "DR-20261202-001", "level": 5, "title": "Bring the memory live",
+            "outcome": "settled", "state": "active",
+            "item": {"ref": "B0231.1", "program": "[ap:ROOTAP]"},
+            "question": "Should the memory go live?", "ruling": "Yes, bring it live.",
+            "recommend": None, "bar": [1, 2], "bar_met": True,
+            "written": {"by": "desk fixture", "at": "2026-12-02T07:00:00Z"},
+            "rests_on": [{"ref": "h:fixture#turn¶0", "level": 1, "verified": True}],
+            "see_also": ["DR-20261201-001"],
+            "notes": [{"n": 1, "basis": "quoted", "level": 1, "load_bearing": True,
+                       "q": "Did Dan ask for live operation?", "a": "Yes.",
+                       "quote": "Just bring the whole thing live.", "ref": "h:fixture#turn¶0"},
+                      {"n": 2, "basis": "inferred", "load_bearing": False,
+                       "q": "What does the Desk infer?", "a": "The implementation is ready."}],
+            **kw}
+
+
+def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    seed_l1(db)
+    repo = fixture_repo(tmp_path)
+    path = "memory/claims/memory.md"
+    topic = {"title": "Memory", "header": "> The claim writer's thread.", "claims": [claim_fixture()]}
+    commit(repo, {path: formats.render_topic_file(topic)})
+    result = l45.ingest_claims(args(db), config(repo))
+    assert result["documents"] == 1
+    doc = db.execute("SELECT * FROM docs WHERE level=4").fetchone()
+    meta = json.loads(doc["meta_json"])
+    assert doc["author"] == "claim-writer" and doc["state"] == "active"
+    assert meta["quotes"][0]["verified"] is True and not meta.get("unverified")
+    assert db.execute("SELECT src,how FROM edges WHERE rel='quotes'").fetchone()[0] == "claim:CLM-20261202-001¶1"
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='supersedes'").fetchone()[0] == 1
+    topic["claims"][0]["quotes"][0]["text"] = "Just bring an invented system live."
+    topic["claims"][0]["supersedes"] = []
+    commit(repo, {path: formats.render_topic_file(topic)})
+    l45.ingest_claims(args(db), config(repo))
+    meta = json.loads(db.execute("SELECT meta_json FROM docs WHERE level=4").fetchone()[0])
+    assert meta["unverified"] and not meta["quotes"][0]["verified"]
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='supersedes'").fetchone()[0] == 0
+    db.close()
+
+
+def test_rulings_summary_grill_notes_relationships_and_stamp_cut(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    seed_l1(db)
+    repo = fixture_repo(tmp_path)
+    path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
+    ruling = ruling_fixture(ruling="Yes. [desk:DR-20261201-002] A copied ruling. [/desk:DR-20261201-002]")
+    commit(repo, {path: formats.render_ruling(ruling)})
+    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 1
+    doc = db.execute("SELECT * FROM docs WHERE level=5").fetchone()
+    assert doc["author"] == "desk" and doc["kind"] == "ruling"
+    chunks = db.execute("SELECT seq,class,retrievable,text FROM chunks ORDER BY seq").fetchall()
+    assert [(row["class"], row["retrievable"]) for row in chunks] == [
+        ("context", 0), ("ruling", 1), ("note", 1), ("note", 0)]
+    assert chunks[2]["text"] == formats.render_grill_note(ruling["notes"][0])
+    assert "A copied ruling" not in db.doc_text(doc["key"])
+    rels = {row["rel"] for row in db.execute("SELECT rel FROM edges")}
+    assert {"owns", "rests_on", "for_item", "see_also", "about", "appears_in"} <= rels
+    assert db.execute("SELECT how FROM edges WHERE rel='rests_on'").fetchone()[0] == "verified"
+    ruling["notes"][0]["quote"] = "An invented statement that was never said."
+    ruling["see_also"] = []
+    commit(repo, {path: formats.render_ruling(ruling)})
+    l45.ingest_rulings(args(db), config(repo))
+    assert db.execute("SELECT how FROM edges WHERE rel='rests_on'").fetchone()[0] == "declared"
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='see_also'").fetchone()[0] == 0
+    db.close()
+
+
+def test_independent_level_four_and_five_watermarks_do_not_skip_other_files(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    seed_l1(db)
+    repo = fixture_repo(tmp_path)
+    claim_path = "memory/claims/memory.md"
+    ruling_path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
+    sha = commit(repo, {
+        claim_path: formats.render_topic_file({"title": "Memory", "header": "", "claims": [claim_fixture()]}),
+        ruling_path: formats.render_ruling(ruling_fixture())})
+    assert l45.ingest_claims(args(db), config(repo))["documents"] == 1
+    assert store.get_meta(db, "l4_commit") == sha and store.get_meta(db, "l45_commit") is None
+    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 1
+    assert store.get_meta(db, "l5_commit") == sha and store.get_meta(db, "l45_commit") == sha
+    changes = db.total_changes
+    assert l45.ingest_claims(args(db), config(repo))["files"] == 0
+    assert l45.ingest_rulings(args(db), config(repo))["files"] == 0
+    assert db.total_changes == changes
+    db.close()
+
+
+def test_empty_claim_and_ruling_sources_succeed_without_documents(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    assert l45.ingest_claims(args(db), config(repo))["documents"] == 0
+    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 0
+    assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
     db.close()

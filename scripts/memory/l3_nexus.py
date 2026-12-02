@@ -285,25 +285,23 @@ def delete_path(db, path, retained=(), *, level=3):
 
 async def stream_roots(args, cfg, *, wf=None):
     """Read only the configured root pages, with modified-time skips."""
-    from oc_export import Source
     if wf is None:
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as connection:
             return await stream_roots(args, cfg, wf=connection)
-    source = Source(wf, pages.DAEMON_SCRATCH)
+    source = pages.MemorySource(wf)
     db = args.store
     counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0, "missing_roots": 0}
 
-    async def index_page(row, kind, *, alone=False):
+    async def index_page(row, kind, terrain, *, alone=False):
         if "#prog-root" in pages.plain(row.get("name")).split():
             return
         counts["stream_pages"] += 1
-        if pages.unchanged(db, row, full=getattr(args, "full", False)):
+        modified = pages.record_time(row) if alone else terrain.modified(row["id"])
+        if pages.unchanged(db, {**row, "modifiedAt": modified}, full=getattr(args, "full", False)):
             counts["stream_unchanged"] += 1
             return
-        records = await source.records(row["id"])
-        if alone:
-            records = [record for record in records if record["id"] == row["id"]]
+        records = [row] if alone else list(terrain.subtree(row["id"]))
         title, text, meta = pages.render_page(records, row["id"])
         meta["stream_root"] = kind
         modified = meta["modified_ts"]
@@ -319,28 +317,22 @@ async def stream_roots(args, cfg, *, wf=None):
             counts["stream_unchanged"] += 1
 
     for kind, handle in cfg.get("stream_roots", {}).items():
-        data = await pages.scry(source, handle)
-        if data is None:
+        terrain = await pages.snapshot(source, handle)
+        if terrain is None:
             counts["missing_roots"] += 1
             continue
-        root = data["root"]
+        root = terrain.root
         if kind in {"residue", "board"}:
-            await index_page(root, kind, alone=True)
+            await index_page(root, kind, terrain, alone=True)
         elif kind == "field-notes":
-            await index_page(root, kind, alone=True)
-            for row in pages.child_rows(data):
-                await index_page(row, kind)
+            await index_page(root, kind, terrain, alone=True)
+            for row in terrain.children[root["id"]]:
+                await index_page(row, kind, terrain)
         else:
-            for row in pages.child_rows(data):
-                if pages.SESSION.search(pages.plain(row.get("name"))):
-                    sub = await pages.scry(source, row["id"])
-                    if sub is None:
-                        counts["missing_roots"] += 1
-                        continue
-                    for child in pages.child_rows(sub):
-                        await index_page(child, kind)
-                else:
-                    await index_page(row, kind)
+            for row in terrain.children[root["id"]]:
+                await index_page(row, kind, terrain)
+    counts.update(stream_source_bytes=source.bytes_read, stream_daemon_calls=source.calls,
+                  stream_daemon_seconds=round(source.seconds, 3))
     return counts
 
 
@@ -348,7 +340,7 @@ async def stream_roots(args, cfg, *, wf=None):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned nexus-data Git commit, replaces vanished records and verifies relays; also indexes configured Manager stream pages from the daemon cache without a tab.,
+#   comment=Reads changed program Markdown and HTML reports at one pinned nexus-data Git commit, replaces vanished records and verifies relays; partitions complete cache exports of configured Manager stream roots and skips unchanged pages without a tab.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
