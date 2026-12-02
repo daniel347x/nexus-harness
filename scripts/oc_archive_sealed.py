@@ -285,6 +285,9 @@ async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card, moves=
             except Hold as error:
                 reply.refuse(seal.Refusal("conflict", str(error)))
                 raise
+            except Exception as error:
+                reply.refuse(seal.unexpected(error, reply))
+                raise
     finally:
         row["seal_reply"] = reply.data
     if reply.data["placement"] != "root" or not reply.data["ok"]:

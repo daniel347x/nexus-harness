@@ -458,6 +458,19 @@ def test_seal_refusal_class_and_text_reach_the_daily_receipt(wf, monkeypatch):
     assert row["why"] == row["seal_reply"]["message"] and "point.capture" not in ops(wf)
 
 
+@pytest.mark.parametrize("wrote, refusal", [(False, "transient"), (True, "uncertain")])
+def test_unexpected_seal_failure_uses_the_seal_owners_existing_reply_rule(wf, monkeypatch, wrote, refusal):
+    async def fail(args, reply, **kwargs):
+        if wrote:
+            reply.wrote("capture")
+        raise OSError("Injected transport failure")
+    monkeypatch.setattr(archive.seal, "run_seal", fail)
+    row, = run(wf)["quick_seals"]
+    assert row["seal_reply"]["refusal"]["class"] == refusal
+    assert "Injected transport failure" in row["seal_reply"]["message"]
+    assert row["outcome"] == "seal_failed" and "delete" not in ops(wf)
+
+
 # MasterSpec [ap:NMAS6N] §4.8, rev 2 ruling 4: a sealed head holding a frozen root is deleted only after
 # freeze.verify answers equal, naming its verified export; with none it is deleted exactly as before (rule 2).
 def frozen_daemon(wf, *, answer="equal", known=True, delete_code=None):
