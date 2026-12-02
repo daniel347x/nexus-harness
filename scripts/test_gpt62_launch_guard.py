@@ -112,8 +112,9 @@ def prepare_fork(monkeypatch):
     monkeypatch.setattr(oc_seat, "conductor_of", lambda *a: None)
     monkeypatch.setattr(oc_seat, "title_prefix", lambda *a: "")
     monkeypatch.setattr(oc_seat, "socket_title", lambda *a, **kw: "Job")
+    # An empty stamp; the fork's metadata is then written by engine.meta.vocab, the one vocabulary (spec [ap:VXED27]
+    # §25 M2). It is pure, so it runs for real here: there is no second stamp merge to stand in for.
     monkeypatch.setattr(oc_seat, "launch_stamp_for", lambda **kw: {})
-    monkeypatch.setattr(oc_seat, "stamped_metadata", lambda meta, stamp: meta)
     monkeypatch.setattr(oc_seat, "manager_session", lambda: "330")
     native_fork = Mock()
     monkeypatch.setattr(oc_seat, "fork_session", native_fork)
