@@ -74,12 +74,13 @@ def hold(s, *bodies, at, every=900):
     return numbers
 
 
-def advance(s, at, *, reader=None, relay=None):
-    """One pass of the fake keeper's batch duty."""
+def advance(s, at, *, reader=None, relay=None, desk=None, log=None):
+    """One pass of the fake keeper's batch duty. No ``desk``: the default offer, which the suite's OC_ENGINE_SENDS=off
+    keeps from ever starting a real Desk (the whole batch then goes to the primary, as before the Desk)."""
     return batch.advance(s, "inbox", now=at, primary=lambda seats: seats.holder("primary"),
                          reader=reader or (lambda conversation, message_id: ("not yet", "")),
                          relay=relay or (lambda **line: (1, "no relay in this test")),
-                         log=lambda *a, **k: None, publisher=lambda: None)
+                         log=log or (lambda *a, **k: None), publisher=lambda: None, desk=desk)
 
 
 def answered(text):
@@ -479,3 +480,261 @@ def test_relay_send_passes_oc_steers_own_receipt_hooks_through_and_a_plain_steer
     got = oc_steer.dispatch_hook(hooks, WORKER, "claude")
     assert list(got) == ["message_uuid"] and bound[0]["message_id"] == got["message_uuid"]
     assert bound[0]["conversation"] == WORKER and bound[0]["backend"] == "claude"
+
+
+# ------------------------------------------------------------------ the Desk takes the batch first ([ap:UPUFQU] §8.10)
+
+RUN = "DK-20261202-111830"
+ASK = {"sender": "Conductor -001 of [ap:PROG01]", "sender_kind": "conductor", "program": PROGRAM,
+       "reply": f'oc.sh steer "{PROGRAM}"', "verb": "asks", "text": "Release now, or wait for F2?",
+       "summary": "Release now or wait?", "recommends": "wait for F2"}
+OTHER = {"sender": "Conductor -004 of [ap:PROG02]", "program": "[ap:PROG02]", "text": "Which spec governs?",
+         "summary": "Which spec governs?"}
+ALLOCATOR = {"sender": "Seat allocator", "sender_kind": "allocator", "reply": "role:allocator",
+             "text": "Top-up confirmed?", "summary": "Top-up confirmed?"}
+
+
+def real_desk(tmp_path, *, start=None):
+    """The Desk's own command, unchanged, in-process (oc_desk.cmd_run on a private state folder; only its seat start
+    is faked) → (advance's desk runner, the Desk's config, the first messages of the Desks it started)."""
+    import contextlib
+    import io
+    import oc_desk
+    cfg = {"nexus_data": str(tmp_path / "no-nexus"), "state_dir": str(tmp_path / "desk-state"), "fresh_days": 30,
+           "workflowy": {"permission_page": "[ap:9CZAZP]", "working_parent": "[ap:U3KYEY]"},
+           "seats": {"desk": {"model": "fake/desk", "effort": "xhigh", "context_target": 0.6}}}
+    started = []
+
+    def seat(kind, directory, first, **kwargs):
+        started.append(first("cc-desk"))
+        return {"execution_id": "cc-desk"}
+
+    def runner(path):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc_desk.cmd_run(oc_desk.build_parser().parse_args(["run", "--batch-file", path, "--json"]), cfg,
+                                 start_seat=start or seat, caller_details=lambda: {"category": "terminal"})
+        return rc, out.getvalue(), ""
+    return runner, cfg, started
+
+
+class Desk:
+    """A scripted Desk command: keeps each desk-batch/1 it is handed and answers (exit, desk-run/1 taking ``accept``)."""
+
+    def __init__(self, rc=0, accept=(), *, out=None, err=""):
+        self.calls: list[dict] = []
+        self.rc, self.accept, self.out, self.err = rc, list(accept), out, err
+
+    def __call__(self, path):
+        import json
+        offered = json.loads(open(path, encoding="utf-8").read())
+        self.calls.append(offered)
+        if self.out is not None:
+            return self.rc, self.out, self.err
+        given = [i["ref"] for i in offered["items"]]
+        refs = given + [r for r in self.accept if r not in given]   # a ref it was never handed, claimed anyway
+        record = {"format": "desk-run/1", "run": RUN, "desk": "Desk-014", "session": "cc-desk",
+                  "state": "running", "batch": offered["batch"],
+                  "items": [{"ref": r, "accepted": r in self.accept} for r in refs]}
+        return self.rc, json.dumps(record), self.err
+
+
+def to_primary(backend):
+    return [m for m in backend.sent if m["session"] == PRIMARY]
+
+
+def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest_under_their_own_numbers(tmp_path):
+    import oc_desk
+    s, backend = seated()
+    ask, allocator, other = hold(s, ASK, ALLOCATOR, OTHER, at=T0)
+    assert advance(s, T0 + 900) == "B0001 composed (3 items)"
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    runner, cfg, started = real_desk(tmp_path)
+
+    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 2 with the Desk"
+    directory, run = oc_desk.read_run(cfg)                 # the Desk's own copy of what it was handed
+    offered = oc_desk.read_json(directory / "batch.json")
+    assert (offered["format"], offered["batch"], offered["source"]) == ("desk-batch/1", "B0001", "engine")
+    assert [(i["ref"], i["inbox_n"], i["text"]) for i in offered["items"]] == [
+        ("B0001.1", ask, ASK["text"]), ("B0001.3", other, OTHER["text"])]   # the allocator's item is never offered
+    assert offered["items"][0]["recommends"] == ASK["recommends"] and offered["items"][0]["reply"] == ASK["reply"]
+    assert run["state"] == "running" and "## B0001.1 · Conductor -001 of [ap:PROG01]" in started[0]
+
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["state"], row["items"], row["desk"]["state"], row["desk"]["items"], row["desk"]["run"]) == (
+        "sent", [ask, allocator, other], "accepted", [ask, other], run["run"])
+    sent, = to_primary(backend)
+    head, line = row["text"].splitlines()[0], next(x for x in composed.splitlines() if x.startswith("B0001.2 "))
+    assert head.startswith("📦 Batch B0001 · 1 item · Inbox-001 · ")
+    assert head.endswith(f"· 2 more with the Desk ({run['run']})")
+    assert line in row["text"] and row["text"] in sent["message"]   # the rest exactly as composed, under its own number
+    assert "B0001.1 ·" not in sent["message"] and "B0001.3 ·" not in sent["message"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in (ask, allocator, other)] == ["desk", "held", "desk"]
+    assert items[str(ask)]["desk_run"] == run["run"]
+
+    # the primary answers what it was sent; the Desk's items are never asked about or carried again
+    assert advance(s, T0 + 902, reader=answered("B0001.2 → allocator: Confirmed.")) == "B0001 answered: 1 line"
+    assert advance(s, T0 + 903).startswith("B0001 settled: 0 sent")        # nobody holds the allocator here
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in (ask, other)] == ["desk", "desk"]
+    assert advance(s, T0 + 5_000, desk=runner) == "B0002 composed (1 item)"   # only the allocator's item rides on
+    assert queue.read(s.store, "inbox")["batches"]["B0002"]["items"] == [allocator]
+
+
+def test_exit_0_items_the_desk_declined_go_to_the_primary_and_the_offer_is_made_once_across_a_busy_primary():
+    s, backend = seated()
+    ask, other = hold(s, ASK, OTHER, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    desk = Desk(accept=["B0001.2"])
+    backend.busy.add(PRIMARY)
+    assert advance(s, T0 + 901, desk=desk) == "B0001 waits: busy: its own turn is open"
+    backend.busy.discard(PRIMARY)
+    assert advance(s, T0 + 931, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert len(desk.calls) == 1                                       # offered once, before the first try
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert "B0001.1 · Conductor -001" in row["text"] and "B0001.2 ·" not in row["text"]
+    assert row["text"] in to_primary(backend)[0]["message"]
+    assert advance(s, T0 + 932, reader=answered("B0001.1 (noted)")) == "B0001 answered: 1 line"
+    advance(s, T0 + 933)
+    items = queue.read(s.store, "inbox")["items"]
+    assert (items[str(ask)]["state"], items[str(other)]["state"]) == ("noted", "desk")
+
+
+def test_exit_3_the_desk_could_not_start_and_the_whole_batch_goes_to_the_primary_as_composed(tmp_path):
+    from oc_claude import SeatError
+    s, backend = seated()
+    numbers = hold(s, ASK, OTHER, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    tries = []
+
+    def no_seat(*a, **k):
+        tries.append(1)
+        raise SeatError("No quota right now.")
+    runner, _, _ = real_desk(tmp_path, start=no_seat)
+    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered)"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["desk"]["state"], row["desk"]["exit"], row["desk"]["items"]) == ("not started", 3, [])
+    assert "No quota right now." in row["desk"]["why"] and len(tries) == 1
+    assert row["text"] == composed and composed in to_primary(backend)[0]["message"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in numbers] == ["held", "held"]
+
+
+@pytest.mark.parametrize("answer", [(2, "", "BAD INPUT: missing required fields: items"),
+                                    (1, "REFUSED: caller category proxy may not write Desk records", ""),
+                                    (None, "", "`oc.sh desk run` gave no answer in 120 s and was stopped"),
+                                    (0, "not a desk-run/1 at all", ""), "raises"],
+                         ids=["exit 2", "exit 1", "no exit", "exit 0 unreadable", "runner raises"])
+def test_any_other_failure_sends_the_whole_batch_to_the_primary_and_invents_no_second_path(answer):
+    s, backend = seated()
+    numbers = hold(s, ASK, OTHER, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    calls = []
+
+    def desk(path):
+        calls.append(path)
+        if answer == "raises":
+            raise OSError("bash: not found")
+        return answer
+    events = []
+    assert advance(s, T0 + 901, desk=desk, log=lambda event, **f: events.append((event, f))) == \
+        "B0001 sent to Manager-Session-341 (delivered)"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["state"], row["desk"]["state"], row["desk"]["items"]) == ("sent", "failed", [])
+    assert row["text"] == composed and composed in to_primary(backend)[0]["message"] and len(to_primary(backend)) == 1
+    assert [e for e, _ in events] == ["desk", "batched"] and events[0][1]["why"]
+    assert "desk" not in events[1][1]
+    items = queue.read(s.store, "inbox")["items"]
+    assert all(items[str(n)]["state"] == "held" for n in numbers) and len(calls) == 1
+
+
+def test_a_role_addressed_item_stays_with_the_primary_even_when_the_desk_claims_it():
+    s, backend = seated()
+    s.hand_over("allocator", to=ALLOCATOR_1, page="[ap:GZEQFC]", now=T0)
+    arrow = {**ALLOCATOR, "reply": "→ allocator"}
+    page = {**OTHER, "program": "[ap:GZEQFC]"}                     # the allocator holder's own page
+    ask, role, by_arrow, by_page = hold(s, ASK, ALLOCATOR, arrow, page, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    desk = Desk(accept=["B0001.1", "B0001.2", "B0001.3", "B0001.4"])   # it claims refs it was never handed
+    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.1"]
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert row["desk"]["items"] == [ask]
+    for k in (2, 3, 4):
+        assert f"B0001.{k} · " in row["text"]
+    assert "→ allocator" in row["text"] and row["text"] in to_primary(backend)[0]["message"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in (ask, role, by_arrow, by_page)] == ["desk", "held", "held", "held"]
+
+    only, only_backend = seated()                    # a batch with nothing the Desk could take is never offered
+    hold(only, ALLOCATOR, at=T0)
+    assert advance(only, T0 + 900).startswith("B0001 composed")
+    untouched = Desk(accept=["B0001.1"])
+    assert advance(only, T0 + 901, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert untouched.calls == [] and queue.read(only.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
+    assert "→ allocator" in to_primary(only_backend)[0]["message"]
+
+
+def test_an_urgent_item_is_never_offered_and_reaches_the_primary_at_once():
+    s, backend = seated()
+    finish = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "state": "urgent",
+              "text": "Finished: the release is out.", "summary": "Finished (Dan waits on it)"}
+    urgent, held = hold(s, finish, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (2 items)"
+    desk = Desk(accept=["B0001.1", "B0001.2"])                         # it would take both, were both offered
+    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.2"]
+    sent, = to_primary(backend)
+    assert sent["when"] == "now" and "B0001.1 · Conductor -001" in sent["message"]
+    assert "B0001.2 ·" not in sent["message"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert (items[str(urgent)]["state"], items[str(held)]["state"]) == ("urgent", "desk")
+
+    alone, alone_backend = seated()                                   # an urgent item alone: the Desk is never called
+    hold(alone, finish, at=T0)
+    assert advance(alone, T0) == "B0001 composed (1 item)"
+    untouched = Desk(accept=["B0001.1"])
+    assert advance(alone, T0 + 1, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert untouched.calls == [] and to_primary(alone_backend)[0]["when"] == "now"
+    assert queue.read(alone.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
+
+
+def test_when_the_desk_takes_every_item_nothing_goes_to_the_primary(tmp_path):
+    s, backend = seated()
+    numbers = hold(s, ASK, OTHER, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    runner, _, _ = real_desk(tmp_path)
+    said = advance(s, T0 + 901, desk=runner)
+    assert said.startswith("B0001 with the Desk: all 2 items (DK-") and said.endswith("), none for the primary")
+    doc = queue.read(s.store, "inbox")
+    assert doc["batches"]["B0001"]["state"] == "desk" and to_primary(backend) == []
+    assert [doc["items"][str(n)]["state"] for n in numbers] == ["desk", "desk"]
+    assert advance(s, T0 + 5_000, desk=runner) is None                 # nothing waits, nothing is out
+
+
+def test_an_offer_whose_process_died_waits_then_sends_the_whole_batch_to_the_primary():
+    s, backend = seated()
+    hold(s, ASK, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+
+    def dying(path):
+        raise Dying("the keeper died while the Desk was being started")
+    with pytest.raises(Dying):
+        advance(s, T0 + 901, desk=dying)
+    assert queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["state"] == batch.OFFERING
+
+    never = Desk(accept=["B0001.1"])
+    assert advance(s, T0 + 902, desk=never) is None                    # maybe still running elsewhere: it waits
+    assert advance(s, T0 + 901 + batch.DESK_CLAIM, desk=never) == "B0001 sent to Manager-Session-341 (delivered)"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert row["desk"]["state"] == "unknown" and never.calls == []      # never offered a second time
+    assert row["text"] == composed and composed in to_primary(backend)[0]["message"]
+
+
+def test_the_default_offer_never_starts_a_real_desk_under_the_test_suite():
+    assert batch._desk("/nonexistent/desk-batch.json") == (
+        None, "", "not offered: the engine's live sends are off (OC_ENGINE_SENDS=off)")
