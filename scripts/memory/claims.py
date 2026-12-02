@@ -157,6 +157,7 @@ def _ingest(levels: str) -> None:
 
 
 def _verified_quote(db, draft) -> dict:
+    """Verify the whole turn, then every piece against the said original only."""
     if not isinstance(draft, dict) or not isinstance(draft.get("text"), str):
         raise ValueError("quotation needs ref and text")
     ref = draft.get("ref")
@@ -178,6 +179,15 @@ def _verified_quote(db, draft) -> dict:
         verified = quote.find(db, text, classes=("said",))
         if not verified.found:
             raise ValueError("relayed quotation has no verified said original")
+    # Interpretation of §2.3 and §7, confirmed by the Conductor: the first
+    # piece's said class cannot license later pieces from pasted agent text.
+    # Keep the locked quotation algorithm, but test only this original turn's
+    # said paragraphs after whole-turn verification and relay replacement.
+    said_text = "\n\n".join(row["text"] for row in db.execute(
+        "SELECT c.text FROM chunks c JOIN docs d USING(doc_id) "
+        "WHERE d.key=? AND c.class='said' ORDER BY c.seq", (verified.doc,)))
+    if not quote.check(text, said_text):
+        raise ValueError("quotation includes words outside the original turn's said paragraphs")
     return {"ref": verified.ref, "said_at": _iso(verified.turn_ts),
             "session": verified.session, "class": "said", "text": text}
 
@@ -226,7 +236,7 @@ def _message(subject: str, reason: str, by: str) -> str:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Writes a batch of level-4 claims after the word-for-word quotation check and the class rule; only the claim writer or a terminal may write; superseding and new claims share one exact-path memory commit.,
+#   comment=Writes level-4 claims only after whole-turn quotation verification relay replacement and a said-only check of every piece; only the claim writer or a terminal may write; superseding and new claims share one exact-path memory commit.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
     """Validate each draft independently; commit the accepted batch once."""

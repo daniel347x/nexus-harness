@@ -114,6 +114,41 @@ def test_said_ref_cannot_launder_pasted_words_in_same_turn(env, capsys):
     assert "quotation" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("relayed", [False, True])
+def test_said_to_pasted_ellipsis_is_refused_even_with_legacy_first_piece_reader(env, monkeypatch, capsys, relayed):
+    from memory.quote import QuoteResult
+
+    pasted = "These are an agent's pasted instructions and never Dan's words."
+    original = add_turn(env.db, "h:claude:cc-fixture#mixed-pieces", extra=[
+        {"class": "pasted", "text": pasted}])
+    text = WORDS + " ... " + pasted
+    ref = (add_turn(env.db, "h:claude:cc-fixture#relay-of-mixed", cls="relayed",
+                    text="Dan rules: " + WORDS + "\n\n" + pasted)
+           if relayed else original)
+    # C's said-only check must remain independently effective even if the
+    # shared reader merely validates the class of the first quotation piece.
+    def first_piece_reader(db, text, *, source_ref=None, **kwargs):
+        selected = source_ref or original
+        source = db.chunk_by_ref(selected)
+        return QuoteResult(True, ref=selected, doc=source["doc_key"], turn_ts=source["event_ts"],
+                           session=source["session"], class_=source["class"])
+
+    monkeypatch.setattr(claims.quote, "find", first_piece_reader)
+    before = env.repo.head()
+    assert add(env, draft(quotes=[{"ref": ref, "text": text}])) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert "quotation" in data["refused"][0]["reason"]
+    assert "said paragraphs" in data["refused"][0]["reason"]
+    assert env.repo.head() == before
+
+
+def test_ellipsis_across_two_said_paragraphs_still_passes(env):
+    second = "This second paragraph is also Dan's own exact statement."
+    ref = add_turn(env.db, "h:claude:cc-fixture#two-said-pieces",
+                   extra=[{"class": "said", "text": second}])
+    assert add(env, draft(quotes=[{"ref": ref, "text": WORDS + " ... " + second}])) == 0
+
+
 def test_relay_replaced_with_said_original(env):
     ref = add_turn(env.db, "h:claude:cc-fixture#relayed", cls="relayed",
                    text="Dan rules: " + WORDS, at=NOW + timedelta(hours=1))
