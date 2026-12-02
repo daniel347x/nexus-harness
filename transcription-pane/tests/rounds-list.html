@@ -997,6 +997,7 @@
     // most of the pane, the list most of the panel, its ✕ and foot inside, the pill clear below it, a press in the margin closing it. (rounds-map: the same size with no rows.)
     await piece('desktop F',async()=>{
       const root=dd.documentElement,main=dd.querySelector('main'),pane=de('history'),box=n=>n.getBoundingClientRect(),side=main.style.getPropertyValue('--side-width');
+      try{
       if(dpanel.hidden){badge.click();await sleep(60);}
       const fills=async(label,frame,hide,column,wide)=>{
         desk.style.width=frame+'px';root.classList.toggle('hide-sidebar',hide);main.style.setProperty('--side-width','75%');await sleep(40);
@@ -1014,7 +1015,9 @@
       const p=await fills('190 px',828,false,w=>w>=180&&w<=195,.8);
       const at=dd.elementFromPoint(p.left+5,p.top+5);at.dispatchEvent(new dw.PointerEvent('pointerdown',{bubbles:true,composed:true}));await sleep(20);
       check('desktop F: a press in the margin closes it',dpanel.hidden);
+      }finally{
       desk.style.width='';root.classList.remove('hide-sidebar');if(side)main.style.setProperty('--side-width',side);else main.style.removeProperty('--side-width');
+      }
     });
     record('P3.10 pop-up retains focus filter and scroll through a repaint and whole-reader return · existing controls',
       checks.some(c=>c.passed&&c.name.startsWith('desktop C: a press outside the reader'))&&
@@ -1372,6 +1375,8 @@
       const play=de('history-rounds-play');
       if(!play)return {ok:false,evidence:{missing:'#history-rounds-play'}};
       const filter=de('history-rounds-starred');
+      const wasStarred=filter.getAttribute('aria-pressed')==='true';
+      try{
       if(filter.getAttribute('aria-pressed')!=='true'){filter.click();await sleep(80);}
       // A fixture DOM permutation: the list's last row moves to the front. The choice must still come from the ledger.
       if(dlist.lastElementChild&&dlist.children.length>1)dlist.insertBefore(dlist.lastElementChild,dlist.firstChild);
@@ -1393,6 +1398,9 @@
         ev.message===ev.want&&ev.textWhole&&ev.playlist==='rounds'&&ev.upcoming===ev.wantUpcoming&&
         ev.after.marks===0&&ev.after.posts===0&&ev.after.audio===1&&ev.after.overlays===1&&ev.after.filter==='true'&&ev.sortControls===0;
       return {ok,evidence:ev};
+      }finally{
+        if((filter.getAttribute('aria-pressed')==='true')!==wasStarred){filter.click();await sleep(80);}
+      }
     });
 
     await u27check('U27 P9 With nothing unread Play unread opens and writes nothing',async()=>{
@@ -1436,15 +1444,22 @@
 
     await u27check('U27 P9 R1 a held Play unread cannot open after B is chosen',async()=>{
       await addB();
+      const reads=dw.opcMarks.kind('round-reads'),previous={since:deskFixture.u26Reads.since,revision:deskFixture.u26Reads.revision};
+      let release;
+      try{
       deskFixture.u26Reads.since=0;deskFixture.u26Reads.revision='u27-unread';
       await u27reopen(DC.E);
+      // Reloading the same conversation keeps its marks watcher: adopt this row's fixture baseline before the tap.
+      const beforeRefresh={since:reads.since(),unread:dapi.state.rounds?.total??null};
+      await reads.refresh();
       await u27panel();u27close();await sleep(20);
+      await until(()=>dapi.state.rounds?.rounds?.find(e=>e.read===false)?.info.reply.uuid===DR[1].reply.uuid&&!drow('D01 answer'),
+        'the unread outline reply above the resident window');
       const play=de('history-rounds-play');
       if(!play)return {ok:false,evidence:{missing:'#history-rounds-play'}};
       const opens0=u27opens(),posts0=DS.posts.length,marks0=u27posts();
-      let release;deskFixture.hold={calls:0,promise:new Promise(r=>{release=r;})};
-      const ev={};
-      try{
+      deskFixture.hold={calls:0,promise:new Promise(r=>{release=r;})};
+      const ev={setup:{beforeRefresh,since:reads.since(),unread:dapi.state.rounds?.total??null,targetResident:!!drow('D01 answer')}};
         play.click();
         await until(()=>deskFixture.hold.calls===1,'the held Play unread whole text');
         ev.heldNoOpen=u27spec()===null&&u27opens()===opens0;
@@ -1453,10 +1468,14 @@
         release();deskFixture.hold=null;await sleep(250);
         ev.afterB={session:dapi.state.session?.sessionRef||null,opens:u27opens()-opens0,current:!!u27spec(),overlays:u27overlays(),
           flash:u27flashes(),scroll:de('history-viewport').scrollTop===scrollB,marks:u27posts()-marks0,posts:DS.posts.length-posts0};
-      }finally{release();deskFixture.hold=null;}
       const ok=ev.heldNoOpen&&ev.afterB.session==='s2'&&ev.afterB.opens===0&&!ev.afterB.current&&ev.afterB.overlays===0&&
         ev.afterB.flash===0&&ev.afterB.scroll&&ev.afterB.marks===0&&ev.afterB.posts===0;
       return {ok,evidence:ev};
+      }finally{
+        release?.();deskFixture.hold=null;
+        deskFixture.u26Reads.since=previous.since;deskFixture.u26Reads.revision=previous.revision;
+        if(reads.session()===DC.session)await reads.refresh();
+      }
     });
 
     // Leave the fixture's own world behind: one Manager conversation, every round read, no held transport.
