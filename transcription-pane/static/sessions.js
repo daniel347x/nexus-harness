@@ -5323,7 +5323,15 @@
         session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
         (isOpenCode(session) && !!session.managerClaim);
     }
-    function chooseTarget({target,intent}) {
+    function chooseTarget({target,intent,selectionRevision}) {
+      // The deliberate choice reaches the editor in this same click task, before either backend's validation
+      // await: the editor retires the older Manager for new Sends now and records this choice (E1, E6).
+      const intended=isOpenCode(target.session)?{backend:'opencode',sessionId:target.session.id}:
+        ref(target.session.targetRef)?{backend:'claude',targetRef:target.session.targetRef}:null;
+      if(intended && Number.isSafeInteger(selectionRevision)) {
+        clearTimeout(state.targetAction?.timer);state.targetAction=null; // an earlier choice's action never posts after this press
+        targetIntent(selectionRevision,intended);
+      }
       if(isOpenCode(target.session)) {
         // Attachment idles the presenter, not a deliberate Manager choice's existing validation.
         // Validate the mounted session, which need not be the fresh object made by openOpenCode.
@@ -5531,14 +5539,18 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. Other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
+    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. A deliberate choice that finds no Manager, or whose witness changed, is withdrawn through the editor's bridge with its own selectionRevision; other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
     // ]
     async function validateOpenCodeManager(session,generation,{autoTarget=true,intent=null}={}) {
       try {
         const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
         if(generation!==state.generation || state.session!==session || (intent && !selection.current(intent)))return false;
         if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
-        return applyOpenCodeManager(session,data,{autoTarget});
+        const applied=applyOpenCodeManager(session,data,{autoTarget});
+        // A changed witness leaves no target: this press's own choice is withdrawn through the bridge.
+        if(autoTarget && intent && selection.current(intent) && !openCodeManagerTarget(session))
+          targetIntent(selection.snapshot().selectionRevision,null);
+        return applied;
       } catch(e) {
         if(generation===state.generation && state.session===session && (!intent || selection.current(intent))) {
           session.managerError=String(e.message || e).slice(0,200);
@@ -5546,6 +5558,8 @@
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
           // A row that claimed a Manager but did not validate says so; an ordinary bare sid stays plain view-only.
           if(session.managerClaim==='row' || session.manager){disclosure();controls();}
+          // The press's choice found no Manager: withdraw it through the bridge, never leave it pending without end.
+          if(autoTarget && intent && selection.current(intent))targetIntent(selection.snapshot().selectionRevision,null);
         }
         return false;
       }
@@ -7105,6 +7119,11 @@
       }} finally {state.posting=false;}
     }
     function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
+    // The click's synchronous choice through the editor's bridge (E1): the frame's own selectionRevision and the
+    // backend-qualified Manager. An absent bridge changes nothing, and the choice then reaches the editor by presence.
+    function targetIntent(selectionRevision, target) {
+      try { return parentEditor?.opcTargetIntent?.({clientId, selectionRevision, target}) === true; } catch (_) { return false; }
+    }
     // The first direct parent presence carries the target at once (E3): no discovery wait precedes it, and the
     // action's own 13 s timer bounds the wait for its ACK. A delayed action for another conversation posts nothing.
     function postTarget(a) {
@@ -7417,7 +7436,7 @@
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
       $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
-      $('history-target').onclick=()=>useTarget();
+      $('history-target').onclick=()=>{const t=selectionTarget(),intended=isOpenCode(state.session)?(t?{backend:'opencode',sessionId:t.sessionId}:null):(ref(t)?{backend:'claude',targetRef:t}:null);if(intended){selection.begin('manager');targetIntent(selection.snapshot().selectionRevision,intended);}useTarget();};
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
