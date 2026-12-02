@@ -53,7 +53,7 @@ from workflowy_invocation import PassDeadline, pass_deadline
 from .meta import Meta
 from .seats import Seats, health, policy
 from .store import Store
-from .switchboard import Switchboard, actions, commitments, watches
+from .switchboard import Switchboard, actions, commitments, return_actions, watches
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
 # One Workflowy daemon call of a pass, its reconnects and retries included, gets this long: a healthy call takes about a
@@ -200,6 +200,11 @@ class Keeper:
             if now - pending.intent_at < SETTLE_AFTER:
                 continue
             if pending.key.startswith(actions.START_PREFIX):   # a Switchboard start: settled by its socket's sessions
+                said.append(self.switchboard.settle(pending.key))
+                continue
+            if pending.key.startswith("sb:") and return_actions.owned(self.store, pending.key) is not None:
+                # U2's own action keys (contract YTGG90 §6.11): never the Door's message reconciliation — the narrow
+                # skip in the one settler, a live child pending and a dead one settled outside the blocking section.
                 said.append(self.switchboard.settle(pending.key))
                 continue
             receipt = self.seats.door.settle(pending.key, gone=gone)

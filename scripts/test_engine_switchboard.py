@@ -104,8 +104,12 @@ def kinds(store):
 
 def test_the_shipped_rules_file_loads_and_names_only_what_exists():
     rules = R.load()
-    assert set(rules.rules) == {"doorbell", "author_to_worker", "conductor_gone", "context_watchdog"}
+    # U2's additive rules (contract YTGG90 §6.11) joined the shipped file: the return lanes' watch, its armed start
+    # and its clock. Every name still has to exist — the loud refusal is the point of the test.
+    assert set(rules.rules) == {"doorbell", "author_to_worker", "conductor_gone", "context_watchdog",
+                                "return_start", "return_route", "return_clock"}
     assert rules.rules["context_watchdog"].every == 300.0 and rules.rules["conductor_gone"].hold == "landing"
+    assert rules.rules["return_clock"].every == 5.0 and rules.rules["return_route"].do == "route_return"
     assert rules.text("did_not_start", author=A, target=S, check="admission", found="lines 1") == (
         f"{A} ended. I did not start {S}, because admission: lines 1. Nothing else was changed.")
 
@@ -568,7 +572,9 @@ def test_the_context_watchdog_wakes_its_conductor_then_tells_the_manager_at_the_
     assert "has begun no hand-off" in alerts[0][0] and alerts[0][1]["sender"] == "Switchboard"
     sb.step(T0 + 900)                                                     # once each, per tenure
     assert len(adapter.sent) == 1 and len(alerts) == 1
-    assert len(store.events(kinds=["timer.fired"])) == 3
+    # U2's return_clock rule (contract YTGG90 §6.11) journals its own timer.fired ticks; the watchdog's three are its
+    # own, counted by rule.
+    assert len([e for e in store.events(kinds=["timer.fired"]) if e.get("rule") == "context_watchdog"]) == 3
     quiet = opted(context=lambda s: (0.40, 0.70))                         # below its target: nobody is woken
     quiet[0].step(T0 + 300)
     assert quiet[4].sent == [] and quiet[3].delivered == []

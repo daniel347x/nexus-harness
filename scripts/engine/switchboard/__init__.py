@@ -37,7 +37,8 @@ from workflowy_invocation import missed_since, pass_mark
 from ..seats.clock import RETRY_AFTER   # a refused send is tried again after this, as the role clock's are
 from ..store import Store
 from . import actions, checks, commitments, death, digest, mirror
-from . import rules as _rules
+from . import return_actions, return_lanes   # U2's return lanes (contract YTGG90 §6.11): this extends actions.ACTIONS
+from . import rules as _rules                # and checks.CHECKS before the rules file loads, additively
 from . import watches
 from .watches import cause
 
@@ -72,7 +73,7 @@ def ensure(store: Store) -> None:
 #   id=engine-sb@Switchboard,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Switchboard (spec VXED27 §10-§20): verbs watch, commit, then_start, confirm, cancel, resume, status and the switch (on --program opts a program into stage 2; off stops its starts and Conductor wakes, never the Manager's alerts), the same from Python and oc.sh switchboard; step(now) is the keeper's pass after Meta's look: MATCH the journal events since its cursor against the rules (conductor_gone first), the watches (the Manager on duty's, fed by Meta's events; delivered doorbells wake their owner resolved now, mirrored ones record a would-have) and the commitments (author_to_worker: its checks, then the start, or the line that says why, on the author's turn end or when it is armed again), then TIMERS (the context watchdog), the hang check and TELL (reconcile settled wakes, mirror nodes).,
+#   comment=The Switchboard (spec VXED27 §10-§20): verbs watch, commit, then_start, confirm, cancel, resume, status and the switch (on --program opts a program into stage 2; off stops its starts and Conductor wakes, never the Manager's alerts), the same from Python and oc.sh switchboard; step(now) is the keeper's pass after Meta's look: MATCH the journal events since its cursor against the rules (conductor_gone first), the watches (the Manager on duty's, fed by Meta's events; delivered doorbells wake their owner resolved now, mirrored ones record a would-have) and the commitments (author_to_worker: its checks, then the start, or the line that says why, on the author's turn end or when it is armed again; U2's return commitments and watches are consumed by their own registered dispatch, never by these), then TIMERS (the context watchdog, and U2's return_clock case), the hang check and TELL (reconcile settled wakes, mirror nodes); U2's return lanes run as their own part (contract YTGG90 §6.11).,
 # ]
 class Switchboard:
     """The acting module on one store. ``world`` (tests) replaces what it reaches outside the store: Meta's answers
@@ -89,6 +90,7 @@ class Switchboard:
         self.digest = digest.Digest(store, meta)
         self.hang_checked: dict[str, float] = {}
         self.watches = watches.Watches(store, seats, meta)
+        self.returns = return_lanes.ReturnLanes(self)   # U2's return lanes (contract YTGG90 §6.11)
 
     @classmethod
     def open(cls, **kw) -> "Switchboard":
@@ -321,6 +323,7 @@ class Switchboard:
         elif last is not None:                             # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
         part("landings", lambda: self._landings(now))     # held landings whose owner resolves now
+        part("returns", lambda: self._returns(now, events, world))   # U2's return lanes (contract YTGG90 §6.11)
         part("timers", lambda: self._timers(now, world))
         part("hang", lambda: self._hang_check(now, world))
         part("tell", lambda: self._tell(now, world))
@@ -328,7 +331,12 @@ class Switchboard:
 
     def settle(self, key: str) -> str:
         """A start's intent left with no outcome (a lost reply, a crash: the keeper's first step routes
-        ``sb:start_seat:`` keys here): settled by its socket's sessions, then its hand-off finished by the one owner."""
+        ``sb:start_seat:`` keys here): settled by its socket's sessions, then its hand-off finished by the one owner.
+        A U2-owned action's pending key (contract YTGG90 §6.11) is the narrow skip's instead: a live child is pending;
+        a dead one's child is spawned again outside this pass's blocking section, to settle from the receipts, never
+        a re-run."""
+        if return_actions.owned(self.store, key) is not None:
+            return return_actions.settle(self.store, key, alive=self.world.get("alive"))
         said = actions.settle_start(self.store, key, sessions_on=self.world.get("sessions_on"))
         return "; ".join([said, *self._settled_starts(time.time())])
 
@@ -369,6 +377,26 @@ class Switchboard:
             said += self._commitments(e, now, world)
         elif e["kind"] == "commitment.changed" and e.get("state") == "armed":
             said += self._rearmed(e, now, world)
+        route = self.rules.rules.get(return_lanes.RETURN_WATCH_RULE)   # U2's return watches (contract §6.11): consumed
+        if route is not None and e["kind"] in route.when and not (e["kind"] == "seat.ended"   # by their router, never
+                                                                  and e.get("phase") == "waiting"):   # also by doorbell
+            said += self._return_events(e, now, world)
+        return said
+
+    def _return_events(self, e: dict, now: float, world: dict) -> list[str]:
+        """U2's return watches (contract YTGG90 §6.11): one handling claim per established completion episode, each to
+        its own detached routing child. The pass reads only the store; the child gathers the evidence."""
+        said = []
+        for w in watches.live(self.store):
+            if w.get("rule") != return_lanes.RETURN_WATCH_RULE or watches.on_duty(w):
+                continue
+            if not return_lanes.waits_on(w, e):
+                continue
+            try:
+                said += self.returns.event(w, e, now, world)
+            except Exception as error:  # noqa: BLE001 — one watch's failure never stops another's
+                said.append(f"{w.get('program') or w.get('target')}: its return routing failed: "
+                            f"{type(error).__name__}: {' '.join(str(error).split())[:160]}")
         return said
 
     # @beacon[
@@ -452,6 +480,12 @@ class Switchboard:
                 and not watches.on_duty(w)]
         return [s for s in (self._ring_landing(w, now) for w in held) if s]
 
+    def _returns(self, now: float, events: list[dict], world: dict) -> list[str]:
+        """U2's returns part (contract YTGG90 §6.11): the lanes' own pass work — relay targets read in the timer pass,
+        held deliveries re-resolving. Its lines join the report; its per-item issues are named in it."""
+        got = self.returns.step(now, events, world=world) or {}
+        return [*(got.get("did") or []), *(f"⚠️ {e}" for e in (got.get("errors") or []))]
+
     def _ended(self, e: dict) -> dict:
         """text.landed's blanks for one turn end: its socket (else its session), the report's status and heading, and
         how the turn ended."""
@@ -470,7 +504,10 @@ class Switchboard:
         said = []
         for c in commitments.live(self.store):
             if c["state"] == "armed" and c.get("after") == e.get("session"):
-                said += self._fire(c, e, e, now, world)
+                if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind: its own detached start (§6.11)
+                    said += self.returns.fire_start(c, e, e, now, world)
+                else:
+                    said += self._fire(c, e, e, now, world)
         return said
 
     def _rearmed(self, e: dict, now: float, world: dict) -> list[str]:
@@ -484,7 +521,11 @@ class Switchboard:
             return []
         ended = [x for x in self.store.events(kinds=["seat.ended"], since=c["made_at"])
                  if x.get("session") == c.get("after") and x.get("phase") != "waiting" and x["id"] < e["id"]]
-        return self._fire(c, ended[-1], e, now, world) if ended else []
+        if not ended:
+            return []
+        if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind: its own detached start (§6.11)
+            return self.returns.fire_start(c, ended[-1], e, now, world)
+        return self._fire(c, ended[-1], e, now, world)
 
     # @beacon[
     #   id=engine-sb@fire,
@@ -524,9 +565,11 @@ class Switchboard:
     #   id=engine-sb@start_outcome,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one owner of a start's outcome (spec VXED27 §13, §14, §18), whichever path learned it: _fire's own start, or a start settled later by its socket's sessions (a lost reply or a crash: settle, and every pass's _settled_starts, so a settlement the pass after it missed is still finished). Done: the hand-off, once (_handoff). Failed (a start proved not to have happened): the commitment failed and its Conductor woken naming the start, the failed-start disposition. Unknown: nothing yet, never a second start.,
+    #   comment=The one owner of a start's outcome (spec VXED27 §13, §14, §18), whichever path learned it: _fire's own start, or a start settled later by its socket's sessions (a lost reply or a crash: settle, and every pass's _settled_starts, so a settlement the pass after it missed is still finished). Done: the hand-off, once (_handoff). Failed (a start proved not to have happened): the commitment failed and its Conductor woken naming the start, the failed-start disposition. Unknown: nothing yet, never a second start. U2's return commitments are the one dispatcher's own U2 kind (contract YTGG90 §6.11): their done opens the next return watch and queues the factual line, never the default doorbell.,
     # ]
     def _start_outcome(self, c: dict, action: dict, event, now: float) -> list[str]:
+        if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind of the one settlement dispatcher (§6.11)
+            return self.returns.start_outcome(c, action, event, now)
         if action["state"] in ("intended", "would"):   # its outcome unknown: settled by the socket's sessions
             return [f"{c['label']}: its start's outcome is unknown; its socket's sessions settle it"]
         if action["state"] == "done":
@@ -714,7 +757,7 @@ class Switchboard:
     #   id=engine-sb@timers,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=TIMERS (spec VXED27 §15 step 4, §18): each rule with an every that came due journals timer.fired (only while some program is opted in and on) and runs its checks for each live Conductor of such a program: the context watchdog wakes a Conductor past its own profile's hand-off target with no hand-off begun once (text.hand_off_now), and at the second consecutive firing in the same tenure tells the Manager on duty once, classed by the delivery table. Its numbers are the profile's; no model in it.,
+    #   comment=TIMERS (spec VXED27 §15 step 4, §18): each rule with an every that came due journals timer.fired (only while some program is opted in and on) and runs its checks for each live Conductor of such a program: the context watchdog wakes a Conductor past its own profile's hand-off target with no hand-off begun once (text.hand_off_now), and at the second consecutive firing in the same tenure tells the Manager on duty once, classed by the delivery table. U2's return_clock rule is its own explicit case (contract YTGG90 §6.8, §6.11): its due stored items, no due item meaning no action child. Its numbers are the profile's; no model in it.,
     # ]
     def _timers(self, now: float, world: dict) -> list[str]:
         said = []
@@ -729,7 +772,10 @@ class Switchboard:
             fired = self.store.event("sb", "timer.fired", at=now, subject=rule.name, rule=rule.name, programs=programs)
             for p in programs:
                 try:
-                    said += self._watchdog(rule, p, fired, now, world)
+                    if rule.name in return_lanes.RETURN_TIMER_RULES:   # U2's clock: its own case (contract §6.8)
+                        said += self.returns.clock(rule, p, fired, now, world)
+                    else:
+                        said += self._watchdog(rule, p, fired, now, world)
                 except Exception as error:  # noqa: BLE001 — one program's failure never stops another's
                     said.append(f"{p}: {rule.name}: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
         return said
@@ -876,7 +922,7 @@ class Switchboard:
 #   id=engine-sb@owned_watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Stage 2's "has open watches counts as working" on both runtimes (spec VXED27 §18, §22 item 5): how many open delivered watches of a program opted in and switched on a session owns now (session:‹id›, or conductor:[ap:P] while it is P's current Conductor in Meta's index; a commitment's own watch only while that commitment is armed; never the Manager on duty's rows nor a waiter's mirrored row). Read inside TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase), so a session owning one reads exactly as one holding a background wait. 0 when there is no store or it cannot be read: a watch nobody can confirm never hides a stop.,
+#   comment=Stage 2's "has open watches counts as working" on both runtimes (spec VXED27 §18, §22 item 5): how many open delivered watches of a program opted in and switched on a session owns now (session:‹id›, or conductor:[ap:P] while it is P's current Conductor in Meta's index; a commitment's own watch only while that commitment is armed; U2's open return watches count as owned work themselves, contract YTGG90 §6.11; never the Manager on duty's rows nor a waiter's mirrored row). Read inside TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase), so a session owning one reads exactly as one holding a background wait. 0 when there is no store or it cannot be read: a watch nobody can confirm never hides a stop.,
 # ]
 def owned_watches(session: str | None, *, store: Store | None = None, meta=None) -> int:
     """How many open stage-2 watches ``session`` owns now (see the beacon); reads only, never raises. ``store`` and
@@ -904,8 +950,9 @@ def owned_watches(session: str | None, *, store: Store | None = None, meta=None)
                 off, opted = switch.get(core or "", (0, 0))
                 if not opted or off or (switch.get("*") or (0, 0))[0]:
                     continue
-                if r["rule"] not in (None, "doorbell") and r["id"] not in armed:
-                    continue
+                if r["rule"] not in (None, "doorbell", return_lanes.RETURN_WATCH_RULE) and r["id"] not in armed:
+                    continue   # a custom-rule row only while an armed commitment references it; U2's open return
+                               # watches count as owned work themselves (contract YTGG90 §6.11)
                 if r["owner"].startswith("conductor:"):
                     if core not in conductors:
                         from ..meta import Meta

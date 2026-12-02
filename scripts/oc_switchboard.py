@@ -6,6 +6,7 @@
     oc.sh switchboard confirm N · cancel N --why "…" · resume N --ruling "[ap:DECISION]"
     oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
     oc.sh switchboard off --why "…" [--program P] · on --why "…" [--program P]
+    oc.sh switchboard return-action --id ACTION_ID   # U2's detached action child (internal)
 
 ``on --program P`` opts one program into stage 2 (spec [ap:VXED27] §18): its watches are delivered (the owner is woken
 when the watched session ends) and its commitments fire (``--then-start`` on ``oc_seat.sh quick · dispatch · fork``,
@@ -92,7 +93,15 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--why", required=True)
         p.add_argument("--program")
+    r = sub.add_parser("return-action")
+    r.add_argument("--id", required=True, help="the already-intended action row's id")
     a = ap.parse_args(argv)
+
+    if a.verb == "return-action":
+        # U2's detached action child (contract YTGG90 §6.11): its own already-intended action, nothing else from argv.
+        from engine.switchboard import return_actions
+        print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
+        return 0
 
     from engine.switchboard import Switchboard, SwitchboardError
     sb = Switchboard.open()

@@ -55,5 +55,36 @@ text = "From the Switchboard, not Dan: ‹what› in ‹program› and no Conduc
 [text.hand_off_now]
 text = "From the context watchdog, not Dan: you are at ‹percent›% of your window; your hand-off target is ‹target›%. Hand off now."
 
+[rule.return_start]                  # U2 (contract YTGG90 §6.11): a return's armed then start; its own checks, then its
+                                     # start only by its detached run_return_start child — never a synchronous start
+when    = ["seat.ended"]
+needs   = "commitment"
+require = ["prepared_target_ready", "socket_never_started", "no_manager_steer_since", "admission", "within_cap"]
+do      = "run_return_start"
+on_fail = "wake_owner"
+fail_text = "return_did_not_start"
+tell    = "digest"
+text    = "return_started_for_you"
+
+[rule.return_route]                  # U2 (contract YTGG90 §6.11): an adopted return watch on one target; its router
+                                     # consumes it, never the ordinary doorbell (a U2 row keeps its custody in its
+                                     # own body, never a landing)
+when    = ["seat.ended", "leg.changed", "conductor.seated", "action.done"]
+watch   = true
+do      = "route_return"
+
+[rule.return_clock]                  # U2 (contract YTGG90 §6.8, §6.11): the scheduled clock starts; its own explicit
+                                     # timer case, no due item meaning no action child
+when    = ["timer.fired"]
+every   = "5s"
+require = ["return_clock_due"]
+do      = "route_return"
+
+[text.return_started_for_you]
+text = "‹time› ‹author› landed and I started ‹target› on ‹agent›, as the return rule arranged (‹commitment›)."
+
+[text.return_did_not_start]
+text = "‹author› returned. I did not start ‹target›, because ‹check›: ‹found›. Nothing else was changed."
+
 [text.hang]
 text = "‹who› has been busy with no activity for ‹minutes› minutes (‹why›): perhaps hung. Nothing was changed."
