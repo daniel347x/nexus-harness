@@ -757,7 +757,7 @@ def _carried(items) -> list[dict]:
 #   id=opc-memory@hit_json,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds the complete §2.1 JSON hit object from a joined index row, filling unset fields with the level's defaults and computing date, age, effective level and claim staleness.,
+#   comment=Builds the complete §2.1 JSON hit object with date, age, ranks and refs; preserves computed effective levels and never promotes a claim merely because its file declares quotations.,
 # ]
 def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     """The JSON hit object §2.1 locks: every key present, unset values null."""

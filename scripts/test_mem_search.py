@@ -13,8 +13,9 @@ CFG = {"rrf_k": 60, "list_depth": 50, "top": 8, "time_floor": 0.35,
 
 
 @pytest.fixture()
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
     index = store.open_index(tmp_path / "index.sqlite3", cfg=CFG)
+    monkeypatch.setattr(search.vectors, "source", lambda *args, **kwargs: None)
     yield index
     index.close()
 
@@ -205,11 +206,38 @@ def test_transient_keyword_phrases_and_stream_age():
     assert "0 d ago" in header and "no date per line" in header
 
 
-def test_embed_dispatch_logs_returned_costs(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("counts", [{"chunks": 3, "tokens": 120, "dollars": 0.001}, {"chunks": 3}])
+def test_embed_dispatch_logs_returned_costs(tmp_path, monkeypatch, capsys, counts):
     cfg = {**CFG, "index_path": str(tmp_path / "index.sqlite3"), "state_dir": str(tmp_path / "state")}
     monkeypatch.setattr(oc_mem.config, "load", lambda: cfg)
-    monkeypatch.setattr(oc_mem, "lazy", lambda module, name: (
-        lambda args, cfg: {"chunks": 3, "tokens": 120, "dollars": 0.001}))
+    monkeypatch.setattr(oc_mem, "lazy", lambda module, name: (lambda args, cfg: counts))
     assert oc_mem.main(["embed", "--levels", "1"]) == 0
     record = json.loads((tmp_path / "state/ingest.log").read_text())
-    assert record["tokens"] == 120 and record["dollars"] == 0.001 and record["counts"]["chunks"] == 3
+    assert record["tokens"] == counts.get("tokens", 0) and record["dollars"] == counts.get("dollars", 0)
+    assert record["counts"]["chunks"] == 3
+
+
+def test_exact_quotation_leads_repeated_partial_matches(db):
+    original = add(db, "h:original#turn", "No shadow. Just bring it live.", session="Manager-Session-351")
+    for n in range(6):
+        add(db, f"h:copy{n}#turn", "Just bring it live. These are repeated earlier words.", age=2)
+    edges.copy_of(db)
+    answer = search.search(db, search.Query("No shadow. Just bring it live.", levels=[1],
+                                           no_vectors=True, now_ms=NOW))
+    assert answer.levels["1"][0]["ref"] == original["ref"]
+    assert answer.levels["1"][0]["score"] < answer.levels["1"][1]["score"]
+
+
+def test_program_bar_passes_yaml_text_and_preserves_default(tmp_path, monkeypatch):
+    import sys
+    nexus = tmp_path / "nexus"
+    (nexus / "memory").mkdir(parents=True)
+    yaml_text = 'default: {bar: [1, 2]}\nprograms: {"[ap:TEST]": {bar: [1]}}\n'
+    (nexus / "memory/desk-modes.yaml").write_text(yaml_text)
+    def read_modes(value):
+        assert isinstance(value, str) and value == yaml_text
+        return {"default": {"bar": [1, 2]}, "programs": {"[ap:TEST]": {"bar": [1]}}}
+    monkeypatch.setitem(sys.modules, "memory.formats", SimpleNamespace(read_modes=read_modes))
+    assert search.program_bar({"nexus_data": str(nexus)}, "[ap:TEST]") == [1]
+    assert search.program_bar({"nexus_data": str(nexus)}, "[ap:OTHER]") == [1, 2]
+    assert search.program_bar({"nexus_data": str(tmp_path / "absent")}, "[ap:TEST]") == [1, 2]

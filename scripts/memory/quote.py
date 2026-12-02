@@ -32,7 +32,7 @@ _CHAR_MAP = str.maketrans({
 })
 _ELLIPSIS_SPLIT = re.compile(r"\[\.\.\.\]|\.{3}")
 _BLOCKQUOTE = re.compile(r"^\s*(?:>\s?)+")
-_LIST_MARKER = re.compile(r"^\s*(?:[-+*•]|\d{1,3}[.)])\s+")
+_LIST_MARKER = re.compile(r"^\s*(?:[-+*•]|\d+[.)])\s+")
 _OPEN_UNDERSCORE = re.compile(r"(?<![\w])_+")
 _CLOSE_UNDERSCORE = re.compile(r"_+(?![\w])")
 _EDGE_STARS = re.compile(r"(?<!\w)\*+|\*+(?!\w)")

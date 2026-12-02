@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory import labels, vectors
+from memory.quote import normalize
 from memory.store import JOINED, chunk_by_ref, get_meta, row_dict
 
 NY = ZoneInfo("America/New_York")
@@ -135,7 +136,7 @@ def program_bar(cfg, program) -> list[int]:
     """S is optional at load time. Missing desk-modes.yaml means the default bar."""
     try:
         from memory.formats import read_modes
-        modes = read_modes(Path(cfg["nexus_data"]) / "memory/desk-modes.yaml")
+        modes = read_modes((Path(cfg["nexus_data"]) / "memory/desk-modes.yaml").read_text(encoding="utf-8"))
         selected = (modes.get("programs") or {}).get(program, modes.get("default") or {})
         return selected.get("bar", [1, 2])
     except (ImportError, AttributeError, OSError, ValueError, TypeError):
@@ -284,7 +285,7 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Searches each requested authority level by quoted FTS terms and optional meaning lists, fuses with protected winners, collapses copies, applies recency and follows evidence edges; live Manager turns remain transient and every result is labelled.,
+#   comment=Searches each authority level with protected RRF winners, copy collapse, recency and evidence climbs; exact normalized full-question matches lead their block by the Conductor's acceptance ruling, and live turns remain transient with labelled results.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Keyword search works even when piece B, its provider, or the live host is absent."""
@@ -388,12 +389,14 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
                     if passes(hit, query, cfg, now_ms):
                         collapsed[hit["ref"]] = hit
     blocks, headers, details = {}, {}, {}
+    exact_question = normalize(query.question)
     for level in levels:
         candidates = [h for h in collapsed.values() if h["level"] == level]
         def ordering(hit):
             state = (0 if hit.get("state") in (None, "active") and not hit["stale"] else
                      1 if hit["stale"] else 2) if level == 4 else 0
-            return state, -hit["score"], -hit["event_ts"], hit["ref"]
+            exact = bool(exact_question and exact_question in normalize(hit["text"]))
+            return not exact, state, -hit["score"], -hit["event_ts"], hit["ref"]
         candidates.sort(key=ordering)
         selected = candidates[:top]
         for winner in (h for h in candidates if h["protected"] and h not in selected):

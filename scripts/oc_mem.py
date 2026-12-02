@@ -474,7 +474,7 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Parses every oc.sh mem read and write subcommand, runs the local index and L1 ingest, and lazily dispatches later pieces through the documented args and cfg convention without requiring them for keyword search.,
+#   comment=Parses every oc.sh mem subcommand, runs the local index and L1 ingest, lazily dispatches later pieces through args and cfg without requiring them for keyword search, and records embed handlers' returned token and cost counts.,
 # ]
 def main(argv=None):
     ap = build_parser()
@@ -511,8 +511,8 @@ def main(argv=None):
                     result = returned or 0
             append_log(Path(cfg["state_dir"]), {"at": int(time.time() * 1000), "command": "embed",
                 "levels": args.levels, "counts": details, "seconds": round(time.monotonic() - started, 3),
-                "exit_code": result, "tokens": details.get("tokens", 0 if fn is None else None),
-                "dollars": details.get("dollars", 0 if fn is None else None)})
+                "exit_code": result, "tokens": details.get("tokens", 0),
+                "dollars": details.get("dollars", 0)})
             return result
         if args.command in ("claim", "claims"):
             action = getattr(args, args.command + "_command")

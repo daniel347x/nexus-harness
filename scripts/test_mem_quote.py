@@ -33,6 +33,7 @@ def test_normalize_quotes_dashes_marks_whitespace_and_case():
     assert quote.normalize("“Hello” — ‘world’…") == '"hello" - \'world\'...'
     assert quote.normalize("a  **bold** _italic_ `code` ~~gone~~\tb") == "a bold italic code gone b"
     assert quote.normalize("> **User says:** hi\n- one\n2) two") == "user says: hi one two"
+    assert quote.normalize("1234. **A numbered list item**") == "a numbered list item"
     assert quote.normalize("Dan RULES") == "dan rules"
     assert quote.normalize("ﬁx – the − line ‒ here") == "fix - the - line - here"
     assert quote.normalize("  \t\n ") == ""
