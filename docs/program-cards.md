@@ -20,7 +20,7 @@ Rewrites increment `rev N · ‹why›`. No owner/role gate is imposed in the mo
 high confidence is a judgement the role makes. Result and Owed belong to the
 Conductor at every stop, or the Manager on Dan's word.
 
-The note's exact order and grammar (Progress, Result, Reports and Owed absent until first written):
+The note's exact order and grammar (Progress, Result, Seal, Reports and Owed absent until first written):
 
 ```markdown
 **Purpose** · YYYY-MM-DD HH:MM · writer[ · rev N · why]
@@ -36,6 +36,10 @@ One paragraph, two at most.
 What came out and what it means for Dan.
 
 HTML report → ‹name› · [ap:‹ID›] · ‹address›
+
+**Seal** · YYYY-MM-DD HH:MM · writer · requested
+
+Why the program asks the Manager to seal it, in a line.
 
 **Reports** · YYYY-MM-DD HH:MM · oc.sh html
 
@@ -78,6 +82,14 @@ leaves the Result's stamp) or `HTML report: none — ‹why›`. An older reader
 loaded this module before Reports existed) reads the block as the last lines of the Result's
 text, which is harmless: that is why the part sits between Result and Owed.
 
+Seal is the program's typed request that the Manager seal it (R8 of [ap:R8L9XH]), written by
+`oc.sh card --seal-request "‹why›"` (one line under the shared limits; `none` withdraws it) and
+never as an Owed line: Owed keeps the program's enduring obligations, and no code reads a seal
+request out of Owed prose. A seal fulfils the request by derivation (Program Core's
+`engine.meta.rules.lifecycle`: sealed now, or a seal recorded at or after the request), so nothing
+is written at or after the seal and an archived card reads right too. It sits after Result for
+the same reason Reports does: a reader older than it reads it as the Result's last lines.
+
 Instead of `none`, Owed contains `- Dan: …` / `- Manager: …` lines. A writer warns
 above **700** characters and refuses above **1,400**, per supplied part. Reading
 never rejects a long/informal hand edit for that reason. Short paragraphs are
@@ -113,6 +125,8 @@ card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001', state='done',
                          report='[ap:K7M2QF]')  # or no_report='why this stop has none'
 card = await cards.write(wf, '[ap:ABC123]', by='oc.sh html',  # the HTML report door only
                          report_add={'id': 'K7M2QF', 'name': '…', 'since': '18:02'})  # address='…' once landed
+card = await cards.write(wf, '[ap:ABC123]', by='Conductor -004',
+                         seal_request='done and nothing owed: please seal')  # 'none' withdraws it
 
 cached = cards.load('ABC123')  # local only, deep copy or None
 selected = cards.all(['ABC123', 'DEF456'])  # core -> card; local only
@@ -120,7 +134,9 @@ card = await cards.sync(wf, '[ap:ABC123]', source='fresh')  # a single open
 card = await cards.sync(wf, '[ap:ABC123]')  # starred --sync
 cards.resume('ABC123')  # accepted resume/relaunch; local only, absent card: no-op
 cards.resume('ABC123', halted_only=True)  # confirmed Conductor steer; current halt checked under the same lock
-key, reason = group(card, live=True, quiet_since=None, sealed=False, mark=None)
+from engine.meta import rules  # Program Core: the lifecycle is its one reading
+life = rules.lifecycle(oc_seal_ledger.read().get('ABC123'), request=(card or {}).get('seal_request'))
+key, reason = group(card, live=True, quiet_since=None, sealed=life, mark=None)
 ```
 
 `wf` is the existing async Workflowy client (`call`, `read_note`), not a second
@@ -170,6 +186,7 @@ neither and may carry either. It ships `False` and is switched on by one line at
  purpose: {text, at, by, rev},
  progress: {text, at, by} | null,
  result: {text, at, by, state: done|halted|running} | null,
+ seal_request: {why, at, by} | null,
   reports: {items: [{id, name, address, created_at?} | {id, name, since, created_at?} | {earlier: N} | {text}], at, by} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
@@ -230,6 +247,10 @@ no polling, process management, liveness probe or independent timeout.
 `group(card, *, live, quiet_since, sealed, mark) -> (group, reason)`.
 Stable keys, in display order: **needs_you · running · forgettable · unjudged**.
 Titles: **Needs you · Running · Finished and forgettable · Not yet judged**.
+`sealed` is the program's lifecycle, Program Core's one reading (`engine.meta.rules.lifecycle`
+over the seal index line and the card's Seal part); a bare outcome (`completed`, `stopped`, None)
+still reads, with no request. The card's current Result is Program Core's `result_now` (a resume
+after it supersedes it), never a copy here.
 
 No card and a synced quick `done` without a Result (unless resumed after that
 done observation) fall back to unjudged after applicable Owed/Keep/seal rules.
@@ -245,15 +266,17 @@ program missing its Result can still owe Dan something. Otherwise, in order:
 2. Current Result halted: needs_you (with the observed halt question, if any).
 3. Owed has items: needs_you, even after a seal.
 4. Mark keep: needs_you / kept.
-5. Done with explicit Owed none, or a completed seal: forgettable.
+5. Done with explicit Owed none, or a completed seal: forgettable. Done with Owed none
+   while its Seal request waits for a seal reads **forgettable / done; seal requested**:
+   the seal is the Manager's act (or Dan's 🔒 press), never Dan's obligation.
 6. Current Result `running`: **running** (current progress, not a stop). Owed,
    Keep and a completed seal still outrank it. A Result older than `resumed_at`
    is still step 1. Like no current Result, it becomes needs_you / stuck once
    the program is quiet past the grace.
 7. Otherwise unjudged.
 
-Liveness cannot overrule a current done/halted Result. `sealed` means a
-**completed** seal read from the existing local seal ledger. A seal does not
+Liveness cannot overrule a current done/halted Result. A completed seal is the
+lifecycle's outcome over the local seal ledger's line. A seal does not
 short-circuit the no-current-Result/resume rule, Owed, halt or Keep. Progress
 never changes the group.
 
@@ -322,7 +345,7 @@ seals. The popup reads on the existing sidebar's ten-second cycle.
 ## Locked CLI (implemented by piece B)
 
 ```text
-oc.sh card "[ap:ROOT]" [--progress T] [--purpose T | --result T [--report "[ap:ID]" | --no-report WHY] [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
+oc.sh card "[ap:ROOT]" [--progress T] [--seal-request WHY|none] [--purpose T | --result T [--report "[ap:ID]" | --no-report WHY] [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
 oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
 ```
 
@@ -338,6 +361,8 @@ yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
 or beside another part, and reports an unchanged line without rewriting it.
 A done Result supplies the opening-sentence fallback itself unless that call
 includes `--progress`; an authored `100% · done — ‹one sentence›` wins.
+`--seal-request "‹why›"` writes the Seal part, the program's typed request that the Manager
+seal it, alone or beside another part (`none` withdraws it); it is never an Owed line.
 `--report "[ap:ID]"` or `--no-report "‹why›"` (one of them, only with `--result`) ends the
 Result with its HTML report's line; with the done rule on, a done Result with neither is
 refused (exit 1, nothing written) with the teaching message.

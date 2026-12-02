@@ -111,6 +111,50 @@ def test_sealed_now_reads_the_state_not_the_pointer():
     assert run('AAA001', quick_root(seal='[ap:REOPEN]'))[0] == 'open'
 
 
+def test_sealed_now_is_program_cores_lifecycle_over_the_index_and_the_pointers_note():
+    """R8 (e) of [ap:R8L9XH]: sealed_now decides through Program Core's lifecycle, never a rule of its own: an index
+    line says sealed with no read; with no line, the note the root pointer names (by AP-ID or by UUID) is read once,
+    and its state sealed reads sealed, its finalized outcome kept and the missing line a problem (a seal to finish)."""
+    from engine.meta import rules
+    uuid = '0f0e0d0c-0b0a-0908-0706-050403020100'
+    stopped = '```yaml\nprogram_seal:\n  state: sealed\n  finalized:\n    outcome: stopped\n```'
+    wf, reads = Cache({uuid: ('s', stopped, None, False)}), []
+
+    async def read_note(handle):
+        reads.append(handle)
+        return await wf.read_note(handle)
+    assert asyncio.run(st.sealed_now('BBB001', quick_root(seal=uuid), read_note))[0] == 'sealed' and reads == [uuid]
+    life = rules.lifecycle(None, uuid, pointer_seal={'state': 'sealed', 'finalized': {'outcome': 'stopped'}})
+    assert (life['sealed'], life['seal']) == ('stopped', uuid) and 'a seal to finish' in life['problems'][0]
+    assert rules.lifecycle(None, uuid, pointer_seal={'state': 'reopened'}) == {
+        'sealed': None, 'seal': None, 'sealed_at': None, 'seal_requested': None, 'problems': []}
+    oc_seal_ledger.append('BBB001', 1, '[ap:SEAL02]', 'oc_seal')               # an index line decides: no read
+    reads.clear()
+    assert asyncio.run(st.sealed_now('BBB001', quick_root(seal=uuid), read_note)) == (
+        'sealed', 'sealed completed in the seal index ([ap:SEAL02])') and reads == []
+
+
+def test_the_scan_words_and_accepts_read_program_cores_one_reading():
+    """R8 (e) of [ap:R8L9XH]: the card's verdict, the status word, the record's finished flag and accepts are Program
+    Core's readings (card_verdict, program_status, auto_outcome) in the scan's words, never a copy: a done card owing
+    nothing but a typed seal request is accepted; a resume supersedes its Result; a seeded quick program is running
+    (Stopped midway once known not live)."""
+    from engine.meta import rules
+    card = {'result': {'state': 'done', 'at': 10}, 'owed': {'items': []},
+            'seal_request': {'by': 'Conductor -001', 'at': 11, 'why': 'finished'}}
+    wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
+    row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': card}, latest={}))[0]
+    assert (row['status'], row['accepts']) == ('Finished', True)
+    assert rules.auto_outcome(rules.card_records(card)) == 'completed'
+    assert st.card_verdict(card) == rules.card_verdict(rules.card_records(card)) == 'done'
+    resumed = {**card, 'resumed_at': 20}
+    assert st.card_verdict(resumed) is None and rules.result_now(rules.card_records(resumed)) is None
+    assert not st.record_finished({'kind': 'full'}, resumed) and st.record_finished({'kind': 'full'}, card)
+    seeded = st.parse_root(quick_root('seeded'))
+    assert rules.program_status(None, open_work=False, quick_state='seeded') == 'running'
+    assert (st.status_word(seeded, None, False), st.status_word(seeded, None, None)) == ('Stopped midway', 'Running')
+
+
 def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
     wf = Cache({'[ap:INSIDE]': ('i', quick_root('halted'), 'SESS250', True),
                 '[ap:OUTSDE]': ('o', quick_root(), 'SESS300', False),

@@ -11,8 +11,8 @@ The authority table (§4), and the function that decides each row:
 | a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
 | its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
-| its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer, and the 📇 card's typed seal request, fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
-| its status and activity | sealed from the lifecycle; running while a leg is open or a member busy; halted or done from the card's current Result, else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]) | ``program_status``, ``program_activity`` |
+| its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
+| its status and activity | sealed from the lifecycle; running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``, its stamped Conductor's tenure, a Conductor title | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
@@ -1021,8 +1021,9 @@ def quick_records(root_note: str | None) -> dict | None:
 
 def card_records(card: dict | None) -> dict | None:
     """The 📇 card's Result part as a ring reads it: ``{state, at, text, owed, resumed_at, seal_request}`` (``owed`` its
-    Owed items; ``seal_request`` its typed request that the Manager seal it, ``{by, at, why}``, R8: never an Owed line);
-    None when the card holds no Result. Whether it is stale (older than a resume or a watch) is the reader's question."""
+    Owed items; ``seal_request`` its typed request that the Manager seal it, the card's Seal part ``{by, at, why}``, R8:
+    never an Owed line); None when the card holds no Result. Whether it is stale (older than a resume or a watch) is
+    the reader's question (``result_now``)."""
     result = card.get("result") if isinstance(card, dict) else None
     if not isinstance(result, dict):
         return None
@@ -1037,54 +1038,99 @@ def card_records(card: dict | None) -> dict | None:
 # ------------------------------------------------------------------------------ a program's lifecycle (R8), its status
 
 def seal_pointer(root_note: str | None) -> str | None:
-    """The root's ``program_interface.seal`` pointer (``[ap:…]``), the root note unescaped first; None when unset."""
+    """The root's ``program_interface.seal`` pointer, the root note unescaped first: ``[ap:…]`` when it names an
+    AP-ID, else the handle as written (a seal note with no AP-ID is pointed at by its UUID); None when unset."""
     from oc_common import registry_from_note
     interface, _ = registry_from_note(html.unescape(root_note or ""), history=False)
-    return _ap_in((interface or {}).get("seal")) if interface else None
+    value = (interface or {}).get("seal") if interface else None
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    return _ap_in(value) or ((value.strip() or None) if isinstance(value, str) else None)
 
 
 # @beacon[
 #   id=engine-meta@lifecycle,
 #   slice_labels=opc-engine,opc-history,
 #   kind=ast,
-#   comment=A program's lifecycle, the one reading (R8 of R8L9XH): sealed (completed or stopped; None while unsealed) from the Program Seal record, the Library's seal index line (oc_seal_ledger.outcome: a reopen unseals; no outcome is completed), with its seal note and time; the card's typed seal request read as seal_requested, fulfilled by derivation (sealed now, or a seal recorded since the request), never written at or after the seal; a root pointer the index lacks is a problem (a seal to finish), never a pick. Never a word of Owed prose.,
+#   comment=A program's lifecycle, the one reading (R8 of R8L9XH) that the seal's acting readers decide through too (oc_seal_status.sealed_now, program_cards.group): sealed (completed or stopped; None while unsealed) from the Program Seal record, the Library's seal index line (oc_seal_ledger.outcome: a reopen unseals; no outcome is completed), with its seal note and time; with no index line, the note the root pointer names when the caller read it (its program_seal state sealed reads sealed, outcome from finalized, the missing line a problem: a seal to finish); a pointer read by no one is a problem, never a pick. The card's typed seal request (its Seal part) reads as seal_requested, fulfilled by derivation (sealed now, or a seal recorded since the request), never written at or after the seal. Never a word of Owed prose.,
 # ]
-def lifecycle(line: dict | None, pointer: str | None = None, request: dict | None = None) -> dict:
+def lifecycle(line: dict | None, pointer: str | None = None, request: dict | None = None, *,
+              pointer_seal: dict | None = None) -> dict:
     """→ ``{sealed, seal, sealed_at, seal_requested, problems}``. ``line``: the program's latest seal index line
     (``oc_seal_ledger.latest()``, a reopen line included); ``pointer``: the root's ``program_interface.seal``;
-    ``request``: the 📇 card's typed seal request (``{by, at, why}``)."""
+    ``request``: the 📇 card's typed seal request (``{by, at, why}``, its Seal part); ``pointer_seal``: the
+    ``program_seal`` block of the note the pointer names, when the caller read it (``{}`` for a note without one).
+    The index line decides whenever there is one; only a pointer the index lacks defers to its note."""
     import oc_seal_ledger
     sealed = oc_seal_ledger.outcome(line)
     at = float(line["sealed_at"]) / 1000 if line and line.get("sealed_at") else None
+    seal = (line or {}).get("seal")
     problems = []
     if pointer and not line:
-        problems.append(f"the root points at seal {pointer}, but the seal index has no line for it: a seal to finish "
-                        "(oc.sh seal), never read as sealed or open")
+        if isinstance(pointer_seal, dict) and pointer_seal.get("state") == "sealed":
+            finalized = pointer_seal.get("finalized") if isinstance(pointer_seal.get("finalized"), dict) else {}
+            sealed, seal = ("stopped" if finalized.get("outcome") == "stopped" else "completed"), pointer
+            problems.append(f"the root points at seal {pointer}, which says sealed, but the seal index has no line "
+                            "for it: a seal to finish (oc.sh seal)")
+        elif pointer_seal is None:
+            problems.append(f"the root points at seal {pointer}, but the seal index has no line for it: a seal to "
+                            "finish (oc.sh seal), never read as sealed or open")
     asked = None
     if isinstance(request, dict) and request.get("at"):
         asked = {"by": request.get("by"), "at": request["at"], "why": request.get("why"),
                  "fulfilled": bool(sealed) or bool(at is not None and at >= float(request["at"]))}
-    return {"sealed": sealed, "seal": (line or {}).get("seal") if sealed else None,
+    return {"sealed": sealed, "seal": seal if sealed else None,
             "sealed_at": at if sealed else None, "seal_requested": asked, "problems": problems}
+
+
+# @beacon[
+#   id=engine-meta@result_now,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The 📇 card's current Result, the one rule every card reader decides through (card_verdict, program_status, program_cards.group, display_card and the resume stamp, oc_seal_status's scan words, the seal's outcome): its state (done, halted or running) unless a resume after it supersedes it; None with no Result. Over card_records' reading.,
+# ]
+def result_now(card: dict | None) -> str | None:
+    """done · halted · running from the card's Result (``card_records``' reading), unless a resume after it supersedes
+    it (``resumed_at`` later than the Result's ``at``); None when there is no Result or it is superseded."""
+    if not isinstance(card, dict) or card.get("state") not in ("done", "halted", "running"):
+        return None
+    resumed = card.get("resumed_at")
+    return None if resumed is not None and (card.get("at") or 0) < resumed else card["state"]
+
+
+def card_verdict(card: dict | None) -> str | None:
+    """The card's verdict: done or halted from its current Result (``result_now``); None otherwise (no Result, a
+    superseded one, or a running Result, which is progress, not a stop). ``card``: ``card_records``' reading."""
+    state = result_now(card)
+    return state if state in ("done", "halted") else None
+
+
+def auto_outcome(card: dict | None) -> str:
+    """The seal's outcome when no one names one (an App press, ``--outcome auto``): completed when the card's current
+    Result says done and it owes nothing, else stopped. A typed seal request is not owed (R8), so a done card whose only
+    open item is that request records completed. ``card``: ``card_records``' reading."""
+    return "completed" if card_verdict(card) == "done" and not (card or {}).get("owed") else "stopped"
 
 
 # @beacon[
 #   id=engine-meta@program_status,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M): sealed from its lifecycle (liveness after a seal is moot); running while a leg is open or a member is busy; halted or done from the 📇 card's current Result (a resume after it supersedes it), else the root's quick_state; UNKNOWN otherwise.,
+#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M), the one status reading oc_seal_status's words (status_word, record_finished) and the seal's outcome decide through: sealed from its lifecycle (liveness after a seal is moot); running while a leg is open or a member is busy; halted or done from the 📇 card's verdict (card_verdict: its current Result), else the root's quick_state (seeded reads running); UNKNOWN otherwise.,
 # ]
 def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | None = None,
                    quick_state: str | None = None) -> str:
-    """sealed · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the root's."""
+    """sealed · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the root's
+    (``seeded``, a quick program whose worker has not started, reads running)."""
     if (lifecycle_ or {}).get("sealed"):
         return "sealed"
     if open_work:
         return "running"
-    from oc_seal_status import card_verdict      # the card's current verdict, one rule (its owner until R8 e)
-    verdict = card_verdict({"result": card, "resumed_at": card.get("resumed_at")}) if card else None
+    verdict = card_verdict(card)
     if verdict:
         return verdict
+    if quick_state == "seeded":
+        return "running"
     return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
 
 

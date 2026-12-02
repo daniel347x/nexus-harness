@@ -3,13 +3,13 @@ import asyncio
 import threading
 import time
 
-import oc_seal_ledger
 from program_cards import GROUPS, core_of, group
 
 
 def snapshot(cards, pins, evidence, core=None):
     """Join active stars in timestamp/key order with local cards/evidence, never Workflowy; each program carries
-    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by the seal's outcome."""
+    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by Program Core's lifecycle."""
+    from engine.meta import rules
     stored = cards.all()
     stars = pins.all()
     rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
@@ -23,9 +23,11 @@ def snapshot(cards, pins, evidence, core=None):
         clocks = [row['last_at'] / 1000 for row in members if row.get('last_at')]
         quiet_since = max(clocks) if clocks and live is False else None
         seal = ledger.get(identity)
-        outcome = oc_seal_ledger.outcome(seal)   # completed | stopped | None: the one outcome rule
+        # Program Core's lifecycle (R8): the seal's outcome (completed | stopped | None) and the card's typed seal request
+        life = rules.lifecycle(seal, request=card.get('seal_request'))
+        outcome = life['sealed']
         mark = (entry or {}).get('mark')
-        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=outcome, mark=mark)
+        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark)
         return {'core': identity, 'title': card.get('title') or identity,
                 'kind': card.get('kind'), 'group': key, 'reason': reason, 'live': live,
                 'sealed': outcome is not None, 'seal_outcome': outcome,

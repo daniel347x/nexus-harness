@@ -10,8 +10,13 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
 - `seal_notes()` reads sealed programs' seal notes (hourly in the app): a missing note on a live root is *seal
   record missing* (Ask a Manager); on an archived root, *seal record lost* (Seal again); an archived note means an
   Unseal will refuse.
-- `sealed_now()` is the one "is it sealed now?" answer for resume refusals, warnings and `oc.sh view`: the index
-  (reopened cores dropped) or, failing that, the note the root pointer names saying `state: sealed`.
+- `sealed_now()` is the one "is it sealed now?" answer for resume refusals, warnings and `oc.sh view`: Program Core's
+  lifecycle (`engine.meta.rules.lifecycle`) over the index (reopened cores dropped) or, with no line, the note the root
+  pointer names saying `state: sealed`.
+
+The words read Program Core's one reading (R8 (e) of [ap:R8L9XH]), never a copy of it: `card_verdict` is
+`rules.card_verdict`, `status_word` and `record_finished` are `rules.program_status` in the scan's words, `accepts` is
+`rules.auto_outcome`.
 """
 from __future__ import annotations
 
@@ -74,44 +79,45 @@ def parse_root(note: str | None) -> dict:
 
 
 def card_verdict(card: dict | None) -> str | None:
-    """'done' / 'halted' from a card's current Result (not superseded by a resume), else None."""
-    result = (card or {}).get('result') or {}
-    resumed = (card or {}).get('resumed_at')
-    if not result or (resumed is not None and result.get('at', 0) < resumed):
+    """'done' / 'halted' from a card's current Result (not superseded by a resume), else None: Program Core's rule
+    (``engine.meta.rules.card_verdict`` over ``card_records``), the name kept for its callers."""
+    from engine.meta import rules
+    return rules.card_verdict(rules.card_records(card))
+
+
+def _status(card: dict | None, live: bool | None, quick_state: str | None) -> str:
+    """Program Core's status reading (``engine.meta.rules.program_status``) over a scan's facts: no lifecycle (these
+    readers ask about a program the seal has not yet closed), open work while live, the card, the root's quick_state."""
+    from engine.meta import rules
+    return rules.program_status(None, open_work=live is True, card=rules.card_records(card), quick_state=quick_state)
+
+
+def _quick_state(parsed: dict | None) -> str | None:
+    if not parsed or parsed.get('kind') != 'quick':
         return None
-    return result.get('state') if result.get('state') in ('done', 'halted') else None
+    return str((parsed.get('quick_state') or {}).get('state') or '') or None
 
 
 def status_word(parsed: dict | None, card: dict | None, live: bool | None, error: str | None = None) -> str:
-    """Pure: the one status word. live True wins; then the card's Result; then quick_state; full → No result."""
+    """Pure: the one status word, Program Core's status reading in the scan's words. live True wins; then the card's
+    current Result; then quick_state (running or seeded: Stopped midway once known not live); full → No result."""
     if error == 'unreadable':
         return UNREADABLE
-    if live is True:
-        return RUNNING
-    verdict = card_verdict(card)
-    if verdict:
-        return FINISHED if verdict == 'done' else HALTED
-    if parsed is None or not parsed.get('program'):
-        return UNKNOWN
-    if parsed['kind'] == 'full':
-        return NO_RESULT
-    state = str((parsed.get('quick_state') or {}).get('state') or '')
-    if state == 'done':
-        return FINISHED
-    if state == 'halted':
-        return HALTED
-    if state in ('running', 'seeded'):
+    program = bool(parsed and parsed.get('program'))
+    status = _status(card, live, _quick_state(parsed) if program else None)
+    if status == 'running':
         return STOPPED_MIDWAY if live is False else RUNNING
-    return UNKNOWN
+    if status in ('done', 'halted'):
+        return FINISHED if status == 'done' else HALTED
+    if not program:
+        return UNKNOWN
+    return NO_RESULT if parsed['kind'] == 'full' else UNKNOWN
 
 
 def record_finished(parsed: dict | None, card: dict | None) -> bool:
-    """The outcome rule's "the record says finished": the card's current Result says done, else quick_state done."""
-    verdict = card_verdict(card)
-    if verdict:
-        return verdict == 'done'
-    return bool(parsed and parsed.get('kind') == 'quick'
-                and str((parsed.get('quick_state') or {}).get('state') or '') == 'done')
+    """The outcome rule's "the record says finished": Program Core's status reading says done (the card's current
+    Result, else a quick program's quick_state)."""
+    return _status(card, None, _quick_state(parsed)) == 'done'
 
 
 def classify_error(text: str) -> str:
@@ -157,7 +163,9 @@ def _title(name: str, core: str) -> str:
 #   comment=The status scan over unsealed programs: one cached root read each (archived roots answered automatically, 🗄️ recorded), notes unescaped, joined with the caller's live evidence and cards into one status word, finished flag and as-of; a root pointer with no index line says Finish. Shared by the Manager App and oc.sh seal --unsealed.,
 # ]
 async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time) -> list[dict]:
-    """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot."""
+    """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot.
+    `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``)."""
+    from engine.meta import rules
     cards, live = cards or {}, live or {}
     latest = oc_seal_ledger.latest() if latest is None else latest
     rows = []
@@ -174,7 +182,7 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
             'kind': (parsed or {}).get('kind') or (card or {}).get('kind'),
             'status': POINTER_NO_LINE if finish else word, 'word': word,
             'finished': word == FINISHED, 'finish': finish,
-            'accepts': card_verdict(card) == 'done' and not ((card or {}).get('owed') or {}).get('items'),
+            'accepts': rules.auto_outcome(rules.card_records(card)) == 'completed',
             'reopened': bool(line and line.get('state') == 'reopened'),
             'archived': root['archived'], 'pointer': (parsed or {}).get('pointer'),
             'parent_id': root.get('parent_id'), 'owed': ((card or {}).get('owed') or {}).get('items') or [],
@@ -207,34 +215,43 @@ async def seal_notes(entries: dict, wf, *, clock=time.time) -> list[dict]:
     return rows
 
 
-def _seal_state(note: str) -> str | None:
+def _seal_block(note: str) -> dict:
+    """The note's fenced ``program_seal`` block ({} when it carries none)."""
     from oc_common import extract_yaml_block
-    block = extract_yaml_block(unescape(note), 'program_seal') or {}
-    return (block.get('program_seal') or {}).get('state')
+    block = (extract_yaml_block(unescape(note), 'program_seal') or {}).get('program_seal')
+    return block if isinstance(block, dict) else {}
+
+
+def _seal_state(note: str) -> str | None:
+    return _seal_block(note).get('state')
 
 
 # @beacon[
 #   id=opc-history@oc_seal_status.sealed_now,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Is the program sealed now? The index (reopened cores dropped) says so, or the root pointer's note says state sealed; a pointer whose note cannot be read is unknown. The seal's state, never the pointer's presence, so a reopened program can always resume. Used by resume refusals, seat warnings and oc.sh view.,
+#   comment=Is the program sealed now? Program Core's lifecycle (engine.meta.rules.lifecycle, R8 e of R8L9XH) decides, over the seal index (oc_seal_ledger.read: a reopened core dropped) and, with no line, the note the root pointer names, read once here: its state sealed reads sealed (a seal to finish); a pointer whose note cannot be read is unknown. The seal's state, never the pointer's presence, so a reopened program can always resume. Used by resume refusals, seat warnings and oc.sh view.,
 # ]
 async def sealed_now(core: str, root_note: str | None, read_note) -> tuple[str, str]:
-    """→ ('sealed' | 'open' | 'unknown', why). read_note(handle) → (name, note), e.g. Workflowy.read_note."""
-    entry = oc_seal_ledger.read().get(core)
-    if entry:
-        return 'sealed', f"sealed {entry.get('outcome', 'completed')} in the seal index ({entry.get('seal') or 'no handle'})"
-    pointer = parse_root(root_note)['pointer'] if root_note else None
+    """→ ('sealed' | 'open' | 'unknown', why). read_note(handle) → (name, note), e.g. Workflowy.read_note, called only
+    for a root pointer the seal index has no line for. The answer is Program Core's lifecycle, never a second rule."""
+    from engine.meta import rules
+    line = oc_seal_ledger.read().get(core)        # sealed now: a reopened core has no line here
+    pointer = rules.seal_pointer(root_note) if root_note else None
+    block = None
+    if pointer and not line:
+        try:
+            _, note = await read_note(pointer)
+        except Exception as error:  # noqa: BLE001
+            return 'unknown', f'the root points at seal {pointer}, which could not be read ({str(error)[:120]})'
+        block = _seal_block(note)
+    life = rules.lifecycle(line, pointer, pointer_seal=block)
+    if line:
+        return 'sealed', f"sealed {life['sealed']} in the seal index ({life['seal'] or 'no handle'})"
     if not pointer:
         return 'open', 'no index line and no root pointer'
-    try:
-        _, note = await read_note(pointer)
-    except Exception as error:  # noqa: BLE001
-        return 'unknown', f'the root points at seal {pointer}, which could not be read ({str(error)[:120]})'
-    state = _seal_state(note)
-    if state == 'sealed':
-        return 'sealed', f'the root points at seal {pointer}, which says state: sealed'
-    return 'open', f'the root points at seal {pointer}, which says state: {state}'
+    why = f"the root points at seal {pointer}, which says state: {block.get('state')}"
+    return ('sealed' if life['sealed'] else 'open'), why
 
 
 def known_cores() -> set[str]:

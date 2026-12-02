@@ -52,7 +52,8 @@ def resume_card(root, *, halted_only=False):
 
 
 def parser():
-    p = argparse.ArgumentParser(description='Write or open one program’s Purpose, Progress, Result and Owed card.')
+    p = argparse.ArgumentParser(description='Write or open one program’s Purpose, Progress, Result, Seal request and '
+                                            'Owed card.')
     p.add_argument('program', help='[ap:CORE] or program root UUID')
     part = p.add_mutually_exclusive_group()
     part.add_argument('--purpose', help='what the program is for and why Dan wants it')
@@ -60,6 +61,9 @@ def parser():
     p.add_argument('--progress', help="how far along the program is, its Conductor's rough estimate: start with a "
                    "percentage when one number fits (~40%%, ~40%% · Leg 3 of 5), else one short sentence")
     p.add_argument('--owed', action='append', help='repeatable Dan: … / Manager: … item, or none')
+    p.add_argument('--seal-request', metavar='WHY',
+                   help="the program's typed request that the Manager seal it, why in a line (the card's Seal part; "
+                        "never an Owed line), or none to withdraw it; a seal fulfils it, nothing more is written")
     report = p.add_mutually_exclusive_group()
     report.add_argument('--report', metavar='"[ap:ID]"',
                         help="with --result: this stop's HTML report, on this card (landed, or being written); "
@@ -84,11 +88,12 @@ def parser():
 #   id=oc-card@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. No flag adds a Reports line: that part is oc.sh html's.,
+#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --seal-request "why" writes the typed Seal part (the program's request that the Manager seal it, R8 of R8L9XH; none withdraws it), alone or beside another part; it is never an Owed line. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. No flag adds a Reports line: that part is oc.sh html's.,
 # ]
 async def run(args):
     cards = ProgramCards()
-    writing = any(value is not None for value in (args.purpose, args.progress, args.result, args.owed))
+    writing = any(value is not None for value in (args.purpose, args.progress, args.result, args.owed,
+                                                  args.seal_request))
     if args.state and args.result is None:
         raise ValueError('--done/--halted accompanies --result')
     if (args.report is not None or args.no_report is not None) and args.result is None:
@@ -104,7 +109,7 @@ async def run(args):
                     card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
                                              progress=args.progress, result=args.result, owed=args.owed,
                                              state=args.state, why=args.why, report=args.report,
-                                             no_report=args.no_report)
+                                             no_report=args.no_report, seal_request=args.seal_request)
                 except OSError:
                     # An acknowledged Workflowy write is not the Library publish.
                     # Heal that projection on its own; never repeat cards.write.
@@ -142,7 +147,7 @@ async def run(args):
         print(f'📇 Card · {card["title"]} · {card["root"]}\n\n{note or render_note(card)}')
     else:
         unchanged = (args.progress is not None and args.purpose is None and args.result is None and args.owed is None
-                     and (card.get('progress') or {}).get('at', started) < started)
+                     and args.seal_request is None and (card.get('progress') or {}).get('at', started) < started)
         label = 'Progress unchanged' if unchanged else 'Card updated'
         print(f'📇 {label} · {card["root"]} · {card["title"]}')
     if pinned:

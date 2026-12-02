@@ -32,7 +32,13 @@ CARD_TAG = 'prog-card'
 FOOTER = 'Kept by oc.sh card · a hand edit shows the next time the card is opened.'
 GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
 GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
-PARTS = ('purpose', 'progress', 'result', 'reports', 'owed')
+PARTS = ('purpose', 'progress', 'result', 'seal_request', 'reports', 'owed')
+# Each part's heading in the note; the Seal part is the program's typed request that the Manager seal it (R8 of
+# [ap:R8L9XH]), never an Owed line. It sits after Result so a reader older than it reads it as the Result's last lines.
+TITLES = {'purpose': 'Purpose', 'progress': 'Progress', 'result': 'Result', 'seal_request': 'Seal',
+          'reports': 'Reports', 'owed': 'Owed'}
+_KEYS = {title: key for key, title in TITLES.items()}
+SEAL_REQUESTED = 'requested'    # the Seal part's stamp word: the request is written once; a seal fulfils it, by derivation
 WARN_CHARS, MAX_CHARS = 700, 1400
 DONE_SUMMARY_CHARS = 240
 REPORT_LINES = 10               # HTML report lines on a card, newest creation first; the ones that leave are counted
@@ -43,8 +49,9 @@ EASTERN = ZoneInfo('America/New_York')
 _CORE = re.compile(r'(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))\Z')
 _AP = re.compile(r'\[ap:([A-Z0-9]{6})\]')
 _TAGS = re.compile(r'(?:\s+#[\w-]+)+\s*\Z')
-_HEADER = re.compile(r'^\*\*(Purpose|Progress|Result|Reports|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$', re.M)
-_SECTION = re.compile(r'^\*\*(Purpose|Progress|Result|Reports|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
+_HEADER = re.compile(r'^\*\*(Purpose|Progress|Result|Seal|Reports|Owed)\*\* · (\d{4}-\d\d-\d\d \d\d:\d\d) · (.+)$',
+                     re.M)
+_SECTION = re.compile(r'^\*\*(Purpose|Progress|Result|Seal|Reports|Owed)\*\*(?:[ \t]*·[^\n]*)?$', re.M)
 _REPORT = re.compile(r'(?P<name>.+) · \[ap:(?P<id>[A-Z0-9]{6})\] · '
                      r'(?:being written since (?P<since>\d\d:\d\d)|(?P<address>\S+))')
 _EARLIER = re.compile(r'\+(\d+) earlier, tagged #prog-html under this program')
@@ -94,6 +101,18 @@ def _progress_text(value, warn):
     if not isinstance(value, str):
         raise ValueError('Progress needs non-empty text')
     return _text(' '.join(value.split()), 'Progress', warn)
+
+
+def _clears(value):
+    """--seal-request none: withdraw the request (the Seal part leaves the card)."""
+    return isinstance(value, str) and value.strip().lower() == 'none'
+
+
+def _seal_why(value, warn):
+    """The Seal part's why: one line under the shared part limits; 'none' is the withdrawal, never a why."""
+    if not isinstance(value, str):
+        raise ValueError('--seal-request needs its reason, in a line (or none)')
+    return _text(' '.join(value.split()), 'Seal request', warn)
 
 
 def _done_progress(text):
@@ -248,29 +267,31 @@ def _report_refusal(reports):
 #   id=program-cards@parse_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Parse stamped Purpose/Progress/Result/Reports/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax. Reports lines become items: {id, name, address} or {id, name, since} for the door's lines, {earlier: N} for the counting line, {text} for any other (a hand edit, kept as written).,
+#   comment=Parse stamped Purpose/Progress/Result/Seal/Reports/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax. The Seal part (stamped · requested) is the typed seal request, {why, at, by} under seal_request (R8). Reports lines become items: {id, name, address} or {id, name, since} for the door's lines, {earlier: N} for the counting line, {text} for any other (a hand edit, kept as written).,
 # ]
 def parse_note(note: str, *, replacing=()) -> dict:
-    """Return purpose/progress/result/reports/owed (None when absent), including purpose.why.
+    """Return purpose/progress/result/seal_request/reports/owed (None when absent), including purpose.why.
 
     Empty notes are useful before birth. Read-side parsing does not enforce the
     writer's length advice/refusal: a long hand edit is still Dan's readable text.
     The door can skip parts it is explicitly replacing, so a damaged stamp in
     that part never prevents its repair; other parts remain read verbatim.
-    Reports items are data, so no reader parses card text again.
+    Reports items are data, so no reader parses card text again. The Seal part
+    reads as seal_request {why, at, by}: the program's typed request that the
+    Manager seal it, never an Owed line, and never inferred from any prose.
     """
     parts = dict.fromkeys(PARTS)
     body = '\n'.join(line for line in note.strip().splitlines() if line.strip() != FOOTER)
     matches = list(_SECTION.finditer(body))
     for index, match in enumerate(matches):
-        key = match.group(1).lower()
+        key = _KEYS[match.group(1)]
         if key in replacing:
             continue
         header = _HEADER.fullmatch(match.group())
         if not header:
-            raise ValueError(f'{key.title()} stamp is not recognized; ' + (
+            raise ValueError(f'{TITLES[key]} stamp is not recognized; ' + (
                 'the next oc.sh html land rewrites the part' if key == 'reports' else
-                f'replace it with oc.sh card --{key}'))
+                f'replace it with oc.sh card --{key.replace("_", "-")}'))
         text = body[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(body)].strip()
         by, extra = header.group(3), {}
         if key == 'purpose':
@@ -281,6 +302,10 @@ def parse_note(note: str, *, replacing=()) -> dict:
             if not sep or state.lower() not in ('done', 'halted', 'running'):
                 raise ValueError('Result stamp needs done, halted or running; replace it with oc.sh card --result')
             extra = {'state': state.lower()}
+        elif key == 'seal_request':
+            by, sep, word = by.rpartition(' · ')
+            if not sep or word.lower() != SEAL_REQUESTED:
+                raise ValueError('Seal stamp needs requested; replace it with oc.sh card --seal-request')
         part = {'at': _at(header.group(2)), 'by': by, **extra}
         if key in ('owed', 'reports'):
             # Keep informal hand-edited items visible, rather than rejecting a card.
@@ -289,6 +314,8 @@ def parse_note(note: str, *, replacing=()) -> dict:
                 part['items'] = lines[1:] if lines and lines[0].lower() == 'none' else lines
             else:
                 part['items'] = [_report_item(line) for line in lines]
+        elif key == 'seal_request':
+            part['why'] = text
         else:
             part['text'] = text
         parts[key] = part
@@ -299,7 +326,7 @@ def parse_note(note: str, *, replacing=()) -> dict:
 #   id=program-cards@render_note,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Render the locked short card note in Purpose/Progress/Result/Reports/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent, so a card with no Reports part renders exactly as before. Reports items render through report_line.,
+#   comment=Render the locked short card note in Purpose/Progress/Result/Seal/Reports/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent, so a card with no Seal or Reports part renders exactly as before. The Seal part is stamped · requested above its why; Reports items render through report_line.,
 # ]
 def render_note(parts: dict) -> str:
     """Render only the card's parts, not local projection/state fields."""
@@ -308,16 +335,19 @@ def render_note(parts: dict) -> str:
         part = parts.get(key)
         if part is None:
             continue
-        heading = f'**{key.title()}** · {_stamp(part["at"])} · {part["by"]}'
+        heading = f'**{TITLES[key]}** · {_stamp(part["at"])} · {part["by"]}'
         if key == 'purpose' and part.get('rev', 1) > 1:
             heading += f' · rev {part["rev"]} · {part.get("why") or "revised"}'
         elif key == 'result':
             heading += f' · {part["state"]}'
+        elif key == 'seal_request':
+            heading += f' · {SEAL_REQUESTED}'
         if key == 'reports':
             lines = '\n'.join(f'- {report_line(item)}' for item in part['items'])
             blocks.append(f'{heading}\n\n{lines}' if lines else heading)
             continue
-        text = ('\n'.join(f'- {item}' for item in part['items']) or 'none') if key == 'owed' else part['text']
+        text = (('\n'.join(f'- {item}' for item in part['items']) or 'none') if key == 'owed' else
+                part['why'] if key == 'seal_request' else part['text'])
         blocks.append(f'{heading}\n\n{text}')
     return '\n\n'.join([*blocks, FOOTER])
 
@@ -326,12 +356,15 @@ def render_note(parts: dict) -> str:
 #   id=program-cards@replace_parts,
 #   slice_labels=opc-basic,opc-pane,opc-html-report,
 #   kind=ast,
-#   comment=Replace supplied card parts with the existing done Progress fallback and writer limits. The HTML door's report_add retains ten newest report creations with optional exact creation metadata, preserves undated legacy lines and hand edits, and counts earlier reports. Landing still clears the Result's being-written mark without changing its stamp; report/no_report and the done rule keep their existing ownership.,
+#   comment=Replace supplied card parts with the existing done Progress fallback and writer limits. seal_request writes the typed Seal part (the program's request that the Manager seal it, one line, R8), 'none' withdraws it; never an Owed line. The HTML door's report_add retains ten newest report creations with optional exact creation metadata, preserves undated legacy lines and hand edits, and counts earlier reports. Landing still clears the Result's being-written mark without changing its stamp; report/no_report and the done rule keep their existing ownership.,
 # ]
 def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=None, result=None,
                   owed=None, state=None, state_seen=None, why='revised', warn=_warn,
-                  report_add=None, report=None, no_report=None) -> dict:
+                  report_add=None, report=None, no_report=None, seal_request=None) -> dict:
     """Pure edit. None means omitted; owed='none' or [] explicitly clears Owed.
+    seal_request='‹why›' writes the Seal part {why, at, by}, the program's typed
+    request that the Manager seal it (R8: never an Owed line; a seal fulfils it by
+    derivation, so nothing is written at or after the seal); 'none' withdraws it.
 
     Ownership/high-confidence judgement belongs to the calling role, not a gate
     here. Full-program Result writes supply state (done, halted, or running).
@@ -389,14 +422,24 @@ def replace_parts(parts: dict, *, by: str, at: float, purpose=None, progress=Non
         items = _owed(owed)
         _text('\n'.join(items) or 'none', 'Owed', warn)
         updated['owed'] = {'items': items, 'at': at, 'by': by}
+    if seal_request is not None:
+        updated['seal_request'] = None if _clears(seal_request) else {
+            'why': _seal_why(seal_request, warn), 'at': at, 'by': by}
     if not updated.get('purpose'):
         raise ValueError('a new card needs Purpose')
     return updated
 
 
+def _current(card):
+    """The card's current Result state (done · halted · running, or None), decided by Program Core's one rule
+    (engine.meta.rules.result_now: a resume after the Result supersedes it), never a copy of it here."""
+    from engine.meta import rules
+    return rules.result_now(rules.card_records(card))
+
+
 def _current_done(result, resumed_at):
-    """The done-transition rule: a resume after the Result supersedes it."""
-    return (result or {}).get('state') == 'done' and (resumed_at or 0) <= ((result or {}).get('at') or 0)
+    """The done-transition rule: a current done Result (_current)."""
+    return _current({'result': result, 'resumed_at': resumed_at}) == 'done'
 
 
 # @beacon[
@@ -446,25 +489,31 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); a completed seal ends the liveness questions (R8 of R8L9XH: no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
+#   comment=The sole four-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
 
-    `sealed` is the seal's outcome from oc_seal_ledger.outcome ('completed',
-    'stopped' or None; True still means completed). A stopped seal goes to
-    Finished and forgettable whatever the card says, unless Kept. A completed
-    seal ends the liveness questions (R8): a superseded or missing Result is
-    neither running nor stuck once sealed, while a current halt, Owed and Keep
-    still outrank the seal. No card and quick done-without-Result fall back to
-    unjudged only after the applicable Owed/Keep/completed-seal rules. A
-    current running Result is progress, not a stop: Owed, Keep and a completed
-    seal still outrank it, and a Result older than resumed_at stays
-    superseded; like no current Result, it turns stuck once the program is
-    quiet past the grace. Unknown liveness never proves a death, and liveness
-    never overrules a current done or halted Result.
+    `sealed` is the program's lifecycle, Program Core's one reading
+    (engine.meta.rules.lifecycle over the seal index line and the card's typed
+    seal request; `{sealed, seal_requested, …}`). A bare outcome ('completed',
+    'stopped' or None; True still means completed) is read as a lifecycle with
+    no request. A stopped seal goes to Finished and forgettable whatever the
+    card says, unless Kept. A completed seal ends the liveness questions (R8):
+    a superseded or missing Result is neither running nor stuck once sealed,
+    while a current halt, Owed and Keep still outrank the seal. No card and
+    quick done-without-Result fall back to unjudged only after the applicable
+    Owed/Keep/completed-seal rules. A current done Result owing nothing reads
+    'done; seal requested' while its typed seal request waits for a seal
+    (else 'done; nothing owed'): the request is the Manager's act, never an
+    Owed item. A current running Result is progress, not a stop: Owed, Keep
+    and a completed seal still outrank it, and a Result older than resumed_at
+    stays superseded; like no current Result, it turns stuck once the program
+    is quiet past the grace. Unknown liveness never proves a death, and
+    liveness never overrules a current done or halted Result.
     """
-    outcome = 'completed' if sealed is True else (sealed or None)
+    life = sealed if isinstance(sealed, dict) else {'sealed': 'completed' if sealed is True else (sealed or None)}
+    outcome = life.get('sealed')
     if outcome == 'stopped':
         return ('needs_you', 'kept') if mark == 'keep' else ('forgettable', 'sealed · stopped')
     sealed = outcome == 'completed'
@@ -479,13 +528,13 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     seen = card.get('state_seen') or {}
     done_without_result = (result is None and card.get('kind') == 'quick' and seen.get('value') == 'done'
                            and not (resumed and resumed > (seen.get('at') or 0)))
-    superseded = bool(result and resumed is not None and result['at'] < resumed)
+    now = _current(card)                             # None: no Result, or one a later resume superseded
+    superseded = bool(result) and now is None
     if not sealed and ((result is None and not done_without_result) or superseded):
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'
         return 'running', 'resumed; previous Result superseded' if result else 'no result yet'
-    result = None if superseded else result          # sealed completed: a superseded Result is no verdict
-    if result and result.get('state') == 'halted':
+    if now == 'halted':                              # sealed completed: a superseded Result is no verdict
         question = seen.get('question') if seen.get('value') == 'halted' else None
         return 'needs_you', f'halted · {question}' if question else 'halted'
     owed = card.get('owed')
@@ -493,11 +542,12 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
         return 'needs_you', 'owed'
     if mark == 'keep':
         return 'needs_you', 'kept'
-    if result and result.get('state') == 'done' and owed is not None and not owed.get('items'):
-        return 'forgettable', 'done; nothing owed'
+    if now == 'done' and owed is not None and not owed.get('items'):
+        asked = life.get('seal_requested') or {}
+        return 'forgettable', 'done; seal requested' if asked and not asked.get('fulfilled') else 'done; nothing owed'
     if sealed:
         return 'forgettable', 'sealed completed'
-    if result and result.get('state') == 'running':
+    if now == 'running':
         # Progress, not a verdict: a program quiet past the grace is stuck, as with no current Result.
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'
@@ -607,6 +657,7 @@ def _retain_precision(parts, previous, modified=None, *, children=()):
         if old and new and _stamp(old['at']) == _stamp(new['at']):
             comparable = (('by', 'rev', 'text') if key == 'purpose' else
                           ('by', 'state', 'text') if key == 'result' else
+                          ('by', 'why') if key == 'seal_request' else
                           ('by', 'items') if key in ('owed', 'reports') else ('by', 'text'))
             if all(old.get(k) == new_compare.get(k) for k in comparable):
                 new['at'] = old['at']
@@ -730,10 +781,10 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; legacy cards remain writable. Preserve raw prior clocks and report metadata without changing note grammar. Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML inputs stay validated before mutation and live Reports are reread or repaired.,
+    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; legacy cards remain writable. Preserve raw prior clocks and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback, and writes or withdraws the typed Seal part (seal_request). Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML report and seal-request inputs are validated before mutation and live Reports are reread or repaired.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
-                    why='revised', kind=None, report_add=None, report=None, no_report=None):
+                    why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None):
         """Plumbing for oc.sh card, oc.sh html and births; errors leave the last local card.
 
         A strict previous-card read precedes all Workflowy mutation. A failure
@@ -754,6 +805,7 @@ class ProgramCards:
         metadata survives the live note reread in the existing local projection.
         A missing or malformed root identity warns here, before the card makes
         the root discoverable; it does not block a legacy card or invent a seed.
+        seal_request='‹why›' writes the typed Seal part, 'none' withdraws it (R8).
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
@@ -763,6 +815,8 @@ class ProgramCards:
             _progress_text(progress, self.warn)
         if owed is not None:
             _text('\n'.join(_owed(owed)) or 'none', 'Owed', self.warn)
+        if seal_request is not None and not _clears(seal_request):
+            _seal_why(seal_request, self.warn)
         _report_flags(result, report, no_report)
         if report_add is not None:
             _report_add(report_add)
@@ -786,7 +840,8 @@ class ProgramCards:
                         found.get('modifiedAt', found.get('modified')))['result'] or {}
                 except ValueError:
                     pass  # A supplied Result can still repair its damaged old stamp.
-                if progress is not None and purpose is None and result is None and owed is None and report_add is None:
+                if (progress is not None and purpose is None and result is None and owed is None
+                        and report_add is None and seal_request is None):
                     try:
                         live = parse_note(note)
                     except ValueError:
@@ -797,7 +852,8 @@ class ProgramCards:
                             return display_card(previous)
                         return self._save(self._project(identity, found, live, previous, 'sync', kind))
                 replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
-                                                   ('result', result), ('reports', report_add), ('owed', owed))
+                                                   ('result', result), ('reports', report_add), ('owed', owed),
+                                                   ('seal_request', seal_request))
                              if value is not None}
                 parts = _retain_precision(parse_note(note, replacing=replacing), previous,
                                           found.get('modifiedAt', found.get('modified')), children=children)
@@ -806,7 +862,7 @@ class ProgramCards:
                 # revision, without inventing a second Purpose or a new gate.
                 if purpose is not None:
                     try:
-                        parts['purpose'] = parse_note(note, replacing={'progress', 'result', 'reports', 'owed'})['purpose']
+                        parts['purpose'] = parse_note(note, replacing=set(PARTS) - {'purpose'})['purpose']
                     except ValueError:
                         parts['purpose'] = (previous or {}).get('purpose')
                 # A report joins the lines already there; a malformed Reports stamp is
@@ -822,7 +878,8 @@ class ProgramCards:
                 updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress,
                                         result=result, owed=owed, state=state, state_seen=seen, why=why,
                                         warn=lambda _: None,  # advice was already emitted once above
-                                        report_add=report_add, report=report, no_report=no_report)
+                                        report_add=report_add, report=report, no_report=no_report,
+                                        seal_request=seal_request)
             except ValueError as error:  # the done rule's refusal names this program's root
                 raise ValueError(str(error).replace('[ap:‹ROOT›]', f'[ap:{core}]')) from None
             note = render_note(updated)
@@ -905,10 +962,8 @@ class ProgramCards:
             card = self.load(core, strict=True)
             if card is None:
                 return None
-            if halted_only:
-                result = card.get('result') or {}
-                if result.get('state') != 'halted' or (card.get('resumed_at') or 0) > result['at']:
-                    return None
+            if halted_only and _current(card) != 'halted':
+                return None
             at = self.clock() if at is None else at
             card['resumed_at'] = max(card.get('resumed_at') or at, at)
             card['written_at'] = self.clock()

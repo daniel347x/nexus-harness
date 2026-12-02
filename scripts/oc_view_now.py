@@ -429,7 +429,7 @@ def job_kind(lead, launched=frozenset()) -> str:
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
     from oc_pins import SessionPins
-    from engine.meta.rules import ViewEntries
+    from engine.meta.rules import ViewEntries, lifecycle
     from program_cards import ProgramCards, core_of, group
     import oc_seal_ledger
     now_ms = now_ms or time.time() * 1000
@@ -456,11 +456,12 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             handle = e.key[1]
             core = core_of(handle)
             card = cards.load(core)
-            sealed = oc_seal_ledger.outcome(seals.get(core))
+            life = lifecycle(seals.get(core), request=(card or {}).get("seal_request"))   # Program Core's reading
+            sealed = life["sealed"]
             mark = (pins.get("program:" + core) or {}).get("mark")
             live = True if busy else False if all(value == "ok" for value in window.source_status.values()) else None
             verdict, reason = group(card, live=live, quiet_since=(e.updated / 1000) if e.updated else None,
-                                    sealed=sealed, mark=mark)
+                                    sealed=life, mark=mark)
             lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
             number = e.numbers.get(lead["id"]) if lead else None
             title = (card or {}).get("title") or _name(e.label)
@@ -636,6 +637,7 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
 def starred_beyond(rows: list[Row], cards=None) -> list[str]:
     """Starred programs whose card says they need Dan but which the window did not list (local stores only)."""
     from oc_pins import SessionPins
+    from engine.meta.rules import lifecycle
     from program_cards import ProgramCards, core_of, group
     import oc_seal_ledger
     try:
@@ -651,8 +653,9 @@ def starred_beyond(rows: list[Row], cards=None) -> list[str]:
         core = core_of(key.split(":", 1)[1])
         if core in listed:
             continue
-        verdict, reason = group(cards.load(core), live=None, quiet_since=None,
-                                sealed=oc_seal_ledger.outcome(seals.get(core)), mark=pin.get("mark"))
+        card = cards.load(core)
+        verdict, reason = group(card, live=None, quiet_since=None, mark=pin.get("mark"),
+                                sealed=lifecycle(seals.get(core), request=(card or {}).get("seal_request")))
         if verdict == "needs_you" and not reason.startswith("owed"):
             out.append(f"[ap:{core}]")
     return out

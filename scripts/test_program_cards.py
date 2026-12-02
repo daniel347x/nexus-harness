@@ -623,6 +623,56 @@ def test_a_completed_seal_ends_the_liveness_questions_but_never_hides_an_obligat
         assert pc.group(superseded, **quiet, sealed='stopped') == ('forgettable', 'sealed · stopped')
 
 
+def test_the_seal_part_is_the_cards_typed_seal_request_never_an_owed_line():
+    """R8 (c) of [ap:R8L9XH]: the program's request that the Manager seal it is the card's Seal part, stamped
+    · requested after the Result, its why in one line; it parses as seal_request {why, at, by}, never into Owed or the
+    Result; none withdraws it; a damaged Seal stamp names its own repair, which the door can make."""
+    card = pc.replace_parts(parts(result='Done', owed='none'), by='Conductor -004', at=AT + 120,
+                            seal_request='done, nothing owed:\n  please   seal')
+    note = pc.render_note(card)
+    assert note.index('**Result**') < note.index('**Seal**') < note.index('**Owed**')
+    assert '**Seal** · 2026-10-28 19:32 · Conductor -004 · requested\n\ndone, nothing owed: please seal' in note
+    back = pc.parse_note(note)
+    assert back['seal_request'] == {'why': 'done, nothing owed: please seal', 'at': pc._at('2026-10-28 19:32'),
+                                    'by': 'Conductor -004'}
+    assert back['owed']['items'] == [] and back['result']['text'] == 'Done'
+    withdrawn = pc.replace_parts(back, by='Manager', at=AT + 180, seal_request='none')
+    assert withdrawn['seal_request'] is None and '**Seal**' not in pc.render_note(withdrawn)
+    assert pc.render_note(pc.replace_parts(back, by='M', at=AT + 180, owed='Dan: review')).count('**Seal**') == 1
+    damaged = note.replace(' · requested', '')
+    with pytest.raises(ValueError, match='--seal-request'):
+        pc.parse_note(damaged)
+    assert pc.parse_note(damaged, replacing={'seal_request'})['seal_request'] is None
+    with pytest.raises(ValueError, match='Seal request'):
+        pc.replace_parts(back, by='M', at=AT, seal_request='x' * (pc.MAX_CHARS + 1))
+
+
+def test_a_typed_seal_request_reads_done_seal_requested_until_a_seal_fulfils_it():
+    """R8 (c), (e) of [ap:R8L9XH], through Program Core's lifecycle: a done card owing nothing whose Seal request no
+    seal has fulfilled reads forgettable · done; seal requested (the Manager's act, never Dan's obligation, never
+    owed); a seal, or a seal since the request later reopened, fulfils it; Owed, a halt and Keep still outrank it; a
+    bare outcome reads no request."""
+    from engine.meta import rules
+    request = {'why': 'please seal', 'at': AT + 120, 'by': 'Conductor -004'}
+    asking = lambda **written: card_for_group(**{**parts(**written), 'seal_request': request})  # noqa: E731
+    card = asking(result='Done', owed='none')
+    kwargs = {'live': False, 'quiet_since': None, 'mark': None}
+    sealed_line = {'core': 'ABC123', 'sealed_at': (AT + 300) * 1000, 'seal': '[ap:SEAL01]', 'by': 'oc_seal'}
+    assert pc.group(card, **kwargs, sealed=rules.lifecycle(None, request=request)) == ('forgettable',
+                                                                                     'done; seal requested')
+    assert pc.group(card, **kwargs, sealed=rules.lifecycle(sealed_line, request=request)) == ('forgettable',
+                                                                                            'done; nothing owed')
+    reopened = rules.lifecycle({**sealed_line, 'state': 'reopened'}, request=request)
+    assert reopened['sealed'] is None and pc.group(card, **kwargs, sealed=reopened)[1] == 'done; nothing owed'
+    assert pc.group(card, **kwargs, sealed=None) == ('forgettable', 'done; nothing owed')       # a bare outcome
+    pending = rules.lifecycle(None, request=request)
+    assert pc.group(asking(result='Done', owed='Dan: review'), **kwargs, sealed=pending) == ('needs_you', 'owed')
+    assert pc.group(card, **{**kwargs, 'mark': 'keep'}, sealed=pending) == ('needs_you', 'kept')
+    assert pc.group(asking(result='Ask', state='halted'), **kwargs, sealed=pending) == ('needs_you', 'halted')
+    resumed = {**card, 'resumed_at': AT + 200}
+    assert pc.group(resumed, **kwargs, sealed=pending) == ('running', 'resumed; previous Result superseded')
+
+
 def test_quick_done_without_result_and_full_promotion():
     done = card_for_group(result=None, state_seen={'value': 'done', 'at': AT})
     kwargs = {'live': True, 'quiet_since': None, 'sealed': False, 'mark': None}
@@ -644,10 +694,12 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     assert result == cards.load(ROOT)
     assert result['root'] == ROOT and result['kind'] == 'quick'
     assert result['progress'] is result['result'] is result['reports'] is result['owed'] is None
+    assert result['seal_request'] is None
     assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
     assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
     assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'progress', 'result',
-                           'reports', 'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
+                           'seal_request', 'reports', 'owed', 'state_seen', 'resumed_at', 'workflowy_modified',
+                           'written_at', 'source'}
     assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
     assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700
     for path in cards.folder.iterdir():

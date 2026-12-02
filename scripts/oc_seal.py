@@ -755,14 +755,21 @@ def start_archive_child(core: str) -> None:
 # ----------------------------------------------------------------------------- seal
 
 
+# @beacon[
+#   id=oc_seal@resolve_outcome,
+#   slice_labels=opc-history,opc-engine,
+#   kind=ast,
+#   comment=The seal's outcome, read off Program Core's one reading (R8 e of R8L9XH), never the card interpreted here: finished when its status reading says done (oc_seal_status.record_finished: the card's current Result, else quick_state); auto is rules.auto_outcome (completed when the card's current Result says done and it owes nothing; a typed seal request is not owed, so Dan's App press on a done card whose only open item is that request records completed). With --via app:* a completed request on a record that does not say finished is sealed stopped.,
+# ]
 def resolve_outcome(args, parsed: dict, card: dict | None, reply: Reply) -> tuple[str, bool]:
-    """(outcome, finished). auto: completed when the card's current Result says done and owes nothing.
-    With --via app:* a completed request on a record that does not say finished is sealed stopped."""
+    """(outcome, finished). auto: Program Core's ``auto_outcome``, completed when the card's current Result says done
+    and owes nothing (a typed seal request is not owed). With --via app:* a completed request on a record that does not
+    say finished is sealed stopped."""
+    from engine.meta import rules
     finished = oc_seal_status.record_finished(parsed, card)
     requested = args.outcome or ("auto" if args.via.startswith("app:") else "completed")
     if requested == "auto":
-        owes = ((card or {}).get("owed") or {}).get("items") or []
-        return ("completed" if oc_seal_status.card_verdict(card) == "done" and not owes else "stopped"), finished
+        return rules.auto_outcome(rules.card_records(card)), finished
     if requested == "completed" and args.via.startswith("app:") and not finished:
         reply.warn("the record does not say finished, so it is sealed stopped: unfinished work is never completed")
         return "stopped", finished

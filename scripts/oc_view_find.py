@@ -445,9 +445,9 @@ def _where(history, live, root, roots_known) -> str:
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
+    from engine.meta.rules import lifecycle
     from program_cards import group
     from oc_view_now import program_kind
-    import oc_seal_ledger
     seals, pins = seals or {}, pins or {}
     roots_known = bool(roots) if roots_known is None else roots_known
     entries = []
@@ -461,13 +461,17 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
         if since_ms and (not last or last < since_ms):
             continue
         seal = seals.get(core)
-        sealed = oc_seal_ledger.outcome(seal) if seal else ("completed" if (h or {}).get("sealedAt") else None)
+        # Program Core's lifecycle over the index line and the card's typed seal request; History's own sealedAt
+        # stands in for a line the index lacks (a trimmed program), an outcome with no request to read.
+        life = (lifecycle(seal, request=card.get("seal_request")) if seal or not (h or {}).get("sealedAt")
+                else "completed")
+        sealed = life["sealed"] if isinstance(life, dict) else life
         sealed_at = (seal or {}).get("sealed_at") or (h or {}).get("sealedAt")
         mark = (pins.get("program:" + core) or {}).get("mark")
         if l:
             display, verdict = l["group"], (("needs_you", l.get("reason") or "") if l["group"] == "needs_you" else None)
         else:
-            verdict = group(c, live=False, quiet_since=(last / 1000) if last else None, sealed=sealed, mark=mark)
+            verdict = group(c, live=False, quiet_since=(last / 1000) if last else None, sealed=life, mark=mark)
             display = "needs_you" if verdict[0] == "needs_you" and not verdict[1].startswith("owed") else "finished"
         owed = list(((card.get("owed") or {}).get("items")) or [])
         entries.append({

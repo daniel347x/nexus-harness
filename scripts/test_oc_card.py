@@ -368,3 +368,27 @@ def test_report_flags_ride_only_with_a_result_and_never_together(env, capsys):
     with pytest.raises(SystemExit):
         cli.main([ROOT, '--result', 'x', '--report', '[ap:RPT001]', '--no-report', 'why'])
     assert cards.load(ROOT)['result'] is None
+
+
+def test_a_seal_request_is_the_cards_typed_seal_part_never_an_owed_line(env, capsys):
+    """R8 (c) of [ap:R8L9XH]: --seal-request writes the card's Seal part beside a Result or alone, never an Owed line;
+    the projection carries it as seal_request {why, at, by}; none withdraws it and leaves every other part; a why
+    over the limit is refused before anything is written."""
+    wf, cards = env
+    assert cli.main([ROOT, '--purpose', 'Purpose']) == 0
+    wf.root['note'] = quick_note('done')
+    assert cli.main([ROOT, '--result', 'It came out.', '--by', 'Conductor -004',
+                     '--seal-request', 'done and   nothing owed']) == 0
+    card, note = cards.load(ROOT), wf.children[0]['note']
+    assert card['seal_request'] == {'why': 'done and nothing owed', 'at': card['result']['at'], 'by': 'Conductor -004'}
+    assert card['owed']['items'] == [] and 'Manager:' not in note
+    assert '· Conductor -004 · requested\n\ndone and nothing owed' in note
+    capsys.readouterr()
+    assert cli.main([ROOT, '--seal-request', 'none', '--by', 'Manager']) == 0
+    assert 'Card updated' in capsys.readouterr().out
+    card = cards.load(ROOT)
+    assert card['seal_request'] is None and '**Seal**' not in wf.children[0]['note']
+    assert card['result']['text'] == 'It came out.' and card['owed']['items'] == []
+    calls = len(wf.calls)
+    assert cli.main([ROOT, '--seal-request', 'x' * 1401]) == 1
+    assert 'Seal request is 1401 characters' in capsys.readouterr().err and len(wf.calls) == calls
