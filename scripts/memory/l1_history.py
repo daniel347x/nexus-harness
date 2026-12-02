@@ -35,7 +35,10 @@ SCRIPTED_HEADS = (
     ("runon", re.compile(r"RUN-ON TAP (?:DETECTION|TEST)")),  # plugins/run-on safeguard
     ("upgrade", re.compile(r"UPGRADE WATCH:")),  # scripts/oc_upgrade_watch.py
     ("account", re.compile(r"AUTOMATED ACCOUNT SWITCH (?:COMPLETE|FAILED)")),  # observer_recovery.py
-    ("strip", re.compile(r"Thumb strip diagnostics")),  # transcription-pane/static/m.js
+    # m.js:6670 emits the marker; Refine sometimes puts Markdown headings before it.
+    ("strip", re.compile(r"(?:#{1,6}[^\n]*\n\s*)*Thumb strip diagnostics")),
+    # transcription-pane/static/m.js:6715, the Finish trace diagnostics button.
+    ("finish", re.compile(r"(?:#{1,6}[^\n]*\n\s*)*Finish and send diagnostics")),
     ("notice", re.compile(r"(?:<task-notification>|<subagent sessionID=)")),  # Claude / OpenCode notices
     ("interrupt", re.compile(r"\[Request interrupted by user")),  # Claude Code
     ("recovery", RECOVERY_RX),  # usage_db_turns.py, native host recovery continue

@@ -15,6 +15,9 @@ SESSION = {"key": "claude:cc-fixture", "id": "cc-fixture", "chosen_name": "Manag
     "WATCH COVERAGE NOTICE: no watch", "RUN-ON TAP DETECTION", "RUN-ON TAP TEST",
     "UPGRADE WATCH: new version", "AUTOMATED ACCOUNT SWITCH COMPLETE", "AUTOMATED ACCOUNT SWITCH FAILED",
     "Thumb strip diagnostics are here", "<task-notification>done", "<subagent sessionID=x>",
+    "# The strip diagnostics from the phone\n\nThumb strip diagnostics · format 2",
+    "Finish and send diagnostics (this page; no audio or draft text):\n{}",
+    "# A report\n\nFinish and send diagnostics (this page; no audio or draft text):\n{}",
     "[Request interrupted by user]", "continue", "Heads-up from 351",
     "📦 Batch B0231", "⚡ Urgent B0232", "📥25 · question",
     "MESSAGE FOR DAN", "RTM question · halt",
@@ -30,6 +33,12 @@ def test_script_heads_and_labels_drop(text):
 def test_origins_drop_before_relay(origin):
     v = l1.classify_turn({"role": "user", "origin": origin, "text": "Dan rules: these are relayed words"})
     assert v.kind == "drop" and v.reason == "origin:" + origin
+
+
+def test_genuine_commentary_about_diagnostics_is_kept():
+    v = l1.classify_turn({"role": "user", "text":
+        "# Strip diagnostics does nothing on the phone\n\nI tried to get the diagnostics, but nothing happened."})
+    assert v.kind == "dan"
 
 
 def test_relay_strips_tail_and_managers_addition():
