@@ -4365,7 +4365,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
   up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ★ Saved views, 💥 Boom, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
   Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
   part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
@@ -4513,6 +4513,45 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
   with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
   on fake envelopes; real data and the iPhone are Dan's first try.
+
+### ⚖️ Desk decisions in View: every ruling the Desk made, and what each rests on
+
+**⋯ → ⚖️ Desk decisions** (right after Boom) opens a sheet over the whole View frame, on the phone and the desktop
+alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
+Read-only: nothing in it changes a ruling.
+- **Filters:** the window (**Hour · 6 h · Day · Week · All**, by when the Desk ruled; Day at first), the outcome chips with
+  their counts (**Settled · Going ahead · Card for Dan · Parked · Returned**; none pressed is every outcome), and under
+  **More** (open on the desktop, folded on a phone) the state (active, answered, confirmed, overruled, wiped), the
+  program, the evidence (*rests on Dan's own words (L1)*, *quoted words below L1 only*, *no quoted words*) and words in
+  the question, ruling or notes; **Clear filters**. The filters are kept in this browser. A narrower window shows at
+  once from a wider reading already held, cut to its span, while its own reading is asked.
+- **A card:** the outcome and (when not active) state badges, the id and its age, the title, **📄 [ap:…]** (the program,
+  opened in View), who asked and which Desk ruled, then the level line: the stamp **L5 · a proxy ruling · Not Dan**, then
+  one badge per level the ruling rests on with its count (green **L1 · Dan's own words**, L2 the Manager's Anchor Points,
+  L3 program records, L4 claims, L6 Dan's Anchor Docks; facts apart), *none of Dan's own words* when its quotations are
+  all below L1, and the program's bar (*bar L1+L2 · met ✓*). Then the question, the ruling's text (handles live), the
+  recommendation of a card, *asked · ruled · sent (delivered) → [ap:…]* or *not sent*, its fate (overruled, answered, …
+  with its note), and `oc.sh desk overrule DR-…` with **Copy** (none on a returned, overruled or wiped ruling). The fold
+  **Evidence and gate** holds what was waiting, the gate's three answers, and every grill note with its basis, its own
+  level badge (*L3 → L1* when a source's words were found at L1), *load-bearing*, **✓ verified**, when the words were
+  said, and *not current* for stale ones. A ruling whose record carries no such data shows nothing level-related.
+- **Links:** 📄 or a handle in a ruling's text closes the sheet and opens it in View as a fresh root (*tapped in Desk
+  decisions*); drafts, the Send target and the conversation are never touched. Escape or Close closes the sheet; it
+  keeps its filters, readings and open folds.
+- **How it works:** `static/desk-history.js` (`opcDeskHistory.mount`, `createModel`, `levelSummary`, `evidence`,
+  `matches`) with `static/desk-history.css` is one host-neutral component, hosted by View's sheet as Boom is (`glimpse.js`
+  `openDesk`, `closeDesk`, `fromDesk`). `GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]` (`server.py`
+  `_desk_history_route`, `desk_history.py` `DeskHistory`) runs one fixed `bash scripts/oc.sh desk history --json --since
+  …` child off the request thread: `oc_desk.cmd_history` over `read_rulings`, the one reader and parser of
+  `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md` at HEAD (a file that does not read is listed as unreadable, never fatal).
+  The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A window's
+  reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
+  unusable. Nothing is written or stored.
+- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart the
+  sheet says it needs the pane server restarted once. `oc.sh desk history` itself works as soon as it is on `main`.
+  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `tests/test_desk_history.py` (the pane runner),
+  `--suite desk-history` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
+  `scripts/test_mem_desk.py` for the CLI.
 
 ### 📊 Tokens: where every subscription's tokens go
 

@@ -1,0 +1,704 @@
+{
+ "schemaVersion": 1,
+ "since": "all",
+ "ok": true,
+ "readAt": 1800000000000,
+ "count": 7,
+ "rulings": [
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:ABC123]",
+    "from": "Conductor -001 of [ap:ABC123]",
+    "asked_at": "2027-01-15T07:20:00Z"
+   },
+   "outcome": "settled",
+   "question": "May the rebuild leg run on a Claude seat instead of the implementer seat?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "No: keep the rebuild on the program's implementer seat. Check [ap:DEC001] first.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270115-004",
+   "level": 5,
+   "state": "active",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": true,
+   "rests_on": [
+    {
+     "ref": "fact:oc.sh usage",
+     "level": null,
+     "verified": false,
+     "current": true
+    },
+    {
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "level": 1,
+     "effective_level": 1,
+     "climbs_to": null,
+     "said_at": "2027-01-15T03:12:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    },
+    {
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "level": 1,
+     "effective_level": 1,
+     "climbs_to": null,
+     "said_at": "2027-01-15T03:12:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    },
+    {
+     "ref": "h:claude:cc-fixture-bbbb#66666666-7777-8888-9999-000000000000¶1",
+     "level": 1,
+     "effective_level": 1,
+     "climbs_to": null,
+     "said_at": "2027-01-14T00:35:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    },
+    {
+     "ref": "fact:[ap:RUL001] Rulings 8 and 9",
+     "level": null,
+     "verified": false,
+     "current": true
+    }
+   ],
+   "sent": {
+    "state": "delivered",
+    "at": "2027-01-15T07:31:00Z",
+    "to": "[ap:ABC123]",
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 1200
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": null,
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-15T07:30:00Z"
+   },
+   "title": "Keep the leg on Sol, no Claude implementer",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "fact",
+     "load_bearing": true,
+     "q": "Fact 1?",
+     "a": "Looked up.",
+     "pointer": "oc.sh usage",
+     "checked_at": "2027-01-15T07:25:00Z"
+    },
+    {
+     "n": 2,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 2?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "quote": "Claude sits only at the two ends of a relay series",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    },
+    {
+     "n": 3,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 3?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "quote": "otherwise I blow through my Claude usage",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    },
+    {
+     "n": 4,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 4?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-bbbb#66666666-7777-8888-9999-000000000000¶1",
+     "quote": "can we do it with GPT? Running low on Claude",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    },
+    {
+     "n": 5,
+     "basis": "quoted",
+     "load_bearing": false,
+     "q": "Question 5?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-cccc#abcdabcd-1111-2222-3333-444444444444¶2",
+     "quote": "it'll burn through GPT instead",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    },
+    {
+     "n": 6,
+     "basis": "fact",
+     "load_bearing": true,
+     "q": "Fact 6?",
+     "a": "Looked up.",
+     "pointer": "[ap:RUL001] Rulings 8 and 9",
+     "checked_at": "2027-01-15T07:25:00Z"
+    },
+    {
+     "n": 7,
+     "basis": "inferred",
+     "load_bearing": false,
+     "q": "Reading 7?",
+     "a": "Nothing newer points elsewhere."
+    }
+   ]
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:KAG001]",
+    "from": "Conductor -001 of [ap:KAG001]",
+    "asked_at": "2027-01-15T05:00:00Z"
+   },
+   "outcome": "parked",
+   "question": "Report collected; nothing to rule?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Noted: nothing asked.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270115-003",
+   "level": 5,
+   "state": "active",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": true,
+   "rests_on": [
+    {
+     "ref": "fact:inbox B0002.1",
+     "level": null,
+     "verified": false,
+     "current": true
+    }
+   ],
+   "sent": {
+    "state": "none",
+    "at": "2027-01-15T05:00:00Z",
+    "to": null,
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 0
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": null,
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-15T05:00:00Z"
+   },
+   "title": "Report collected; nothing to rule",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "fact",
+     "load_bearing": true,
+     "q": "Fact 1?",
+     "a": "Looked up.",
+     "pointer": "inbox B0002.1",
+     "checked_at": "2027-01-15T07:25:00Z"
+    }
+   ]
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:ABC123]",
+    "from": "Conductor -001 of [ap:ABC123]",
+    "asked_at": "2027-01-15T01:00:00Z"
+   },
+   "outcome": "to-dan",
+   "question": "Release now or wait for the fix?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": true,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Release now with finding F2 open, or wait for the fix?",
+   "recommend": "Wait for the fix (yes accepts).",
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270115-002",
+   "level": 5,
+   "state": "answered",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": false,
+   "rests_on": [
+    {
+     "ref": "wf:0f0f0f0f-1111-2222-3333-444444444444¶4",
+     "level": 2,
+     "effective_level": 2,
+     "climbs_to": null,
+     "said_at": "2027-01-14T22:00:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    },
+    {
+     "ref": "nx:programs/ABC123/steer.md¶7",
+     "level": 3,
+     "effective_level": 1,
+     "climbs_to": "h:claude:cc-fixture-cccc#abcdabcd-1111-2222-3333-444444444444¶2",
+     "said_at": "2027-01-14T20:00:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    }
+   ],
+   "sent": {
+    "state": "none",
+    "at": "2027-01-15T01:00:00Z",
+    "to": null,
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 0
+   },
+   "fate": {
+    "answered_by": "2027-01-15T03:00:00Z",
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": null,
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-15T01:00:00Z"
+   },
+   "title": "Release now or wait for the fix",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 1?",
+     "a": "Yes.",
+     "level": 2,
+     "ref": "wf:0f0f0f0f-1111-2222-3333-444444444444¶4",
+     "quote": "the Manager's own reading of the release",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    },
+    {
+     "n": 2,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 2?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-cccc#abcdabcd-1111-2222-3333-444444444444¶2",
+     "quote": "never release with an open finding",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    }
+   ]
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:KAG001]",
+    "from": "Conductor -001 of [ap:KAG001]",
+    "asked_at": "2027-01-15T00:30:00Z"
+   },
+   "outcome": "parked",
+   "question": "A notice, no question?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Nothing to answer.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270115-001",
+   "state": "active",
+   "sent": {
+    "state": "none",
+    "at": "2027-01-15T00:30:00Z",
+    "to": null,
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 0
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": null,
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-15T00:30:00Z"
+   },
+   "title": "A notice, no question",
+   "notes": []
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:ABC123]",
+    "from": "Conductor -001 of [ap:ABC123]",
+    "asked_at": "2027-01-14T10:00:00Z"
+   },
+   "outcome": "going-ahead",
+   "question": "Go ahead with the cheaper seat?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Going ahead on the cheaper seat; Dan has been asked.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270114-005",
+   "level": 5,
+   "state": "overruled",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": false,
+   "rests_on": [
+    {
+     "ref": "claim:CLM-20270113-002¶0",
+     "level": 4,
+     "effective_level": 4,
+     "climbs_to": null,
+     "said_at": "2027-01-13T09:00:00Z",
+     "age_days": 0.5,
+     "current": false,
+     "verified": true
+    }
+   ],
+   "sent": {
+    "state": "delivered",
+    "at": "2027-01-14T10:00:00Z",
+    "to": "[ap:ABC123]",
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 1200
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": "2027-01-14T12:00:00Z",
+    "wiped": null,
+    "note": "Dan chose otherwise."
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-14T10:00:00Z"
+   },
+   "title": "Go ahead with the cheaper seat",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 1?",
+     "a": "Yes.",
+     "level": 4,
+     "ref": "claim:CLM-20270113-002¶0",
+     "quote": "a claim that the cheaper seat is fine",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    }
+   ]
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": "[ap:RUN001]",
+    "from": "Conductor -001 of [ap:RUN001]",
+    "asked_at": "2027-01-12T09:00:00Z"
+   },
+   "outcome": "returned",
+   "question": "The relay gap goes to the relay's owner?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Returned: this one is yours to decide.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270112-001",
+   "level": 5,
+   "state": "active",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": true,
+   "rests_on": [
+    {
+     "ref": "fact:scripts/oc_relay.py",
+     "level": null,
+     "verified": false,
+     "current": true
+    },
+    {
+     "ref": "h:claude:cc-fixture-bbbb#66666666-7777-8888-9999-000000000000¶1",
+     "level": 1,
+     "effective_level": 1,
+     "climbs_to": null,
+     "said_at": "2027-01-11T09:00:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    }
+   ],
+   "sent": {
+    "state": "delivered",
+    "at": "2027-01-12T09:00:00Z",
+    "to": "[ap:RUN001]",
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 1200
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": null,
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-12T09:00:00Z"
+   },
+   "title": "The relay gap goes to the relay's owner",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "fact",
+     "load_bearing": true,
+     "q": "Fact 1?",
+     "a": "Looked up.",
+     "pointer": "scripts/oc_relay.py",
+     "checked_at": "2027-01-15T07:25:00Z"
+    },
+    {
+     "n": 2,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 2?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-bbbb#66666666-7777-8888-9999-000000000000¶1",
+     "quote": "the relay's owner fixes the relay",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    }
+   ]
+  },
+  {
+   "item": {
+    "ref": "B0001.1",
+    "inbox_n": 1,
+    "program": null,
+    "from": "Manager-Session-400",
+    "asked_at": "2027-01-01T09:00:00Z"
+   },
+   "outcome": "settled",
+   "question": "An old ruling, wiped?",
+   "waiting": {
+    "what": "the next leg",
+    "critical": false
+   },
+   "gate1": {
+    "hard_to_reverse": false,
+    "surprising_without_context": false,
+    "real_tradeoff": false,
+    "why": "undoable in a minute"
+   },
+   "undoable": true,
+   "ruling": "Old words.",
+   "recommend": null,
+   "see_also": [],
+   "grill": {
+    "used": false,
+    "proxy_session": null,
+    "rounds": 0,
+    "mode": "auto"
+   },
+   "id": "DR-20270101-001",
+   "level": 5,
+   "state": "wiped",
+   "bar": [
+    1,
+    2
+   ],
+   "bar_met": true,
+   "rests_on": [
+    {
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "level": 1,
+     "effective_level": 1,
+     "climbs_to": null,
+     "said_at": "2027-01-01T08:00:00Z",
+     "age_days": 0.5,
+     "current": true,
+     "verified": true
+    }
+   ],
+   "sent": {
+    "state": "delivered",
+    "at": "2027-01-01T09:00:00Z",
+    "to": null,
+    "label": "Desk-001 rules, under [ap:PERMIT]",
+    "via": "desk-voice",
+    "receiptChars": 1200
+   },
+   "fate": {
+    "answered_by": null,
+    "confirmed_by": null,
+    "overruled_by": null,
+    "wiped": "2027-01-02T09:00:00Z",
+    "note": null
+   },
+   "written": {
+    "by": "desk cc-fixture",
+    "desk": "Desk-001",
+    "run": "DK-20270115-070000",
+    "at": "2027-01-01T09:00:00Z"
+   },
+   "title": "An old ruling, wiped",
+   "notes": [
+    {
+     "n": 1,
+     "basis": "quoted",
+     "load_bearing": true,
+     "q": "Question 1?",
+     "a": "Yes.",
+     "level": 1,
+     "ref": "h:claude:cc-fixture-aaaa#11111111-2222-3333-4444-555555555555¶3",
+     "quote": "an old word of his",
+     "date_text": "2027-01-14 21:00 EST, Manager-Session-399, turn 11111111"
+    }
+   ]
+  }
+ ],
+ "unreadable": [],
+ "servedAt": 1800000000000,
+ "cacheHit": false
+}

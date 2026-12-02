@@ -1,0 +1,498 @@
+'use strict';
+
+// ⚖️ The Desk's decisions: every ruling the Desk has written (every outcome and state, newest first), from
+// `oc.sh desk history --json` through GET /api/desk/history. Read-only: nothing here changes a ruling.
+// One host-neutral component, as boom.js is: a host hands it an element and callbacks (transport, open, close, clock,
+// markdown, storage, dense) and it owns only its own windows, filters and payloads; never View's history, a
+// conversation, a draft or the Send target. A handle opened from it goes to the host's opener. Today's host is View's
+// full-frame sheet (glimpse.js, ⋯ → ⚖️ Desk decisions, on the desktop and the phone alike).
+// The data is each ruling file's record as oc_desk.read_rulings parses it (spec UPUFQU §2.5): this file only lays it
+// out. Every ruling is level 5 (a proxy ruling, not Dan's); its rests_on and its quoted grill notes carry the level of
+// each piece of evidence (1 Dan's own words … 6 Dan's Anchor Docks), shown as badges; a ruling without such data shows none.
+const opcDeskHistory = (() => {
+  const SCHEMA = 1, TICK_MS = 15000, STORE_KEY = 'pane_desk_history_v1';
+  const WINDOWS = [['1h', 'Hour', 3600e3], ['6h', '6 h', 6 * 3600e3], ['24h', 'Day', 86400e3], ['7d', 'Week', 7 * 86400e3], ['all', 'All', Infinity]];
+  const OUTCOMES = [
+    ['settled', 'Settled', 'ruled for Dan and sent to the program'],
+    ['going-ahead', 'Going ahead', 'provisional: sent, and Dan asked whether it still holds'],
+    ['to-dan', 'Card for Dan', 'the question waits on Dan, with a recommended answer'],
+    ['parked', 'Parked', 'nothing sent: a notice needing no answer, or held for the primary\'s own word'],
+    ['returned', 'Returned', 'handed back to the asker: the lookup or the decision is its own'],
+  ];
+  const STATES = [['active', 'Active'], ['answered', 'Answered'], ['confirmed', 'Confirmed'], ['overruled', 'Overruled'], ['wiped', 'Wiped']];
+  const LEVELS = {1: 'Dan\'s own words', 2: 'the Manager\'s Anchor Points', 3: 'program records', 4: 'claims', 5: 'Desk rulings', 6: 'Dan\'s Anchor Docks'};
+  const EVIDENCE = [['any', 'Any evidence'], ['l1', 'Rests on Dan\'s own words (L1)'], ['lower', 'Quoted words below L1 only'], ['none', 'No quoted words']];
+  const FILTERS = {since: '24h', outcomes: [], state: '', program: '', evidence: 'any', text: ''};
+
+  // ---- time: the server's clock (servedAt) ages what the phone shows, as in Boom
+  const known = ms => typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
+  const millis = v => { if (known(v)) return v; const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : null; };
+  function ago(ms, now) {
+    if (!known(ms)) return 'time unknown';
+    const s = Math.max(0, Math.round((now - ms) / 1000));
+    if (s < 45) return 'just now';
+    const m = Math.round(s / 60);
+    if (m < 60) return m + ' min ago';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + ' h' + (h < 6 && m % 60 ? ' ' + (m % 60) + ' min' : '') + ' ago';
+    return Math.floor(h / 24) + ' d ago';
+  }
+  function clockText(ms, now) {
+    if (!known(ms)) return 'unknown';
+    const at = new Date(ms), today = new Date(now), day = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const time = at.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}), days = Math.round((day(today) - day(at)) / 86400000);
+    if (days <= 0) return time;
+    if (days === 1) return 'yesterday ' + time;
+    if (days < 7) return at.toLocaleDateString([], {weekday: 'short'}) + ' ' + time;
+    return at.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ' + time;
+  }
+  const spanOf = since => (WINDOWS.find(w => w[0] === since) || WINDOWS[2])[2];
+  const written = r => millis(r?.written?.at);
+  const programOf = r => (typeof r?.item?.program === 'string' && r.item.program) || 'none';
+  const usable = data => !!data && data.schemaVersion === SCHEMA && data.ok === true && Array.isArray(data.rulings);
+
+  // ---- the evidence, from the record alone: rests_on (what the script computed) and the grill notes (what the Desk
+  // wrote, each quoted one with its level). Nothing is guessed: no level where the record names none.
+  const levelOf = rs => (Number.isInteger(rs?.effective_level) ? rs.effective_level : Number.isInteger(rs?.level) ? rs.level : null);
+  // @beacon[
+  //   id=opc-pane@deskLevelSummary,
+  //   slice_labels=opc-pane,opc-memory,
+  //   kind=ast,
+  //   comment=What a ruling rests on, by level, from its record alone: each rests_on entry counted at its effective level (a source that climbed to Dan's words counts as L1), a fact pointer (level null) as a fact; with no rests_on, its load-bearing quoted notes. kind is dan (some L1), lower (quoted words, none at L1), facts (pointers only) or none (no such data: the card shows nothing level-related).,
+  // ]
+  function levelSummary(ruling) {
+    const levels = {}, out = {levels, facts: 0, quoted: 0, kind: 'none', top: null};
+    const rests = Array.isArray(ruling?.rests_on) ? ruling.rests_on.filter(r => r && typeof r === 'object') : [];
+    const quotedNotes = (Array.isArray(ruling?.notes) ? ruling.notes : []).filter(n => n?.basis === 'quoted' && n.load_bearing && Number.isInteger(n.level));
+    const sources = rests.length ? rests.map(r => ({level: levelOf(r), fact: levelOf(r) === null}))
+      : quotedNotes.map(n => ({level: n.level, fact: false}));
+    for (const s of sources) {
+      if (s.fact) { out.facts++; continue; }
+      levels[s.level] = (levels[s.level] || 0) + 1; out.quoted++;
+      if (out.top === null || s.level < out.top) out.top = s.level;
+    }
+    out.kind = out.top === 1 ? 'dan' : out.quoted ? 'lower' : out.facts ? 'facts' : 'none';
+    return out;
+  }
+  // One row per grill note, matched to its rests_on entry (the same ref, or the ref it climbed from) for verified,
+  // said_at, the source's own level and currency; rests_on entries no note names follow, so none is lost.
+  function evidence(ruling) {
+    const rests = Array.isArray(ruling?.rests_on) ? ruling.rests_on.filter(r => r && typeof r === 'object') : [];
+    const used = new Set(), rows = [];
+    for (const note of Array.isArray(ruling?.notes) ? ruling.notes : []) {
+      if (!note || typeof note !== 'object') continue;
+      let rs = null;
+      if (note.basis === 'quoted' && note.load_bearing) {
+        const i = rests.findIndex((r, k) => !used.has(k) && r.ref && (r.ref === note.ref || r.climbs_to === note.ref));
+        if (i >= 0) { used.add(i); rs = rests[i]; }
+      } else if (note.basis === 'fact' && note.load_bearing && note.pointer) {
+        const i = rests.findIndex((r, k) => !used.has(k) && r.ref === 'fact:' + note.pointer);
+        if (i >= 0) { used.add(i); rs = rests[i]; }
+      }
+      rows.push({note, rs, level: note.basis === 'quoted' && Number.isInteger(note.level) ? note.level : null});
+    }
+    rests.forEach((rs, k) => { if (!used.has(k)) rows.push({note: null, rs, level: levelOf(rs)}); });
+    return rows;
+  }
+  function haystack(r) {
+    const notes = (Array.isArray(r?.notes) ? r.notes : []).map(n => [n?.q, n?.a, n?.quote, n?.pointer].filter(Boolean).join(' '));
+    return [r?.id, r?.title, r?.question, r?.ruling, r?.recommend, r?.item?.program, r?.item?.from, r?.written?.desk, ...notes]
+      .filter(v => typeof v === 'string').join('\n').toLowerCase();
+  }
+  // @beacon[
+  //   id=opc-pane@deskMatches,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Whether one ruling passes the Desk view's filters (outcomes none = all, state, program, evidence level any/l1/lower/none, and words in its id, title, question, ruling, recommendation, program, sender or notes); skip names one filter to leave out, for that filter's own counts. Time is the window's: the server's since, then the window's span over written.at.,
+  // ]
+  function matches(r, f, skip = '') {
+    if (skip !== 'outcome' && f.outcomes?.length && !f.outcomes.includes(r?.outcome)) return false;
+    if (skip !== 'state' && f.state && r?.state !== f.state) return false;
+    if (skip !== 'program' && f.program && programOf(r) !== f.program) return false;
+    if (skip !== 'evidence' && f.evidence && f.evidence !== 'any') {
+      const kind = levelSummary(r).kind;
+      if (f.evidence === 'l1' && kind !== 'dan') return false;
+      if (f.evidence === 'lower' && kind !== 'lower') return false;
+      if (f.evidence === 'none' && (kind === 'dan' || kind === 'lower')) return false;
+    }
+    const words = String(f.text || '').trim().toLowerCase();
+    if (skip !== 'text' && words && !words.split(/\s+/).every(w => haystack(r).includes(w))) return false;
+    return true;
+  }
+
+  function errorText(reply) {
+    if (!reply || !reply.status) return 'the pane server did not answer' + (reply?.error ? ' (' + reply.error + ')' : '');
+    if (reply.status === 404) return 'the Desk\'s decisions need the pane server restarted once (it does not serve /api/desk/history yet)';
+    const said = typeof reply.data?.error === 'string' ? reply.data.error.trim() : '';
+    return said || 'HTTP ' + reply.status + (reply.data ? '' : ' with no readable reply');
+  }
+
+  // @beacon[
+  //   id=opc-pane@deskModel,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The Desk view's DOM-free model: the filters (window, outcomes, state, program, evidence, words; kept on this device through storage when given) and one slot per window holding its last usable payload, its own error and its requests in flight. A reply never moves a slot back in time (an older readAt never replaces a newer one; equal ones follow request order) and only a slot's newest request sets or clears its error. shown() answers the selected window from its own payload, else at once from the narrowest wider window held, cut to the window's span over written.at, so switching windows never waits on the server to show something true.,
+  // ]
+  function createModel({transport, clock = () => Date.now(), onChange = () => {}, storage = null} = {}) {
+    const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots};
+    try {
+      const kept = JSON.parse(storage?.getItem?.(STORE_KEY) || 'null');
+      if (kept && typeof kept === 'object') {
+        if (WINDOWS.some(w => w[0] === kept.since)) filters.since = kept.since;
+        if (Array.isArray(kept.outcomes)) filters.outcomes = kept.outcomes.filter(o => OUTCOMES.some(x => x[0] === o));
+        for (const k of ['state', 'program', 'text']) if (typeof kept[k] === 'string') filters[k] = kept[k];
+        if (EVIDENCE.some(e => e[0] === kept.evidence)) filters.evidence = kept.evidence;
+      }
+    } catch (_) { /* a damaged or absent store: the defaults */ }
+    const save = () => { try { storage?.setItem?.(STORE_KEY, JSON.stringify(filters)); } catch (_) { /* this page only */ } };
+    let seq = 0;
+    function slot(since) {
+      if (!slots.has(since)) slots.set(since, {since, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
+      return slots.get(since);
+    }
+    async function load({since = filters.since, refresh = false} = {}) {
+      const s = slot(since), mine = ++seq;
+      s.latest = mine; s.pending++; if (refresh) s.refreshing++;
+      onChange('load');
+      let reply;
+      try { reply = await transport({since, refresh}); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
+      s.pending--; if (refresh) s.refreshing--;
+      const data = reply?.data, good = reply?.status === 200 && usable(data);
+      if (good) {
+        const held = s.payload, a = known(data.readAt) ? data.readAt : null, b = known(held?.readAt) ? held.readAt : null;
+        if (!held || (a !== null && b !== null ? a > b || (a === b && mine > s.applied) : mine > s.applied)) {
+          const at = clock();
+          s.payload = data; s.receivedAt = at; s.applied = mine;
+          if (known(data.servedAt)) state.offset = data.servedAt - at;
+        }
+        if (mine === s.latest) s.error = null;
+      } else if (mine === s.latest) s.error = errorText(reply);
+      onChange('load');
+      return good;
+    }
+    const now = () => clock() + state.offset;
+    // The payload to show for the selected window: its own, else the narrowest wider window's, cut to this span.
+    function shown() {
+      const at = WINDOWS.findIndex(w => w[0] === filters.since), own = slot(filters.since);
+      let source = own.payload ? own : null;
+      for (let i = at + 1; !source && i < WINDOWS.length; i++) { const s = slots.get(WINDOWS[i][0]); if (s?.payload) source = s; }
+      if (!source) return {slot: own, source: null, rulings: []};
+      const span = spanOf(filters.since), cut = now() - span;
+      const rulings = source.payload.rulings.filter(r => r && typeof r === 'object' && (span === Infinity || (written(r) ?? 0) >= cut));
+      return {slot: own, source, rulings};
+    }
+    return {
+      state, filters, slot, now, load, shown,
+      set(change) {
+        const before = filters.since;
+        for (const [k, v] of Object.entries(change || {})) if (k in FILTERS) filters[k] = k === 'outcomes' ? [...v] : v;
+        save(); onChange('filters');
+        return filters.since !== before ? load() : Promise.resolve(true);
+      },
+      clear() { Object.assign(filters, {...FILTERS, since: filters.since, outcomes: []}); save(); onChange('filters'); },
+    };
+  }
+
+  function defaultMarkdown(node, text) {
+    const md = globalThis.opcMessageMarkdown;
+    if (md?.render) md.render(node, text, true, {breaks: true}); else { node.textContent = text; node.dataset.rendering = 'text'; }
+  }
+  function fetchTransport(win) {
+    return async ({since, refresh}) => {
+      const response = await win.fetch('/api/desk/history?since=' + encodeURIComponent(since) + (refresh ? '&refresh=1' : ''), {headers: {Accept: 'application/json'}});
+      return {status: response.status, data: await response.json().catch(() => null)};
+    };
+  }
+
+  // @beacon[
+  //   id=opc-pane@deskMount,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Mounts the Desk's decisions into any host element: options transport (default GET /api/desk/history), open (the host's opener for a handle), close, clock, markdown (default opcMessageMarkdown, else text), storage (the filters kept on this device) and dense. A header (↻, Close), the filters (Hour · 6 h · Day · Week · All; outcome chips with counts; More: state, program, evidence level, words), the snapshot line, then one card per ruling: outcome and state badges, id, when ruled, title, program (📄 opens it), the question, the ruling's text, the recommendation, the L5 stamp and what it rests on by level (L1 Dan's own words … L6), the bar, asked/ruled/sent times, its fate, the overrule command with Copy, and a fold with each grill note's basis and level badge, verified and said_at. Read-only. Returns {show, hide, refresh, model, element}.,
+  // ]
+  function mount(host, options = {}) {
+    const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
+    const clock = typeof options.clock === 'function' ? options.clock : () => Date.now();
+    const opener = typeof options.open === 'function' ? options.open : null;
+    const closer = typeof options.close === 'function' ? options.close : null;
+    const markdown = typeof options.markdown === 'function' ? options.markdown : defaultMarkdown;
+    const ui = {shown: false, timer: 0, more: !!options.dense, open: new Set(), copied: null, cards: new Map()};
+    const model = createModel({transport: options.transport || fetchTransport(win), clock, onChange: () => paint(), storage: options.storage || null});
+    const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
+    const button = (cls, text, act, label) => {
+      const b = el('button', cls, text); b.type = 'button'; b.dataset.deskAct = act;
+      if (label) { b.setAttribute('aria-label', label); b.title = label; }
+      return b;
+    };
+    const age = ms => { const s = el('span', 'desk-age', ago(ms, model.now())); if (known(ms)) s.dataset.at = String(ms); return s; };
+    const when = ms => clockText(ms, model.now()) + ' · ' + ago(ms, model.now());
+
+    const root = el('div', 'desk'); if (options.dense) root.dataset.dense = 'true';
+    const head = el('div', 'desk-head'), bar = el('div', 'desk-filters'), scroll = el('div', 'desk-scroll');
+    head.setAttribute('data-opc-no-handles', ''); bar.setAttribute('data-opc-no-handles', '');
+    bar.setAttribute('aria-label', 'Filter the Desk\'s decisions');
+    root.append(head, bar, scroll);
+    host.replaceChildren(root);
+
+    function paintHead() {
+      const s = model.slot(model.filters.since);
+      const title = el('h2', 'desk-title');
+      title.append(el('span', 'desk-mark', '⚖️'), el('span', 'desk-name', 'Desk decisions'), el('span', 'desk-sub', 'every ruling, newest first'));
+      const refresh = button('desk-btn desk-refresh', '↻', 'refresh', 'Read the rulings again (nothing is changed)');
+      if (s.pending) refresh.dataset.busy = 'true';
+      head.replaceChildren(title, refresh, ...(closer ? [button('desk-btn desk-close', 'Close', 'close', 'Close the Desk\'s decisions')] : []));
+    }
+    // ---- the filters, built once and updated in place (a search box being typed in keeps its focus and caret): the
+    // window and the outcomes always shown; state, program, evidence and words under More
+    const controls = (() => {
+      const time = el('div', 'desk-seg'); time.setAttribute('role', 'radiogroup'); time.setAttribute('aria-label', 'When the Desk ruled');
+      const windows = WINDOWS.map(([since, label]) => {
+        const b = button('desk-seg-btn', label, 'since', 'Ruled in the last ' + ({'1h': 'hour', '6h': 'six hours', '24h': 'day', '7d': 'week'}[since] || 'any time'));
+        b.dataset.since = since; b.setAttribute('role', 'radio'); time.append(b); return b;
+      });
+      const chips = el('div', 'desk-chips'); chips.setAttribute('aria-label', 'Outcomes (none chosen: every outcome)');
+      const outcomes = OUTCOMES.map(([outcome, label, what]) => {
+        const b = button('desk-chip', null, 'outcome', label + ': ' + what); b.dataset.outcome = outcome;
+        b.append(el('span', 'desk-chip-label', label), el('span', 'desk-chip-count', '')); chips.append(b); return b;
+      });
+      const more = button('desk-btn desk-more', '', 'more', 'State, program, evidence level and words'); chips.append(more);
+      const extra = el('div', 'desk-extra');
+      const field = (name, label) => {
+        const box = el('label', 'desk-field'), s = el('select', 'desk-select');
+        s.dataset.deskFilter = name; s.setAttribute('aria-label', label); box.append(el('span', 'desk-field-label', label), s); extra.append(box); return s;
+      };
+      const state = field('state', 'State'), program = field('program', 'Program'), evidenceSelect = field('evidence', 'Evidence');
+      const search = el('input', 'desk-search'); search.type = 'search'; search.placeholder = 'Words in the question, ruling or notes';
+      search.setAttribute('aria-label', 'Words in the question, ruling or notes'); search.dataset.deskFilter = 'text';
+      search.setAttribute('autocapitalize', 'none'); search.setAttribute('autocorrect', 'off'); search.spellcheck = false; search.setAttribute('enterkeyhint', 'search');
+      const clear = button('desk-link', 'Clear filters', 'clear', 'Every outcome, state, program and evidence level; no words');
+      extra.append(search, clear);
+      bar.append(time, chips, extra);
+      return {windows, outcomes, more, extra, state, program, evidence: evidenceSelect, search, clear};
+    })();
+    function fillSelect(selectNode, choices, value) {
+      const same = selectNode.options.length === choices.length && choices.every(([v, text], i) => selectNode.options[i].value === v && selectNode.options[i].textContent === text);
+      if (!same) selectNode.replaceChildren(...choices.map(([v, text]) => { const o = el('option', null, text); o.value = v; return o; }));
+      if (selectNode.value !== value) selectNode.value = value;
+    }
+    function paintFilters(view) {
+      const f = model.filters, all = view.rulings, c = controls;
+      for (const b of c.windows) b.setAttribute('aria-checked', String(f.since === b.dataset.since));
+      for (const b of c.outcomes) {
+        const n = all.filter(r => r.outcome === b.dataset.outcome && matches(r, f, 'outcome')).length;
+        b.setAttribute('aria-pressed', String(f.outcomes.includes(b.dataset.outcome)));
+        if (n) delete b.dataset.empty; else b.dataset.empty = 'true';
+        b.querySelector('.desk-chip-count').textContent = String(n);
+      }
+      const active = [f.state, f.program, f.evidence !== 'any' ? f.evidence : '', f.text.trim()].filter(Boolean).length;
+      c.more.textContent = (ui.more ? '▴ ' : '▾ ') + 'More' + (active ? ' · ' + active + ' on' : '');
+      c.more.setAttribute('aria-expanded', String(ui.more));
+      c.extra.hidden = !ui.more;
+      const programs = new Map();
+      for (const r of all) if (matches(r, f, 'program')) programs.set(programOf(r), (programs.get(programOf(r)) || 0) + 1);
+      if (f.program && !programs.has(f.program)) programs.set(f.program, 0);
+      fillSelect(c.program, [['', 'Every program'], ...[...programs].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([p, n]) => [p, p + ' · ' + n])], f.program);
+      fillSelect(c.state, [['', 'Every state'], ...STATES.map(([v, label]) => [v, label + ' · ' + all.filter(r => r.state === v && matches(r, f, 'state')).length])], f.state);
+      fillSelect(c.evidence, EVIDENCE, f.evidence);
+      if (doc.activeElement !== c.search && c.search.value !== f.text) c.search.value = f.text;
+      c.clear.hidden = !(active || f.outcomes.length);
+    }
+    // ---- one ruling
+    const outcomeLabel = o => (OUTCOMES.find(x => x[0] === o) || [o, o || 'no outcome'])[1];
+    function levelBadge(level, extra) {
+      const b = el('span', 'desk-level', 'L' + level + ' · ' + (LEVELS[level] || 'level ' + level) + (extra ? ' ' + extra : ''));
+      b.dataset.level = String(level); return b;
+    }
+    function restsLine(r) {
+      const sum = levelSummary(r), line = el('div', 'desk-rests');
+      if (r.level === 5) line.append(Object.assign(el('span', 'desk-stamp', 'L5 · a proxy ruling · Not Dan'), {title: 'Every Desk ruling is level 5: the Desk\'s, never Dan\'s own words'}));
+      if (sum.kind === 'none') return line.childNodes.length ? line : null;
+      line.append(el('span', 'desk-rests-label', 'rests on'));
+      for (const level of Object.keys(sum.levels).map(Number).sort((a, b) => a - b))
+        line.append(levelBadge(level, '×' + sum.levels[level]));
+      if (sum.facts) { const f = el('span', 'desk-level', 'fact ×' + sum.facts); f.dataset.level = 'fact'; f.title = 'A looked-up fact with its pointer: no level'; line.append(f); }
+      if (sum.kind !== 'dan' && sum.quoted) line.append(el('span', 'desk-warn-chip', 'none of Dan\'s own words'));
+      if (Array.isArray(r.bar) && r.bar.length) line.append(el('span', 'desk-bar', 'bar L' + r.bar.join('+L') + (r.bar_met === true ? ' · met ✓' : r.bar_met === false ? ' · not met' : '')));
+      line.dataset.kind = sum.kind;
+      return line;
+    }
+    function times(r) {
+      const sent = r.sent && typeof r.sent === 'object' ? r.sent : {}, bits = [];
+      const asked = millis(r.item?.asked_at), ruled = written(r), out = millis(sent.at);
+      if (asked) bits.push('asked ' + clockText(asked, model.now()));
+      if (ruled) bits.push('ruled ' + clockText(ruled, model.now()));
+      if (sent.state === 'none' || !sent.state) bits.push(r.outcome === 'to-dan' ? 'not sent: a card for Dan' : 'not sent');
+      else bits.push('sent ' + (out ? clockText(out, model.now()) + ' ' : '') + '(' + sent.state + ')' + (sent.to ? ' → ' + sent.to : ''));
+      return el('div', 'desk-times', bits.join(' · '));
+    }
+    function fate(r) {
+      const f = r.fate && typeof r.fate === 'object' ? r.fate : {};
+      if (!r.state || r.state === 'active') return null;
+      const mark = {answered: f.answered_by, confirmed: f.confirmed_by, overruled: f.overruled_by, wiped: f.wiped}[r.state];
+      const at = millis(mark);
+      const box = el('div', 'desk-fate', STATES.find(s => s[0] === r.state)?.[1] || r.state);
+      box.dataset.state = r.state;
+      if (mark) box.append(' · ' + (at ? when(at) : String(mark)));
+      if (f.note) box.append(' · ' + f.note);
+      return box;
+    }
+    function noteRow({note, rs, level}) {
+      const row = el('li', 'desk-note');
+      const tags = el('div', 'desk-note-tags');
+      if (note) {
+        const basis = el('span', 'desk-basis', note.basis || 'note'); basis.dataset.basis = note.basis || ''; tags.append(basis);
+        if (note.basis === 'quoted' && level !== null) {
+          const source = Number.isInteger(rs?.level) ? rs.level : null;
+          const badge = levelBadge(level); if (source !== null && source !== level) { badge.textContent = 'L' + source + ' → L' + level + ' · ' + LEVELS[level]; badge.title = 'Its source is level ' + source + ' (' + (LEVELS[source] || '') + '); the quotation was also found at level ' + level; }
+          tags.append(badge);
+        }
+        if (note.load_bearing) tags.append(el('span', 'desk-bearing', 'load-bearing'));
+      } else if (level !== null) tags.append(levelBadge(level)); else tags.append(Object.assign(el('span', 'desk-basis', 'fact'), {title: 'no level'}));
+      if (rs?.verified === true) tags.append(el('span', 'desk-ok', '✓ verified'));
+      if (rs?.current === false) tags.append(el('span', 'desk-warn-chip', 'not current'));
+      const said = millis(rs?.said_at);
+      if (said && note?.basis !== 'fact') tags.append(el('span', 'desk-said', 'said ' + clockText(said, model.now()) + ' · ' + ago(said, model.now())));
+      row.append(tags);
+      if (note) {
+        row.append(el('div', 'desk-note-q', note.q || ''));
+        const a = el('div', 'desk-note-a', note.a || ''); row.append(a);
+        if (note.quote) row.append(el('blockquote', 'desk-quote', '“' + note.quote + '”'));
+        const where = note.basis === 'fact' ? (note.pointer ? 'pointer: ' + note.pointer + (note.checked_at ? ', read ' + note.checked_at : '') : '') : note.date_text || '';
+        if (where) row.append(el('div', 'desk-note-where', where));
+      } else row.append(el('div', 'desk-note-where', String(rs?.ref || '')));
+      return row;
+    }
+    function card(r) {
+      const box = el('article', 'desk-card'), id = String(r.id || '');
+      box.dataset.id = id; box.dataset.outcome = r.outcome || ''; box.dataset.state = r.state || '';
+      const top = el('div', 'desk-card-top');
+      const outcome = el('span', 'desk-outcome', outcomeLabel(r.outcome)); outcome.dataset.outcome = r.outcome || '';
+      outcome.title = (OUTCOMES.find(x => x[0] === r.outcome) || [])[2] || '';
+      top.append(outcome);
+      if (r.state && r.state !== 'active') { const s = el('span', 'desk-state', r.state); s.dataset.state = r.state; top.append(s); }
+      top.append(el('span', 'desk-id', id), age(written(r)));
+      const title = el('div', 'desk-card-title', r.title || r.question || id);
+      const meta = el('div', 'desk-card-meta');
+      const program = programOf(r);
+      if (program !== 'none') { const b = button('desk-program', '📄 ' + program, 'open', 'Open ' + program + ' in View'); b.dataset.handle = program; b.setAttribute('data-opc-no-handles', ''); meta.append(b); }
+      else meta.append(el('span', 'desk-dim', 'no program'));
+      const from = r.item?.from && r.item.from !== program ? r.item.from : '';
+      if (from) meta.append(el('span', 'desk-from', 'from ' + from));
+      if (r.written?.desk) meta.append(el('span', 'desk-from', 'by ' + r.written.desk));
+      box.append(top, title, meta);
+      const rests = restsLine(r); if (rests) box.append(rests);
+      if (r.question && r.question !== r.title) { const q = el('div', 'desk-question'); q.append(el('span', 'desk-k', 'Asked: '), r.question); box.append(q); }
+      if (r.ruling) { const text = el('div', 'desk-ruling desk-md'); markdown(text, String(r.ruling)); box.append(text); }
+      if (r.recommend) { const rec = el('div', 'desk-recommend'); rec.append(el('span', 'desk-k', 'Recommended: '), String(r.recommend)); box.append(rec); }
+      box.append(times(r));
+      const fated = fate(r); if (fated) box.append(fated);
+      if (r.outcome !== 'returned' && r.state !== 'overruled' && r.state !== 'wiped' && id) {
+        const command = 'oc.sh desk overrule ' + id, line = el('div', 'desk-overrule');
+        line.setAttribute('data-opc-no-handles', '');
+        const copy = button('desk-btn desk-copy', ui.copied === id ? '✓ Copied' : 'Copy', 'copy', 'Copy the overrule command');
+        copy.dataset.id = id; line.append(el('code', 'desk-command', command), copy); box.append(line);
+      }
+      const rows = evidence(r);
+      if (rows.length || r.gate1 || r.waiting) {
+        const fold = el('details', 'desk-fold'); fold.open = ui.open.has(id);
+        const quoted = rows.filter(x => x.note?.basis === 'quoted').length;
+        fold.append(el('summary', 'desk-fold-head', 'Evidence and gate · ' + rows.length + ' note' + (rows.length === 1 ? '' : 's') + (quoted ? ' (' + quoted + ' quoted)' : '')));
+        fold.addEventListener('toggle', () => { if (fold.open) ui.open.add(id); else ui.open.delete(id); });
+        if (r.waiting?.what) fold.append(el('div', 'desk-line', 'Waiting: ' + r.waiting.what + (r.waiting.critical ? ' (critical)' : '')));
+        const g = r.gate1;
+        if (g && typeof g === 'object') fold.append(el('div', 'desk-line', 'Gate: hard to reverse ' + (g.hard_to_reverse ? 'yes' : 'no') + ' · surprising without context ' +
+          (g.surprising_without_context ? 'yes' : 'no') + ' · a real trade-off ' + (g.real_tradeoff ? 'yes' : 'no') + (g.why ? ' — ' + g.why : '')));
+        if (rows.length) { const list = el('ol', 'desk-notes'); list.append(...rows.map(noteRow)); fold.append(list); }
+        box.append(fold);
+      }
+      return box;
+    }
+    function paintList(view) {
+      const s = view.slot, f = model.filters, top = scroll.scrollTop, parts = [];
+      const snap = el('div', 'desk-snap');
+      const shownPayload = view.source?.payload;
+      if (shownPayload) {
+        snap.append('Read ' + clockText(shownPayload.readAt, model.now()) + ' · ', age(shownPayload.readAt));
+        if (view.source !== s) snap.append(el('span', 'desk-dim', ' · from the ' + (WINDOWS.find(w => w[0] === view.source.since)?.[1] || view.source.since) + ' reading'));
+      }
+      if (s.refreshing) snap.append(el('span', 'desk-busy', ' · reading again…'));
+      else if (s.pending) snap.append(el('span', 'desk-busy', shownPayload ? ' · updating…' : 'Reading…'));
+      parts.push(snap);
+      if (s.error) parts.push(el('div', 'desk-error', shownPayload ? '⚠ No new reading: ' + s.error + '. Still showing the one from ' + clockText(shownPayload.readAt, model.now()) + '.' : '⚠ ' + s.error));
+      for (const bad of Array.isArray(shownPayload?.unreadable) ? shownPayload.unreadable : [])
+        parts.push(el('div', 'desk-warn', '⚠ Unreadable ruling file ' + (bad?.path || '') + (bad?.error ? ': ' + bad.error : '')));
+      if (shownPayload) {
+        const kept = view.rulings.filter(r => matches(r, f));
+        const count = el('div', 'desk-count', kept.length === view.rulings.length ? view.rulings.length + ' decision' + (view.rulings.length === 1 ? '' : 's')
+          : kept.length + ' of ' + view.rulings.length + ' decisions');
+        // A card is built once per ruling record (a new reading brings new records); a filter change reuses it, its
+        // fold as it was. Only a Copy receipt rebuilds its own card.
+        const ids = new Set();
+        const cards = kept.map(r => {
+          const id = String(r.id || ''), held = ui.cards.get(id), copied = ui.copied === id;
+          ids.add(id);
+          if (held && held.r === r && held.copied === copied) return held.node;
+          const node = card(r); ui.cards.set(id, {r, copied, node}); return node;
+        });
+        for (const r of view.rulings) ids.add(String(r.id || ''));
+        for (const id of [...ui.cards.keys()]) if (!ids.has(id)) ui.cards.delete(id);
+        parts.push(count, ...cards);
+        if (!view.rulings.length) parts.push(el('div', 'desk-empty', 'No Desk decisions in this window.' + (f.since !== 'all' ? ' A wider window (Week or All) shows older ones.' : '')));
+        else if (!kept.length) parts.push(el('div', 'desk-empty', 'No decision matches these filters.'));
+      } else if (!s.pending && !s.error) parts.push(el('div', 'desk-empty', 'Nothing read yet.'));
+      scroll.replaceChildren(...parts);
+      scroll.scrollTop = top;
+    }
+    function paint() {
+      const view = model.shown();
+      paintHead(); paintFilters(view); paintList(view);
+    }
+    function tick() {
+      const now = model.now();
+      for (const n of root.querySelectorAll('.desk-age[data-at]')) n.textContent = ago(Number(n.dataset.at), now);
+    }
+    function copyCommand(id) {
+      const text = 'oc.sh desk overrule ' + id, done = () => { ui.copied = id; paint(); };
+      const fallback = () => {
+        const area = doc.createElement('textarea'); area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
+        doc.body.append(area); area.select(); try { doc.execCommand('copy'); } catch (_) { /* shown either way: the command is on screen */ }
+        area.remove(); done();
+      };
+      try { win.navigator.clipboard.writeText(text).then(done, fallback); } catch (_) { fallback(); }
+    }
+    function act(target) {
+      const kind = target.dataset.deskAct, f = model.filters;
+      if (kind === 'refresh') return void model.load({refresh: true});
+      if (kind === 'close') return void closer?.();
+      if (kind === 'since') return void model.set({since: target.dataset.since});
+      if (kind === 'outcome') {
+        const o = target.dataset.outcome, list = f.outcomes.includes(o) ? f.outcomes.filter(x => x !== o) : [...f.outcomes, o];
+        return void model.set({outcomes: list});
+      }
+      if (kind === 'more') { ui.more = !ui.more; return paint(); }
+      if (kind === 'clear') return model.clear();
+      if (kind === 'open') return void opener?.(target.dataset.handle, {from: 'desk'});
+      if (kind === 'copy') return copyCommand(target.dataset.id);
+    }
+    root.addEventListener('click', event => {
+      const target = event.target.closest?.('[data-desk-act]');
+      if (target && root.contains(target)) act(target);
+    });
+    root.addEventListener('change', event => {
+      const name = event.target?.dataset?.deskFilter;
+      if (name && name !== 'text') model.set({[name]: event.target.value});
+    });
+    root.addEventListener('input', event => { if (event.target?.dataset?.deskFilter === 'text') model.set({text: event.target.value}); });
+    function show() {
+      ui.shown = true; paint();
+      if (!ui.timer) ui.timer = win.setInterval(tick, TICK_MS);
+      return model.load();
+    }
+    function hide() { ui.shown = false; if (ui.timer) { win.clearInterval(ui.timer); ui.timer = 0; } }
+    paint();
+    return Object.freeze({show, hide, refresh: () => model.load({refresh: true}), model, element: root, isShown: () => ui.shown});
+  }
+
+  return Object.freeze({mount, createModel, levelSummary, evidence, matches, ago, clockText, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
+})();
+globalThis.opcDeskHistory = opcDeskHistory;

@@ -486,3 +486,57 @@ def test_main_bad_yaml_is_exit_two_and_proxy_writes_are_refused(tmp_path, cfg, m
     assert oc_desk.main(["rule", "--run", run["run"], "--file", str(file)]) == 2
     monkeypatch.setattr(oc_desk.seats, "caller_details", caller("proxy"))
     assert oc_desk.main(["rule", "--run", run["run"], "--file", str(file)]) == 1
+
+
+def commit_ruling(cfg, draft, *, rid, outcome, at_ms, state="active", program="[ap:31RYU5]"):
+    """One ruling file committed as `desk rule` writes it (build_ruling, render_ruling), at a chosen time."""
+    shaped = {**deepcopy(draft), "outcome": outcome, "title": f"{outcome} ruling {rid}"}
+    ruling = records.build_ruling(shaped, records.Evaluation(bar=[1, 2]), {"ref": "B1.1", "program": program},
+        ruling_id=rid, desk="Desk-001", run="DK-test", session="cc-fake", now=at_ms)
+    ruling["state"] = state
+    path = formats.ruling_path(rid, program, shaped["title"])
+    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({path: formats.render_ruling(ruling).encode()},
+        oc_desk.commit_message(f"L5 · {rid} · {outcome}", "test", "desk cc-fake"))
+    return path
+
+
+def test_history_reads_every_outcome_newest_first_read_only_and_names_an_unreadable_file(
+        tmp_path, cfg, draft, capsys, monkeypatch):
+    # NOW is 2026-12-02 11:30 UTC: one ruling the day before (30 h ago), two today, and a damaged file today.
+    commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="settled", at_ms=NOW - 30 * 3600000)
+    commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 2 * 3600000, state="answered")
+    commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="parked", at_ms=NOW - 3600000, program=None)
+    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(
+        {"memory/rulings/2026/12/02/DR-20261202-003--none--damaged.md": b"# not a ruling\n"},
+        oc_desk.commit_message("L5 · damaged", "test", "test"))
+    with pytest.raises(formats.FormatError):
+        oc_desk.read_rulings(cfg)  # the existing callers' reader still refuses a damaged file
+    errors = []
+    assert [r["id"] for _, r in oc_desk.read_rulings(cfg, errors=errors, since_day="20261202")] == [
+        "DR-20261202-001", "DR-20261202-002"]
+    assert errors[0]["path"].endswith("DR-20261202-003--none--damaged.md") and "title" in errors[0]["error"]
+    monkeypatch.setattr(oc_desk.time, "time", lambda: NOW / 1000)
+    capsys.readouterr()
+    assert oc_desk.cmd_history(args("history", "--since", "0", "--json"), cfg) == 0
+    whole = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in whole["rulings"]] == ["DR-20261202-002", "DR-20261202-001", "DR-20261201-001"]
+    assert [r["outcome"] for r in whole["rulings"]] == ["parked", "to-dan", "settled"]
+    assert whole["rulings"][1]["state"] == "answered" and whole["rulings"][0]["item"]["program"] is None
+    assert whole["schemaVersion"] == 1 and whole["count"] == 3 and len(whole["unreadable"]) == 1
+    assert oc_desk.cmd_history(args("history", "--since", "24h", "--json"), cfg) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)["rulings"]] == ["DR-20261202-002", "DR-20261202-001"]
+    assert oc_desk.cmd_history(args("history", "--since", "0"), cfg) == 0
+    text = capsys.readouterr().out
+    assert "DR-20261202-001 · to-dan · answered · [ap:31RYU5]" in text and "overrule: oc.sh desk overrule DR-20261201-001" in text
+    assert "unreadable: memory/rulings/2026/12/02/DR-20261202-003--none--damaged.md" in text
+    with pytest.raises(ValueError, match="or 0 for everything"):
+        oc_desk.since_cutoff("1y", everything=True)
+    with pytest.raises(ValueError, match="duration such as 24h, 7d or 1w$"):
+        oc_desk.since_cutoff("0")  # desk settled keeps its own words and takes no "everything"
+    # Read-only through main: no receipt sync, no commit, whoever calls it.
+    monkeypatch.setattr(oc_desk.config, "load", lambda: cfg)
+    monkeypatch.setattr(oc_desk.seats, "caller_category", lambda: "terminal")
+    monkeypatch.setattr(oc_desk, "sync_receipts", lambda *a, **kw: pytest.fail("history must not sync receipts"))
+    before = Repo(Path(cfg["nexus_data"])).head()
+    assert oc_desk.main(["history", "--since", "7d", "--json"]) == 0
+    assert Repo(Path(cfg["nexus_data"])).head() == before

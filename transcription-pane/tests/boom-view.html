@@ -190,7 +190,8 @@
     await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await until(()=>!api.state.busy&&api.state.held,'a root rendered');
     const before=JSON.stringify(api.history().state.entries);
     g('menu-open').click();await sleep(10);
-    check('⋯ lists Boom right after Saved views and before Docks, labelled with what it is',g('menu-saved').nextElementSibling===g('menu-boom')&&g('menu-boom').nextElementSibling===g('menu-docks')&&
+    check('⋯ lists Boom right after Saved views and before Desk decisions and Docks, labelled with what it is',g('menu-saved').nextElementSibling===g('menu-boom')&&
+      g('menu-boom').nextElementSibling===g('menu-desk')&&g('menu-desk').nextElementSibling===g('menu-docks')&&
       g('menu-boom').querySelector('.g-menu-label').textContent==='Boom'&&g('menu-boom').querySelector('small').textContent==='what is running and what waits on you'&&g('menu-boom').getAttribute('role')==='menuitem');
     g('menu-boom').querySelector('small').click();await sleep(10);
     check('⋯ → Boom (its small print): the menu closes, the sheet opens on the held list at once and the list is asked again',g('menu').hidden&&!g('boom').hidden&&

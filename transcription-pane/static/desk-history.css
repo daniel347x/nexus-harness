@@ -1,0 +1,160 @@
+/* ⚖️ The Desk's decisions (desk-history.js): the component's own look, whatever hosts it, and View's sheet for it
+   (#g-desk, ⋯ → ⚖️ Desk decisions). It follows the host's surface variables when they are set (View's --line, --dim,
+   --faint, --link, --running-text; glare.css lifts them), else these fallbacks. One column at every width: the header,
+   the filters, then the cards scrolling. The level badges carry one colour per level (L1 Dan's own words the strongest),
+   so what a ruling rests on reads at a glance. data-dense is the desktop's mouse-sized density. Nothing clips a label. */
+#g-desk .g-sheet-panel { width: min(980px, 100%); }
+#g-desk-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+#g-desk-host > .desk { flex: 1 1 auto; height: auto; }
+
+.desk { height: 100%; min-height: 0; display: flex; flex-direction: column; color: #e4e8ef; font-size: 15px; line-height: 1.4;
+  --desk-line: var(--line, #394254); --desk-dim: var(--dim, #b8c2d4); --desk-faint: var(--faint, #7d8594); --desk-link: var(--link, #9ac3ff);
+  --desk-warn: var(--running-text, #f0d39a); --desk-card: #1b212c;
+  --desk-l1: #7ee2a0; --desk-l2: #9ac3ff; --desk-l3: #f0c674; --desk-l4: #c9a7ff; --desk-l5: #ff9fc4; --desk-l6: #7fdbe0; }
+.desk *, .desk *::before, .desk *::after { box-sizing: border-box; }
+.desk > * { flex: 0 0 auto; min-width: 0; }
+.desk-head { display: flex; align-items: center; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--desk-line); }
+.desk-title { flex: 1 1 auto; min-width: 0; margin: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; font-size: 18px; line-height: 1.25; }
+.desk-sub { font-size: 12.5px; font-weight: 400; color: var(--desk-dim); }
+.desk-btn { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 6px 12px; border: 1px solid var(--control-border, #59667d); border-radius: 10px;
+  background: var(--control, #202837); color: inherit; font: inherit; font-size: 15px; cursor: pointer; touch-action: manipulation; white-space: nowrap; }
+.desk-btn:hover { border-color: #91baff; }
+.desk-btn[data-busy="true"] { border-color: #e9c479; color: var(--desk-warn); }
+.desk-refresh { font-size: 19px; padding: 0 10px; }
+.desk-close { font-weight: 600; }
+.desk :is(button, select, input, summary):focus-visible { outline: 2px solid var(--desk-link); outline-offset: 2px; }
+
+/* The filters: the window (one segmented row), the outcome chips with their counts and More; under More the state,
+   program and evidence drop-downs and a words box, wrapping. */
+.desk-filters { display: flex; flex-direction: column; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--desk-line); }
+.desk-seg { display: flex; border: 1px solid var(--desk-line); border-radius: 10px; overflow: hidden; }
+.desk-seg-btn { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 4px 6px; border: 0; border-left: 1px solid var(--desk-line); background: transparent;
+  color: var(--desk-dim); font: inherit; font-size: 14px; cursor: pointer; touch-action: manipulation; }
+.desk-seg-btn:first-child { border-left: 0; }
+.desk-seg-btn[aria-checked="true"] { background: #283d5b; color: #fff; font-weight: 700; }
+.desk-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.desk-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 3px 10px; border: 1px solid var(--desk-line); border-radius: 999px;
+  background: var(--desk-card); color: inherit; font: inherit; font-size: 13.5px; cursor: pointer; touch-action: manipulation; }
+.desk-chip-count { min-width: 1.4em; padding: 0 5px; border-radius: 999px; background: rgba(255,255,255,.08); font-size: 12px; text-align: center; color: var(--desk-dim); }
+.desk-chip[data-empty="true"] { opacity: .55; }
+.desk-chip[aria-pressed="true"] { border-color: var(--desk-chip-edge, #91baff); background: #24324a; font-weight: 700; }
+.desk-chip[data-outcome="settled"] { --desk-chip-edge: #7ee2a0; }
+.desk-chip[data-outcome="going-ahead"] { --desk-chip-edge: #7fdbe0; }
+.desk-chip[data-outcome="to-dan"] { --desk-chip-edge: #f0c674; }
+.desk-chip[data-outcome="parked"] { --desk-chip-edge: #b8c2d4; }
+.desk-chip[data-outcome="returned"] { --desk-chip-edge: #c9a7ff; }
+.desk-more { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
+.desk-extra { display: flex; flex-wrap: wrap; align-items: end; gap: 6px 10px; }
+.desk-extra[hidden] { display: none; }
+.desk-field { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 150px; font-size: 12px; color: var(--desk-dim); }
+.desk-select, .desk-search { min-height: 38px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--control-border, #59667d); border-radius: 8px;
+  background: var(--control, #202837); color: #e4e8ef; font: inherit; font-size: 14px; }
+.desk-search { flex: 2 1 220px; min-width: 0; }
+.desk-link { min-height: 36px; padding: 4px 8px; border: 0; background: transparent; color: var(--desk-link); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.desk-link[hidden] { display: none; }
+
+/* The list: the reading's line, then one card per ruling. */
+.desk-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 6px 2px 14px; display: flex; flex-direction: column; gap: 8px; }
+.desk-scroll > * { flex: 0 0 auto; min-width: 0; }
+.desk-snap, .desk-count { font-size: 13px; color: var(--desk-dim); }
+.desk-busy { color: var(--desk-warn); }
+.desk-dim { font-size: 13px; color: var(--desk-dim); }
+.desk-warn { color: var(--desk-warn); font-size: 13.5px; overflow-wrap: anywhere; }
+.desk-error { padding: 6px 8px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 13.5px; overflow-wrap: anywhere; }
+.desk-empty { padding: 14px 6px; color: var(--desk-dim); }
+.desk-age { flex: 0 0 auto; font-size: 12px; color: var(--desk-faint); white-space: nowrap; }
+
+.desk-card { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--desk-line); border-radius: 12px; background: var(--desk-card);
+  overflow-wrap: anywhere; box-shadow: inset 3px 0 0 var(--desk-edge, transparent); }
+.desk-card > * { flex: 0 0 auto; min-width: 0; }
+.desk-card[data-outcome="settled"] { --desk-edge: #7ee2a0; }
+.desk-card[data-outcome="going-ahead"] { --desk-edge: #7fdbe0; }
+.desk-card[data-outcome="to-dan"] { --desk-edge: #f0c674; }
+.desk-card[data-outcome="parked"] { --desk-edge: #7d8594; }
+.desk-card[data-outcome="returned"] { --desk-edge: #c9a7ff; }
+.desk-card[data-state="wiped"] { opacity: .6; }
+.desk-card-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.desk-outcome, .desk-state { padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; }
+.desk-outcome[data-outcome="settled"] { color: #7ee2a0; }
+.desk-outcome[data-outcome="going-ahead"] { color: #7fdbe0; }
+.desk-outcome[data-outcome="to-dan"] { color: #f0c674; }
+.desk-outcome[data-outcome="parked"] { color: #b8c2d4; }
+.desk-outcome[data-outcome="returned"] { color: #c9a7ff; }
+.desk-state { font-weight: 600; color: #9ac3ff; }
+.desk-state[data-state="overruled"] { color: #ff9e8e; }
+.desk-state[data-state="wiped"] { color: #7d8594; text-decoration: line-through; }
+.desk-id { flex: 1 1 auto; min-width: 0; font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--desk-dim); }
+.desk-card-title { font-weight: 700; font-size: 15.5px; line-height: 1.3; }
+.desk-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: 13px; color: var(--desk-dim); }
+.desk-program { min-height: 34px; padding: 2px 10px; border: 1px solid var(--desk-line); border-radius: 8px; background: transparent; color: var(--desk-link);
+  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; touch-action: manipulation; }
+.desk-from { min-width: 0; }
+.desk-k { font-weight: 600; color: var(--desk-dim); }
+.desk-question, .desk-recommend { font-size: 14px; }
+.desk-recommend { color: #f0d39a; }
+.desk-ruling { padding: 4px 8px; border-left: 2px solid var(--desk-line); font-size: 14px; }
+.desk-times { font-size: 12.5px; color: var(--desk-faint); }
+.desk-fate { font-size: 13px; color: #9ac3ff; }
+.desk-fate[data-state="overruled"] { color: #ff9e8e; font-weight: 600; }
+.desk-overrule { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.desk-command { min-width: 0; padding: 2px 6px; border-radius: 6px; background: #12161d; font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: #d6dbe4; user-select: all; overflow-wrap: anywhere; }
+.desk-copy { min-height: 34px; min-width: 0; padding: 2px 10px; font-size: 13px; }
+
+/* What a ruling rests on: the L5 stamp, then one badge per level with its count, facts, the bar. */
+.desk-rests { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12.5px; }
+.desk-rests-label { color: var(--desk-dim); }
+.desk-stamp { padding: 0 7px; border: 1px dashed var(--desk-l5); border-radius: 6px; color: var(--desk-l5); white-space: nowrap; }
+.desk-level { padding: 0 7px; border: 1px solid var(--desk-lv, var(--desk-line)); border-radius: 6px; background: var(--desk-lbg, transparent); color: var(--desk-lv, var(--desk-dim));
+  font-weight: 600; white-space: nowrap; }
+.desk-level[data-level="1"] { --desk-lv: var(--desk-l1); --desk-lbg: rgba(63,185,80,.16); font-weight: 800; }
+.desk-level[data-level="2"] { --desk-lv: var(--desk-l2); --desk-lbg: rgba(88,166,255,.12); }
+.desk-level[data-level="3"] { --desk-lv: var(--desk-l3); --desk-lbg: rgba(210,153,34,.12); }
+.desk-level[data-level="4"] { --desk-lv: var(--desk-l4); --desk-lbg: rgba(188,140,255,.12); }
+.desk-level[data-level="5"] { --desk-lv: var(--desk-l5); }
+.desk-level[data-level="6"] { --desk-lv: var(--desk-l6); --desk-lbg: rgba(57,197,207,.12); }
+.desk-level[data-level="fact"] { font-weight: 500; border-style: dotted; }
+.desk-warn-chip { padding: 0 7px; border-radius: 6px; background: rgba(233,196,121,.14); color: var(--desk-warn); white-space: nowrap; }
+.desk-bar { color: var(--desk-faint); white-space: nowrap; }
+
+/* The fold: waiting, the gate, then every grill note with its basis, level, verified and when said. */
+.desk-fold { border: 1px solid var(--desk-line); border-radius: 10px; }
+.desk-fold > summary { list-style: none; min-height: 36px; padding: 6px 10px; font-size: 13px; font-weight: 600; color: var(--desk-dim); cursor: pointer; }
+.desk-fold > summary::-webkit-details-marker { display: none; }
+.desk-fold > summary::before { content: '▸ '; }
+.desk-fold[open] > summary::before { content: '▾ '; }
+.desk-fold > :not(summary) { margin: 0 10px 8px; }
+.desk-line { font-size: 13px; color: var(--desk-dim); }
+.desk-notes { padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+.desk-note { font-size: 13.5px; }
+.desk-note-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; font-size: 12px; }
+.desk-basis { padding: 0 6px; border-radius: 6px; background: rgba(255,255,255,.07); color: var(--desk-dim); }
+.desk-basis[data-basis="inferred"] { font-style: italic; }
+.desk-bearing { color: #f0d39a; }
+.desk-ok { color: var(--desk-l1); }
+.desk-said { color: var(--desk-faint); }
+.desk-note-q { font-weight: 600; }
+.desk-note-a { color: #d6dbe4; }
+.desk-quote { margin: 2px 0; padding: 2px 8px; border-left: 3px solid var(--desk-line); color: #e9edf5; font-style: italic; }
+.desk-note-where { font-size: 12px; color: var(--desk-faint); }
+
+/* Markdown in a ruling (the shared renderer, or the exact text). */
+.desk-md { min-width: 0; overflow-wrap: anywhere; }
+.desk-md[data-rendering="text"] { white-space: pre-wrap; }
+.desk-md > :first-child { margin-top: 0; }
+.desk-md > :last-child { margin-bottom: 0; }
+.desk-md :is(p, ul, ol, blockquote, pre, table) { margin: 4px 0; }
+.desk-md :is(ul, ol) { padding-left: 20px; }
+.desk-md pre { overflow-x: auto; padding: 6px 8px; border-radius: 6px; background: #12161d; font-size: 12.5px; white-space: pre; }
+.desk-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+.desk-md a { color: var(--desk-link); }
+
+/* The desktop: mouse-sized controls and denser reading type. */
+.desk[data-dense] { font-size: 13.5px; }
+.desk[data-dense] .desk-btn { min-width: 32px; min-height: 32px; padding: 3px 10px; font-size: 13.5px; border-radius: 8px; }
+.desk[data-dense] .desk-refresh { font-size: 16px; }
+.desk[data-dense] .desk-title { font-size: 16px; }
+.desk[data-dense] :is(.desk-seg-btn) { min-height: 30px; }
+.desk[data-dense] :is(.desk-chip, .desk-more, .desk-link, .desk-program, .desk-copy) { min-height: 28px; }
+.desk[data-dense] :is(.desk-select, .desk-search) { min-height: 30px; font-size: 13px; }
+.desk[data-dense] .desk-fold > summary { min-height: 28px; padding: 4px 10px; }
+.desk[data-dense] .desk-card-title { font-size: 14.5px; }

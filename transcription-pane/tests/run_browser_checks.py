@@ -89,6 +89,8 @@ SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)
 SUITES += ('running-strip',)
+# ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
+SUITES += ('desk-history',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
@@ -175,7 +177,7 @@ CDP_OBSERVER_MS['view-table-widths'] = 60000
 # from ⤒ First down to its newest on both devices and waits out the phone's polls there; boom-view loads Boom alone and
 # View's actual page twice, then resizes the phone frame through four ⋯ geometries; phone-viewer keeps Programs hidden
 # behind Chat for 12 s, then waits out the frame's 15 s list cadence on its return.
-VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-manager': 150000, 'boom-view': 40000, 'tokens-view': 40000,
+VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-manager': 150000, 'boom-view': 40000, 'desk-history': 40000, 'tokens-view': 40000,
              'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
               'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
 VIRTUAL_MS['phone-first-dictated-send'] = 60000

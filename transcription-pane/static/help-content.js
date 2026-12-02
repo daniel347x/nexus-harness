@@ -3837,6 +3837,22 @@ window.opcHelpContent = {
             ],
           },
           {
+            id: 'ib-c-desk', cat: 'ib-record', name: 'The Desk\'s decisions', cmd: 'oc.sh desk history --since 24h',
+            in: 'Every ruling the [[Desk]] made on the batches\' questions, newest first, whatever its outcome.',
+            lives: 'In the App: **View ⋯ → ⚖️ Desk decisions**, on the desktop and the phone. Filters: the window (hour, 6 hours, day, week, all), the outcome (settled, going ahead, a card for you, parked, returned), and under **More** the state, the program, the evidence and words. Each card shows the program, the question, the ruling, when it was asked, ruled and sent, and its overrule command with **Copy**.',
+            back: '**Code** reads the ruling files; nothing here changes a ruling.',
+            fields: [
+              ['The levels', 'A ruling is always L5 (*a proxy ruling · Not Dan*). Beside it, one badge per [[evidence level]] it rests on, with its count: green **L1 · Dan\'s own words**, then L2 to L6, and the facts apart; *none of Dan\'s own words* when its quotations are all below L1. Its fold lists each grill note with its own badge, **✓ verified** and when the words were said. A ruling with no such data shows no badge.'],
+              ['Evidence filter', '*Rests on Dan\'s own words (L1)*, *Quoted words below L1 only*, or *No quoted words* (facts, or nothing).'],
+              ['Overrule', '`oc.sh desk overrule DR-…`, for you or the Manager to run; the view only shows it. A returned, overruled or wiped ruling has none.'],
+              ['On disk', 'nexus-data, `memory/rulings/YYYY/MM/DD/DR-*.md`, one record each; `oc.sh desk history --json` reads every one (`desk settled` lists only the settled).'],
+            ],
+            fine: [
+              '- The App\'s server runs `oc.sh desk history --json` off the request thread and reuses a window\'s reading for 15 seconds; ↻ reads again. A narrower window shows at once from a wider one already read.',
+              '- Code: `scripts/oc_desk.py` (`cmd_history`, over `read_rulings`); `transcription-pane/desk_history.py`; `static/desk-history.js`.',
+            ],
+          },
+          {
             id: 'ib-c-stop', cat: 'ib-you', name: 'Stop or replace it', small: true, cmd: 'oc.sh standing stop inbox',
             in: 'A stand-down: messages go straight to the primary at once.',
             lives: 'Stands the role down, with no successor; it ends no process. `oc.sh inbox_agent stop --session ID`, naming the holder, is its shim. To replace it instead: `oc.sh standing hand-over inbox`. At its context target (30%) the inbox runs `oc.sh standing hand-over inbox --carry FILE` itself. The queue is the role\'s, so its open messages go on to the next holder; the watches are the Manager on duty\'s and need no moving.',
@@ -7372,6 +7388,8 @@ window.opcHelpContent = {
         {term: 'Watch', also: ['the watch', '#mgr-watch'], text: 'Your about-hourly check that every program is alive, and quota, so the primary need not wake for it: a `#mgr-watch` sub-session page when one is open, else the inbox, whose findings ride its batch. `oc.sh managers` names it on its `Watch:` line.'},
         {term: 'Batch', also: ['batches', 'B0007'], text: 'The inbox\'s one message to the primary carrying everything held: `📦 Batch B0007 · N items` (`⚡ Urgent` for an urgent one), a line per item, `B0007.1`, `B0007.2` … Not a boom packet\'s block id, which looks the same.'},
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
+        {term: 'Desk', also: ['the Desk', 'Desk-NNN', 'Desk ruling', 'Desk rulings', 'Desk decision', 'Desk decisions'], text: 'Your Manager memory\'s proxy for you: a fresh frontier session for each of the inbox\'s batches that rules on the programs\' questions on your behalf, labelled *a proxy ruling for Dan, by the Desk. Not Dan. Level 5.* Each ruling is one file in nexus-data (`memory/rulings/…/DR-…md`) with its outcome (settled, going ahead, a card for you, parked, returned), its state and what it rests on. `oc.sh desk overrule DR-…` overrules one. In the App: View ⋯ → ⚖️ Desk decisions.'},
+        {term: 'Evidence level', also: ['evidence levels', 'L1 to L6'], text: 'Where a piece of evidence lives, fixed by its source: L1 your own words, L2 the Manager\'s Anchor Points, L3 program records, L4 claims, L5 the Desk\'s rulings, L6 your Anchor Docks. A Desk ruling is always L5, and never rests on another ruling; it rests on quotations checked word for word at their levels, and on facts with pointers.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
         {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. No other exceptions.'},
