@@ -77,7 +77,8 @@ def candidates(text, partition):
                 start, value = block.start() + newline + 1, value[newline + 1:]
             else:
                 start = block.start()
-            sentences = list(re.finditer(r".+?(?:[.!?](?=\s|$)|$)", value, re.S))
+            sentences = [s for s in re.finditer(r".+?(?:[.!?](?=\s|$)|$)", value, re.S)
+                         if s.group().strip()]
             boundaries = [sentences[0], sentences[-1]] if sentences else []
             if len(value) <= 1200 and any(FIRST_PERSON.search(s.group()) or EVALUATIVE.search(s.group())
                                            for s in boundaries):
@@ -200,14 +201,27 @@ def admitted(text, partition):
     return spans
 
 
+def response_rows(text):
+    """Decode one complete JSON object, optionally inside one complete JSON fence."""
+    value = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\n([\s\S]*)\n```", value)
+    if fenced:
+        value = fenced[1]
+    parsed = json.loads(value)
+    rows = parsed.get("notes") if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        raise note_parts.PartitionError("the verification did not return a notes array")
+    return rows
+
+
 # @beacon[
 #   id=opc-memory@note_verification.verify,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Independently checks exact note authorship candidates with the whole note and annotated excerpt in sealed Opus high calls; saves reasons and resumable decisions and keeps every unconfirmed range at L3.,
+#   comment=Independently checks note authorship with whole notes and annotated excerpts in sealed Opus high calls; reuses successful exact decisions and reasons while failed calls stay at L3 and are retried at the next ingest.,
 # ]
 def verify(requests, *, call=note_parts.sealed_call, cfg=None):
-    """One independent call per packed batch, with content-bound decision receipts."""
+    """One independent call per packed batch; failed calls remain pending for the next ingest."""
     results, pending = {}, []
     receipt = {"model": note_parts.MODEL, "effort": note_parts.EFFORT, "calls": 0,
                "seconds": 0.0, "usage": {}, "routes": [], "cash_dollars": 0, "cached": 0,
@@ -229,13 +243,12 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
             continue
         try:
             saved = json.loads(request["cache_path"].read_text(encoding="utf-8")) if cache else {}
+            if saved.get("failure"):
+                raise note_parts.PartitionError("the previous call failed and needs a new check")
             decisions = decisions_for(request, saved["decisions"])
             if saved["key"] != key:
                 raise note_parts.PartitionError("the verification receipt is for a different revision")
             results[request["id"]] = apply(request, decisions)
-            if saved.get("failure"):
-                results[request["id"]]["verification"]["failure"] = saved["failure"]
-                receipt["failures"].append({"source": request["id"], "why": saved["failure"]})
             receipt["cached"] += 1
         except (OSError, ValueError, KeyError, TypeError):
             request["cache_key"] = key
@@ -244,7 +257,7 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
     def attempt(batch):
         payload = [{key: request.get(key) for key in ("id", "text", "source_ref", "source_excerpt", "candidates")}
                    for request in batch]
-        failure = None
+        failure, answer = None, None
         try:
             with mutex:
                 receipt["calls"] += 1
@@ -262,11 +275,18 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
                         output.write(json.dumps({**route, "effort": note_parts.EFFORT,
                             "seconds": answer.get("seconds"), "usage": answer.get("usage"),
                             "notes": [r["id"] for r in batch]}, ensure_ascii=False) + "\n")
-            rows = json.loads(answer["text"])["notes"]
-            if (not isinstance(rows, list) or len(rows) != len(batch)
-                    or {row["id"] for row in rows} != {r["id"] for r in batch}):
-                raise note_parts.PartitionError("the verification returned different note ids")
-            parsed = {row["id"]: row["candidates"] for row in rows}
+            rows = response_rows(answer["text"])
+            wanted, duplicated, parsed = {r["id"] for r in batch}, set(), {}
+            for row in rows:
+                if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                        or row["id"] not in wanted):
+                    continue
+                ident = row["id"]
+                if ident in parsed or ident in duplicated:
+                    parsed.pop(ident, None)
+                    duplicated.add(ident)
+                else:
+                    parsed[ident] = row.get("candidates")
         except Exception as error:
             parsed, failure = {}, type(error).__name__
         for request in batch:
@@ -290,7 +310,9 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
                 path = request["cache_path"]
                 temporary = path.with_suffix(".tmp")
                 temporary.write_text(json.dumps({"key": request["cache_key"], "decisions": raw,
-                                                 "failure": row_failure}, ensure_ascii=False), encoding="utf-8")
+                    "failure": row_failure,
+                    "response": answer.get("text") if row_failure and isinstance(answer, dict) else None},
+                    ensure_ascii=False), encoding="utf-8")
                 temporary.replace(path)
 
     batches = [pending[start:start + 6] for start in range(0, len(pending), 6)]

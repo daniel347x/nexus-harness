@@ -91,7 +91,8 @@ def replace_doc(db, doc, *, retain_unclear=True):
     if not old:
         return db.upsert_doc(doc, doc["chunks"], doc["edges"]), counts
     incoming = [dict(row) for row in db.execute(
-        "SELECT * FROM edges WHERE substr(dst,1,?)=?", (len(key) + 1, key + "¶"))]
+        "SELECT * FROM edges WHERE substr(dst,1,?)=?" + ("" if retain_unclear else " OR dst=?"),
+        (len(key) + 1, key + "¶") if retain_unclear else (len(key) + 1, key + "¶", key))]
     old_outgoing = [dict(row) for row in db.execute(
         "SELECT * FROM edges WHERE substr(src,1,?)=?", (len(key) + 1, key + "¶"))]
     old_by_ref = {f"{key}¶{c['seq']}": c for c in old}
@@ -141,7 +142,7 @@ def replace_doc(db, doc, *, retain_unclear=True):
                 target = found.ref
                 edge["ts"] = found.turn_ts
             else:
-                target = exact_map.get(edge["dst"])
+                target = key if edge["dst"] == key else exact_map.get(edge["dst"])
                 if not target:
                     if retain_unclear:
                         raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact surviving target")

@@ -132,7 +132,8 @@ short first-person or evaluative boundary asides, including quoted fragments.
 Only confirmed exact substrings enter L1; all other text stays at L3, with each
 decision and reason in the span metadata. Unchanged checksum-covered writer
 labels still exempt Dan's labelled words. The check runs at ingest for new or
-changed notes and reuses content-bound receipts. Note rebuilds recheck incoming
+changed notes and reuses successful content-bound receipts; a failed call stays
+at L3 until the next ingest retries it. Note rebuilds recheck incoming
 quotations and revoke and report unmappable edges rather than retain old,
 unconfirmed L1 words; History's existing migration behavior is unchanged.
 

@@ -296,7 +296,8 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
     resolve_roots(db, notes, resolver=resolver)
     counts = {"notes": len(notes), "unchanged": 0, "classified": 0, "labelled": 0,
                "changed": 0, "l1_spans": 0, "l3_parts": 0, "flagged": [],
-               "before": inventory(db), "verified": 0, "spans_to_l1": 0, "spans_to_l3": 0,
+               "before": inventory(db), "verified": 0, "verification_attempted": 0,
+               "spans_to_l1": 0, "spans_to_l3": 0,
                "migration": {"remapped": 0, "reverified": 0, "invalidated": 0,
                              "copies_rebuilt": 0, "pending": [], "revoked": []},
               "levels_changed": [],
@@ -317,9 +318,15 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
                                                     "session": note.session, "path": note.path}))
         coverage[note.source] = fingerprint
         old_partition = previous.get("partition") or {}
-        checked = (old_partition.get("verification") or {}).get("version") == note_verification.VERSION
-        needs_check = bool(previous.get("sha") == note.sha and old_partition and not checked
-                           and note_verification.candidates(note.text, old_partition))
+        old_check = old_partition.get("verification") or {}
+        checked = old_check.get("version") == note_verification.VERSION and not old_check.get("failure")
+        try:
+            needs_check = bool(previous.get("sha") == note.sha and old_partition and not checked
+                               and note_verification.candidates(note.text, old_partition))
+        except (note_parts.PartitionError, KeyError, TypeError):
+            old_partition = {}
+            previous = {}
+            needs_check = True
         if (not getattr(args, "full", False) and previous.get("version") == note_parts.VERSION
                 and previous.get("fingerprint") == fingerprint and not needs_check):
             counts["unchanged"] += 1
@@ -353,12 +360,14 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
     checking = [{"id": note.source, "text": note.text, "partition": partitions[note.source],
                  "source_ref": note.target, "source_excerpt": source_excerpt(db, note)}
                 for note in notes if note.source in partitions
-                and (partitions[note.source].get("verification") or {}).get("version") != note_verification.VERSION]
+                and ((partitions[note.source].get("verification") or {}).get("version") != note_verification.VERSION
+                     or (partitions[note.source].get("verification") or {}).get("failure"))]
     if checking:
         verified, receipt = (verifier or note_verification.verify)(checking, cfg=cfg)
         partitions.update(verified)
         counts["verification"] = receipt
-        counts["verified"] = len(checking)
+        counts["verification_attempted"] = len(checking)
+        counts["verified"] = sum(not (p.get("verification") or {}).get("failure") for p in verified.values())
     # Insert own words before summaries so their exact quotes can verify.
     for note in notes:
         partition = partitions.get(note.source)
@@ -418,6 +427,8 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
                 migrated(remove_doc(db, row[0], report_revoked=True))
             else:
                 store.delete_doc(db, row[0])
+    if counts["migration"]["copies_rebuilt"]:
+        edges.copy_of(db)
     counts["after"] = inventory(db)
     store.set_meta(db, "app_notes_scan_at", int(time.time() * 1000))
     store.set_meta(db, "app_notes_last", store.json_text(counts))

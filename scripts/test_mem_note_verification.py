@@ -66,6 +66,12 @@ def test_boundary_asides_and_embedded_first_person_quotes_are_candidates():
     assert all(text[c["start"]:c["end"]] == c["text"] for c in candidates)
 
 
+def test_closing_aside_is_nominated_when_the_block_has_a_trailing_newline():
+    text = "### Heading\n\nThe writer explains the event. Very critical note to save, for this one message only.\n"
+    req = request(text, [{"kind": "summary", "all": True}])
+    assert any("Very critical note to save" in c["text"] for c in check.candidates(text, req["partition"]))
+
+
 def test_independent_check_corrects_attribution_and_promotes_the_real_opener():
     own = "The three new ideas. **MUST PURSUE:** these really do overlap risk."
     text = own + "\n\n---\n\nThe writer says **Dan: must pursue, these really overlap risk.**"
@@ -145,6 +151,40 @@ def test_verification_is_separate_from_typing_and_cached_by_exact_revision(tmp_p
     assert receipt["routes"][0]["route"]["apiKeySource"] == "none"
 
 
+def test_failed_check_is_retried_instead_of_replaying_a_cached_failure(tmp_path):
+    cfg = {"state_dir": str(tmp_path)}
+    req = request()
+    def failed(*args, **kwargs):
+        raise RuntimeError("A temporary route failure.")
+    first, receipt = check.verify([req], cfg=cfg, call=failed)
+    assert receipt["failures"] and first["fixture"]["verification"]["failure"] == "RuntimeError"
+    recovered, receipt = run(req, cfg=cfg)
+    assert receipt["calls"] == 1 and receipt["cached"] == 0
+    assert not receipt["failures"] and "failure" not in recovered["fixture"]["verification"]
+    assert check.admitted(req["text"], recovered["fixture"])[0]["kind"] == "dan"
+
+
+def test_complete_json_fence_is_accepted_but_partial_objects_are_not_salvaged():
+    payload = '{"notes":[]}'
+    assert check.response_rows("```json\n" + payload + "\n```") == []
+    with pytest.raises(json.JSONDecodeError):
+        check.response_rows("A preface.\n" + payload)
+    with pytest.raises(json.JSONDecodeError):
+        check.response_rows('{"notes":[{"id":"one"}')
+
+
+def test_one_malformed_batch_row_does_not_discard_other_notes_confirmations():
+    requests = [request(id="one"), request(id="two"), request(id="three")]
+    def call(system, user, **kwargs):
+        response = json.loads(answer(json.loads(user))["text"])
+        response["notes"][1] = "A malformed row."
+        return {"text": json.dumps(response)}
+    result, receipt = check.verify(requests, call=call)
+    assert len(receipt["failures"]) == 1 and receipt["failures"][0]["source"] == "two"
+    assert result["one"]["spans"][0]["kind"] == result["three"]["spans"][0]["kind"] == "dan"
+    assert result["two"]["spans"][0]["kind"] == "summary"
+
+
 def test_unchanged_writer_labelled_words_skip_both_model_passes_but_edit_does_not():
     body = "**Dan's words:**\nI want all my own original words.\n"
     text = "<!-- app-note-parts:v1 sha256=" + hashlib.sha256(body.encode()).hexdigest() + " -->\n" + body
@@ -201,6 +241,64 @@ def test_ingest_checks_new_and_changed_notes_automatically_and_reuses_unchanged(
     assert changed["verified"] == 1 and len(checking_calls) == len(typing_calls) == 2
     hit = db.chunk_by_ref(n.key)
     assert all(s["authorship"]["reason"] for s in hit["meta"]["spans"])
+
+
+def test_failed_ingest_verification_retries_on_next_ingest_and_full_rebuild(db):
+    n = app_notes.Note("item:fixture@message", "I want my original words.", {},
+                       "read-only.json", "h:fixture#message")
+    def classify(batch, **kwargs):
+        return {row["id"]: partition(row["text"]) for row in batch}, {}
+    calls = []
+    def verify(batch, **kwargs):
+        def call(system, user, **kwargs):
+            calls.append(1)
+            if len(calls) <= 2:
+                raise RuntimeError("A temporary route failure.")
+            return answer(json.loads(user))
+        return check.verify(batch, call=call)
+    args = SimpleNamespace(store=db)
+    first = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
+    assert first["verification_attempted"] == 1 and first["verified"] == 0
+    assert db.chunk_by_ref(n.key) is None
+    args.full = True
+    second = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
+    assert second["verification_attempted"] == 1 and second["verified"] == 0
+    args.full = False
+    recovered = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
+    assert recovered["verified"] == 1 and db.chunk_by_ref(n.key)["author"] == "dan"
+    assert len(calls) == 3
+
+
+def test_existing_legacy_own_words_get_checked_without_retyping(db):
+    n = app_notes.Note("item:fixture@message", "The writer's falsely attributed original words.", {},
+                       "read-only.json", "h:fixture#message")
+    legacy = partition(n.text)
+    doc = l1_doc(n.key, n.text)
+    doc["meta_json"] = {"source_key": n.source, "spans": legacy["spans"]}
+    db.upsert_doc(doc, doc["chunks"])
+    fingerprint = store.digest(store.json_text({"sha": n.sha, "date": n.date, "target": n.target,
+                                               "session": n.session, "path": n.path}))
+    store.set_meta(db, app_notes.coverage_key(n.source), store.json_text(
+        {"version": note_parts.VERSION, "sha": n.sha, "fingerprint": fingerprint, "partition": legacy}))
+    def verify(batch, **kwargs):
+        return check.verify(batch, call=lambda system, user, **kw: answer(json.loads(user), decision="agent"))
+    result = app_notes.ingest(SimpleNamespace(store=db), {}, notes=[n], verifier=verify,
+        classifier=lambda *a, **k: pytest.fail("the exact existing typing partition should be reused"))
+    assert result["before"]["l1_docs"] == 1 and result["after"]["l1_docs"] == 0
+    assert result["spans_to_l3"] == 1 and result["classified"] == 0 and result["verified"] == 1
+
+
+def test_corrupt_legacy_partition_reclassifies_only_that_note(db):
+    n = app_notes.Note("item:fixture@message", "A generated topic summary.", {},
+                       "read-only.json", "h:fixture#message")
+    store.set_meta(db, app_notes.coverage_key(n.source), store.json_text(
+        {"version": note_parts.VERSION, "sha": n.sha, "partition": {"method": "model", "spans": []}}))
+    called = []
+    def classify(batch, **kwargs):
+        called.extend(batch)
+        return {row["id"]: partition(row["text"], [{"kind": "summary", "all": True}]) for row in batch}, {}
+    result = app_notes.ingest(SimpleNamespace(store=db), {}, notes=[n], classifier=classify)
+    assert len(called) == 1 and result["classified"] == 1 and result["after"]["l1_docs"] == 0
 
 
 def test_legacy_notes_with_no_candidates_are_not_rewritten(db):
@@ -271,6 +369,18 @@ def test_strict_note_migration_rechecks_surviving_and_rejected_quotation_edges(d
     assert counts["reverified"] == 2 and counts["invalidated"] == 2
     assert len(counts["revoked"]) == 2
     assert db.execute("SELECT src FROM edges").fetchone()[0] == "wf:kept¶2"
+
+
+def test_strict_note_migration_also_rechecks_document_level_quote_edges(db):
+    key = "app-note:fixture#dan"
+    old = l1_doc(key, "The writer's falsely attributed original words.")
+    db.upsert_doc(old, old["chunks"])
+    db.add_edges([{"src": "wf:dependent¶1", "rel": "quotes", "dst": key, "how": "verified",
+                   "meta": {"quote": old["chunks"][0]["text"]}}])
+    _, counts = l1_migration.replace_doc(db, l1_doc(key, "I want my confirmed original words."),
+                                       retain_unclear=False)
+    assert counts["reverified"] == counts["invalidated"] == 1
+    assert not db.execute("SELECT * FROM edges WHERE rel='quotes'").fetchall()
 
 
 def test_removing_failed_note_words_revokes_all_incoming_edges_with_reasons(db):
