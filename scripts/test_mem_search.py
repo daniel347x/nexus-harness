@@ -322,13 +322,16 @@ def test_undated_note_keeps_null_dates_and_neutral_recency_in_every_view(db, tmp
 def test_json_and_text_call_a_mechanical_predecessor_only_the_message_before_his(db, capsys, monkeypatch):
     from memory import l1_history, manager_turns
     session = {"key": "claude:cc-fixture", "chosen_name": "Manager-Session-352"}
-    previous = {"seq": 1, "id": "previous", "role": "assistant", "text": "A different topic from the Manager."}
+    previous = {"seq": 1, "id": "previous", "role": "assistant",
+                "text": "A different topic from the Manager.\n\nAnother paragraph, still not Dan."}
     turn = {"seq": 2, "id": "own", "role": "user", "text": "My own new subject is a dropdown.", "ts": NOW}
     doc = l1_history.make_doc(session, turn, previous)
     db.upsert_doc(doc, doc["chunks"], doc["edges"])
     answer = search.search(db, search.Query("dropdown", levels=[1], no_vectors=True, now_ms=NOW))
     assert answer.levels["1"][0]["answering"].startswith("the message before his: ")
     assert "answering the Manager" not in search.render_text(answer)
+    assert "\\n\\nAnother paragraph" in search.render_text(answer)
+    assert "\n\nAnother paragraph" not in search.render_text(answer)
     monkeypatch.setattr(manager_turns, "history_turns", lambda key: [previous, turn])
     assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
     shown = json.loads(capsys.readouterr().out)

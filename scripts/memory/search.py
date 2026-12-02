@@ -508,7 +508,9 @@ def render_text(answer: Answer) -> str:
             lines.extend("   " + line for line in hit["text"].splitlines())
             extras = []
             if hit.get("answering"):
-                extras.append(hit["answering"][:300])
+                relation, separator, context = hit["answering"].partition(": ")
+                extras.append((relation + ": " if separator else "") + json.dumps(
+                    (context if separator else hit["answering"])[:300], ensure_ascii=False))
             for item in detail.get("climbs_to", []):
                 wording = ("related Dan words at" if item.get("via") in (
                     "replies_to", "reply_context", "annotates", "note_summary") else "rests on")
