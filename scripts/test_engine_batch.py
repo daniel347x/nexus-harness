@@ -519,7 +519,7 @@ def real_desk(tmp_path, *, start=None):
 
 
 class Desk:
-    """A scripted Desk command: keeps each desk-batch/1 it is handed, answers (exit, desk-run/1 accepting ``accept``)."""
+    """A scripted Desk command: keeps each desk-batch/1 it is handed and answers (exit, desk-run/1 taking ``accept``)."""
 
     def __init__(self, rc=0, accept=(), *, out=None, err=""):
         self.calls: list[dict] = []
@@ -565,7 +565,8 @@ def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest
         "sent", [ask, allocator, other], "accepted", [ask, other], run["run"])
     sent, = to_primary(backend)
     head, line = row["text"].splitlines()[0], next(x for x in composed.splitlines() if x.startswith("B0001.2 "))
-    assert head.startswith("📦 Batch B0001 · 1 item · Inbox-001 · ") and head.endswith(f"· 2 more with the Desk ({run['run']})")
+    assert head.startswith("📦 Batch B0001 · 1 item · Inbox-001 · ")
+    assert head.endswith(f"· 2 more with the Desk ({run['run']})")
     assert line in row["text"] and row["text"] in sent["message"]   # the rest exactly as composed, under its own number
     assert "B0001.1 ·" not in sent["message"] and "B0001.3 ·" not in sent["message"]
     items = queue.read(s.store, "inbox")["items"]
@@ -675,6 +676,30 @@ def test_a_role_addressed_item_stays_with_the_primary_even_when_the_desk_claims_
     assert advance(only, T0 + 901, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
     assert untouched.calls == [] and queue.read(only.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
     assert "→ allocator" in to_primary(only_backend)[0]["message"]
+
+
+def test_an_urgent_item_is_never_offered_and_reaches_the_primary_at_once():
+    s, backend = seated()
+    finish = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "state": "urgent",
+              "text": "Finished: the release is out.", "summary": "Finished (Dan waits on it)"}
+    urgent, held = hold(s, finish, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (2 items)"
+    desk = Desk(accept=["B0001.1", "B0001.2"])                         # it would take both, were both offered
+    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.2"]
+    sent, = to_primary(backend)
+    assert sent["when"] == "now" and "B0001.1 · Conductor -001" in sent["message"]
+    assert "B0001.2 ·" not in sent["message"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert (items[str(urgent)]["state"], items[str(held)]["state"]) == ("urgent", "desk")
+
+    alone, alone_backend = seated()                                   # an urgent item alone: the Desk is never called
+    hold(alone, finish, at=T0)
+    assert advance(alone, T0) == "B0001 composed (1 item)"
+    untouched = Desk(accept=["B0001.1"])
+    assert advance(alone, T0 + 1, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert untouched.calls == [] and to_primary(alone_backend)[0]["when"] == "now"
+    assert queue.read(alone.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
 
 
 def test_when_the_desk_takes_every_item_nothing_goes_to_the_primary(tmp_path):

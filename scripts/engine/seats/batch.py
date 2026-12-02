@@ -31,11 +31,12 @@ unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an 
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
 
-The Desk's offer is made once per batch, before the primary sees any of it: its open items that carry an address and
-are no standing role's are written as ``desk-batch/1`` and handed to ``oc.sh desk run --batch-file F --json``. Exit 0:
-the items the Desk accepted are its own, and the primary is sent the rest, each under its own position in the batch
-(``B0141.2``); exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the whole batch
-goes to the primary as composed. An item a standing role answers (``role:allocator``) is never offered.
+The Desk's offer is made once per batch, before the primary sees any of it: its open items that carry an address, are
+not urgent and are no standing role's are written as ``desk-batch/1`` and handed to ``oc.sh desk run --batch-file F
+--json``. Exit 0: the items the Desk accepted are its own, and the primary is sent the rest, each under its own position
+in the batch (``B0141.2``); exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the
+whole batch goes to the primary as composed. An urgent item (one the delivery table sends at once: a finish Dan waits
+on) and an item a standing role answers (``role:allocator``) are never offered.
 
 ``advance(seats, role)`` is the keeper's step for duty kind ``batch`` (S-B's registry calls it); ``oc.sh inbox_agent
 tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats;
@@ -307,7 +308,7 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
 #   id=engine-seats@offer_to_desk,
 #   slice_labels=opc-engine,opc-memory,
 #   kind=ast,
-#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch, before the primary sees it: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). Exit 0: the items the Desk accepted are its own (state desk) and the batch's text is recomposed without them; all of them: the batch ends desk, nothing for the primary. Exit 3, any other exit, no answer, or nothing to offer: the whole batch stays for the primary as composed. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
+#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch, before the primary sees it: its open items that carry a program or reply address, are not urgent (an item the delivery table sends at once, such as a finish Dan waits on, stays with the primary and goes at once) and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). Exit 0: the items the Desk accepted are its own (state desk) and the batch's text is recomposed without them; all of them: the batch ends desk, nothing for the primary. Exit 3, any other exit, no answer, or nothing to offer: the whole batch stays for the primary as composed. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
 # ]
 def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) -> dict | None | str:
     """→ the batch row as it now goes to the primary (its ``desk`` record says what the offer came to), None while
@@ -342,16 +343,16 @@ def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) 
     offered, refs = [], {}
     for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
         item = items[n]
-        if (item.get("state") in queue.OPEN and (item.get("program") or item.get("reply"))
-                and _role_of(seats, item) is None):
+        if (item.get("state") in queue.OPEN and item.get("state") != "urgent"   # urgent: the primary's, at once
+                and (item.get("program") or item.get("reply")) and _role_of(seats, item) is None):
             refs[f"{bid}.{k}"] = n
             offered.append((f"{bid}.{k}", n, item))
     if offered:
         rc, out, err = _offer(desk or _desk, desk_batch(bid, offered, now=now))
         outcome = _outcome(rc, out, err, refs)
     else:
-        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's, has no "
-                                              "address, or is settled"}
+        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is urgent, a standing role's, "
+                                              "has no address, or is settled"}
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
         taken = [n for n in outcome.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
