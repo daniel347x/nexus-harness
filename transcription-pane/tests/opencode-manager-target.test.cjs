@@ -151,7 +151,7 @@ function ocEditor({managers={}}={}) {
 // frame's targetIntent reaches the production opcTargetIntent; with no bridge the property is genuinely absent.
 function wireEditorFrame(f,editor,{bridge=true}={}) {
   const toFrame=[],targetOrigins=[],work=[],calls=[];
-  const child={postMessage:(data,targetOrigin)=>{toFrame.push(data);targetOrigins.push(targetOrigin);f.api.targetMessage(f.direct(data));}};
+  const child={postMessage:(data,targetOrigin)=>{toFrame.push(clone(data));targetOrigins.push(targetOrigin);f.api.targetMessage(f.direct(data));}};
   editor.el('claude-sessions-frame').contentWindow=child;
   f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));};
   if(bridge&&typeof editor.ctx.opcTargetIntent==='function')
@@ -1408,7 +1408,7 @@ test('U41 P4 · an OpenCode Manager choice reaches the bridge before the frame v
   assert.deepEqual(calls[0].target,{backend:'opencode',sessionId:SID});
   assert.equal(typeof calls[0].clientId,'string');assert.ok(calls[0].clientId.length>0&&calls[0].clientId.length<=128);
   assert.ok(getIssued&&heldOpen,'the bridge ran before the real full-id validation GET answered');
-  assert.deepEqual(pendingAtClick,{clientId:calls[0].clientId,selectionRevision:1,target:{backend:'opencode',sessionId:SID},failed:null,retry:null});
+  assert.deepEqual(clone(pendingAtClick),{clientId:calls[0].clientId,selectionRevision:1,target:{backend:'opencode',sessionId:SID},failed:null,retry:null});
   assert.equal(editor.api.state.ocManagerTarget.sessionId,SID,'the held validation then completes the established handshake');
   assert.equal(f.api.state.targetAction,null);
 });
@@ -1465,7 +1465,7 @@ test('U41 P4 · with no bridge the choice still reaches the editor by presence',
   await f.flush();await wired.drain();
   assert.ok(pending,'the editor records the target’s choice when its target arrives (E6)');
   assert.equal(pending.selectionRevision,null);
-  assert.deepEqual(pending.target,{backend:'opencode',sessionId:SID});
+  assert.deepEqual(clone(pending.target),{backend:'opencode',sessionId:SID});
   assert.equal(pending.failed,null);
   assert.equal(authority,null,'nothing is authority before the editor’s own validation');
   assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);

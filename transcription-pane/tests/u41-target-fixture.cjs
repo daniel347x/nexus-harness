@@ -174,6 +174,11 @@ async function frame(t) {
     leafRef:null, leafUuid:null, fileEpoch:null, contextIdentity:null, scope:'main'});
   f.A = ready(f.sample.descriptor, 'A', 410);
   f.B = ready(f.peer.descriptor, 'B', 411);
+  // The reader owns cloned fixture rows; its pages must offer each rewritten row's own targetRef.
+  for (const data of f.wire.datasets.values()) {
+    const row = [f.A, f.B].find(row => row.sessionRef === data.descriptor.sessionRef);
+    if (row) data.descriptor.targetRef = row.targetRef;
+  }
   f.api.state.inventory = [f.A, f.B];
   f.api.state.managerFamilyRows = {claude:[f.A, f.B], opencode:[]};
   f.api.state.viewOnly = null;

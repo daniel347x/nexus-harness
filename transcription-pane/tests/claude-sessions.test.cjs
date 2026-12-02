@@ -441,7 +441,7 @@ test('production history sender and pane receiver handshake only across their ow
   const f=fixture(()=>page([event(1)],{targetRef:target}));await f.api.browse(session);editor.box.value='draft stays';
   const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};
   editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
-  f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));
+  f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));};
   assert.equal(editor.api.state.backend,'opencode');assert.equal(editor.api.state.targetRevision,0);
   f.api.useTarget();await Promise.all(work);await f.flush();await Promise.all(work);
   assert.ok(f.messages.some(m=>m.type==='target'&&m.targetRef===target),'the first direct presence delivered the real target');
@@ -460,7 +460,7 @@ test('Dan: fresh live Manager is first and one row selection targets real app.js
     url.startsWith('/api/claude/turns')?env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null}):
     new Promise(r=>release=()=>r(targetData)));
   const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
-  f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
+  f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));};editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
   await f.api.list();openSections(f);const buttons=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
   const browsing=f.api.browse(live);await f.flush();assert.equal(f.api.state.loading,true);assert.ok(f.messages.some(m=>m.type==='hello'));
   await Promise.all(work);await f.flush();await Promise.all(work);
@@ -512,7 +512,7 @@ test('Dan 216: selecting a reconnectable ended Manager replaces the previous Sen
     const f=fixture(()=>targetData),work=[],requests=[];
     const child={postMessage:data=>f.api.targetMessage(f.direct(data))};
     editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
-    f.parent.postMessage=data=>work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));
+    f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));};
     editor.ctx.fetch=async(url,options)=>{
       requests.push({url,method:options?.method||'GET'});
       assert.notEqual(options?.method,'POST','selecting a conversation never reconnects or sends');
