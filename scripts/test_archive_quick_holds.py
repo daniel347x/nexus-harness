@@ -97,11 +97,19 @@ def test_large_child_notes_travel_out_of_band_and_owned_files_are_removed(env):
     assert max(map(len, receipts)) < 1000 and all(not path.exists() for path in files)
 
 
-def test_archived_and_completed_children_still_read_through_the_file_route(env):
+def test_archived_and_completed_children_keep_the_daemon_supported_in_band_route(env):
     wf = env.wf
     wf.nodes[env.root]["archived"] = True
     wf.add("[ap:DONE01]", "Completed artifact list", "List bytes.", env.root, archived=True)
     wf.nodes["[ap:DONE01]"]["completed"] = True
+    original = wf.call
+
+    async def archive_read(family, verb, params):
+        if (family, verb) == ("node", "scry") and params.get("output_file"):
+            return json.dumps({"success": False, "error": {"code": "archived_node_read_only",
+                              "message": "Archived material is never written to a file."}})
+        return await original(family, verb, params)
+    wf.call = archive_read
     assert asyncio.run(seal.root_children(wf, "PRG001")) == []
     children = asyncio.run(seal.root_children(wf, "PRG001", include_completed=True))
     assert children[0]["note"] == "List bytes."

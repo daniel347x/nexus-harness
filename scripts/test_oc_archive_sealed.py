@@ -458,6 +458,13 @@ def test_seal_refusal_class_and_text_reach_the_daily_receipt(wf, monkeypatch):
     assert row["why"] == row["seal_reply"]["message"] and "point.capture" not in ops(wf)
 
 
+def test_carry_forward_keeps_its_policy_view_without_admitting_a_missing_identity_to_seal():
+    note = root_note().split("```yaml\npolicy:")[1]
+    note = "```yaml\npolicy:" + note
+    assert archive.done_quick(note)["job"] == "[ap:JOB001]"
+    assert not archive.status.parse_root(note)["done_quick"]
+
+
 @pytest.mark.parametrize("wrote, refusal", [(False, "transient"), (True, "uncertain")])
 def test_unexpected_seal_failure_uses_the_seal_owners_existing_reply_rule(wf, monkeypatch, wrote, refusal):
     async def fail(args, reply, **kwargs):

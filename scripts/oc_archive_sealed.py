@@ -180,6 +180,16 @@ async def check_sealed(wf, core, root, records):
                 raise Hold(f"the seal note says {block.get('state')}, not sealed")
 
 
+def done_quick(note):
+    """Compatibility policy view for carry_forward's follow-up lookup, not seal admission.
+
+    The shared reader owns the lifecycle test. Keep the older caller's policy-only return, including hand-made
+    roots whose identity needs repair; archive_batch, quick_evidence and run_seal use done_quick from parse_root.
+    """
+    parsed = status.parse_root(note)
+    return parsed["policy"] if parsed["quick_candidate"] else None
+
+
 def owed_followups(records, root_id, job):
     job_id = next((ident for ident, row in records.items()
                    if job == ident or (core_of(row) and job == program_handle(core_of(row)))), None)

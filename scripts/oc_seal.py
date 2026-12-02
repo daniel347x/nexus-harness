@@ -457,12 +457,26 @@ async def read_node(wf, handle: str) -> dict:
 #   id=oc-seal@root_children,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Read complete direct-child notes through the existing scry file transport and its owned-artifact cleanup. No subtree body crosses MCP; depth is an export cap not a read bound. Archived roots and completed artifact lists remain supported.,
+#   comment=Read live direct-child notes through the existing scry file transport and owned-artifact cleanup so a large live subtree is not one MCP response. The daemon forbids archive file output; that specific refusal retains the existing in-band archive read through SealClient. Completed artifact lists remain supported.,
 # ]
 async def root_children(wf, core: str, *, include_completed=False) -> list[dict]:
-    """Direct children and notes via the existing out-of-band reader (CF-31), never a huge MCP body."""
+    """Live child notes use the existing file reader (CF-31); archives retain their supported in-band read."""
     from oc_archive_cut import scry_source
-    reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
+    try:
+        reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
+    except RuntimeError as error:
+        if "archived_node_read_only" not in str(error):
+            raise
+        # This daemon intentionally refuses output_file for an archive. Preserve the old archived-seal path;
+        # SealClient has no SDK SSE event cap. Never retry a live failure or a write here.
+        txt = await wf.call("node", "scry", {"root_handle": f"[ap:{core}]", "depth": 1,
+                                             "size_limit": 2 ** 63 - 1, "allow_anchor_dock": True})
+        reply = note_json(txt)
+        if (not reply or reply.get("error") or reply.get("success") is False
+                or not isinstance(reply.get("root"), dict)):
+            raise RuntimeError(f"archived child read of [ap:{core}] failed: {str(txt)[:200]}")
+        return [c for c in reply.get("children") or [] if isinstance(c, dict)
+                and (include_completed or not c.get("completed"))]
     if (reply.get("mode") != "file" or not isinstance(terrain, dict)
             or not terrain.get("export_root_id") or terrain.get("export_root_children_status") != "complete"
             or not isinstance(terrain.get("nodes"), list)):
@@ -869,7 +883,7 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. Read the whole registry and verify live quiescence before sealing; direct-child notes travel out of band. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
+#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. Read the whole registry and verify live quiescence before sealing; live child notes travel out of band and archived reads keep their daemon-supported route. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
 # ]
 async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> int:
     """Seal using the shared root reading, caller's lock and optional open client and live eligibility check."""
