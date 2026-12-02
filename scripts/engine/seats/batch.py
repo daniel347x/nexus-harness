@@ -1,16 +1,20 @@
 """The inbox's batch, a duty of the role (spec [ap:D0GOY0] §13.3): a state machine the keeper advances one step per
 pass, with no long-lived process anywhere, so a handover strands nothing in a retired holder's shell.
 
-A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → ``answered``, or ends ``unanswered``:
+A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → ``answered``, or ends ``unanswered``, or
+ends ``desk`` when the Desk took every item:
 
 | state      | ``advance`` does                                                                  | then        |
 |------------|-----------------------------------------------------------------------------------|-------------|
 | (none out) | at the window's stored due time (or at once for an urgent item), composes the     | composed    |
 |            | batch from the role's held items, plus any item still ``new`` past twice the      |             |
 |            | role's ``nudge`` time, marked *not seen by the inbox*                              |             |
-| composed   | sends it to ``holder("primary")`` through the Door, key ``batch:B0141``, never into | sent        |
-|            | a turn in progress (``when="idle"``; urgent: ``now``); a busy primary: again 30 s |             |
-|            | later (the clock's ``RETRY_AFTER``), each try one Claude gate read               |             |
+| composed   | first offers it once to the Desk (``offer_to_desk``, spec [ap:UPUFQU] §8.10):     | sent        |
+|            | what the Desk accepts stays with it (item state ``desk``; all of it: ``desk``);   | (or desk)   |
+|            | then sends the rest to ``holder("primary")`` through the Door, key                |             |
+|            | ``batch:B0141``, never into a turn in progress (``when="idle"``; urgent: ``now``);  |             |
+|            | a busy primary: again 30 s later (the clock's ``RETRY_AFTER``), each try one      |             |
+|            | Claude gate read                                                                  |             |
 | sent       | reads the primary's reply to it once, without waiting (oc_ask's answer window);   | replied     |
 |            | a reply with no answer line is asked about once (key ``batch:B0141:ask``)          |             |
 | replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
@@ -27,22 +31,39 @@ unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an 
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
 
+The Desk's offer is made once per batch, before the primary sees any of it: its open items that carry an address and
+are no standing role's are written as ``desk-batch/1`` and handed to ``oc.sh desk run --batch-file F --json``. Exit 0:
+the items the Desk accepted are its own, and the primary is sent the rest, each under its own position in the batch
+(``B0141.2``); exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the whole batch
+goes to the primary as composed. An item a standing role answers (``role:allocator``) is never offered.
+
 ``advance(seats, role)`` is the keeper's step for duty kind ``batch`` (S-B's registry calls it); ``oc.sh inbox_agent
-tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats.
+tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats;
+``desk_batch`` is the Desk's input.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
+import os
+from pathlib import Path
 import re
+import tempfile
 import time
 
 from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
 
+from ..door import SENDS_ENV
 from . import policy, queue
 from .address import Unheld, elsewhere
 from .clock import RETRY_AFTER
 
+DESK = "desk"            # an item the Desk accepted, and a batch whose every item it accepted
+OFFERING = "offering"    # the batch's Desk record while its offer runs: the claim another pass waits behind
+DESK_TIMEOUT = 120.0     # one `oc.sh desk run` gets this long (it returns once the Desk's seat has started)
+DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offer still `offering` after this died with its process: its outcome is unknown
+DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
 DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
@@ -83,15 +104,18 @@ def reply_target(item: dict) -> tuple[str | None, str | None]:
 #   id=engine-seats@compose_batch,
 #   slice_labels=opc-engine,opc-allocator-agent,
 #   kind=ast,
-#   comment=The primary's batch text: one line per item with its sender, its reply ADDRESS as the primary answers it (→ allocator, → [ap:PROG]), summary and recommendation; optional repeat-stop details and the clean finish's (noted) hint only in room left under the send cap. No page instruction: a reply to a role reaches its holder now.,
+#   comment=The primary's batch text: one line per item with its sender, its reply ADDRESS as the primary answers it (→ allocator, → [ap:PROG]), summary and recommendation; optional repeat-stop details and the clean finish's (noted) hint only in room left under the send cap. No page instruction: a reply to a role reaches its holder now. When the Desk took some items, the rest keep their positions in the batch (B0141.2) and the head says how many went to the Desk, with its run.,
 # ]
-def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False) -> str:
-    """Compose the required batch first so finish annotations cannot make it too long to send."""
+def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False,
+                  numbers: list[int] | None = None, desk: str | None = None) -> str:
+    """Compose the required batch first so finish annotations cannot make it too long to send. ``numbers``: each
+    item's position in the batch when the Desk took some of its items (default 1, 2, …); ``desk``: the head's words
+    for what went to the Desk."""
     head = (f"{'⚡ Urgent' if urgent else '📦 Batch'} {batch_id} · {len(items)} item{'' if len(items) == 1 else 's'} · "
-            f"{title} · {hhmm(now)} UTC")
+            f"{title} · {hhmm(now)} UTC" + (f" · {desk}" if desk else ""))
     lines = [head, ""]
     details, hints = [], []
-    for k, item in enumerate(items, 1):
+    for k, item in zip(numbers or range(1, len(items) + 1), items):
         who = item.get("sender") or "?"
         target = reply_target(item)[0]
         where = f" → {target}" if target else ""
@@ -173,20 +197,22 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else read each sent batch's reply once without waiting (ask once when it has no answer line), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch: first offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else read each sent batch's reply once without waiting (ask once when it has no answer line), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
-            primary=None, reader=None, relay=None, log=None, publisher=None) -> str | None:
+            primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
     """One step. ``force``: compose now whatever the window (`tick --now`). The world, injectable for tests:
     ``primary() → Tenure | None`` (a fresh adoption of the current primary; default oc_managers.adopt_primary, else
     the last adopted tenure), ``reader(conversation, message_id) → (verdict, text)`` (one read, no waiting),
-    ``relay(**line) → (rc, output)`` (a program's line through oc_steer), ``log(event, **fields)``, ``publisher()``."""
+    ``relay(**line) → (rc, output)`` (a program's line through oc_steer), ``log(event, **fields)``, ``publisher()``,
+    ``desk(batch_file) → (exit code | None, stdout, stderr)`` (one ``oc.sh desk run --batch-file F --json``; the
+    default is off while ``OC_ENGINE_SENDS=off``, the test suite's switch)."""
     now = time.time() if now is None else now
     log = log or _log
     doc = queue.read(seats.store, role)
     out = sorted((b for b in doc["batches"].values() if b.get("state") in queue.OUT),
                  key=lambda b: (b.get("created_at") or 0, b["id"]))
-    world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher)
+    world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher, desk=desk)
     for state, step in (("replied", _settle), ("composed", _send)):
         batch = next((b for b in out if b["state"] == state), None)
         if batch is not None:
@@ -238,9 +264,14 @@ def _compose(seats, role, *, now, force, log) -> str | None:
     return f"{batch_id} composed ({len(items)} item{'' if len(items) == 1 else 's'})"
 
 
-def _send(seats, role, batch, *, now, primary, log, **_) -> str | None:
+def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | None:
     if now < float(batch.get("retry_at") or 0):
         return None   # refused a moment ago (the primary's turn in progress): tried again after RETRY_AFTER
+    offered = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
+    if not isinstance(offered, dict):
+        return offered   # another pass is offering it (None), or the Desk took every item: nothing for the primary
+    batch = offered      # what the Desk left for the primary: its text names only those items
+    taken = list((batch.get("desk") or {}).get("items") or [])
     found = None
     try:
         found = (primary or _adopted_primary)(seats)
@@ -266,8 +297,186 @@ def _send(seats, role, batch, *, now, primary, log, **_) -> str | None:
                                            message_id=receipt.message_id, number=number,
                                            receipt=receipt.state)
     log("batched", batch=batch["id"], items=batch["items"], urgent=batch.get("urgent"),
-        to=found.title, conversation=found.session, message_id=receipt.message_id, text=batch["text"])
-    return f"{batch['id']} sent to {found.title} ({receipt.state})"
+        to=found.title, conversation=found.session, message_id=receipt.message_id, text=batch["text"],
+        **({"desk": taken} if taken else {}))
+    return (f"{batch['id']} sent to {found.title} ({receipt.state})"
+            + (f"; {len(taken)} with the Desk" if taken else ""))
+
+
+# @beacon[
+#   id=engine-seats@offer_to_desk,
+#   slice_labels=opc-engine,opc-memory,
+#   kind=ast,
+#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch, before the primary sees it: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). Exit 0: the items the Desk accepted are its own (state desk) and the batch's text is recomposed without them; all of them: the batch ends desk, nothing for the primary. Exit 3, any other exit, no answer, or nothing to offer: the whole batch stays for the primary as composed. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
+# ]
+def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) -> dict | None | str:
+    """→ the batch row as it now goes to the primary (its ``desk`` record says what the offer came to), None while
+    another pass's offer runs, or what this step did when the Desk took every item. ``desk(path) → (exit code |
+    None, stdout, stderr)`` runs one offer (default ``_desk``). The whole composed batch goes to the primary on any
+    outcome but exit 0, and the items the Desk did not accept go to it on exit 0: nothing is dropped, nothing is
+    refused, and no outcome is retried (the Desk's side keeps its own record of a run it started)."""
+    bid = batch["id"]
+    held = batch.get("desk")
+    if held and held.get("state") != OFFERING:
+        return batch   # offered before: its outcome stands
+    with queue.edit(seats.store, role) as doc:
+        row = doc["batches"].get(bid)
+        if row is None or row.get("state") != "composed":
+            return None   # another pass moved it on since this one read it (sent, or all with the Desk)
+        held = row.get("desk")
+        if held and held.get("state") != OFFERING:
+            return row    # another pass offered it since this one read it: its outcome stands
+        if held and now - float(held.get("at") or 0) < DESK_CLAIM:
+            return None   # another pass is offering it now: this one waits
+        if held:   # the claim outlived any offer: its process ended without an outcome
+            row["desk"] = {**held, "state": "unknown", "done_at": now,
+                           "why": "the offer's process ended before it recorded what the Desk said: the whole batch "
+                                  "goes to the primary"}
+            outcome, items = row["desk"], None
+        else:
+            row["desk"] = {"state": OFFERING, "at": now}
+            outcome, items = None, {n: dict(doc["items"].get(str(n)) or {}) for n in row.get("items") or []}
+    if outcome is not None:
+        log("desk", batch=bid, **{k: v for k, v in outcome.items() if k != "at"})
+        return queue.read(seats.store, role)["batches"][bid]
+    offered, refs = [], {}
+    for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
+        item = items[n]
+        if (item.get("state") in queue.OPEN and (item.get("program") or item.get("reply"))
+                and _role_of(seats, item) is None):
+            refs[f"{bid}.{k}"] = n
+            offered.append((f"{bid}.{k}", n, item))
+    if offered:
+        rc, out, err = _offer(desk or _desk, desk_batch(bid, offered, now=now))
+        outcome = _outcome(rc, out, err, refs)
+    else:
+        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's, has no "
+                                              "address, or is settled"}
+    with queue.edit(seats.store, role) as doc:
+        row = doc["batches"][bid]
+        taken = [n for n in outcome.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
+        run = outcome.get("run") or outcome.get("label") or "the Desk"
+        for n in taken:
+            doc["items"][str(n)].update(state=DESK, batch=bid, settled_at=now, desk_run=run)
+        rest = [n for n in row.get("items") or [] if n not in taken]
+        row["desk"] = {**outcome, "items": taken, "at": now}
+        if taken and rest:
+            position = {n: k for k, n in enumerate(row["items"], 1)}
+            row["text"] = compose_batch(
+                bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in rest],
+                title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now),
+                urgent=bool(row.get("urgent")), numbers=[position[n] for n in rest],
+                desk=f"{len(taken)} more with the Desk ({run})")
+        elif taken:
+            row.update(state=DESK, answered_at=now, left=[])
+        final = dict(row)
+    log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k != "at"}, left=rest)
+    if taken and not rest:
+        return (f"{bid} with the Desk: all {len(taken)} item{'' if len(taken) == 1 else 's'} ({run}), "
+                "none for the primary")
+    return final
+
+
+def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
+    """The Desk's input, ``desk-batch/1`` (spec [ap:UPUFQU] §2.8): ``offered`` is each (ref, item number, item) the
+    batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it."""
+    items = []
+    for ref, n, item in offered:
+        entry = {"ref": ref, "inbox_n": n, **({"at": _iso(item["at"])} if item.get("at") is not None else {})}
+        entry.update({key: item[key] for key in DESK_FIELDS if item.get(key) not in (None, "")})
+        entry.update(text=str(item.get("text") or item.get("summary") or ""), urgent=item.get("state") == "urgent")
+        items.append(entry)
+    return {"format": "desk-batch/1", "batch": batch_id, "source": "engine", "made_at": _iso(now), "items": items}
+
+
+def _role_of(seats, item: dict) -> str | None:
+    """The standing role an item's answer goes to, or None. Such an item is never offered to the Desk and stays with
+    the primary (spec [ap:UPUFQU] §8.10): its reply address names a role (``role:allocator``, the ``→ allocator`` form,
+    a steer line to ``--manager``), or its target is a role holder's page or session (``seats.resolve``)."""
+    route, program = str(item.get("reply") or ""), str(item.get("program") or "")
+    for text in (route, program):
+        if text.lower().startswith("role:"):
+            return text.split(":", 1)[1] or "role"
+    if re.search(rf"{ARROW}\s*(?:role:)?allocator\b", route):
+        return "allocator"
+    if re.search(r"(?:^|\s)--manager\b", route):
+        return "manager"
+    target = reply_target(item)[0]
+    if not target:
+        return None
+    try:
+        found = seats.resolve(target)
+    except Exception:  # noqa: BLE001 — an address no role resolves names no role: it is a program's or a socket's
+        return None
+    return found.role if found.kind == "role" else None
+
+
+def _offer(runner, payload: dict) -> tuple[int | None, str, str]:
+    """Write ``payload`` (desk-batch/1) to a file of its own, hand the file to ``runner``, remove it after: the Desk
+    keeps its own copy in its run (``batch.json``). A runner that raises is an offer that failed (exit None)."""
+    fd, path = tempfile.mkstemp(prefix=f"desk-batch-{payload['batch']}-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        return runner(path)
+    except Exception as error:  # noqa: BLE001 — an offer that could not be made: the whole batch goes to the primary
+        return None, "", f"{type(error).__name__}: {error}"
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _outcome(rc: int | None, out: str, err: str, refs: dict) -> dict:
+    """What one offer came to, read from ``desk-run/1`` on its stdout (spec [ap:UPUFQU] §2.8) → the batch's Desk
+    record: ``accepted`` (exit 0: ``items``, the numbers of the offered refs it accepted), ``none accepted`` (exit 0,
+    none), ``not started`` (exit 3: the Desk could not start), ``failed`` (exit 2, any other exit, no exit, or an exit
+    0 whose answer is no readable desk-run/1). Only a ref the engine offered can be accepted."""
+    record = _desk_record(out) or {}
+    found = {key: record[field] for key, field in (("run", "run"), ("label", "desk"), ("session", "session"))
+             if record.get(field)}
+    why = _tail(record.get("why")) or _tail(err) or _tail(out)
+    rows = [i for i in record.get("items") or [] if isinstance(i, dict)]
+    if rc == 0 and record and record.get("state") != "failed" and isinstance(record.get("items"), list):
+        said = {i.get("ref") for i in rows if i.get("accepted") is True}
+        taken = [n for ref, n in refs.items() if ref in said]
+        if taken:
+            return {"state": "accepted", "exit": 0, **found, "items": taken}
+        return {"state": "none accepted", "exit": 0, **found,
+                "why": _tail("; ".join(sorted({str(i["why"]) for i in rows if i.get("why")}))) or "it accepted none"}
+    if rc == 3:
+        return {"state": "not started", "exit": 3, **found, "why": why or "the Desk could not start"}
+    if rc == 0:
+        why = (f"exit 0, but its run failed: {why}" if record.get("state") == "failed" else
+               f"exit 0 with no readable desk-run/1 in its answer{': ' + why if why else ''}")
+    return {"state": "failed", "exit": rc, **found, "why": why or "it gave no reason"}
+
+
+def _desk_record(out: str) -> dict | None:
+    """The last ``desk-run/1`` line of an answer (``--json`` prints it as one line), or None."""
+    for line in reversed((out or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("format") == "desk-run/1":
+            return record
+    return None
+
+
+def _iso(ts) -> str | None:
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _tail(text, k: int = 300) -> str:
+    return " ".join(str(text or "").split())[-k:]
 
 
 def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
@@ -497,6 +706,25 @@ def _reader(conversation: str, message_id: str) -> tuple[str, str]:
 def _relay(**line) -> tuple[int, str]:
     import oc_inbox_agent
     return oc_inbox_agent.relay_send(**line)
+
+
+def _desk(path: str) -> tuple[int | None, str, str]:
+    """One ``oc.sh desk run --batch-file PATH --json`` (the Desk's own command, unchanged), bounded by DESK_TIMEOUT →
+    (its exit code, stdout, stderr). Exit None: it gave no exit (timed out and stopped, or could not start), or the
+    engine's live sends are off (``OC_ENGINE_SENDS=off``, the test suite's switch: no test starts a real Desk)."""
+    if os.environ.get(SENDS_ENV) == "off":
+        return None, "", f"not offered: the engine's live sends are off ({SENDS_ENV}=off)"
+    import subprocess
+    oc_sh = Path(__file__).resolve().parents[2] / "oc.sh"
+    command = ["bash", str(oc_sh), "desk", "run", "--batch-file", path, "--json"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=DESK_TIMEOUT, check=False,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, "", f"`oc.sh desk run` gave no answer in {DESK_TIMEOUT:.0f} s and was stopped"
+    except OSError as error:
+        return None, "", f"`oc.sh desk run` could not start: {error}"
+    return done.returncode, done.stdout or "", done.stderr or ""
 
 
 def _log(event: str, **fields) -> None:
