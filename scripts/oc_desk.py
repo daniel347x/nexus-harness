@@ -83,12 +83,12 @@ def allocate(cfg, key, *, day=None):
         highest = int(counters.get(key, 0))
         nexus = Path(cfg["nexus_data"])
         if key == "desk" and key not in counters:
-            text = git(nexus, "grep", "-h", "-o", "-E", r"Desk-[0-9]{3,}", "HEAD", "--",
+            text = git(nexus, "grep", "-h", "-E", r"desk:.*Desk-[0-9]{3,}", "HEAD", "--",
                        "memory/rulings", check=False)
             folder = nexus / "memory/rulings"
             if folder.exists():
                 text += "\n".join(p.read_text(encoding="utf-8") for p in folder.rglob("*.md"))
-            highest = max([highest, *[int(n) for n in re.findall(r"Desk-(\d{3,})", text)]])
+            highest = max([highest, *[int(n) for n in re.findall(r"\bdesk:\s*['\"]?Desk-(\d{3,})", text)]])
         elif day:
             rel = f"memory/rulings/{day[:4]}/{day[4:6]}/{day[6:8]}"
             names = git(nexus, "ls-tree", "-r", "--name-only", "HEAD", "--", rel)
@@ -233,10 +233,14 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None):
     write_json(path / "batch.json", batch)
     write_json(path / "cards.json", [])
     write_json(path / "run.json", run_record)
+    def with_id(eid):
+        current = read_json(path / "run.json")
+        current.update(session=eid, desk_session=eid)
+        write_json(path / "run.json", current)
+        return first_message(batch, run, label, path, cfg, modes, eid)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            seat = (start_seat or seats.start_seat)("desk", path,
-                lambda eid: first_message(batch, run, label, path, cfg, modes, eid),
+            seat = (start_seat or seats.start_seat)("desk", path, with_id,
                 **cfg["seats"]["desk"], extra_labels={"run": run, "desk": label})
         # The seat can already be writing its receipts; merge the session fields
         # into its current record rather than overwriting it with our launch copy.
@@ -529,9 +533,175 @@ def parse_bar(text):
     return result
 
 
-def cmd_ask_proxy(args, cfg):
-    print("Grill Me is not built yet (piece D step 3).")
-    return 1
+def validate_round(round_):
+    if not isinstance(round_, dict):
+        raise ValueError("a Grill Me round must be a YAML mapping")
+    missing = [key for key in ("round", "bar", "program", "context", "questions") if key not in round_]
+    if missing:
+        raise ValueError("missing round fields: " + ", ".join(missing))
+    if not isinstance(round_["questions"], list):
+        raise ValueError("round questions must be a list")
+    for question in round_["questions"]:
+        if not isinstance(question, dict) or any(key not in question for key in ("n", "q", "recommended")):
+            raise ValueError("each round question requires n, q and recommended")
+    return round_
+
+
+def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
+    """Horizon, recent chat words and a committed card, with explicit omissions."""
+    now_ms = now_ms or int(time.time() * 1000)
+    horizon = Path(cfg["nexus_data"]) / "memory/horizon.md"
+    lines = ["# Orientation only, never evidence",
+             horizon.read_text(encoding="utf-8") if horizon.exists() else "Horizon is not present yet; omitted.",
+             "# Dan's own turns from the last 24 hours (newest first)"]
+    cutoff = now_ms - 86400000
+    words = [dict(row) for row in db.execute(store.JOINED + """
+        WHERE d.level=1 AND d.event_ts>=? AND c.class IN ('said','relayed')
+        ORDER BY d.event_ts DESC,c.seq""", (cutoff,))]
+    from memory import l1_history
+    live = (live_turns or l1_history.live_turns)(db, hours=24)
+    for doc in live:
+        if doc["event_ts"] >= cutoff:
+            for pos, chunk in enumerate(doc["chunks"]):
+                if chunk["class"] in ("said", "relayed"):
+                    words.append({**doc, **chunk, "doc_key": doc["key"], "seq": chunk.get("seq", pos)})
+    seen, recent, size = set(), [], 0
+    for row in sorted(words, key=lambda r: (-r["event_ts"], r["seq"])):
+        ref = row["doc_key"] + "¶" + str(row["seq"])
+        if ref in seen:
+            continue
+        seen.add(ref)
+        block = (f"[L1·{row['class']}] {records.date_text(row['event_ts'], row.get('session'), ref)} · ref {ref}\n"
+                 + row["text"] + "\n")
+        if size + len(block) > 40000:
+            remaining = 40000 - size
+            if remaining > 0:
+                recent.append(block[:remaining])
+            break
+        recent.append(block)
+        size += len(block)
+    lines += recent or ["No indexed or live words in this window."]
+    if not (getattr(db, "live_info", {}) or {}).get("on", False) and live_turns is None:
+        lines.append("Live read: " + str(getattr(db, "live_info", {}).get("reason") or "off"))
+    program = round_.get("program")
+    core = str(program or "").removeprefix("[ap:").removesuffix("]")
+    cards = git(cfg["nexus_data"], "ls-files", "--", f"programs/**/*--{core}--*/CARD.md",
+                f"quick/**/*--{core}--*/CARD.md").splitlines() if core else []
+    lines += ["# Program card", git(cfg["nexus_data"], "show", "HEAD:" + cards[0]) if cards
+              else "Program CARD.md is not present at HEAD; omitted."]
+    lines += ["# Round 1", "Use this round's explicit bar in searches (--bar " +
+              ",".join(map(str, round_["bar"])) + ").", formats._dump(round_)]
+    return "\n\n".join(lines)
+
+
+def proxy_answers(reply, round_, db, *, fresh_days=30, now_ms=None):
+    """Parse the last fenced YAML block; print only the verified view (§2.8)."""
+    fences = list(formats._fences(reply))
+    if not fences:
+        raise ValueError("proxy reply has no fenced YAML answer block")
+    data = formats._load(fences[-1][1])
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), list):
+        raise ValueError("proxy answer block requires an answers list")
+    answers = {str(a["n"]): a for a in data["answers"] if isinstance(a, dict) and "n" in a}
+    view, verified = [], []
+    for question in round_["questions"]:
+        n = question["n"]
+        answer = answers.get(str(n), {"n": n, "status": "none", "leads": []})
+        evidence = None
+        if answer.get("status") == "answered" and answer.get("ref") and answer.get("quote"):
+            evidence = records.resolve_quote(answer, db, round_["bar"],
+                now_ms=now_ms or int(time.time() * 1000), fresh_days=fresh_days)
+        if evidence and not evidence.get("error") and evidence["at_bar"] and evidence["current"]:
+            level = evidence["effective_level"]
+            cls = "said" if level == 1 else evidence["class"]
+            view += [f"{n} · AT THE BAR · L{level}·{cls} · {evidence['date_text']} · quote verified · "
+                     f"{answer.get('answer', '')}",
+                     f'   "{answer["quote"]}"   ref {evidence["citation"]}']
+            verified.append({**answer, "verified": True, "effective_level": level,
+                             "ref": evidence["citation"]})
+        elif answer.get("status") == "answered":
+            why = (evidence or {}).get("error") or (
+                "the evidence is stale" if evidence and not evidence["current"] else
+                "the quotation is below the bar" if evidence else "the quotation or ref is missing")
+            lead = (evidence or {}).get("lead")
+            view.append(f"{n} · NOT AT THE BAR · {why}" + (f" (nearest lead: {lead})" if lead else "")
+                        + " · treat as unanswered")
+            verified.append({**answer, "verified": False, "why": why})
+        else:
+            leads = ", ".join(str(lead) for lead in answer.get("leads", [])) or "none"
+            line = f"{n} · NO ANSWER AT THE BAR · leads: {leads}"
+            if answer.get("needs_fact"):
+                line += " · needs fact: " + answer["needs_fact"]
+            view.append(line)
+            verified.append({**answer, "verified": False})
+    return "\n".join(view), verified
+
+
+# @beacon[
+#   id=opc-memory@desk_ask_proxy,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Starts one proxy for a run or follows up with a later Grill Me frontier waits or collects without resending then verifies the last YAML answers against their refs and the round bar; only the checked view returns to the Desk.,
+# ]
+def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
+                  db=None, live_turns=None):
+    if reason := caller_allowed(args.run, caller_details=caller_details):
+        print("REFUSED: " + reason)
+        return 1
+    path, run = read_run(cfg, args.run)
+    if args.collect:
+        if not run.get("proxy_round"):
+            raise ValueError("no proxy round to collect")
+        round_ = read_json(path / "rounds" / "pending.json")
+    else:
+        round_ = validate_round(formats._load(Path(args.round_file).read_text(encoding="utf-8")))
+        text = formats._dump(round_)
+        (path / "rounds" / f"round-{round_['round']}.yaml").write_text(text, encoding="utf-8")
+        run["proxy_round"] = round_["round"]
+        write_json(path / "rounds/pending.json", round_)
+    index = db if db is not None else store.open_index(cfg=cfg)
+    try:
+        import oc_claude
+        try:
+            if not args.collect:
+                if not run.get("proxy_session"):
+                    proxy_path = path / "proxy"
+                    proxy_path.mkdir(exist_ok=True)
+                    first = proxy_context(cfg, index, round_, live_turns=live_turns)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        receipt = (start_seat or seats.start_seat)("proxy", proxy_path, first,
+                            **cfg["seats"]["proxy"], extra_labels={"run": run["run"], "desk": run["desk"]})
+                    run["proxy_session"] = receipt["execution_id"]
+                else:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        (follow_up or oc_claude.follow_up)(run["proxy_session"], formats._dump(round_))
+                write_json(path / "run.json", run)
+            buf = []
+            rc = (wait or oc_claude.wait)(run["proxy_session"], max_s=args.max, result_text=buf, out=lambda *_: None)
+        except oc_claude.SeatError as error:
+            run.update(state="failed", why=str(error))
+            write_json(path / "run.json", run)
+            print("Proxy could not start or continue: " + str(error))
+            return 3
+        if rc:
+            print(f"Proxy wait returned {rc}.")
+            if rc == 2:
+                print(f"oc.sh desk ask-proxy --run {run['run']} --collect")
+                return 2
+            return 1
+        view, answers = proxy_answers("\n\n".join(buf), round_, index, fresh_days=cfg.get("fresh_days", 30))
+        base = path / "rounds" / f"round-{round_['round']}"
+        base.with_suffix(".answers.txt").write_text(view + "\n", encoding="utf-8")
+        run["proxy_answers"] = {"round": round_["round"], "answers": answers}
+        write_json(path / "run.json", run)
+        if args.json:
+            emit({"round": round_["round"], "answers": answers, "view": view}, args)
+        else:
+            print(view)
+        return 0
+    finally:
+        if db is None:
+            index.close()
 
 
 def build_parser():

@@ -212,6 +212,7 @@ def launch(tmp_path, cfg, *, extra=()):
 
     def start(kind, directory, first, **kwargs):
         launches.append((kind, directory, first("cc-fake"), kwargs))
+        assert oc_desk.read_json(directory / "run.json")["session"] == "cc-fake"
         return {"execution_id": "cc-fake"}
 
     assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:31RYU5]", *extra),
@@ -383,3 +384,93 @@ def test_desk_target_worker_and_counter_seed(tmp_path, cfg):
     path = Path(cfg["nexus_data"]) / "memory/rulings/2026/12/02/DR-20261202-009--none--other.md"
     path.write_text("An uncommitted allocation.")
     assert oc_desk.allocate(cfg, "DR-20261202", day="20261202") == 10
+
+
+def test_proxy_last_yaml_block_verified_miss_below_bar_and_none(db):
+    first = "```yaml\nanswers: [{n: 1, status: none}]\n```\n"
+    answers = [
+        {"n": 1, "status": "answered", "answer": "Bring it live.", "quote": WORDS, "ref": REF},
+        {"n": 2, "status": "answered", "answer": "Wrong.", "quote": "No shadow. Just hold it back.", "ref": REF},
+        {"n": 3, "status": "below-bar", "leads": ["claim:CLM-20261130-001¶0"]},
+        {"n": 4, "status": "none", "needs_fact": "What does the launcher do?", "leads": []}]
+    round_ = {"round": 1, "program": "[ap:31RYU5]", "context": "Live or shadow?", "bar": [1, 2],
+              "questions": [{"n": n, "q": "Question?", "recommended": "Yes."} for n in range(1, 5)]}
+    view, checked = oc_desk.proxy_answers(first + "```yaml\n" + formats._dump({"answers": answers}) + "```",
+                                        round_, db, now_ms=NOW)
+    assert "1 · AT THE BAR · L1·said" in view
+    assert checked[0]["verified"]
+    assert "2 · NOT AT THE BAR · quotation did not verify" in view
+    assert not checked[1]["verified"]
+    assert "3 · NO ANSWER AT THE BAR · leads: claim:CLM-20261130-001¶0" in view
+    assert "needs fact: What does the launcher do?" in view
+    round_["bar"] = [2]
+    view, checked = oc_desk.proxy_answers("```yaml\n" + formats._dump({"answers": answers}) + "```",
+                                        round_, db, now_ms=NOW)
+    assert "quotation is below the bar" in view and not checked[0]["verified"]
+
+
+def test_proxy_context_uses_index_and_live_but_not_pasted(tmp_path, cfg, db):
+    add_doc(db, "h:claude:cc-fake#recent¶0", 1, "said", "Recent actual words from Dan.", age=0)
+    add_doc(db, "h:claude:cc-fake#pasted¶0", 1, "pasted", "A copied pasted agent message.", age=0)
+    live = [{"key": "h:claude:cc-live#turn", "event_ts": NOW, "session": "Manager-Session-352",
+             "chunks": [{"class": "said", "text": "Live words from this morning."}]}]
+    round_ = {"round": 1, "bar": [1], "program": "[ap:31RYU5]", "context": "A question.",
+              "questions": [{"n": 1, "q": "Continue?", "recommended": "Yes."}]}
+    text = oc_desk.proxy_context(cfg, db, round_, live_turns=lambda *a, **kw: live, now_ms=NOW)
+    assert "Recent actual words from Dan." in text and "Live words from this morning." in text
+    assert "A copied pasted agent message." not in text
+    assert "Horizon is not present" in text and "CARD.md is not present" in text
+    assert "--bar 1" in text and "ref h:claude:cc-live#turn¶0" in text
+
+
+def test_proxy_round_start_follow_up_timeout_collect_and_saved_view(tmp_path, cfg, db):
+    directory, run, _ = launch(tmp_path, cfg)
+    round_ = {"round": 1, "bar": [1, 2], "program": "[ap:31RYU5]", "context": "Live or shadow?",
+              "questions": [{"n": 1, "q": "Bring it live?", "recommended": "Yes."}]}
+    file = directory / "rounds/round-1.yaml"
+    file.write_text(formats._dump(round_))
+    starts, follows, waits = [], [], []
+    def start(kind, path, text, **kwargs):
+        starts.append((kind, path, text, kwargs))
+        return {"execution_id": "cc-proxy"}
+    def follow(eid, text):
+        follows.append((eid, text))
+        return {}
+    def wait(eid, *, result_text, **kwargs):
+        waits.append(eid)
+        if len(waits) == 1:
+            return 2
+        result_text.append("```yaml\n" + formats._dump({"answers": [{
+            "n": 1, "status": "answered", "answer": "Bring it live.", "quote": WORDS, "ref": REF}]}) + "```")
+        return 0
+    def call(ns):
+        return oc_desk.cmd_ask_proxy(ns, cfg, db=db, start_seat=start, follow_up=follow, wait=wait,
+            live_turns=lambda *a, **kw: [], caller_details=caller("desk", run["run"]))
+    assert call(args("ask-proxy", "--run", run["run"], "--round-file", str(file))) == 2
+    assert call(args("ask-proxy", "--run", run["run"], "--collect")) == 0
+    assert len(starts) == 1 and not follows
+    assert starts[0][0] == "proxy" and starts[0][1] == directory / "proxy"
+    assert starts[0][3]["extra_labels"] == {"run": run["run"], "desk": run["desk"]}
+    assert (directory / "rounds/round-1.answers.txt").read_text().startswith("1 · AT THE BAR")
+    round_["round"] = 2
+    file2 = directory / "rounds/round-2.yaml"
+    file2.write_text(formats._dump(round_))
+    assert call(args("ask-proxy", "--run", run["run"], "--round-file", str(file2))) == 0
+    assert len(starts) == 1 and len(follows) == 1 and follows[0][0] == "cc-proxy"
+    assert (directory / "rounds/round-2.answers.txt").exists()
+    assert oc_desk.cmd_ask_proxy(args("ask-proxy", "--run", run["run"], "--collect"), cfg,
+                                db=db, caller_details=caller("proxy")) == 1
+
+
+def test_rule_send_failure_is_recorded_without_retry(tmp_path, cfg, db, draft):
+    directory, run, _ = launch(tmp_path, cfg)
+    file = write_draft(directory, run, draft)
+    sent = []
+    def send(argv):
+        sent.append(argv)
+        return 1, "No delivery."
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file)), cfg, db=db,
+        caller_details=caller(), steer_fn=send, ingest=lambda c: {"exit": 0}) == 1
+    assert len(sent) == 1
+    assert oc_desk.read_run(cfg, run["run"])[1]["items"][0]["sent"] == "failed"
+    assert len(oc_desk.read_rulings(cfg)) == 1
