@@ -6209,6 +6209,9 @@
         aloud:globalThis.opcReadAloud?item=>void roundsOwner?.readAloud({uuid:item.uuid,seq:item.seq,time:item.time,kind:item.role==='user'?'user':'assistant',star:item.star}):null}):0;
       // Mark all read: only with a store; it acts from the tap and never waits for the outline.
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !s.total;}
+      // Play unread: the earliest unread reply in the ledger, then Next unread. Only with the marks store and the player;
+      // never disabled for an outline, a count or a filter — with no unread reply it opens and writes nothing.
+      const play=$('history-rounds-play');if(play)play.hidden=!reads || !globalThis.opcReadAloud;
       $('history-rounds-empty').hidden=shown>0;roundsHead(s);
       // Red while any round is unread, and then a click target (Enter too) that brings the first unread round into view.
       const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
@@ -7399,6 +7402,9 @@
         // Mark all read keeps the panel open (Dan, 2026-11-21): its Undo stays beside the button while the operation
         // runs and about ten seconds after its last change — no floating toast over the conversation.
         $('history-rounds-seen').onclick=()=>{if(state.session){seen()?.quiet?.();void roundsOwner?.markAllRead({button:$('history-rounds-seen')});}};
+        // Play unread: the earliest unread completed reply in the ledger (never the filter's or the list's order), then
+        // Next unread; with nothing unread it opens and writes nothing, and the head already reads "Nothing unread".
+        $('history-rounds-play').onclick=()=>{if(state.session)void roundsOwner?.playUnread();};
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
         // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
         // round while any is unread, else at your place (seen-latest.js placeOpening).
