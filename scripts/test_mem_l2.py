@@ -86,7 +86,8 @@ def test_ingest_sub_session_quotes_stamps_and_incremental(tmp_path):
     calls, changes = len(wf.calls), db.total_changes
     second = l2.ingest(args(db), cfg(), wf=wf)
     assert second["documents"] == 0 and second["unchanged"] == 2
-    assert all(verb == "scry" for _, verb, _ in wf.calls[calls:])
+    assert [(verb, params) for _, verb, params in wf.calls[calls:]] == [
+        ("export", {"node_handle": "sessions"})]
     assert db.total_changes == changes + 1  # Scan watermark only; no document writes.
     db.close()
 
@@ -124,4 +125,22 @@ def test_whole_long_quotation_is_checked_before_chunking(tmp_path):
                              session="Manager-Session-351")
     assert built[0]["meta_json"]["quotes"] == {"spans": 1, "verified": 1}
     assert len(built[1]) > 2 and built[2][0]["src"] == "wf:page¶1"
+    db.close()
+
+
+def test_cache_snapshot_is_complete_orders_priorities_and_tracks_descendant_changes(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    rows = [node("sessions", "Manager sessions"),
+            node("dock", "Manager-Session-351", "sessions", completed=True),
+            node("page", "A page", "dock", "The root note."),
+            node("later", "Later child", "page", "Later.", priority=2),
+            node("earlier", "Earlier child", "page", "Earlier.", priority=1)]
+    wf = FakeWF(rows)
+    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    text = db.doc_text("wf:page")
+    assert text.index("Earlier.") < text.index("Later.")
+    rows[-1]["modifiedAt"] += 20
+    rows[-1]["note"] = "The descendant changed without its parent changing."
+    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    assert "descendant changed" in db.doc_text("wf:page")
     db.close()

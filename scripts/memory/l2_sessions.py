@@ -18,6 +18,7 @@ import time
 from memory import chunking, edges, quote, store
 from memory.labels import NY
 from memory.search import date_bound
+from oc_export import Source
 
 
 DAEMON_SCRATCH = Path(
@@ -72,6 +73,9 @@ def outline(records, root_id):
     children = defaultdict(list)
     for row in records:
         children[row.get("parent_id")].append(row["id"])
+    for siblings in children.values():
+        if any("priority" in by_id[node_id] for node_id in siblings):
+            siblings.sort(key=lambda node_id: (by_id[node_id].get("priority", 0), node_id))
     stack = [(root_id, 1)]
     while stack:
         node_id, depth = stack.pop()
@@ -222,20 +226,54 @@ def page_document(db, records, root_id, *, level=2, session=None, kind=None,
     return built
 
 
-async def scry(source, handle):
-    """The shallow cache inventory; an absent root is reported, never refreshed."""
+class Snapshot:
+    """A complete flat cache export, indexed once for direct-child inventories."""
+
+    def __init__(self, records):
+        self.records = records
+        self.by_id = {row["id"]: row for row in records}
+        self.children = defaultdict(list)
+        for row in records:
+            self.children[row.get("parent_id")].append(row)
+        for siblings in self.children.values():
+            if any("priority" in row for row in siblings):
+                siblings.sort(key=lambda row: (row.get("priority", 0), row["id"]))
+        self.root = next(row for row in records if row.get("parent_id") not in self.by_id)
+
+    def subtree(self, root_id):
+        stack = [self.by_id[root_id]]
+        while stack:
+            row = stack.pop()
+            yield row
+            stack.extend(reversed(self.children[row["id"]]))
+
+    def modified(self, root_id):
+        return max((record_time(row) for row, _ in outline(list(self.subtree(root_id)), root_id)), default=0)
+
+
+class MemorySource(Source):
+    """The export's reader with payload-byte counts for the ingest receipt."""
+
+    def __init__(self, wf):
+        super().__init__(wf, DAEMON_SCRATCH)
+        self.bytes_read = 0
+
+    async def _json(self, family, verb, params):
+        data = await super()._json(family, verb, params)
+        self.bytes_read += data.get("bytes_written") or len(
+            json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        return data
+
+
+async def snapshot(source, handle):
+    """Unlike scry depth 1, export is uncapped and includes completed children."""
     from oc_export import ExportFailed
     try:
-        return await source._json("node", "scry", {
-            "root_handle": handle, "depth": 1, "allow_anchor_dock": True})
+        return Snapshot(await source.records(handle))
     except ExportFailed as error:
-        if "root_not_in_cache" in str(error):
+        if "root_not_in_cache" in str(error) or "no records" in str(error):
             return None
         raise
-
-
-def child_rows(data):
-    return data.get("children") or data.get("root", {}).get("children") or []
 
 
 def unchanged(db, row, *, full=False):
@@ -247,8 +285,7 @@ def unchanged(db, row, *, full=False):
 
 
 async def _ingest(args, cfg, wf):
-    from oc_export import Source
-    source = Source(wf, DAEMON_SCRATCH)
+    source = MemorySource(wf)
     db, level = args.store, 6 if 6 in args.levels else 2
     counts = {"documents": 0, "pages": 0, "unchanged": 0, "docks": 0,
               "missing_roots": 0, "programs_skipped": 0}
@@ -257,38 +294,37 @@ async def _ingest(args, cfg, wf):
     if level == 6:
         docks = [{"id": handle} for handle in
                  (getattr(args, "l6_dock", None) or cfg.get("l6_docks", []))]
+        terrain = None
     else:
-        data = await scry(source, cfg["manager_sessions_root"])
-        if data is None:
+        terrain = await snapshot(source, cfg["manager_sessions_root"])
+        if terrain is None:
             counts["missing_roots"] += 1
             return counts
-        docks = [row for row in child_rows(data) if SESSION.search(plain(row.get("name")))]
+        docks = [row for row in terrain.children[terrain.root["id"]]
+                 if SESSION.search(plain(row.get("name")))]
         newest = max((int(SESSION.search(plain(row.get("name")))[1]) for row in docks), default=0)
         since = date_bound(getattr(args, "since", None), now)
         docks = [row for row in docks if full or (
             record_time(row, "created") >= since if since is not None else
             int(SESSION.search(plain(row.get("name")))[1]) >= newest - 2)]
 
-    async def scan(dock, session=None, sub_session=False):
-        data = await scry(source, dock["id"])
-        if data is None:
-            counts["missing_roots"] += 1
-            return
+    async def scan(dock, terrain, session=None, sub_session=False):
         counts["docks"] += 1
-        dock_title = plain((data.get("root") or dock).get("name", dock.get("name", "")))
-        for row in child_rows(data):
+        dock_title = plain(dock.get("name", ""))
+        for row in terrain.children[dock["id"]]:
             if "#prog-root" in plain(row.get("name")).split():
                 counts["programs_skipped"] += 1
                 continue
             match = SESSION.search(plain(row.get("name")))
             if level == 2 and match and match[2]:
-                await scan(row, match.group(), True)
+                await scan(row, terrain, match.group(), True)
                 continue
             counts["pages"] += 1
-            if unchanged(db, row, full=full):
+            modified = terrain.modified(row["id"])
+            if unchanged(db, {**row, "modifiedAt": modified}, full=full):
                 counts["unchanged"] += 1
                 continue
-            records = await source.records(row["id"])
+            records = list(terrain.subtree(row["id"]))
             built = page_document(db, records, row["id"], level=level, session=session,
                                   kind="sub-session" if sub_session else None, dock_name=dock_title)
             if built and write_doc(db, built):
@@ -297,11 +333,20 @@ async def _ingest(args, cfg, wf):
                 counts["unchanged"] += 1
 
     for dock in docks:
+        current = terrain
+        if level == 6:
+            current = await snapshot(source, dock["id"])
+            if current is None:
+                counts["missing_roots"] += 1
+                continue
+            dock = current.root
         match = SESSION.search(plain(dock.get("name")))
-        await scan(dock, match.group() if level == 2 and match else None,
+        await scan(dock, current, match.group() if level == 2 and match else None,
                    bool(match and match[2]))
     if level == 2:
         store.set_meta(db, "l2_scan_at", now)
+    counts.update(source_bytes=source.bytes_read, daemon_calls=source.calls,
+                  daemon_seconds=round(source.seconds, 3))
     db.commit()
     return counts
 
@@ -310,7 +355,7 @@ async def _ingest(args, cfg, wf):
 #   id=opc-memory@l2_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Incrementally indexes Manager session pages or explicitly named level-six Docks from the daemon cache with exact quote verification and Desk stamps removed; never uses a tab or writes level one.,
+#   comment=Partitions complete cache-only exports into Manager session pages or named level-six Dock pages, skipping unchanged subtree dates before rendering and exact quote verification; retains completed pages and removes Desk stamps without a tab.,
 # ]
 def ingest(args, cfg, *, wf=None):
     """CLI entry point; ``wf`` is the cache-only test seam."""
