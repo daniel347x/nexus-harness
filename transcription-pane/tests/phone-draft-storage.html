@@ -1,0 +1,88 @@
+<!doctype html><meta charset="utf-8"><title>Phone draft storage recovery</title>
+<script>
+(async()=>{
+  // Reuse the existing actual-shell fixture's boot and inert transport, not a second phone implementation.
+  const cases=async()=>{
+    const which=new URLSearchParams(location.search).get('case') || 'mirror';
+    const node=id=>frame.contentWindow.document.getElementById('m-'+id);
+    const type=text=>{const box=node('draft');box.value=text;box.dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));};
+    const reload=async()=>{
+      f.seed=[...f.storage];f.api=null;frame.srcdoc=frame.srcdoc;
+      await until(()=>f.api,'reloaded phone');await until(()=>f.api.state.target,'restored Manager');
+    };
+    await choose(older);
+    if(which==='index'){
+      type('These complete words already have a durable version.');
+      f.failIndex=true;await reload();
+      check('Leg 7: an index failure does not hide the recovered draft pill',
+        !!f.api.drafts()&&!node('drafts').hidden&&node('draft').value==='These complete words already have a durable version.');
+      check('Leg 7: the index failure is visible on the composer',!node('composer-problem')?.hidden&&/storage|Index/i.test(node('composer-problem')?.textContent));
+    } else if(which==='mirror'){
+      type('The older saved draft.');
+      await sleep(10);f.failVersions=true;
+      const words='The complete newer words survive even when the immutable draft write cannot fit. '.repeat(20);
+      type(words);
+      check('Leg 7: a failed version write still attempts and verifies the full draft mirror',
+        JSON.parse(f.storage.get('pane_m_v1:draft')).text===words);
+      check('Leg 7: a persistence failure stays visibly on the composer',!node('composer-problem')?.hidden&&/not.*saved/i.test(node('composer-problem')?.textContent));
+      f.failVersions=false;await reload();
+      check('Leg 7: reload recovers a newer same-draft mirror rather than the stale saved version',node('draft').value===words&&!!f.api.drafts());
+    } else if(which==='visible'){
+      type('A complete message that cannot be journaled.');
+      f.quota=1;const before=f.sends.length;await f.api.send();
+      check('Leg 7: a failed pre-POST journal stays unposted with full words',f.sends.length===before&&node('draft').value==='A complete message that cannot be journaled.');
+      check('Leg 7: a Send stop is visible inline without opening Status',!node('composer-problem')?.hidden&&/Not posted|Not sent/.test(node('composer-problem')?.textContent));
+    } else if(which==='migration'){
+      type('A fixture Send to obtain a real settled journal.');await f.api.send();
+      await until(()=>!f.api.state.sending&&node('draft').value==='','fixture ACK');
+      const template=[...f.api.state.journals.values()].at(-1),draft=f.api.drafts().active(),
+        latest=JSON.parse(f.api.drafts().witnessOf(draft.id).value),prefix='pane_m_v1:drafts:',mirror=JSON.parse(f.storage.get('pane_m_v1:draft'));
+      const longest='The longest historical original has words that a failed current write must not erase. '.repeat(280);
+      for(const key of [...f.storage.keys()])if(key.startsWith(prefix))f.storage.delete(key);
+      for(let rev=1;rev<=90;rev++){
+        const original=longest.slice(0,Math.floor(longest.length*rev/90));
+        const record={...latest,rev,at:Date.now()+rev,text:'The successfully saved prefix.',original,parked:null,
+          meta:{...latest.meta,facadeRev:rev,latestTuple:false}};
+        f.storage.set(prefix+record.id+'~'+encodeURIComponent(record.owner)+'~'+rev,JSON.stringify(record));
+      }
+      // Last original is the current draft's alternate; migration also hands the longest historical one to the same holder.
+      f.storage.set('pane_m_v1:draft',JSON.stringify({...mirror,text:'The successfully saved prefix.'}));
+      const bytes=()=>[...f.storage].reduce((n,[k,v])=>n+2*(k.length+v.length),0);
+      for(let i=0;bytes()<4.9*1024*1024;i++){
+        const uuid='77777777-7777-4777-8777-'+String(i).padStart(12,'0'),message='Finished historical message. '.repeat(250);
+        f.storage.set('pane_m_v1:send:'+uuid,JSON.stringify({...template,messageUuid:uuid,original:message,submitted:message,
+          createdAt:Date.now()-10000-i,witness:{...template.witness,draftWitness:null}}));
+      }
+      f.quota=5*1024*1024;f.beforeMigration={bytes:bytes(),keys:f.storage.size,longestChars:longest.length};
+      await reload();
+      check('Leg 7: full-origin reload frees superseded own history without losing the longest original',
+        bytes()<1024*1024&&JSON.parse(f.storage.get('pane_m_v1:original')).some(entry=>entry.text===longest)&&!!f.api.drafts());
+      check('Leg 7: the current one-level Last original display remains complete',node('original').value===longest);
+      const id=f.api.drafts().activeId(),raw=node('draft').value;
+      type('A complete new message after storage recovery.');
+      await f.api.refine();
+      check('Leg 7: Refine applies after the full-origin reload',f.api.drafts().get(id).mark==='refined');
+      const clean=node('draft').value;f.api.drafts().swapAlt(id);f.api.switchDraft(id);
+      check('Leg 7: one-level Undo Refine still restores the complete original',node('draft').value==='A complete new message after storage recovery.');
+      f.api.drafts().swapAlt(id);f.api.switchDraft(id);
+      check('Leg 7: Use Refine result restores the clean text',node('draft').value===clean);
+      const before=f.sends.length;await f.api.send();
+      check('Leg 7: a recovered full origin sends once through the ordinary journal',f.sends.length===before+1&&!f.api.state.sending&&node('draft').value==='');
+      f.afterMigration={bytes:bytes(),keys:f.storage.size};
+    }
+    check('Leg 7: the storage fixture has no uncaught browser errors',f.errors.length===0);
+    document.body.dataset.testPassed=String(checks.every(row=>row.passed));
+    document.getElementById('results').textContent=JSON.stringify({checks,migration:{before:f.beforeMigration,after:f.afterMigration},errors:f.errors},null,2);
+  };
+  let html=await (await fetch('phone-first-dictated-send.html')).text();
+  html=html.replace('setItem:(key,value)=>store.set(key,String(value))',`setItem:(key,value)=>{
+    if(f.failIndex&&key==='pane_m_v1:drafts')throw new DOMException('Index storage is full','QuotaExceededError');
+    if(f.failVersions&&key.startsWith('pane_m_v1:drafts:'))throw new DOMException('Draft version storage is full','QuotaExceededError');
+    const used=[...store].reduce((n,[k,v])=>n+(k===key?0:2*(k.length+v.length)),2*(key.length+String(value).length));
+    if(f.quota&&used>f.quota)throw new DOMException('Fixture storage is full','QuotaExceededError');
+    store.set(key,String(value));
+  }`);
+  html=html.replace('await choose(older);','await ('+cases.toString()+')(); return;\nawait choose(older);');
+  document.open();document.write(html);document.close();
+})();
+</script>

@@ -231,7 +231,7 @@ function rig({ replies = [], chunk = null } = {}) {
   const r = { draft: '', busy: false, log, advance, now: () => clock };
   const queue = [...replies];
   r.lane = S.lane({ timers: api, now: () => clock, active: () => 'd1', text: id => id === 'd1' ? r.draft : null, busy: () => r.busy,
-    write: (id, text) => { r.draft = text; log.writes.push(text); },
+    write: (id, text) => { if (r.failWrite) throw new DOMException('Draft quota exceeded', 'QuotaExceededError'); r.draft = text; log.writes.push(text); },
     request: (id, text, signal) => {
       log.requests.push({ text, at: clock });
       const reply = queue.shift() || { ms: 1000, ops: [] };
@@ -246,6 +246,20 @@ function rig({ replies = [], chunk = null } = {}) {
 let tag = 0;
 const long = n => { const t = 'T' + (tag++); return Array.from({ length: n }, (_, i) => 'Sentence ' + t + ' number ' + i + ' goes on for a while about the topic at hand.').join(' '); };
 const headingOp = text => [{ op: 'heading', find: text.slice(0, 40), replace: '## Topic\n\n' + text.slice(0, 40) }];
+
+test('Leg 7: a held structure apply that cannot save resolves failed instead of stranding Send forever', async () => {
+  const r = rig({ replies: [{ ms: 1000, ops: headingOp }] });
+  r.draft = long(6);
+  const before = r.draft, final = r.lane.finalPass('d1');
+  r.busy = true;
+  await r.advance(1200);
+  r.failWrite = true; r.busy = false;
+  await assert.doesNotReject(r.advance(500));
+  assert.equal((await final).outcome, 'failed');
+  assert.equal(r.lane.running(), null);
+  assert.equal(r.draft, before);
+  assert.ok(r.log.notes.some(note => note.includes('Draft quota exceeded')));
+});
 
 test('triggers: a pass only after the idle time with enough new settled text, one in flight, rescheduled after it lands, capped per draft', async () => {
   const r = rig({ replies: [{ ms: 4000, ops: headingOp }, { ms: 500, ops: [] }] });
