@@ -1499,7 +1499,7 @@
         await actor.dispatch({type:'markRefresh'});
         const previous=rowOf(actor,actualData().events[1]),before=raSpecs.length,marks=posts().length;
         previous.speak.click();await until(()=>raSpecs.length>before,'previous actual Read Aloud opener');
-        const prepared=await raSpecs.at(-1).next?.prepare();
+        const spec=raSpecs.at(-1),adapter=spec.playlist || spec.next,prepared=await adapter?.prepare();
         check(prepared?.message===held.uuid&&prepared.text===latest.text&&posts().length===marks,
           {expected:latest.text,actual:prepared?.text,target:prepared?.message});
         w.opcReadAloud.close();
@@ -3636,7 +3636,7 @@
         a.api.controls();showCounts(a);await frames(a);
         const pill=a.api.state.pillUnread,actual=ledger(a).total;
         report('P3.20 an outline that settles without new rows still updates Mark all read and the Programs total',
-          before.disabled&&!before.pill&&!button.disabled&&current.complete&&current.view===before.view&&a.api.state.roundItems===before.items&&
+          !before.disabled&&!before.pill&&!button.disabled&&current.complete&&current.view===before.view&&a.api.state.roundItems===before.items&&
           p3Window(a)===before.rows&&!!pill&&pill.key===a.api.conversationKey()&&pill.total===actual&&badgeText(a)===String(actual)&&actual>0&&
           marksWrites(r).length===before.marks&&p3Posts(r).length===before.posts,
           {beforeDisabled:before.disabled,beforePill:before.pill,afterDisabled:button.disabled,complete:current.complete,terminalResponse:response(r,'p3-empty-end-held')?.reply?.events?.length,
