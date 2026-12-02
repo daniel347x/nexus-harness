@@ -59,7 +59,7 @@ class PartitionError(ValueError):
 #   id=opc-memory@note_parts.verify,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Validates authorship types and whole-note shorthand then materializes only exact covering source spans with no rewritten text gaps or overlap.,
+#   comment=Validates authorship types and whole-note shorthand then materializes exact covering source spans without gaps or overlap while retaining independent authorship decisions and reasons.,
 # ]
 def verify(text: str, spans) -> list[dict]:
     """Return source offsets and exact text; a failed partition grants no L1."""
@@ -79,7 +79,11 @@ def verify(text: str, spans) -> list[dict]:
         if not isinstance(value, str) or not value or not text.startswith(value, cursor):
             raise PartitionError("a span is not the exact next substring of the saved note")
         end = cursor + len(value)
-        result.append({"kind": item["kind"], "start": cursor, "end": end, "text": value})
+        span = {"kind": item["kind"], "start": cursor, "end": end, "text": value}
+        for field in ("typed_kind", "authorship"):
+            if field in item:
+                span[field] = item[field]
+        result.append(span)
         cursor = end
     if cursor != len(text):
         raise PartitionError("the spans do not cover the complete saved note")
