@@ -400,6 +400,126 @@ test('U41 P1 · a restoration below the pending choice is discarded quietly', as
   });
 });
 
+// T42 ports the P1 piece check's withdrawal and reselect schedules. The real owners run;
+// only the existing fixture's transport holds or rejects their reads.
+const u41TargetSnapshot = f => ({
+  authority:f.api.state.ocManagerTarget ? U41.intentOf(f.api.state.ocManagerTarget) :
+    f.api.state.claudeTarget ? U41.intentOf(f.api.state.claudeTarget) : null,
+  revision:f.api.state.targetRevision, nativeStatus:f.api.state.nativeTargetStatus,
+  targetError:f.api.state.claudeTargetError, status:f.el('status').textContent, words:f.box.value,
+});
+
+test('U41 P1 · a withdrawn choice cannot revive a Claude validation begun before it', async t => {
+  for (const entry of ['direct acceptance', 'start-up restoration']) {
+    await t.test('U41 P1 · Claude ' + entry, async child => {
+      const A = U41.manager('A', 410), B = U41.manager('B', 411);
+      const f = U41.editor(child, {records:[A, B]});
+      f.box.value = '  The words belong to the newer choice 雪.  ';
+      if (entry === 'start-up restoration') {
+        f.storage.set(f.api.K.backend, 'claude');
+        f.storage.set(f.api.K.claudeTarget, JSON.stringify(A));
+      }
+      assert.equal(f.api.state.pendingTarget, null);
+      const held = f.hold(request => u41TargetRead(request, A));
+      const flight = u41Outcome(entry === 'start-up restoration' ?
+        f.api.initializeTargetState() :
+        f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true));
+      await held.entered;
+      assert.equal(f.intent(B, 2), true);
+      const withdrawn = f.api.state.pendingTarget;
+      assert.equal(f.intent(null, 2), true);
+      assert.equal(withdrawn.failed, 'Target not applied: the selected Manager did not validate');
+      const before = u41TargetSnapshot(f);
+      assert.equal(before.authority, null);
+      assert.equal(before.nativeStatus, withdrawn.failed);
+      held.release();
+      const result = await flight, after = u41TargetSnapshot(f);
+      child.diagnostic(JSON.stringify({entry, backend:'claude', before, after,
+        superseded:result.error?.superseded || false}));
+      assert.deepEqual(after, before,
+        'Withdrawing failed B must not publish A, move targetRevision or replace B’s failure text');
+      if (entry === 'direct acceptance') assert.equal(result.error?.superseded, true);
+    });
+  }
+});
+
+test('U41 P1 · withdrawal discards a Claude validation begun under that choice', async t => {
+  const A = U41.manager('A', 410), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 1), true);
+  const held = f.hold(request => u41TargetRead(request, A));
+  const flight = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true));
+  await held.entered;
+  assert.equal(f.intent(null, 1), true);
+  const before = u41TargetSnapshot(f);
+  held.release();
+  assert.equal((await flight).error?.superseded, true);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+});
+
+test('U41 P1 · a newer Claude validation supersedes a rejection under the same pending choice', async t => {
+  const A = U41.manager('A', 410), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 1), true);
+  const choice = f.api.state.pendingTarget;
+  const olderRead = f.hold(request => u41TargetRead(request, A));
+  const older = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true));
+  await olderRead.entered;
+  const newerRead = f.hold(request => u41TargetRead(request, A));
+  const newer = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true));
+  await newerRead.entered;
+  const controller = f.api.state.targetValidationAbort;
+  olderRead.reject(Error('The older authority read failed after its replacement started'));
+  const displaced = await older;
+  assert.equal(displaced.error?.superseded, true);
+  assert.equal(displaced.error.message, 'a newer Manager choice won; not applied');
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(u41TargetSnapshot(f).authority, null);
+  newerRead.release();
+  assert.ok((await newer).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A));
+  assert.equal(f.api.state.pendingTarget, null);
+});
+
+async function u41ReselectFixture(t) {
+  const A = U41.manager('A', 410), f = U41.editor(t, {records:[A]});
+  await f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true);
+  await f.api.blockClaudeTarget(Error('The current Manager needs its existing re-check'));
+  assert.ok(f.api.state.claudeReselect);
+  return {A, f};
+}
+
+test('U41 P1 · a same-Manager choice discards a late reselect validation quietly', async t => {
+  const {A, f} = await u41ReselectFixture(t);
+  const held = f.hold(request => u41TargetRead(request, A));
+  const reselecting = f.api.reselectCurrentManager();
+  await held.entered;
+  assert.equal(f.intent(A, 2), true);
+  const before = u41TargetSnapshot(f), choice = f.api.state.pendingTarget;
+  held.reject(Error('The displaced reselect validation failed late'));
+  await reselecting;
+  assert.deepEqual(u41TargetSnapshot(f), before);
+  assert.equal(f.api.state.pendingTarget, choice);
+});
+
+test('U41 P1 · a same-Manager choice ends an earlier reselect read quietly', async t => {
+  const {A, f} = await u41ReselectFixture(t);
+  const held = f.hold(request => request.path === '/api/claude/sessions');
+  const reselecting = f.api.reselectCurrentManager();
+  await held.entered;
+  assert.equal(f.intent(A, 2), true);
+  const before = u41TargetSnapshot(f), choice = f.api.state.pendingTarget, reads = f.requests.length;
+  held.reject(Error('The displaced reselect inventory failed late'));
+  await reselecting;
+  const after = u41TargetSnapshot(f);
+  t.diagnostic(JSON.stringify({before, after}));
+  assert.deepEqual(after, before,
+    'The newer same-Manager choice must not inherit a block or status from the displaced reselect');
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.requests.length, reads,
+    'The superseded reselect must not call blockClaudeTarget to start another inventory read');
+});
+
 test('U41 P2 · a target from an older choice after a newer press is refused as superseded', async t => {
   const A = U41.manager('A', 410), B = U41.manager('B', 411);
   const f = U41.editor(t, {records:[A, B]});

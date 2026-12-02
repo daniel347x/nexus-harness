@@ -625,6 +625,94 @@ test('U41 P1 · an OpenCode validation below the pending choice cannot reinstate
   assert.equal(ack(4).applied,true);
   assert.equal(editor.api.state.ocManagerTarget.sessionId,D);
 });
+// T42 ports the OpenCode half of the P1 piece check through the same real editor fixture.
+const U41 = require('./u41-target-fixture.cjs');
+const u41OpenCodeTarget = () => ({backend:'opencode', sessionId:'ses_piececheckA01',
+  witness:'a'.repeat(64), title:'Manager-Session-410'});
+const u41OpenCodeRead = (request, target) => request.path === '/api/opencode/manager' &&
+  request.query.id === target.sessionId;
+const u41Outcome = promise => promise.then(value => ({value}), error => ({error}));
+const u41TargetSnapshot = f => ({
+  authority:f.api.state.ocManagerTarget ? U41.intentOf(f.api.state.ocManagerTarget) :
+    f.api.state.claudeTarget ? U41.intentOf(f.api.state.claudeTarget) : null,
+  revision:f.api.state.targetRevision, nativeStatus:f.api.state.nativeTargetStatus,
+  targetError:f.api.state.claudeTargetError, status:f.el('status').textContent, words:f.box.value,
+});
+
+test('U41 P1 · a withdrawn choice cannot revive an OpenCode validation begun before it', async t => {
+  for (const entry of ['direct acceptance', 'start-up restoration']) {
+    await t.test('U41 P1 · OpenCode ' + entry, async child => {
+      const A = u41OpenCodeTarget(), B = U41.manager('B', 411);
+      const f = U41.editor(child, {records:[A, B]});
+      f.box.value = '  The words belong to the newer choice 雪.  ';
+      if (entry === 'start-up restoration') {
+        f.storage.set(f.api.K.backend, 'claude');
+        f.storage.set(f.api.K.managerTarget, JSON.stringify({
+          backend:'opencode', target:U41.copy(A), selection:'saved-selection',
+        }));
+      }
+      assert.equal(f.api.state.pendingTarget, null);
+      const held = f.hold(request => u41OpenCodeRead(request, A));
+      const flight = u41Outcome(entry === 'start-up restoration' ?
+        f.api.initializeTargetState() :
+        f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision, () => true));
+      await held.entered;
+      assert.equal(f.intent(B, 2), true);
+      const withdrawn = f.api.state.pendingTarget;
+      assert.equal(f.intent(null, 2), true);
+      assert.equal(withdrawn.failed, 'Target not applied: the selected Manager did not validate');
+      const before = u41TargetSnapshot(f);
+      assert.equal(before.authority, null);
+      assert.equal(before.nativeStatus, withdrawn.failed);
+      held.release();
+      const result = await flight, after = u41TargetSnapshot(f);
+      child.diagnostic(JSON.stringify({entry, backend:'opencode', before, after,
+        superseded:result.error?.superseded || false}));
+      assert.deepEqual(after, before,
+        'Withdrawing failed B must not publish A, move targetRevision or replace B’s failure text');
+      if (entry === 'direct acceptance') assert.equal(result.error?.superseded, true);
+    });
+  }
+});
+
+test('U41 P1 · withdrawal discards an OpenCode validation begun under that choice', async t => {
+  const A = u41OpenCodeTarget(), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 1), true);
+  const held = f.hold(request => u41OpenCodeRead(request, A));
+  const flight = u41Outcome(f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision, () => true));
+  await held.entered;
+  assert.equal(f.intent(null, 1), true);
+  const before = u41TargetSnapshot(f);
+  held.release();
+  assert.equal((await flight).error?.superseded, true);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+});
+
+test('U41 P1 · a newer OpenCode validation supersedes a rejection under the same pending choice', async t => {
+  const A = u41OpenCodeTarget(), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 1), true);
+  const choice = f.api.state.pendingTarget;
+  const olderRead = f.hold(request => u41OpenCodeRead(request, A));
+  const older = u41Outcome(f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision, () => true));
+  await olderRead.entered;
+  const newerRead = f.hold(request => u41OpenCodeRead(request, A));
+  const newer = u41Outcome(f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision, () => true));
+  await newerRead.entered;
+  const controller = f.api.state.targetValidationAbort;
+  olderRead.reject(Error('The older authority read failed after its replacement started'));
+  const displaced = await older;
+  assert.equal(displaced.error?.superseded, true);
+  assert.equal(displaced.error.message, 'a newer Manager choice won; not applied');
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(u41TargetSnapshot(f).authority, null);
+  newerRead.release();
+  assert.ok((await newer).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A));
+  assert.equal(f.api.state.pendingTarget, null);
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
