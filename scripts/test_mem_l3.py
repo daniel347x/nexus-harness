@@ -221,7 +221,8 @@ def test_rulings_summary_grill_notes_relationships_and_stamp_cut(tmp_path):
     assert l45.ingest_rulings(args(db), config(repo))["documents"] == 1
     doc = db.execute("SELECT * FROM docs WHERE level=5").fetchone()
     assert doc["author"] == "desk" and doc["kind"] == "ruling"
-    chunks = db.execute("SELECT seq,class,retrievable,text FROM chunks ORDER BY seq").fetchall()
+    chunks = db.execute("SELECT seq,class,retrievable,text FROM chunks WHERE doc_id=? ORDER BY seq",
+                        (doc["doc_id"],)).fetchall()
     assert [(row["class"], row["retrievable"]) for row in chunks] == [
         ("context", 0), ("ruling", 1), ("note", 1), ("note", 0)]
     assert chunks[2]["text"] == formats.render_grill_note(ruling["notes"][0])
