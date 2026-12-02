@@ -2,7 +2,7 @@
 pass, with no long-lived process anywhere, so a handover strands nothing in a retired holder's shell.
 
 A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → ``answered``, or ends ``unanswered``, or
-ends ``desk`` when the Desk took every item:
+ends ``desk`` when the Desk took every item of a batch with nothing urgent in it:
 
 | state      | ``advance`` does                                                                  | then        |
 |------------|-----------------------------------------------------------------------------------|-------------|
@@ -12,10 +12,12 @@ ends ``desk`` when the Desk took every item:
 | composed   | first offers it once to the Desk (``offer_to_desk``, spec [ap:UPUFQU] §8.10):     | sent        |
 |            | what the Desk accepts stays with it (item state ``desk``; all of it: ``desk``);   | (or desk)   |
 |            | then sends the rest to ``holder("primary")`` through the Door, key                |             |
-|            | ``batch:B0141``, never into a turn in progress (``when="idle"``; urgent: ``now``);  |             |
+|            | ``batch:B0141``, never into a turn in progress (``when="idle"``; urgent: ``now``,  |             |
+|            | its at-once copy first and the Desk's offer after the send);                      |             |
 |            | a busy primary: again 30 s later (the clock's ``RETRY_AFTER``), each try one      |             |
 |            | Claude gate read                                                                  |             |
-| sent       | reads the primary's reply to it once, without waiting (oc_ask's answer window);   | replied     |
+| sent       | finishes an urgent batch's offer first (and its note, ``batch:B0141:desk``); then | replied     |
+|            | reads the primary's reply to it once, without waiting (oc_ask's answer window);   |             |
 |            | a reply with no answer line is asked about once (key ``batch:B0141:ask``)          |             |
 | replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
 |            | address through ``seats.deliver``, a program's through oc_steer (recorded)        |             |
@@ -31,12 +33,17 @@ unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an 
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
 
-The Desk's offer is made once per batch, before the primary sees any of it: its open items that carry an address, are
-not urgent and are no standing role's are written as ``desk-batch/1`` and handed to ``oc.sh desk run --batch-file F
---json``. Exit 0: the items the Desk accepted are its own, and the primary is sent the rest, each under its own position
-in the batch (``B0141.2``); exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the
-whole batch goes to the primary as composed. An urgent item (one the delivery table sends at once: a finish Dan waits
-on) and an item a standing role answers (``role:allocator``) are never offered.
+The Desk's offer is made once per batch: its open items that carry an address and are no standing role's are written
+as ``desk-batch/1`` (an urgent one marked ``urgent``) and handed to ``oc.sh desk run --batch-file F --json``. A batch
+with nothing urgent in it is offered before the primary sees any of it: exit 0, the items the Desk accepted are its own,
+and the primary is sent the rest, each under its own position in the batch (``B0141.2``). A batch that carries an
+urgent item (one the delivery table sends at once: a finish Dan waits on) goes to the primary first, so no Desk run can
+hold it: its at-once copy names each urgent item the Desk is offered as the Desk's to answer, the copy for Dan's eyes,
+and leaves out the other items the Desk is offered; the offer follows the send, and an urgent item the Desk accepts is
+its own. Exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the whole batch goes
+to the primary as composed (after an at-once copy, as one more message, ``batch:B0141:desk``, from which the batch's
+reply is read). An item a standing role answers (``role:allocator``) is never offered, and a line the primary writes
+for an item the Desk took is still sent: a later word of Dan's or the Manager's overrides the Desk's.
 
 ``advance(seats, role)`` is the keeper's step for duty kind ``batch`` (S-B's registry calls it); ``oc.sh inbox_agent
 tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats;
@@ -62,6 +69,7 @@ from .clock import RETRY_AFTER
 
 DESK = "desk"            # an item the Desk accepted, and a batch whose every item it accepted
 OFFERING = "offering"    # the batch's Desk record while its offer runs: the claim another pass waits behind
+OWED = "owed"            # an urgent batch's Desk record once its at-once copy is written: the offer follows the send
 DESK_TIMEOUT = 120.0     # one `oc.sh desk run` gets this long (it returns once the Desk's seat has started)
 DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offer still `offering` after this died with its process: its outcome is unknown
 DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
@@ -198,7 +206,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch: first offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now; a refusal, the primary's turn in progress, is tried again 30 s later), else read each sent batch's reply once without waiting (ask once when it has no answer line), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch: offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now, and an urgent batch's at-once copy goes before the Desk runs; a refusal, the primary's turn in progress, is tried again 30 s later), else finish an urgent batch's offer that follows its copy, else read each sent batch's reply once without waiting (ask once when it has no answer line and an item is still the primary's), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -219,6 +227,11 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
         if batch is not None:
             return step(seats, role, batch, **world)
     for batch in (b for b in out if b["state"] == "sent"):   # each batch out is read: an urgent one may sit beside
+        if _desk_owed(batch):   # an urgent batch's offer (and any note it owes) follows its copy: never read before it
+            said = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
+            if said is not None:
+                return said
+            continue            # its offer runs in another pass, or its note waits: its reply is read after
         said = _read(seats, role, batch, **world)
         if said is not None:
             return said
@@ -271,8 +284,9 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
     offered = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
     if not isinstance(offered, dict):
         return offered   # another pass is offering it (None), or the Desk took every item: nothing for the primary
-    batch = offered      # what the Desk left for the primary: its text names only those items
-    taken = list((batch.get("desk") or {}).get("items") or [])
+    batch = offered      # what goes to the primary now: what the Desk left, or an urgent batch's at-once copy
+    first = (batch.get("desk") or {}).get("state") == OWED   # Dan's at-once rule: the copy goes before the Desk runs
+    taken = [] if first else list((batch.get("desk") or {}).get("items") or [])
     found = None
     try:
         found = (primary or _adopted_primary)(seats)
@@ -299,60 +313,81 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
                                            receipt=receipt.state)
     log("batched", batch=batch["id"], items=batch["items"], urgent=batch.get("urgent"),
         to=found.title, conversation=found.session, message_id=receipt.message_id, text=batch["text"],
-        **({"desk": taken} if taken else {}))
-    return (f"{batch['id']} sent to {found.title} ({receipt.state})"
+        **({"desk": taken} if taken else {}),
+        **({"desk_after": list(_held_refs(batch.get("desk") or {}))} if first else {}))
+    said = (f"{batch['id']} sent to {found.title} ({receipt.state})"
             + (f"; {len(taken)} with the Desk" if taken else ""))
+    if first:   # the copy is out: now the offer, which no Desk run could hold the copy behind
+        after = offer_to_desk(seats, role, queue.read(seats.store, role)["batches"][batch["id"]], now=now, log=log,
+                              desk=desk)
+        said += f"; {after}" if after else "; its offer runs in another pass"
+    return said
 
 
 # @beacon[
 #   id=engine-seats@offer_to_desk,
 #   slice_labels=opc-engine,opc-memory,
 #   kind=ast,
-#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch, before the primary sees it: its open items that carry a program or reply address, are not urgent (an item the delivery table sends at once, such as a finish Dan waits on, stays with the primary and goes at once) and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). Exit 0: the items the Desk accepted are its own (state desk) and the batch's text is recomposed without them; all of them: the batch ends desk, nothing for the primary. Exit 3, any other exit, no answer, or nothing to offer: the whole batch stays for the primary as composed. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
+#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position; an urgent one marked) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). A batch with nothing urgent in it is offered before the primary sees it: exit 0, the items the Desk accepted are its own (state desk) and the text is recomposed without them; all of them: the batch ends desk, nothing for the primary. A batch that carries an urgent item (the delivery table sends it at once: a finish Dan waits on) goes first, so no Desk run can hold it (Dan's at-once rule): its at-once copy is written and owed (_copy_first), _send sends it, and this offer then runs on the sent batch; an urgent item the Desk accepts is its own, the copy for Dan's eyes. Whatever the copy left to the Desk that the Desk did not take (exit 3, any other exit, no answer, an offer that died) is owed to the primary as one more message (_owe_note, _desk_note): the whole batch as composed when it took none. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
 # ]
 def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) -> dict | None | str:
-    """→ the batch row as it now goes to the primary (its ``desk`` record says what the offer came to), None while
-    another pass's offer runs, or what this step did when the Desk took every item. ``desk(path) → (exit code |
-    None, stdout, stderr)`` runs one offer (default ``_desk``). The whole composed batch goes to the primary on any
-    outcome but exit 0, and the items the Desk did not accept go to it on exit 0: nothing is dropped, nothing is
-    refused, and no outcome is retried (the Desk's side keeps its own record of a run it started)."""
+    """A composed batch → the batch row as it now goes to the primary (its ``desk`` record says what the offer came
+    to, or ``owed``: an urgent batch's at-once copy, written for ``_send``, the offer to follow the send), None while
+    another pass's offer runs, or what this step did when the Desk took every item. A sent batch whose at-once copy
+    is out → the offer that follows it and any note it owes the primary: what it did, or None while another pass's
+    offer runs or the note waits. ``desk(path) → (exit code | None, stdout, stderr)`` runs one offer (default
+    ``_desk``). Every item reaches the primary on any outcome but exit 0, and the items the Desk did not accept reach
+    it on exit 0: nothing is dropped, nothing is refused, and no outcome is retried (the Desk's side keeps its own
+    record of a run it started)."""
     bid = batch["id"]
-    held = batch.get("desk")
-    if held and held.get("state") != OFFERING:
-        return batch   # offered before: its outcome stands
+    after = batch.get("state") == "sent"   # an urgent batch whose at-once copy is out: the offer follows it
+    held = batch.get("desk") or {}
+    if after and held.get("state") not in (OWED, OFFERING):
+        return _desk_note(seats, role, batch, now=now, log=log)   # offered: only its note may still be owed
+    if not after and held and held.get("state") != OFFERING:
+        return batch   # offered before, or its at-once copy written (owed): that stands
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"].get(bid)
-        if row is None or row.get("state") != "composed":
-            return None   # another pass moved it on since this one read it (sent, or all with the Desk)
-        held = row.get("desk")
-        if held and held.get("state") != OFFERING:
-            return row    # another pass offered it since this one read it: its outcome stands
-        if held and now - float(held.get("at") or 0) < DESK_CLAIM:
+        if row is None or row.get("state") != batch.get("state"):
+            return None   # another pass moved it on since this one read it (sent, settled, or all with the Desk)
+        held = row.get("desk") or {}
+        if (held and held.get("state") not in (OWED, OFFERING)) or (held.get("state") == OWED and not after):
+            return None if after else row   # another pass offered it, or wrote its copy, since this one read it
+        if held.get("state") == OFFERING and now - float(held.get("at") or 0) < DESK_CLAIM:
             return None   # another pass is offering it now: this one waits
-        if held:   # the claim outlived any offer: its process ended without an outcome
+        if held.get("state") == OFFERING:   # the claim outlived any offer: its process ended without an outcome
             row["desk"] = {**held, "state": "unknown", "done_at": now,
                            "why": "the offer's process ended before it recorded what the Desk said: the whole batch "
                                   "goes to the primary"}
+            if after:
+                _owe_note(doc, row)
             outcome, items = row["desk"], None
         else:
-            row["desk"] = {"state": OFFERING, "at": now}
+            row["desk"] = {**held, "state": OFFERING, "at": now}
             outcome, items = None, {n: dict(doc["items"].get(str(n)) or {}) for n in row.get("items") or []}
     if outcome is not None:
-        log("desk", batch=bid, **{k: v for k, v in outcome.items() if k != "at"})
-        return queue.read(seats.store, role)["batches"][bid]
-    offered, refs = [], {}
-    for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
-        item = items[n]
-        if (item.get("state") in queue.OPEN and item.get("state") != "urgent"   # urgent: the primary's, at once
-                and (item.get("program") or item.get("reply")) and _role_of(seats, item) is None):
-            refs[f"{bid}.{k}"] = n
-            offered.append((f"{bid}.{k}", n, item))
+        log("desk", batch=bid, **{k: v for k, v in outcome.items() if k not in ("at", "note")})
+        row = queue.read(seats.store, role)["batches"][bid]
+        return _desk_note(seats, role, row, now=now, log=log) if after else row
+    if after:   # exactly what the at-once copy left to the Desk, still open
+        refs = {ref: n for ref, n in _held_refs(held).items() if (items.get(n) or {}).get("state") in queue.OPEN}
+        offered = [(ref, n, items[n]) for ref, n in refs.items()]
+    else:
+        offered, refs = [], {}
+        for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
+            item = items[n]
+            if (item.get("state") in queue.OPEN and (item.get("program") or item.get("reply"))
+                    and _role_of(seats, item) is None):
+                refs[f"{bid}.{k}"] = n
+                offered.append((f"{bid}.{k}", n, item))
+        if offered and any(i.get("state") == "urgent" for i in items.values()) and not _desk_off(desk):
+            return _copy_first(seats, role, bid, refs, now=now, log=log)   # the copy goes first; the offer follows
     if offered:
         rc, out, err = _offer(desk or _desk, desk_batch(bid, offered, now=now))
         outcome = _outcome(rc, out, err, refs)
     else:
-        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is urgent, a standing role's, "
-                                              "has no address, or is settled"}
+        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's, has no "
+                                              "address, or is settled"}
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
         taken = [n for n in outcome.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
@@ -360,8 +395,11 @@ def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) 
         for n in taken:
             doc["items"][str(n)].update(state=DESK, batch=bid, settled_at=now, desk_run=run)
         rest = [n for n in row.get("items") or [] if n not in taken]
-        row["desk"] = {**outcome, "items": taken, "at": now}
-        if taken and rest:
+        row["desk"] = {**outcome, "items": taken, "at": now,
+                       **({"refs": (row.get("desk") or {}).get("refs") or {}} if after else {})}
+        if after:   # the copy is out: what it left to the Desk and the Desk did not take is owed to the primary
+            _owe_note(doc, row)
+        elif taken and rest:
             position = {n: k for k, n in enumerate(row["items"], 1)}
             row["text"] = compose_batch(
                 bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in rest],
@@ -371,11 +409,114 @@ def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) 
         elif taken:
             row.update(state=DESK, answered_at=now, left=[])
         final = dict(row)
-    log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k != "at"}, left=rest)
+    log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
+    if after:
+        said = (f"{bid} offered after its at-once copy: {len(taken)} with the Desk ({run})" if taken else
+                f"{bid} offered after its at-once copy: the Desk took none ({outcome.get('state')})")
+        noted = _desk_note(seats, role, final, now=now, log=log)
+        return said + (f"; {noted}" if noted else "")
     if taken and not rest:
         return (f"{bid} with the Desk: all {len(taken)} item{'' if len(taken) == 1 else 's'} ({run}), "
                 "none for the primary")
     return final
+
+
+def _copy_first(seats, role: str, bid: str, refs: dict, *, now: float, log) -> dict:
+    """An urgent batch's at-once copy, written before any Desk runs (Dan's at-once rule; the offer follows the send):
+    every item of the batch but those the Desk is offered that are not urgent, under their own positions, its head
+    naming each urgent item the Desk is offered as the Desk's to answer, the copy for Dan's eyes. The batch's Desk
+    record becomes ``owed``, with exactly the refs the offer will carry → the row, for ``_send``."""
+    with queue.edit(seats.store, role) as doc:
+        row = doc["batches"][bid]
+        urgent = {n for n in row["items"] if (doc["items"].get(str(n)) or {}).get("state") == "urgent"}
+        named = [ref for ref, n in refs.items() if n in urgent]
+        withheld = [n for n in refs.values() if n not in urgent]
+        keep = [n for n in row["items"] if n not in withheld]
+        position = {n: k for k, n in enumerate(row["items"], 1)}
+        row["text"] = compose_batch(
+            bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in keep],
+            title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now), urgent=True,
+            numbers=[position[n] for n in keep], desk=_copy_head(named, len(withheld)))
+        row["desk"] = {"state": OWED, "at": now, "refs": refs}
+        final = dict(row)
+    log("desk", batch=bid, state=OWED, refs=list(refs), left=keep)
+    return final
+
+
+def _copy_head(named: list[str], withheld: int) -> str:
+    """The at-once copy's head words: how many items it leaves to the Desk, and each urgent item the Desk is offered,
+    named as the Desk's to answer, the copy for Dan's eyes."""
+    words = [f"{withheld} more with the Desk"] if withheld else []
+    if named:
+        one = len(named) == 1
+        words.append(f"{', '.join(named)} {'is' if one else 'are'} with the Desk{' too' if withheld else ''}: it "
+                     f"answers {'the program' if one else 'their programs'}, and this copy is for Dan's eyes: answer "
+                     f"{'it' if one else 'them'} `(noted)`, or your own line overrules the Desk")
+    return "; ".join(words)
+
+
+def _owe_note(doc: dict, row: dict) -> None:
+    """Inside the edit that records an urgent batch's offer: when the Desk did not take everything the at-once copy
+    left to it (exit 3, any other exit, no answer, an offer whose process died, an item it declined), the primary is
+    owed one more message: every item of the batch the Desk did not take, under its own position (when it took none,
+    the whole batch as composed), its head saying so. ``_desk_note`` sends it; the batch's reply is read from it."""
+    held = row["desk"]
+    taken = set(held.get("items") or [])
+    left = [ref for ref, n in _held_refs(held).items()
+            if n not in taken and (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
+    if not left:
+        return
+    rest = [n for n in row.get("items") or [] if n not in taken]
+    position = {n: k for k, n in enumerate(row["items"], 1)}
+    if taken:
+        head = (f"{len(taken)} with the Desk ({held.get('run') or held.get('label') or 'the Desk'}); it did not take "
+                f"{', '.join(left)}: {'it is' if len(left) == 1 else 'they are'} yours")
+    else:
+        why = _tail(held.get("why"), 160)
+        head = (f"the Desk did not take {', '.join(left)} ({held.get('state')}{': ' + why if why else ''}): every "
+                "item is yours, as composed")
+    held["note"] = {"state": "owed", "text": compose_batch(
+        row["id"], [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or 0} for n in rest],
+        title=row.get("sender") or "Inbox", now=float(row.get("created_at") or 0), urgent=True,
+        numbers=[position[n] for n in rest], desk=f"{head}; only your reply to this message is read")}
+
+
+def _desk_note(seats, role: str, batch: dict, *, now: float, log) -> str | None:
+    """The message ``_owe_note`` wrote, sent once (key ``batch:B0141:desk``, at once) to the conversation the at-once
+    copy went to; the batch's reply is then read from it (``reply_to``) → what it did, or None when nothing is owed
+    or a refusal waits ``RETRY_AFTER``."""
+    bid = batch["id"]
+    note = (batch.get("desk") or {}).get("note") or {}
+    if note.get("state") != "owed" or now < float(note.get("retry_at") or 0):
+        return None
+    receipt = seats.door.send(batch["conversation"], note["text"], key=f"batch:{bid}:desk",
+                              label=batch.get("sender") or "Inbox", when="now")
+    with queue.edit(seats.store, role) as doc:
+        row = doc["batches"][bid]
+        if receipt.state == "refused":
+            row["desk"]["note"]["retry_at"] = now + RETRY_AFTER
+        else:
+            row["desk"]["note"].update(state="sent", at=now, message_id=receipt.message_id, receipt=receipt.state)
+            row["reply_to"] = receipt.message_id
+    if receipt.state == "refused":
+        if not note.get("retry_at"):   # the first refusal is logged; its retries every 30 s are not
+            log("unsent", batch=bid, why=receipt.detail[:300], note=True)
+        return f"{bid}: its note to the primary waits: {receipt.detail[:120]}"
+    log("desk-note", batch=bid, conversation=batch["conversation"], message_id=receipt.message_id, text=note["text"])
+    return f"{bid}: what the Desk did not take went to the primary ({receipt.state}); its reply is read from that"
+
+
+def _held_refs(held: dict) -> dict:
+    """The refs an urgent batch's copy left to the Desk ({ref: item number}) in the batch's own order: the store
+    keeps JSON with sorted keys, so ``B0141.10`` would come before ``B0141.2``."""
+    return dict(sorted((held.get("refs") or {}).items(), key=lambda ref: int(ref[0].rsplit(".", 1)[1])))
+
+
+def _desk_owed(batch: dict) -> bool:
+    """A sent batch whose Desk step is unfinished: an urgent batch's offer that follows its at-once copy (owed or
+    offering), or the note that offer owes the primary."""
+    held = batch.get("desk") or {}
+    return held.get("state") in (OWED, OFFERING) or (held.get("note") or {}).get("state") == "owed"
 
 
 def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
@@ -482,7 +623,7 @@ def _tail(text, k: int = 300) -> str:
 
 def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
     asked = batch.get("asked_again") or {}
-    mid = asked.get("message_id") or batch.get("message_id")
+    mid = asked.get("message_id") or batch.get("reply_to") or batch.get("message_id")   # reply_to: the Desk's note
     verdict, text = (reader or _reader)(batch.get("conversation"), mid)
     if verdict != "answered":
         return None if verdict == "not yet" else f"{batch['id']}: {verdict}: {text[:120]}"
@@ -492,6 +633,11 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
         with queue.edit(seats.store, role) as doc:
             doc["batches"][batch["id"]].update(state="replied", replied_at=now, reply=text, lines=lines, odd=odd)
         return f"{batch['id']} answered: {len(lines)} line{'' if len(lines) == 1 else 's'}"
+    items = queue.read(seats.store, role)["items"]
+    if not any((items.get(str(n)) or {}).get("state") in queue.OPEN for n in batch["items"]):
+        with queue.edit(seats.store, role) as doc:   # every item is the Desk's (an urgent copy) or settled: none owed
+            doc["batches"][batch["id"]].update(state="answered", answered_at=now, left=[])
+        return f"{batch['id']}: nothing in it waits on the primary's answer: settled"
     if not asked:
         follow = (f"{TOKEN} {batch['id']}: your reply had no answer line for it. Answer each item on its own line: "
                   f"`{batch['id']}.N → TARGET: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the target for "
@@ -707,6 +853,12 @@ def _reader(conversation: str, message_id: str) -> tuple[str, str]:
 def _relay(**line) -> tuple[int, str]:
     import oc_inbox_agent
     return oc_inbox_agent.relay_send(**line)
+
+
+def _desk_off(desk) -> bool:
+    """No Desk can start: the default offer while the engine's live sends are off (``OC_ENGINE_SENDS=off``, the test
+    suite's switch). An urgent batch then has no offer to put its copy before: it goes as composed, at once."""
+    return desk is None and os.environ.get(SENDS_ENV) == "off"
 
 
 def _desk(path: str) -> tuple[int | None, str, str]:

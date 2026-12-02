@@ -678,28 +678,192 @@ def test_a_role_addressed_item_stays_with_the_primary_even_when_the_desk_claims_
     assert "→ allocator" in to_primary(only_backend)[0]["message"]
 
 
-def test_an_urgent_item_is_never_offered_and_reaches_the_primary_at_once():
-    s, backend = seated()
-    finish = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "state": "urgent",
-              "text": "Finished: the release is out.", "summary": "Finished (Dan waits on it)"}
-    urgent, held = hold(s, finish, OTHER, at=T0)
-    assert advance(s, T0) == "B0001 composed (2 items)"
-    desk = Desk(accept=["B0001.1", "B0001.2"])                         # it would take both, were both offered
-    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
-    assert [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.2"]
-    sent, = to_primary(backend)
-    assert sent["when"] == "now" and "B0001.1 · Conductor -001" in sent["message"]
-    assert "B0001.2 ·" not in sent["message"]
-    items = queue.read(s.store, "inbox")["items"]
-    assert (items[str(urgent)]["state"], items[str(held)]["state"]) == ("urgent", "desk")
+FINISH = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "state": "urgent",
+          "text": "Finished: the release is out.", "summary": "Finished (Dan waits on it)"}
 
-    alone, alone_backend = seated()                                   # an urgent item alone: the Desk is never called
-    hold(alone, finish, at=T0)
-    assert advance(alone, T0) == "B0001 composed (1 item)"
-    untouched = Desk(accept=["B0001.1"])
-    assert advance(alone, T0 + 1, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
-    assert untouched.calls == [] and to_primary(alone_backend)[0]["when"] == "now"
-    assert queue.read(alone.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
+
+def no_read(conversation, message_id):
+    raise AssertionError("a batch whose offer is unfinished is never read")
+
+
+def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offered_and_is_the_desks(tmp_path):
+    import oc_desk
+    s, backend = seated()
+    urgent, other, allocator = hold(s, FINISH, OTHER, ALLOCATOR, at=T0)
+    assert advance(s, T0) == "B0001 composed (3 items)"
+    real, cfg, _ = real_desk(tmp_path)
+    seen = []
+
+    def runner(path):   # the Desk's own command, in-process: when it runs, the primary already has its copy
+        seen.append([m["message"] for m in to_primary(backend)])
+        return real(path)
+    said = advance(s, T0 + 1, desk=runner)
+    _, run = oc_desk.read_run(cfg)
+    assert said == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: "
+                    f"2 with the Desk ({run['run']})")
+    copy, = to_primary(backend)                                  # one message: the copy, and nothing after it
+    assert seen == [[copy["message"]]] and copy["when"] == "now"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert row["text"] in copy["message"]
+    head = row["text"].splitlines()[0]
+    assert head.startswith("⚡ Urgent B0001 · 2 items · Inbox-001 · ")
+    assert head.endswith("· 1 more with the Desk; B0001.1 is with the Desk too: it answers the program, and this copy "
+                         "is for Dan's eyes: answer it `(noted)`, or your own line overrules the Desk")
+    assert "B0001.1 · Conductor -001 of [ap:PROG01]" in row["text"] and "B0001.3 · Seat allocator" in row["text"]
+    assert "B0001.2 ·" not in row["text"]                       # what is not urgent stays with the Desk, unseen
+    directory, _ = oc_desk.read_run(cfg)
+    offered = oc_desk.read_json(directory / "batch.json")
+    assert [(i["ref"], i["inbox_n"], i["urgent"]) for i in offered["items"]] == [
+        ("B0001.1", urgent, True), ("B0001.2", other, False)]   # the allocator's item is never offered
+    assert (row["state"], row["urgent"], row["desk"]["state"], row["desk"]["items"]) == (
+        "sent", True, "accepted", [urgent, other])
+    assert "reply_to" not in row and "note" not in row["desk"]
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in (urgent, other, allocator)] == ["desk", "desk", "held"]
+    assert items[str(urgent)]["desk_run"] == run["run"]
+
+
+def test_an_urgent_item_alone_is_offered_after_its_copy_and_a_later_word_of_the_primary_still_reaches_the_program():
+    s, backend = seated()
+    n = hold(s, FINISH, at=T0)[0]
+    assert advance(s, T0) == "B0001 composed (1 item)"
+    desk = Desk(accept=["B0001.1"])
+    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
+                                             f"at-once copy: 1 with the Desk ({RUN})")
+    assert [(i["ref"], i["urgent"]) for i in desk.calls[0]["items"]] == [("B0001.1", True)]
+    copy, = to_primary(backend)
+    assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
+                                      "eyes") in copy["message"]
+    assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "sent"          # an urgent batch never ends desk
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
+
+    relay = Relay()                                   # the primary's own word for it still goes: it overrides the Desk's
+    assert advance(s, T0 + 2, reader=answered("B0001.1 → [ap:PROG01]: Hold the notes until Dan reads them.")) == \
+        "B0001 answered: 1 line"
+    assert advance(s, T0 + 3, relay=relay) == "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open"
+    assert [(c["target"], c["text"]) for c in relay.calls] == [(PROGRAM, "Hold the notes until Dan reads them.")]
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
+
+    for reply, settled in (("B0001.1 (noted)", "B0001 answered: 1 line"),
+                           ("Told Dan: the release is out.", "B0001: nothing in it waits on the primary's answer: "
+                                                             "settled")):
+        s, backend = seated()
+        hold(s, FINISH, at=T0)
+        advance(s, T0)
+        advance(s, T0 + 1, desk=Desk(accept=["B0001.1"]))
+        relay = Relay()
+        assert advance(s, T0 + 2, reader=answered(reply)) == settled
+        advance(s, T0 + 3, relay=relay)
+        assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "answered" and relay.calls == []
+        assert len(to_primary(backend)) == 1                   # no answer line is asked for when none is owed
+
+
+@pytest.mark.parametrize("answer", [(3, "", "No quota right now."), (2, "", "BAD INPUT: missing required fields"),
+                                    (None, "", "`oc.sh desk run` gave no answer in 120 s and was stopped"),
+                                    (0, "not a desk-run/1 at all", ""), "raises"],
+                         ids=["exit 3", "exit 2", "no answer", "exit 0 unreadable", "runner raises"])
+def test_after_the_copy_a_desk_that_takes_nothing_leaves_the_whole_batch_to_the_primary_as_composed(answer):
+    s, backend = seated()
+    urgent, other = hold(s, FINISH, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (2 items)"
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    calls = []
+
+    def desk(path):
+        calls.append(len(to_primary(backend)))      # the copy is out before the Desk runs, whatever it then does
+        if answer == "raises":
+            raise OSError("bash: not found")
+        return answer
+    said = advance(s, T0 + 1, desk=desk)
+    assert said.startswith("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: the "
+                           "Desk took none (")
+    assert said.endswith("; B0001: what the Desk did not take went to the primary (delivered); its reply is read from "
+                         "that")
+    assert calls == [1]
+    copy, note = to_primary(backend)
+    assert copy["when"] == note["when"] == "now" and "B0001.2 ·" not in copy["message"]
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    text = row["desk"]["note"]["text"]
+    assert text in note["message"] and text.split("\n", 1)[1] == composed.split("\n", 1)[1]   # every item, as composed
+    assert text.startswith(composed.splitlines()[0] + " · the Desk did not take B0001.1, B0001.2 (")
+    assert text.splitlines()[0].endswith("every item is yours, as composed; only your reply to this message is read")
+    assert (row["reply_to"], row["desk"]["items"], row["desk"]["note"]["state"]) == (note["message_id"], [], "sent")
+    items = queue.read(s.store, "inbox")["items"]
+    assert (items[str(urgent)]["state"], items[str(other)]["state"]) == ("urgent", "held")
+    asked = []
+    assert advance(s, T0 + 2, reader=lambda conversation, message_id: asked.append(message_id) or ("not yet", "")) \
+        is None
+    assert asked == [note["message_id"]]               # the reply is read from that message, never from the copy
+
+
+def test_after_the_copy_an_item_the_desk_declined_goes_to_the_primary_under_its_own_number():
+    s, backend = seated()
+    urgent, other = hold(s, FINISH, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (2 items)"
+    assert advance(s, T0 + 1, desk=Desk(accept=["B0001.1"])).endswith(
+        f"1 with the Desk ({RUN}); B0001: what the Desk did not take went to the primary (delivered); its reply is "
+        "read from that")
+    copy, note = to_primary(backend)
+    text = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["note"]["text"]
+    assert text in note["message"] and text.startswith("⚡ Urgent B0001 · 1 item · Inbox-001 · ")
+    assert text.splitlines()[0].endswith(f"· 1 with the Desk ({RUN}); it did not take B0001.2: it is yours; only your "
+                                         "reply to this message is read")
+    assert "B0001.2 · Conductor -004 of [ap:PROG02]" in text and "B0001.1 ·" not in text
+    items = queue.read(s.store, "inbox")["items"]
+    assert (items[str(urgent)]["state"], items[str(other)]["state"]) == ("desk", "held")
+
+
+def test_a_crash_after_the_copy_is_finished_on_a_later_pass_before_its_reply_is_read():
+    s, backend = seated()
+    n = hold(s, FINISH, at=T0)[0]
+    assert advance(s, T0) == "B0001 composed (1 item)"
+
+    def dies_once_sent(event, **fields):
+        if event == "batched":
+            raise Dying("the keeper died just after the copy went out")
+    with pytest.raises(Dying):
+        advance(s, T0 + 1, desk=Desk(accept=["B0001.1"]), log=dies_once_sent)
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["state"], row["desk"]["state"], len(to_primary(backend))) == ("sent", batch.OWED, 1)
+    desk = Desk(accept=["B0001.1"])
+    assert advance(s, T0 + 2, desk=desk, reader=no_read) == \
+        f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})"
+    assert len(desk.calls) == 1 and len(to_primary(backend)) == 1
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
+
+    s, backend = seated()                               # the keeper dies while the Desk is being started
+    hold(s, FINISH, at=T0)
+    advance(s, T0)
+
+    def dying(path):
+        raise Dying("the keeper died while the Desk was being started")
+    with pytest.raises(Dying):
+        advance(s, T0 + 1, desk=dying)
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["state"], row["desk"]["state"], len(to_primary(backend))) == ("sent", batch.OFFERING, 1)
+    never = Desk(accept=["B0001.1"])
+    assert advance(s, T0 + 2, desk=never, reader=no_read) is None          # maybe still running elsewhere: it waits
+    assert advance(s, T0 + 1 + batch.DESK_CLAIM, desk=never, reader=no_read) == \
+        "B0001: what the Desk did not take went to the primary (delivered); its reply is read from that"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["desk"]["state"], never.calls, len(to_primary(backend))) == ("unknown", [], 2)   # never offered twice
+    assert row["reply_to"] == to_primary(backend)[1]["message_id"]
+
+
+def test_the_refs_a_copy_left_to_the_desk_keep_the_batchs_order_though_the_store_sorts_keys():
+    assert list(batch._held_refs({"refs": {"B0001.10": 10, "B0001.2": 2, "B0001.1": 1}})) == [
+        "B0001.1", "B0001.2", "B0001.10"]
+
+
+def test_with_no_desk_to_start_an_urgent_batch_goes_once_as_composed():
+    s, backend = seated()
+    hold(s, FINISH, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (2 items)"
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    assert advance(s, T0 + 1) == "B0001 sent to Manager-Session-341 (delivered)"   # the suite's OC_ENGINE_SENDS=off
+    sent, = to_primary(backend)
+    assert composed in sent["message"] and sent["when"] == "now"
+    assert queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "failed"
 
 
 def test_when_the_desk_takes_every_item_nothing_goes_to_the_primary(tmp_path):
