@@ -144,3 +144,19 @@ test('a failed operation is not reported as a completed answer even when the chi
   await m.pollOperation(op);
   assert.equal(op.state,'failed');assert.equal(op.error,'Gatherer failed');
 });
+
+test('a cast question carries its agents only when chosen, and the cast list has its own slot',async()=>{
+  const bodies=[];
+  const m=load().createModel({transport:async body=>{bodies.push(JSON.parse(JSON.stringify(body)));
+    if(body.mode==='cast')return {status:200,data:{schemaVersion:1,status:'ok',handle:body.handle,companyFacing:false,
+      entries:[{agent:'quick-alpha-xhigh',model:'anthropic/claude-opus-5-5',level:'high',nonChinese:true}],defaults:{}}};
+    return {status:202,data:{operationId:body.operationId,state:'running'}};}});
+  await m.loadCast('[ap:ABC123]');
+  assert.ok(m.cast('[ap:ABC123]').payload?.entries?.length===1,'cast payload');
+  await m.command('[ap:ABC123]','ask',{question:'Same words',operationId:'op-a'});
+  await m.command('[ap:ABC123]','ask',{question:'Same words',operationId:'op-b',
+    answerAgent:'quick-alpha-xhigh',researchAgent:'quick-grok-xhigh'});
+  assert.deepEqual(bodies[1],{schemaVersion:1,mode:'ask',handle:'[ap:ABC123]',operationId:'op-a',question:'Same words'});
+  assert.deepEqual(bodies[2],{schemaVersion:1,mode:'ask',handle:'[ap:ABC123]',operationId:'op-b',question:'Same words',
+    answerAgent:'quick-alpha-xhigh',researchAgent:'quick-grok-xhigh'});
+});

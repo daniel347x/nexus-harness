@@ -54,7 +54,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list and exact-answer slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest skips only pane reuse; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
+  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list, exact-answer and cast slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest skips only pane reuse; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending; an ask carries its answer/research agent choices only when chosen, and the same words with a different cast are a new operation. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}} = {}) {
     const slots = new Map(), state = {all: false, selected: null, offset: 0, slots, choices: new Map(), operations: new Map(), choiceVersion: 0};
@@ -86,14 +86,19 @@ const opcBoom = (() => {
       return good;
     }
     const questionsKey = handle => 'questions:' + handle, answerKey = (handle, run) => 'answer:' + handle + ':' + run;
+    const castKey = handle => 'cast:' + handle;
     const questionData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && Array.isArray(data.questions);
     const answerData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && typeof data.record?.answer === 'string';
+    const castData = data => !!data && data.schemaVersion === SCHEMA && data.status === 'ok' && !!data.handle
+      && Array.isArray(data.entries) && !!data.defaults;
     const api = {
       state, slot, listKey,
       list: () => slot(listKey()),
       program: handle => slot(handle),
       questions: handle => slot(questionsKey(handle)),
       answer: (handle, run) => slot(answerKey(handle, run)),
+      cast: handle => slot(castKey(handle)),
+      loadCast: handle => ask(castKey(handle), {schemaVersion: SCHEMA, mode: 'cast', handle}, castData),
       choice: handle => state.choices.get(handle) || '',
       loadQuestions: handle => ask(questionsKey(handle), {schemaVersion: SCHEMA, mode: 'questions', handle}, questionData),
       chooseAnswer(handle, run) {
@@ -107,16 +112,22 @@ const opcBoom = (() => {
         state.selected = handle; onChange('select');
         return ask(handle, {schemaVersion: SCHEMA, mode: 'program', handle, refresh});
       },
-      async command(handle, mode, {question, operationId} = {}) {
+      async command(handle, mode, {question, operationId, answerAgent = '', researchAgent = ''} = {}) {
         const id = operationId || globalThis.crypto.randomUUID();
         let op = state.operations.get(id);
         if (!op) {
-          op = {id, handle, mode, question, state: 'sending', error: null, version: state.choiceVersion, polling: false};
+          op = {id, handle, mode, question, answerAgent: String(answerAgent || ''), researchAgent: String(researchAgent || ''),
+            state: 'sending', error: null, version: state.choiceVersion, polling: false};
           state.operations.set(id, op); onChange('operation');
         }
         let reply;
         try {
-          reply = await transport({schemaVersion: SCHEMA, mode, handle, operationId: id, ...(question !== undefined ? {question} : {})});
+          // The cast is part of the request's identity: the same words with a different cast ride a new operation id,
+          // and the bridge answers a reused id with changed fields a plain 400. Omitted roles send no flag at all.
+          reply = await transport({schemaVersion: SCHEMA, mode, handle, operationId: id,
+            ...(question !== undefined ? {question} : {}),
+            ...(op.answerAgent ? {answerAgent: op.answerAgent} : {}),
+            ...(op.researchAgent ? {researchAgent: op.researchAgent} : {})});
         } catch (error) { reply = {error: error?.message}; }
         if (![200, 202].includes(reply?.status) || reply.data?.operationId !== id) {
           op.state = 'unconfirmed'; op.error = errorText(reply); onChange('operation'); throw new Error(op.error);
@@ -167,7 +178,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. Ask opens the shared program-only question composer in the outer editor when available; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
+  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -534,12 +545,19 @@ const opcBoom = (() => {
         let hostWindow = win;
         try { while (hostWindow.parent !== hostWindow) { if (hostWindow.parent.opcBoomQuestion) hostWindow = hostWindow.parent; else if (hostWindow.parent.parent !== hostWindow.parent && hostWindow.parent.parent.opcBoomQuestion) hostWindow = hostWindow.parent.parent; else break; } } catch (_) { /* standalone or another origin */ }
         if (!hostWindow.opcBoomQuestion) { model.program(handle).error = 'The question editor did not load; reload the App.'; paint(); return; }
-        hostWindow.opcBoomQuestion.open({handle, title: entry?.title || handle,
-          sheet: doc.documentElement.dataset.viewEmbed === 'phone',
-          submit: async (question, operationId) => {
-            const op = await model.command(handle, 'ask', {question, operationId});
-            void model.pollOperation(op); return op;
-          }});
+        // The window's model pickers read the server's fresh cast list for this program; a failed read opens the
+        // window anyway and says the boom's defaults will answer.
+        void model.loadCast(handle).then(() => {
+          const s = model.cast(handle);
+          hostWindow.opcBoomQuestion.open({handle, title: entry?.title || handle,
+            sheet: doc.documentElement.dataset.viewEmbed === 'phone',
+            cast: s.payload || {error: s.error || 'the pane server did not answer'},
+            submit: async (question, operationId, choices = {}) => {
+              const op = await model.command(handle, 'ask', {question, operationId,
+                answerAgent: choices.answerAgent || '', researchAgent: choices.researchAgent || ''});
+              void model.pollOperation(op); return op;
+            }});
+        });
         return;
       }
       if (kind === 'select') return void select(target.dataset.handle);

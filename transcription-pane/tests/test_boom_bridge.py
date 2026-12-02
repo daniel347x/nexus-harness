@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -41,11 +42,12 @@ class Clock:
 
 
 class Runner:
-    """Records every child (argv, cwd); answers from a list of (code, stdout, stderr), or a function of argv."""
+    """Records every child (argv, cwd); answers from a list of (code, stdout, stderr), or a function of argv.
+    Ask-mode children pass the question as a third argument; the fixture records it nowhere but accepts it."""
     def __init__(self, replies=None, gate=None):
         self.calls, self.replies, self.gate = [], list(replies or []), gate
 
-    def __call__(self, argv, cwd):
+    def __call__(self, argv, cwd, text=None):
         self.calls.append((list(argv), str(cwd)))
         if self.gate:
             self.gate(argv)
@@ -454,6 +456,8 @@ def test_company_flag_uses_cli_identity_rule_only_on_build_modes():
     {'mode': 'ask', 'operationId': 'op', 'question': '   '},
     {'mode': 'ask', 'operationId': 'op', 'question': ''},
     {'mode': 'ask', 'question': 'No request id'},
+    {'mode': 'ask', 'operationId': 'op', 'question': 'Q', 'answerAgent': 123},
+    {'mode': 'ask', 'operationId': 'op', 'question': 'Q', 'researchAgent': ['quick-alpha-xhigh']},
     {'mode': 'answer', 'run': '../other'},
     {'mode': 'answer', 'run': '--refresh'},
     {'mode': 'questions', 'noChinese': True},
@@ -481,3 +485,252 @@ def test_question_routes_share_the_existing_origin_guard_and_async_receipt(pane)
     poll['mode'] = 'operation'
     code, _, data = request(pane, poll)
     assert code == 200 and data['state'] == 'done' and data['result']['code'] == 200
+
+
+# ---------------------------------------------------------------------------------------------- the cast (leg 2)
+
+AGENTS = {
+    # The CLI's own defaults, so a resolved Default is runnable inside the fake folder.
+    'quick-opus55-xhigh': ("'[QUICK WORKER · CLAUDE CODE] Opus 5.5 xhigh.'", 'anthropic/claude-opus-5-5#xhigh'),
+    'quick-grok47sub-xhigh': ("'[QUICK WORKER] Grok 4.7 sub xhigh.'", 'xai/grok-4.7#xhigh'),
+    # Ordinary permitted agents, Chinese-provider flagged and unflagged.
+    'quick-alpha-xhigh': ("'[QUICK WORKER] Alpha xhigh.'", 'anthropic/claude-opus-5-5#xhigh'),
+    'quick-grok-xhigh': ("'[QUICK WORKER] Grok direct xhigh.'", 'xai/grok-4.7#xhigh'),
+    'quick-beta-max': ("'[QUICK WORKER] Beta on GLM, max.'", 'zai-coding-plan/glm-5.3#max'),
+    'quick-glm53-openrouter-flashx': ("'[QUICK WORKER] GLM flashx on OpenRouter.'", 'openrouter/z-ai/glm-5.3-flashx'),
+    # The retired alias (its own description pointer), kept installed.
+    'quick-glm53-flashx': ("'retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch.'",
+                           'openrouter/z-ai/glm-5.3-flashx'),
+    # The installed GPT-6.2 aliases and their permitted twins.
+    'quick-sol62-xhigh': ('"[NOT FOR USE: Dan, Manager-Session-330: GPT-6.2 excluded for every role, period.] Sol 6.2 xhigh. Use quick-sol61-xhigh instead."',
+                          'openai/gpt-6.2-sol#xhigh'),
+    'quick-sol62-fast-high': ('"[NOT FOR USE: Dan, Manager-Session-330: GPT-6.2 excluded.] Sol 6.2 fast high. Use quick-sol61-fast-high instead."',
+                              'openai/gpt-6.2-sol-fast#high'),
+    'quick-astra62-high': ('"[NOT FOR USE: Dan, Manager-Session-330: GPT-6.2 excluded.] Astra 6.2 high. Use quick-astra-high instead."',
+                           'openrouter/openai/gpt-6.2-astra#high'),
+    'quick-sol61-xhigh': ("'[QUICK WORKER] Sol 6.1 xhigh.'", 'openai/gpt-6.1-sol#xhigh'),
+    'quick-sol61-fast-high': ("'[QUICK WORKER] Sol 6.1 fast high.'", 'openai/gpt-6.1-sol-fast#high'),
+    'quick-astra-high': ("'[QUICK WORKER] GPT-6 Astra high.'", 'openai/gpt-6-astra#high'),
+}
+
+
+def fake_agents(monkeypatch, tmp_path):
+    """Point the CLI's own registry functions (oc_seat.REPO and everything that reads it) at a fake agents folder."""
+    root = tmp_path / 'agents' / 'agent'
+    root.mkdir(parents=True)
+    template = '---\ndescription: {description}\nmode: subagent\nmodel: {model}\npermissions: []\n---\n\nBody.\n'
+    for name, (description, model) in AGENTS.items():
+        (root / f'{name}.md').write_text(template.format(description=description, model=model), encoding='utf-8')
+    monkeypatch.setattr('oc_seat.REPO', tmp_path)
+    return root
+
+
+def clean_cast_env(monkeypatch):
+    for name in ('OC_VIEW_ANSWER_AGENT', 'OC_VIEW_RESEARCH_AGENT', 'OC_VIEW_NO_CHINESE'):
+        monkeypatch.delenv(name, raising=False)
+
+
+def loud_runner():
+    def run(argv, cwd, text=None):
+        raise AssertionError('the cast starts no child: ' + ' '.join(argv))
+    return run
+
+
+def test_cast_lists_permitted_entries_and_environment_aware_defaults(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    b = bridge(Runner())
+    code, payload = b.answer({'schemaVersion': 1, 'mode': 'cast', 'handle': ' [ap:abc123] '})
+    assert code == 200 and payload['handle'] == '[ap:ABC123]' and payload['companyFacing'] is False
+    by_agent = {row['agent']: row for row in payload['entries']}
+    assert not {'quick-sol62-xhigh', 'quick-sol62-fast-high', 'quick-astra62-high', 'quick-glm53-flashx'} & set(by_agent)
+    assert {'quick-opus55-xhigh', 'quick-grok47sub-xhigh', 'quick-alpha-xhigh', 'quick-grok-xhigh',
+            'quick-beta-max', 'quick-glm53-openrouter-flashx', 'quick-sol61-xhigh', 'quick-sol61-fast-high',
+            'quick-astra-high'} <= set(by_agent)
+    assert by_agent['quick-alpha-xhigh'] == {'agent': 'quick-alpha-xhigh', 'model': 'anthropic/claude-opus-5-5',
+                                             'level': 'xhigh', 'nonChinese': True}
+    assert by_agent['quick-beta-max']['nonChinese'] is False and by_agent['quick-beta-max']['level'] == 'max'
+    assert b.kept == {} and b.answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[0] == 200
+    answerer, gatherer = payload['defaults']['answerer'], payload['defaults']['gatherer']
+    assert answerer == {'agent': 'quick-opus55-xhigh', 'model': 'anthropic/claude-opus-5-5', 'level': 'xhigh',
+                        'nonChinese': True, 'runnable': True, 'reason': None}
+    assert gatherer['agent'] == 'quick-grok47sub-xhigh' and gatherer['runnable'] is True and gatherer['reason'] is None
+
+
+def test_cast_for_a_company_facing_program_offers_no_chinese_entry(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    payload = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:swsmp1]'})[1]
+    assert payload['companyFacing'] is True
+    agents = {row['agent'] for row in payload['entries']}
+    assert not {'quick-beta-max', 'quick-glm53-openrouter-flashx'} & agents  # Chinese providers, even on OpenRouter
+    assert {'quick-alpha-xhigh', 'quick-grok-xhigh', 'quick-opus55-xhigh'} <= agents
+    assert payload['defaults']['gatherer']['agent'] == 'quick-grok47sub-xhigh'  # xai stays allow-listed
+    assert payload['defaults']['answerer']['agent'] == 'quick-opus55-xhigh' and payload['defaults']['answerer']['runnable']
+
+
+def test_a_forbidden_environment_default_is_neither_offered_nor_launched(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    monkeypatch.setenv('OC_VIEW_ANSWER_AGENT', 'quick-sol62-xhigh')
+    monkeypatch.setenv('OC_VIEW_RESEARCH_AGENT', 'quick-glm53-flashx')
+    payload = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[1]
+    answerer, gatherer = payload['defaults']['answerer'], payload['defaults']['gatherer']
+    assert answerer['agent'] == 'quick-sol62-xhigh' and answerer['runnable'] is False
+    assert 'GPT-6.2' in answerer['reason'] and 'gpt-6.1-sol' in answerer['reason'] and 'any role, period' in answerer['reason']
+    assert gatherer['agent'] == 'quick-glm53-flashx' and gatherer['runnable'] is False
+    assert 'retired' in gatherer['reason'] and 'quick-glm53-openrouter-flashx' in gatherer['reason']
+    # An omitted (Default) role is refused with the explanation and no child; a permitted explicit choice proceeds
+    # even while the other role's environment default is forbidden.
+    runner = Runner([(0, json.dumps(program_update('ready')), '')])
+    b = bridge(runner)
+    plain = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'What changed?', 'operationId': 'op-def'}
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        b.answer(plain)
+    assert caught.value.code == 400 and 'default resolves to quick-sol62-xhigh' in str(caught.value) and runner.calls == []
+    both = {**plain, 'operationId': 'op-exp', 'answerAgent': 'quick-alpha-xhigh', 'researchAgent': 'quick-grok-xhigh'}
+    assert b.answer(both)[0] == 202
+    assert runner.calls[0][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--answer-agent', 'quick-alpha-xhigh',
+                                     '--research-agent', 'quick-grok-xhigh', '--hint-file', '-']
+
+
+@pytest.mark.parametrize('field,agent', [(f, a) for f in ('answerAgent', 'researchAgent') for a in (
+    'quick-sol62-xhigh', 'quick-sol62-fast-high', 'quick-astra62-high', 'quick-glm53-flashx')])
+def test_gpt62_and_retired_aliases_are_neither_offered_nor_accepted_on_any_program(field, agent, monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    offered = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[1]
+    assert agent not in {row['agent'] for row in offered['entries']}
+    for handle in ('[ap:ABC123]', '[ap:SWSMP1]'):
+        runner = Runner()
+        body = {'schemaVersion': 1, 'mode': 'ask', 'handle': handle, 'question': 'What?', 'operationId': 'op-x', field: agent}
+        with pytest.raises(boom_bridge.BoomError) as caught:
+            bridge(runner).answer(body)
+        assert caught.value.code == 400 and runner.calls == []
+        words = str(caught.value)
+        if agent == 'quick-glm53-flashx':
+            assert 'retired' in words and 'quick-glm53-openrouter-flashx' in words
+        else:
+            assert 'GPT-6.2' in words and 'any role, period' in words
+
+
+@pytest.mark.parametrize('value', ['quick-does-not-exist', 'not-an-agent', '', '   ', 123, ['quick-alpha-xhigh'], None])
+def test_an_unknown_or_malformed_agent_name_is_a_400_before_any_child(monkeypatch, tmp_path, value):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    for field in ('answerAgent', 'researchAgent'):
+        runner = Runner()
+        role = 'answering agent' if field == 'answerAgent' else 'question gatherer'
+        body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'What?',
+                'operationId': 'op-x', field: value}
+        with pytest.raises(boom_bridge.BoomError) as caught:
+            bridge(runner).answer(body)
+        assert caught.value.code == 400 and (role in str(caught.value) or field in str(caught.value)) and runner.calls == []
+
+
+def test_ask_defaults_send_exactly_leg1_argv_and_choices_send_exactly_the_two_flag_pairs(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    runner = Runner([(0, json.dumps(program_update('ready')), '')] * 2)
+    b = bridge(runner)
+    b.answer({'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'Q1', 'operationId': 'op-plain'})
+    assert runner.calls[0][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--hint-file', '-']
+    b.answer({'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'Q2', 'operationId': 'op-cast',
+              'answerAgent': 'quick-alpha-xhigh', 'researchAgent': 'quick-grok-xhigh'})
+    assert runner.calls[1][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--answer-agent', 'quick-alpha-xhigh',
+                                     '--research-agent', 'quick-grok-xhigh', '--hint-file', '-']
+
+
+def test_a_chinese_agent_for_sample_swarm_is_refused_and_the_ask_still_carries_no_chinese(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    runner = Runner([(0, json.dumps(program_update('ready', handle='[ap:SWSMP1]')), '')])
+    b = bridge(runner)
+    body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:swsmp1]', 'question': 'What next?',
+            'operationId': 'op-cn', 'researchAgent': 'quick-beta-max'}
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        b.answer(body)
+    assert caught.value.code == 400 and 'no-Chinese' in str(caught.value) and runner.calls == []
+    assert b.answer({**body, 'researchAgent': 'quick-alpha-xhigh'})[0] == 202
+    argv = runner.calls[0][0]
+    assert argv[-1] == '--no-chinese' and argv[argv.index('--research-agent') + 1] == 'quick-alpha-xhigh'
+
+
+def test_after_an_ask_with_a_cast_the_reobserve_argv_is_still_wait_on(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    work, calls = [], []
+    replies = [program_update('launching'), program_update('summarizing'), program_update('ready')]
+
+    def run(argv, cwd, text=None):
+        calls.append((argv, text))
+        return 0, json.dumps(replies.pop(0)), ''
+    b = bridge(run, start=work.append)
+    body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'Same words', 'operationId': 'op-obs',
+            'answerAgent': 'quick-alpha-xhigh', 'researchAgent': 'quick-grok-xhigh'}
+    assert b.answer(body)[0] == 202 and len(work) == 1
+    work.pop(0)()
+    assert calls[0][1] == 'Same words'
+    assert calls[0][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--answer-agent', 'quick-alpha-xhigh',
+                               '--research-agent', 'quick-grok-xhigh', '--hint-file', '-']
+    poll = {'schemaVersion': 1, 'mode': 'operation', 'handle': '[ap:ABC123]', 'operationId': 'op-obs'}
+    assert b.answer(poll)[1]['state'] == 'running' and len(work) == 1
+    work.pop(0)()
+    assert calls[1][0][2:] == ['view', '--json', '--wait-on', 'abc123', '--wait', '0']  # never the ask's cast
+
+
+def test_the_same_operation_id_with_a_different_cast_is_refused(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    runner = Runner([(0, json.dumps(program_update('ready')), '')])
+    b = bridge(runner)
+    body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'Same words', 'operationId': 'op-id',
+            'researchAgent': 'quick-grok-xhigh'}
+    assert b.answer(body)[0] == 202 and len(runner.calls) == 1
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        b.answer({**body, 'researchAgent': 'quick-alpha-xhigh'})
+    assert caught.value.code == 400 and 'another request' in str(caught.value) and len(runner.calls) == 1
+
+
+@pytest.mark.parametrize('mode,extra', [('questions', {}), ('answer', {'run': 'abc123'})])
+def test_history_modes_reject_cast_fields(mode, extra):
+    runner = Runner()
+    body = {'schemaVersion': 1, 'mode': mode, 'handle': '[ap:ABC123]', 'answerAgent': 'quick-alpha-xhigh', **extra}
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        bridge(runner).answer(body)
+    assert caught.value.code == 400 and runner.calls == []
+
+
+def test_the_real_agent_folder_offers_no_gpt62_or_retired_file_and_the_twins_are_there():
+    # Against the real agents/agent folder at this pin: every installed 6.2 file and every retired or
+    # not-for-use file is left out, and the permitted twins are offered. No child, no environment, no launch.
+    import oc_seat as seat
+    from gpt62_launch_guard import gpt61_twin
+    payload = boom_bridge.BoomBridge(runner=loud_runner(), clock=Clock()).answer(
+        {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[1]
+    agents = {row['agent'] for row in payload['entries']}
+    assert isinstance(payload['defaults']['answerer']['runnable'], bool)
+    for path in (boom_bridge.REPO / 'agents' / 'agent').glob('*.md'):
+        if not re.fullmatch(r'quick-[a-zA-Z0-9-]+', path.stem):
+            continue
+        try:
+            model = seat.agent_model(path.stem)
+        except SystemExit:
+            continue
+        described = boom_bridge._description_pointer(path) or ''
+        if gpt61_twin(model) is not None or described.startswith(('[NOT FOR USE', 'retired:')):
+            assert path.stem not in agents, path.stem
+    assert {'quick-sol61-xhigh', 'quick-sol61-fast-high', 'quick-astra-high',
+            'quick-glm53-openrouter-flashx'} <= agents
+
+
+def test_the_route_answers_cast_and_refuses_its_bad_bodies(pane):
+    code, _, payload = request(pane, {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})
+    assert code == 200 and payload['mode'] == 'cast' and payload['status'] == 'ok'
+    assert payload['servedAt'] == 1800000000000 and payload['cacheHit'] is False
+    assert isinstance(payload['entries'], list) and set(payload['defaults']) == {'answerer', 'gatherer'}
+    assert pane.boom.runner.calls == []  # the listing runs no child, ever
+    assert request(pane, {'schemaVersion': 1, 'mode': 'cast'})[0] == 400
+    assert request(pane, {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]', 'refresh': True})[0] == 400
+    assert request(pane, {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]', 'answerAgent': 'x'})[0] == 400
+    assert pane.boom.runner.calls == []
