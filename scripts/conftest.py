@@ -103,6 +103,12 @@ def _no_live_status_page(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_first_input_records(tmp_path, monkeypatch):
+    """No quick start under test writes the live first-input records (oc_seat.record_first_input)."""
+    monkeypatch.setenv("OC_FIRST_INPUT_DIR", str(tmp_path / "first-inputs"))
+
+
+@pytest.fixture(autouse=True)
 def _private_archive_cut_ledger(tmp_path, monkeypatch):
     """No test may append a cut to the live cut ledger: archive_daily would try to archive it."""
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive" / "cuts.jsonl"))

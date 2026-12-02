@@ -361,11 +361,15 @@ def fork_session(source_sid: str, title: str, metadata: dict | None = None, befo
 #   role=send,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Prompt one session through oc_prompt and return the admitted msg_ id; a refusal stops loudly. An optional send stamp rides in the metadata and an optional caller-chosen msg_ id (the quick starter's first input) makes a resend the same input; neither given sends exactly the old body.,
 # ]
-def send(sid: str, text: str, *, stamp: dict | None = None) -> str:
+def send(sid: str, text: str, *, stamp: dict | None = None, id: str | None = None) -> str:
     """Prompt a session, which runs on its own agent and model → the prompt's msg_ id. A refusal stops loudly. `stamp`
-    (oc_stamp.send_stamp) rides in the prompt's metadata; none sends exactly today's body."""
-    code, item = oc_prompt(sid, text, metadata={"stamp": stamp}) if stamp else oc_prompt(sid, text)
+    (oc_stamp.send_stamp) rides in the prompt's metadata; none sends exactly today's body. `id` (a msg_ id chosen and
+    recorded before the send: oc_seat.record_first_input) is the prompt's own id, so a resend after a lost reply is
+    the same input, admitted once (OpenCode returns the original item); none sends exactly today's body."""
+    pinned = {"id": id} if id else {}
+    code, item = oc_prompt(sid, text, metadata={"stamp": stamp}, **pinned) if stamp else oc_prompt(sid, text, **pinned)
     if code != 200 or not isinstance(item, dict) or not item.get("id"):
         raise SystemExit(f"❌ prompt to {sid} → {code}: {str(item)[:300]}")
     return item["id"]
