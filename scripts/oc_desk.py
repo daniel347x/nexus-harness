@@ -1,7 +1,8 @@
 """Dan's Desk: one fresh seat per batch, committed stamped rulings and cards.
 
 Commands accept (args, cfg), returning §10's exit code. External boundaries are
-keyword-injectable for tests: start_seat, caller_details, writer, steer and ingest.
+keyword-injectable for tests: start_seat, caller_details, writer, steer, ingest,
+and the conversation feed (memory.manager_turns) that each run's first message carries.
 No command has a shadow default. Only an explicit --dry-run suppresses a run or
 ruling; run's dry run writes nothing at all.
 """
@@ -25,7 +26,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memory import config, desk_records as records, formats, seats, store
+from memory import config, desk_records as records, formats, manager_turns, seats, store
 from memory.gitwriter import MemoryWriter
 
 REPO = Path(__file__).resolve().parent.parent
@@ -155,7 +156,25 @@ def load_batch(args):
     return formats.validate_desk_batch(batch)
 
 
-def first_message(batch, run, label, path, cfg, modes, session):
+FEED_HEAD = ("# Context for your judgment\n"
+             "Text only: Dan's words and the Manager's replies, no tool calls; other messages show only who sent "
+             "them. Read it for what is in flight and how Dan wants things handled today, his mood included. It is "
+             "context, not evidence: a quotation you cite still comes through `oc.sh mem` (search or verify). More: "
+             "`oc.sh desk conversation --chars 200000 --sessions 3`, or `--program \"[ap:X]\"`.")
+
+
+def conversation_feed(cfg, programs):
+    """The Desk's default run input (manager_turns.desk_feed); never raises."""
+    return manager_turns.desk_feed(programs, cfg=cfg)
+
+
+def batch_programs(batch):
+    """The batch's programs, in its order, for the per-program part of the feed."""
+    return [item.get("program") or target_of(item).get("target") for item in batch["items"]
+            if not target_of(item).get("role")]
+
+
+def first_message(batch, run, label, path, cfg, modes, session, feed=None):
     lines = [f"You are the Desk (session {session}), working one batch.",
              f"Run: {run} · label: {label} · folder: {path}",
              f"Your own id for helper --parent-seat: {session}",
@@ -178,6 +197,8 @@ def first_message(batch, run, label, path, cfg, modes, session):
                   json.dumps(item, ensure_ascii=False), ""]
     horizon = Path(cfg["nexus_data"]) / "memory/horizon.md"
     lines.append(f"Horizon: {horizon}" if horizon.exists() else "Horizon is not present yet; omit it.")
+    if feed:
+        lines += ["", FEED_HEAD, "", feed]
     return "\n".join(lines)
 
 
@@ -195,14 +216,15 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Validates a batch marks standing role targets unaccepted and starts one real fresh Desk seat returning desk-run/1 at once; explicit dry run only prints the first message and writes nothing.,
+#   comment=Validates a batch marks standing role targets unaccepted and starts one real fresh Desk seat returning desk-run/1 at once; its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
 # ]
-def cmd_run(args, cfg, *, start_seat=None, caller_details=None):
+def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None):
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
         print("REFUSED: " + reason)
         return 1
     batch = load_batch(args)
     modes = records.load_modes(cfg["nexus_data"])
+    feed = (conversation or conversation_feed)(cfg, batch_programs(batch))
     dry = args.dry_run
     run = "DK-… (dry run)" if dry else "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     label = "Desk-NNN (dry run)" if dry else f"Desk-{allocate(cfg, 'desk'):03d}"
@@ -216,7 +238,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None):
         else:
             items.append({"ref": item["ref"], "accepted": True, "outcome": None, "ruling": None, "sent": None})
     if dry:
-        print(first_message(batch, run, label, path, cfg, modes, "cc-… (dry run)"))
+        print(first_message(batch, run, label, path, cfg, modes, "cc-… (dry run)", feed))
         return 0
     # A second launch in the same second gets the next UTC second-shaped id.
     while path.exists():
@@ -234,11 +256,12 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None):
     write_json(path / "batch.json", batch)
     write_json(path / "cards.json", [])
     write_json(path / "run.json", run_record)
+    (path / "conversation.md").write_text(feed + "\n", encoding="utf-8")   # what the Desk saw, on record
     def with_id(eid):
         current = read_json(path / "run.json")
         current.update(session=eid, desk_session=eid)
         write_json(path / "run.json", current)
-        return first_message(batch, run, label, path, cfg, modes, eid)
+        return first_message(batch, run, label, path, cfg, modes, eid, feed)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             seat = (start_seat or seats.start_seat)("desk", path, with_id,
@@ -303,9 +326,16 @@ def steer_argv(item, label, outcome, path):
     return argv
 
 
+def manager_argv(label, path):
+    """A Desk message to the current primary, never through the inbox (so it never returns as a new item)."""
+    return ["--manager", "primary", "--desk", label.split("-")[1], "--asks", "--file", str(path)]
+
+
 def send_state(rc, output):
     if rc:
         return "failed"
+    if re.search(r"log(?:ged)? only", output, re.I):
+        return "logged"
     return "queued" if re.search(r"\b(queued|pending)\b", output, re.I) else "delivered"
 
 
@@ -323,7 +353,7 @@ def ingest_level5(cfg):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Checks caller and draft computes evidence renders and commits one ruling before sending its stamped message then saves the receipt and best-effort level-five ingest result; explicit dry run commits and sends nothing.,
+#   comment=Checks caller and draft computes evidence renders and commits one ruling before sending its stamped message (settled going-ahead decided and returned to the program; a to-manager pass-up at once to the current primary; to-dan into the run's cards) then saves the receipt and best-effort level-five ingest result; explicit dry run commits and sends nothing.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None):
     if reason := caller_allowed(args.run, caller_details=caller_details):
@@ -355,9 +385,11 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
         return 1
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     rid = f"DR-{day}-NNN" if args.dry_run else f"DR-{day}-{allocate(cfg, 'DR-' + day, day=day):03d}"
+    outcome = draft["outcome"]
+    to, voice = (("primary", "asks") if outcome == "to-manager" else
+                 (target_of(item).get("target"), "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
     ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
-        session=run.get("session") or "starting", to=target_of(item).get("target"),
-        label=f"{run['desk']} {'writes' if draft['outcome'] == 'returned' else 'rules, under ' + DESK_PERMISSION}")
+        session=run.get("session") or "starting", to=to, label=f"{run['desk']} {voice}")
     ruling["grill"]["proxy_session"] = run.get("proxy_session")
     text = formats.render_ruling(ruling)
     message = records.compose_message(ruling)
@@ -370,15 +402,20 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
                        f"oc.sh desk rule ({run['desk']}, run {run['run']})", "desk " + (run.get("session") or "starting")))
     # This call is deliberately after MemoryWriter.commit has returned.
     state, output = "none", ""
-    if draft["outcome"] in ("settled", "going-ahead", "returned"):
+    if outcome in records.TO_PROGRAM or outcome == "to-manager":
         message_path = path / "drafts" / (rid + ".message.txt")
         message_path.write_text(message, encoding="utf-8")
+        argv = (manager_argv(run["desk"], message_path) if outcome == "to-manager"
+                else steer_argv(item, run["desk"], outcome, message_path))
         try:
-            rc, output = (steer_fn or steer)(steer_argv(item, run["desk"], draft["outcome"], message_path))
+            rc, output = (steer_fn or steer)(argv)
             state = send_state(rc, output)
         except Exception as error:
             state, output = "failed", str(error)
-    elif draft["outcome"] == "to-dan":
+        if state == "logged":
+            print("The message was logged only, not delivered; it waits in oc.sh desk cards --open"
+                  if outcome == "to-manager" else "The message was logged only, not delivered.")
+    elif outcome == "to-dan":
         cards = read_json(path / "cards.json")
         cards.append(rid)
         write_json(path / "cards.json", cards)
@@ -444,13 +481,17 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
     run.update(state="finished", finished_at=records.iso(), receipts_synced=False)
     write_json(path / "run.json", run)
     sync_receipts(cfg, path, run, writer=writer)
-    cards = [r for _, r in read_rulings(cfg) if r["id"] in read_json(path / "cards.json") and r["state"] == "active"]
-    if cards and not run.get("card_notice"):
-        notice = records.card_notice(run, cards, sum(i.get("outcome") == "settled" for i in run["items"]))
+    mine = [r for _, r in read_rulings(cfg) if (r.get("written") or {}).get("run") == run["run"]]
+    card_ids = read_json(path / "cards.json")
+    cards = [r for r in mine if r["id"] in card_ids and r["state"] == "active"]
+    # What the Desk did itself that Dan should see; a card or a pass-up reaches the Manager on its own.
+    shown = [r for r in mine if r.get("show_dan") is True and r["outcome"] not in records.CARDS]
+    if (cards or shown) and not run.get("card_notice"):
+        notice = records.card_notice(run, cards, sum(i.get("outcome") in records.WITHOUT_DAN for i in run["items"]),
+                                     shown)
         notice_path = path / "cards.message.txt"
         notice_path.write_text(notice, encoding="utf-8")
-        rc, output = (steer_fn or steer)(["--manager", "primary", "--desk", run["desk"].split("-")[1],
-                                       "--asks", "--file", str(notice_path)])
+        rc, output = (steer_fn or steer)(manager_argv(run["desk"], notice_path))
         run["card_notice"] = {"state": send_state(rc, output), "output": output}
         if re.search(r"log(?:ged)? only", output, re.I):
             print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
@@ -460,7 +501,7 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
 
 
 def cmd_cards(args, cfg):
-    cards = [r for _, r in read_rulings(cfg) if r["outcome"] == "to-dan" and r["state"] != "wiped"
+    cards = [r for _, r in read_rulings(cfg) if r["outcome"] in records.CARDS and r["state"] != "wiped"
              and (not args.open or r["state"] == "active")]
     if args.json:
         emit(cards, args)
@@ -490,7 +531,7 @@ def written_ms(ruling):
 
 def cmd_settled(args, cfg):
     cutoff = since_cutoff(args.since)
-    rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in ("settled", "going-ahead")
+    rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in records.WITHOUT_DAN
                and r["state"] != "wiped" and records.millis(r["written"]["at"]) >= cutoff]
     if args.json:
         emit(rulings, args)
@@ -498,7 +539,9 @@ def cmd_settled(args, cfg):
         lines = []
         for r in rulings:
             words = "; ".join(f'{n.get("date_text")}: "{n["quote"]}"' for n in r["notes"] if n["basis"] == "quoted"
-                              and n["load_bearing"])
+                              and n["load_bearing"]) or ("the Desk's own call, as the Manager: "
+                                                         + " ".join(str(r.get("ruling") or "").split())[:240]
+                                                         if r["outcome"] == "decided" else "no words of his cited")
             lines.append(f"{r['id']} · {r['item'].get('program')} · {r['question']} · {r['outcome']} · {words}\n"
                          f"overrule: oc.sh desk overrule {r['id']}")
         print("\n".join(lines) or "No proxy rulings in this window.")
@@ -532,6 +575,28 @@ def cmd_history(args, cfg):
             lines.append(f"  overrule: oc.sh desk overrule {r.get('id')}")
     lines += [f"unreadable: {e['path']}: {e['error']}" for e in unreadable]
     print("\n".join(lines) or "No Desk rulings in this window.")
+    return 0
+
+
+# @beacon[
+#   id=opc-memory@desk_conversation,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Read-only `desk conversation`, any caller: Dan's recent conversation with the Manager as text (his words and the Manager's replies, never a tool call) within --chars across --sessions; with --program (repeatable) only the recent Manager turns naming each program's handle, --chars each, over --sessions conversations; --per-turn 0 keeps turns whole; --json gives the selection as rows. What the Desk's first message carries, on demand and wider.,
+# ]
+def cmd_conversation(args, cfg, *, select=None):
+    programs = args.program or []
+    overrides = {"per_turn": args.per_turn}
+    if programs:
+        overrides.update(program_chars=args.chars, program_sessions=args.sessions,
+                         programs_chars=None if args.chars is None else args.chars * len(programs))
+    else:
+        overrides.update(recent_chars=args.chars, recent_sessions=args.sessions)
+    selection = (select or manager_turns.select)(programs, include_recent=not programs, cfg=cfg, **overrides)
+    if args.json:
+        emit(manager_turns.as_json(selection), args)
+    else:
+        print(manager_turns.render(selection))
     return 0
 
 
@@ -792,6 +857,12 @@ def build_parser():
     settled.add_argument("--since", default="24h")
     history = commands.add_parser("history")
     history.add_argument("--since", default="24h", help="a duration such as 1h, 24h or 7d; 0 for every ruling")
+    talk = commands.add_parser("conversation", help="Dan's recent conversation with the Manager, text only")
+    talk.add_argument("--program", action="append", help="only the recent Manager turns naming this program "
+                                                         "(repeatable)")
+    talk.add_argument("--chars", type=int, help="the character budget (each program's, with --program)")
+    talk.add_argument("--sessions", type=int, help="how many of the newest Manager conversations to read")
+    talk.add_argument("--per-turn", type=int, help="cap each turn at this many characters; 0 keeps turns whole")
     mode = commands.add_parser("mode")
     mode.add_argument("program", nargs="?")
     mode.add_argument("--show", action="store_true")
@@ -811,7 +882,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure; finished unsynced receipts are recovered by writing commands.,
+#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure; finished unsynced receipts are recovered by writing commands, never by the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
 # ]
 def main(argv=None):
     args = build_parser().parse_args(argv)
@@ -819,8 +890,8 @@ def main(argv=None):
         cfg = config.load()
         # Read-only commands and explicit dry runs remain read-only. A subsequent
         # writing command repairs a run interrupted during its finish sync.
-        if args.command not in ("status", "cards", "settled", "history") and not getattr(args, "dry_run", False) and not (
-                args.command == "mode" and args.show):
+        if args.command not in ("status", "cards", "settled", "history", "conversation") and not getattr(
+                args, "dry_run", False) and not (args.command == "mode" and args.show):
             if seats.caller_category() in ("desk", "manager", "terminal"):
                 for path in (Path(cfg["state_dir"]) / "desk/runs").glob("DK-*/run.json"):
                     run = read_json(path)
@@ -828,7 +899,7 @@ def main(argv=None):
                         sync_receipts(cfg, path.parent, run)
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
-              "mode": cmd_mode}.get(
+              "conversation": cmd_conversation, "mode": cmd_mode}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
     except (ValueError, KeyError, TypeError, yaml.YAMLError, FileNotFoundError) as error:

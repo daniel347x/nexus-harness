@@ -15,6 +15,13 @@ WORDS = "No shadow. Just bring it live."
 REF = "h:claude:cc-fake#abcdef12-3456¶0"
 
 
+@pytest.fixture(autouse=True)
+def no_real_conversation(monkeypatch):
+    """No test reads real History, transcripts or the host: a run's feed is this fixed text unless a test passes
+    its own `conversation`."""
+    monkeypatch.setattr(oc_desk, "conversation_feed", lambda cfg, programs: "FEED for " + ",".join(map(str, programs)))
+
+
 @pytest.fixture
 def db(tmp_path):
     index = store.open_index(tmp_path / "index.sqlite3")
@@ -540,3 +547,133 @@ def test_history_reads_every_outcome_newest_first_read_only_and_names_an_unreada
     before = Repo(Path(cfg["nexus_data"])).head()
     assert oc_desk.main(["history", "--since", "7d", "--json"]) == 0
     assert Repo(Path(cfg["nexus_data"])).head() == before
+
+
+def test_decided_needs_no_words_at_the_bar_but_keeps_the_gate_and_the_quotation_check(db, draft):
+    draft.update(outcome="decided", notes=[], ruling="Merge it and restart after the session-id check.")
+    result = records.evaluate(draft, db, modes())
+    assert result.allowed and not result.bar_met and result.rests_on == []
+    ruling = {**draft, "id": "DR-20261202-020", "notes": result.notes}
+    message = records.compose_message(ruling)
+    assert message.startswith("[desk:DR-20261202-020] Decided by the Desk, acting as the Manager. Not Dan. Level 5.")
+    assert "overrule DR-20261202-020" in message and message.endswith("[/desk:DR-20261202-020]")
+    assert not records.evaluate({**draft, "ruling": ""}, db, modes()).allowed
+    gate = {"hard_to_reverse": True, "surprising_without_context": True, "real_tradeoff": True, "why": "All three."}
+    assert "must be to-dan" in "\n".join(records.evaluate({**draft, "gate1": gate}, db, modes()).reasons)
+    bad = {"n": 1, "basis": "quoted", "load_bearing": False, "q": "?", "a": "!", "ref": REF, "quote": "Hold it back."}
+    assert "did not verify" in "\n".join(records.evaluate({**draft, "notes": [bad]}, db, modes()).reasons)
+
+
+def test_to_manager_needs_its_matter_and_a_recommendation_and_fits_the_managers_bound(db, draft):
+    draft.update(outcome="to-manager", recommend=None)
+    assert "recommendation for the Manager" in "\n".join(records.evaluate(draft, db, modes()).reasons)
+    draft.update(recommend="Act now on Dan's behalf: merge; then tell him.", ruling="A long matter. " * 400)
+    result = records.evaluate(draft, db, modes())
+    assert result.allowed
+    ruling = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:KAGHVA]",
+        "sender": "Conductor -009 of [ap:KAGHVA]"}, ruling_id="DR-20261202-021", desk="Desk-014",
+        run="DK-20261202-111830", session="cc-fake", now=NOW, to="primary", label="Desk-014 asks")
+    assert ruling["sent"]["state"] == "sending" and ruling["sent"]["to"] == "primary"
+    message = records.compose_message(ruling)
+    assert len(message) <= records.MANAGER_BOUND
+    assert message.startswith("[desk:DR-20261202-021] Passed up to the Manager by the Desk")
+    assert "Recommended: Act now on Dan's behalf" in message and "Dan sees this either way" in message
+    assert "oc.sh desk close DR-20261202-021" in message and message.endswith("[/desk:DR-20261202-021]")
+    card = records.card_text(ruling)
+    assert "Recommended to the Manager: Act now" in card and ("A long matter. " * 400).strip() in card   # whole
+    assert "show_dan must be true or false" in records.validate_draft({**draft, "show_dan": "yes"})
+
+
+def rule(cfg, db, directory, run, draft, outcome, **extra):
+    file = write_draft(directory, run, {**draft, **extra}, outcome=outcome)
+    sent = []
+    def send(argv):
+        sent.append(argv)
+        return 0, "delivered"
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file)), cfg, db=db,
+        caller_details=caller("desk", run["run"]), steer_fn=send, ingest=lambda c: {"exit": 0}) == 0
+    return sent
+
+
+def test_rule_sends_decided_to_the_program_and_a_pass_up_to_the_primary_at_once(tmp_path, cfg, db, draft):
+    directory, run, _ = launch(tmp_path, cfg)
+    sent = rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Merge and restart.")
+    assert sent[0][0] == "[ap:31RYU5]" and sent[0][sent[0].index("--under") + 1] == oc_desk.DESK_PERMISSION
+    assert "--rules" in sent[0] and "--record" in sent[0]
+    assert "Decided by the Desk, acting as the Manager" in Path(sent[0][sent[0].index("--file") + 1]).read_text()
+    sent = rule(cfg, db, directory, run, draft, "to-manager", recommend="Show Dan first: he asked to hear of "
+                "restarts today.")
+    assert sent[0][:4] == ["--manager", "primary", "--desk", "001"] and "--asks" in sent[0]
+    assert "--record" not in sent[0]
+    passed = [r for _, r in oc_desk.read_rulings(cfg) if r["outcome"] == "to-manager"][0]
+    assert passed["sent"]["to"] == "primary" and passed["sent"]["label"] == "Desk-001 asks"
+    assert oc_desk.read_run(cfg, run["run"])[1]["items"][0]["sent"] == "delivered"
+
+
+def test_finish_tells_the_manager_what_dan_should_see_and_cards_list_pass_ups(tmp_path, cfg, db, draft, capsys):
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Restarted the proxy.", show_dan=True)
+    notices = []
+    def send(argv):
+        notices.append(Path(argv[-1]).read_text())
+        assert argv[:3] == ["--manager", "primary", "--desk"]
+        return 0, "delivered"
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(), steer_fn=send) == 0
+    assert len(notices) == 1 and len(notices[0]) < 1500
+    assert "Done by the Desk; Dan should see (1):" in notices[0] and "decided: Restarted the proxy." in notices[0]
+    assert "1 settled or decided without Dan" in notices[0] and "For Dan to decide" not in notices[0]
+    capsys.readouterr()
+    assert oc_desk.cmd_settled(args("settled", "--since", "100000d"), cfg) == 0
+    assert "the Desk's own call, as the Manager: Restarted the proxy." in capsys.readouterr().out
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "to-manager", recommend="Act on Dan's behalf: resume it.")
+    capsys.readouterr()
+    assert oc_desk.cmd_cards(args("cards", "--open"), cfg) == 0
+    assert "for the Manager, passed up by the Desk" in capsys.readouterr().out
+    def never(argv):
+        raise AssertionError("a pass-up already reached the primary: no second notice")
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(), steer_fn=never) == 0
+
+
+def test_run_first_message_carries_the_conversation_and_saves_what_the_desk_saw(tmp_path, cfg, capsys):
+    item = tmp_path / "item.md"
+    item.write_text("Merge and restart now?")
+    seen = []
+    def feed(c, programs):
+        seen.append(programs)
+        return "### Manager-Session-352\n**Dan** · 14:15 EST\nTell me before the next restart."
+    def start(kind, directory, first, **kwargs):
+        seen.append(first("cc-fake"))
+        return {"execution_id": "cc-fake"}
+    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:KAGHVA]"), cfg,
+                           start_seat=start, caller_details=caller(), conversation=feed) == 0
+    assert seen[0] == ["[ap:KAGHVA]"]
+    assert oc_desk.FEED_HEAD in seen[1] and "Tell me before the next restart." in seen[1]
+    assert seen[1].index("## H") < seen[1].index(oc_desk.FEED_HEAD)        # the batch first, then the context
+    directory, _ = oc_desk.read_run(cfg)
+    assert "Tell me before the next restart." in (directory / "conversation.md").read_text()
+    capsys.readouterr()
+    state = sorted(p.name for p in (Path(cfg["state_dir"]) / "desk/runs").iterdir())
+    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:KAGHVA]", "--dry-run"), cfg,
+                           start_seat=start, caller_details=caller(), conversation=feed) == 0
+    assert "Tell me before the next restart." in capsys.readouterr().out
+    assert sorted(p.name for p in (Path(cfg["state_dir"]) / "desk/runs").iterdir()) == state   # a dry run writes nothing
+
+
+def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, capsys):
+    calls = []
+    def select(programs, **kwargs):
+        calls.append((programs, kwargs))
+        return {"budget": {"per_turn": 4000}, "info": {"live": "on"}, "newest": None, "recent": [],
+                "programs": [], "include_recent": not programs}
+    assert oc_desk.cmd_conversation(args("conversation", "--chars", "90000", "--sessions", "3"), cfg,
+                                    select=select) == 0
+    assert calls[-1][0] == [] and calls[-1][1]["include_recent"] is True
+    assert calls[-1][1]["recent_chars"] == 90000 and calls[-1][1]["recent_sessions"] == 3
+    assert oc_desk.cmd_conversation(args("conversation", "--program", "[ap:KAGHVA]", "--program", "[ap:31RYU5]",
+                                         "--chars", "5000", "--per-turn", "0", "--json"), cfg, select=select) == 0
+    programs, kwargs = calls[-1]
+    assert programs == ["[ap:KAGHVA]", "[ap:31RYU5]"] and kwargs["include_recent"] is False
+    assert kwargs["program_chars"] == 5000 and kwargs["programs_chars"] == 10000 and kwargs["per_turn"] == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["programs"] == {}
+    assert not Path(cfg["state_dir"]).exists()

@@ -12,6 +12,34 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+## The Desk acts as the Manager
+
+The Desk may do whatever the Manager may do, except what must go to Dan. Its
+permission page holds his words and the doctrine; `agents/memory/desk.md`
+carries the same doctrine into every run. Beside the proxy rulings that rest on
+his words (`settled`, `going-ahead`), the Desk has two more outcomes and one flag:
+
+- `decided`: the Desk's own call in the Manager's place. It needs no words of
+  Dan's and its stamp says so. Its quotations are still checked, and it is
+  refused when all three gate-1 answers are true.
+- `to-manager`: a pass-up at the Desk's discretion. It goes at once to the
+  current primary with a recommendation and stays open in `desk cards --open`
+  until closed. Dan sees it either way.
+- `show_dan: true` on a ruling the Desk made itself puts it in the run's one
+  finish notice to the primary.
+
+Every run's first message carries Dan's recent conversation with the Manager as
+text: his words and the Manager's replies, never tool calls; other messages
+show only who sent them. It also carries the Manager's recent turns naming each
+program in the batch. A copy is saved as `conversation.md` in the run folder.
+`oc.sh desk conversation [--program "[ap:X]"] [--chars N] [--sessions N]
+[--per-turn N] [--json]` reads more.
+
+The reader is `scripts/memory/manager_turns.py`. It reads History's archive,
+and a Claude Manager's live transcript when that is newer. Its budgets default
+to 60,000 characters over two conversations, and 12,000 per program (48,000 for
+all programs); set `desk_feed` in the settings overlay to change them.
+
 ## Where things live
 
 - Index and derived cache: `~/.cache/opencode-companion/memory/`.
