@@ -136,6 +136,56 @@ for (const ending of ['left', 'outline']) {
     });
 }
 
+check('U27 P4 leaving after discovery completed ends with the plain count (first write in flight)',
+  {known: ['latest'], older: []}, async f => {
+    f.holdAck('first-complete');
+    const op = operation(f);
+    assert.deepEqual(f.calls.map(call => call.keys), [[key('latest')]]);
+    await settle();
+    assert.equal(op.marked, 0, 'The first write is still awaiting its ACK.');
+    await f.outline();
+    assert.equal(f.owner.outline().state, 'completeThrough');
+    assert.equal(f.calls.length, 1, 'The completed outline has no further unread key to submit.');
+    await f.switchToB();
+    assert.notEqual(op.reason, 'left', 'Leaving after complete discovery cuts nothing short.');
+    f.release('first-complete');
+    assert.deepEqual(plain(await op.done), {marked: 1, status: 'done', reason: null});
+    assert.equal(lastText(f), 'Marked 1 read');
+    assert.equal(f.messages.at(-1).settled, true);
+  });
+
+check('U27 P4 leaving after discovery completed keeps the plain count while later writes settle',
+  {known: Array.from({length: 4001}, (_, index) => 'complete-' + index), older: [], realOffer: true}, async f => {
+    f.reader.plan({id: 'second-complete', lane: 'ack', path: '/api/marks/round-reads', hold: true,
+      match: request => Object.hasOwn(request.body?.set || {}, key('complete-2000'))});
+    const op = operation(f);
+    assert.deepEqual(f.calls.map(call => call.keys.length), [2000, 2000, 1]);
+    await settle();
+    assert.equal(op.marked, 2000);
+    assert.equal(setters(f).length, 2, 'The third submitted group is still in the client queue.');
+    const row = f.doc.row();
+    assert.ok(row, 'The first committed group has offered the real inline Undo.');
+    await f.outline();
+    assert.equal(f.owner.outline().state, 'completeThrough');
+    assert.equal(f.calls.length, 3, 'The completed outline has no further unread key to submit.');
+    assert.equal(f.doc.row(), row);
+    assert.equal(row.children[0].textContent, 'Marked 2000 read');
+    const undoMs = f.ctx.opcSeenLatest.UNDO_MS;
+    f.clock.tick(undoMs + 1);
+    assert.equal(f.doc.row(), row, 'Submitted writes keep the plain-count offer unsettled.');
+    await f.switchToB();
+    assert.notEqual(op.reason, 'left', 'An existing offer does not change whether discovery is complete.');
+    f.release('second-complete');
+    assert.deepEqual(plain(await op.done), {marked: 4001, status: 'done', reason: null});
+    assert.equal(setters(f).length, 3);
+    assert.equal(f.doc.row(), row, 'The final receipt retains the same Undo row.');
+    assert.equal(row.children[0].textContent, 'Marked 4001 read');
+    f.clock.tick(undoMs - 1);
+    assert.equal(f.doc.row(), row, 'The final receipt starts the full settled Undo window.');
+    f.clock.tick(1);
+    assert.equal(f.doc.row(), null);
+  });
+
 check('U27 P4 M7 outline failure reports its count and keeps complete Undo', {}, async f => {
   const op = operation(f); await settle(); await f.failOutline(); await op.done;
   assert.equal(lastText(f), 'Marked 1 read · older rounds could not be read; tap again later');
