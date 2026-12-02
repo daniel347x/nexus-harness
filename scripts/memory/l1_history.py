@@ -24,9 +24,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
 from usage_db_turns import RECOVERY_RX
 from memory import chunking, edges, refs
-from memory.store import digest, get_meta, set_meta, delete_doc
+from memory.store import digest, get_meta, set_meta
 
 NY = ZoneInfo("America/New_York")
+FILTER_VERSION = "2"
+# Historical cross-Manager coordination used this explicit authorship marker
+# instead of oc_steer's normal sender label. It is not a turn written by Dan.
+MANAGER_COORDINATION = re.compile(r"Manager factual coordination\b[^\n]*\bnot a new Dan ruling\b", re.I)
 
 # Each pattern is start-anchored after optional whitespace. Keep the sender here.
 SCRIPTED_HEADS = (
@@ -49,6 +53,7 @@ SCRIPTED_HEADS = (
     ("batch", re.compile(r"(?:(?:📦 Batch|⚡ Urgent) B\d{4}|📥\d+ · )")),  # oc_inbox_agent.py
     ("halt", re.compile(r"(?:MESSAGE FOR DAN|RTM question · halt)")),  # program halt messages
     ("desk", re.compile(r"Desk-\d{3,} (?:writes|asks|rules)\b")),  # oc_desk.py, before SENDER_PATTERN gains Desk
+    ("manager-coordination", MANAGER_COORDINATION),  # Historical Manager-to-Manager factual handoffs
 )
 REPLY = re.compile(r"^\*\*↩ REPLY TO AN EARLIER (?:MESSAGE|TOOL CALL)\.\*\*")
 USER_SAYS = re.compile(r"(?m)^\*\*User says:\*\*[ \t]*")
@@ -114,7 +119,7 @@ class Verdict:
 #   id=opc-memory@classify_turn,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies History turns by the ordered authorship rules and extracts every Reply section; only words after each User says enter Dan's turn and every wrapper remains separate.,
+#   comment=Classifies turns by their declared origin and sender including historical Manager coordination markers; every Reply prefix is separate and only words after each User says enter Dan's turn.,
 # ]
 def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
     """First matching rule wins, including known diagnostic reports; prior assistant text is context only."""
@@ -164,7 +169,8 @@ def paragraph_class(text: str) -> str:
             return "pasted"
     except ValueError:
         pass
-    if LABEL_HEAD.match(text.lstrip()) or re.search(r"\(from .+?, not Dan", text):
+    if (LABEL_HEAD.match(text.lstrip()) or MANAGER_COORDINATION.match(text.lstrip())
+            or re.search(r"\(from .+?, not Dan", text)):
         return "pasted"
     if lines and sum(bool(TERMINAL.match(line)) for line in lines) * 2 >= len(lines):
         return "pasted"
@@ -204,7 +210,10 @@ def reply_document(session, turn, section, number, source, original=None):
     chunks += [{"seq": n, **c} for n, c in enumerate(chunking.paragraphs(section.prefix), 1)]
     linked = ([{"src": key, "rel": "summarizes", "dst": source["ref"], "src_level": 3,
                 "how": "mechanical", "ts": ts, "meta_json": source}] if source.get("ref") else [])
-    fingerprint = json.dumps({"chunks": chunks, "meta": meta, "ts": ts}, ensure_ascii=False, sort_keys=True)
+    for chunk in chunks[1:]:
+        linked += edges.mentions(chunk["text"], f"{key}¶{chunk['seq']}", 3, ts)
+    fingerprint = json.dumps({"chunks": chunks, "meta": meta, "ts": ts, "edges": linked},
+                             ensure_ascii=False, sort_keys=True)
     return {"key": key, "level": 3, "kind": "reply-context", "author": "program-agent",
             "session": name, "title": f"Reply context · turn {ident[:8]} · section {number}",
             "event_ts": ts, "meta_json": meta, "content_sha": digest(fingerprint),
@@ -353,16 +362,17 @@ class HistoryLookup:
 
 def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
     """Incremental archive ingest plus the bounded versioned Reply migration; History is never written."""
-    from memory.l1_migration import replace_doc
+    from memory.l1_migration import remove_doc, replace_doc
     db = args.store
     full = bool(getattr(args, "full", False))
     after = 0 if full else int(get_meta(db, "l1_archived_at", 0))
-    migrate = get_meta(db, "l1_reply_version") != REPLY_VERSION or bool(
+    filter_migrate = get_meta(db, "l1_filter_version") != FILTER_VERSION
+    migrate = filter_migrate or get_meta(db, "l1_reply_version") != REPLY_VERSION or bool(
         json.loads(get_meta(db, "l1_reply_pending", "[]")))
     sessions = history_rows(after=0 if migrate else after, archive_path=archive_path) if sessions is None else sessions
     lookup = HistoryLookup(archive_path)
     counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {},
-              "reply_turns": 0, "reply_sections": 0, "companions_changed": 0,
+              "reply_turns": 0, "reply_sections": 0, "companions_changed": 0, "deleted": 0, "removed_turns": [],
               "migration": {"remapped": 0, "reverified": 0, "invalidated": 0, "copies_rebuilt": 0, "pending": []}}
     reasons = collections.Counter()
     watermark = after
@@ -371,6 +381,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
         lookup.sessions[session["key"]] = {t.get("id") or "s" + str(t["seq"]): t for t in turns}
         counts["sessions"] += 1
         expected = set()
+        dropped_by_key = {}
         only_replies = migrate and not full and int(session.get("archived_at") or 0) <= after
         for turn in turns:
             if turn.get("role") == "user":
@@ -378,6 +389,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
                 verdict = classify_turn(turn)
                 if verdict.kind == "drop":
                     reasons[verdict.reason] += 1
+                    dropped_by_key[refs.history_ref(session["key"], turn.get("id") or "s" + str(turn["seq"]))] = verdict.reason
         for doc in documents(session, turns, lookup=lookup):
             expected.add(doc["key"])
             if only_replies and not doc["companions"]:
@@ -400,13 +412,18 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
         prefix = f"h:{session['key']}#"
         for row in db.execute("SELECT key FROM docs WHERE level=1 AND substr(key,1,?)=?",
                               (len(prefix), prefix)).fetchall():
-            if not only_replies and row[0] not in expected:
-                delete_doc(db, row[0])
+            if (not only_replies or filter_migrate) and row[0] not in expected:
+                removed = remove_doc(db, row[0])
+                counts["deleted"] += 1
+                counts["removed_turns"].append({"ref": row[0], "reason": dropped_by_key.get(row[0], "no longer kept")})
+                for field, value in removed.items():
+                    counts["migration"][field] += value
         watermark = max(watermark, int(session.get("archived_at") or 0))
         db.commit()
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
     set_meta(db, "l1_archived_at", watermark)
+    set_meta(db, "l1_filter_version", FILTER_VERSION)
     set_meta(db, "l1_reply_version", REPLY_VERSION)
     set_meta(db, "l1_reply_pending", json.dumps(counts["migration"]["pending"]))
     set_meta(db, "last_l1_ingest", json.dumps(counts))

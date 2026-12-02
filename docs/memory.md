@@ -20,6 +20,8 @@ header, opening excerpt, item key and generated summary become a level-3
 `reply-context` document, labelled agent-written, not Dan. His turn links to
 the context block and to the exact source message, using the source conversation's
 identity; the block links to the message it summarizes.
+Explicitly labelled Manager coordination stays out of level 1 even when the
+transport stored it as a user message.
 
 The Manager's assistant messages are also searchable at level 3 as
 `assistant-turn`, author `manager`, one document per native History message.

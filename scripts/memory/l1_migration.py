@@ -42,6 +42,33 @@ def _reduce_verified_count(db, source_ref):
 
 
 # @beacon[
+#   id=opc-memory@remove_false_l1_source,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Removes a newly recognized agent message from L1 and revokes incoming false quotation and copy authority before delegating deletion to the shared store.,
+# ]
+def remove_doc(db, key):
+    """A newly recognized agent message loses its false L1 quotation and copy authority."""
+    counts = {"invalidated": 0, "copies_rebuilt": 0}
+    incoming = [dict(row) for row in db.execute(
+        "SELECT * FROM edges WHERE dst=? OR substr(dst,1,?)=?", (key, len(key) + 1, key + "¶"))]
+    for edge in incoming:
+        if edge["rel"] == "copy_of" or (
+                edge["rel"] in ("quotes", "relays", "rests_on") and edge["how"] == "verified"):
+            db.execute("DELETE FROM edges WHERE src=? AND rel=? AND dst=?",
+                       (edge["src"], edge["rel"], edge["dst"]))
+            if edge["rel"] == "copy_of":
+                counts["copies_rebuilt"] += 1
+            else:
+                counts["invalidated"] += 1
+                _reduce_verified_count(db, edge["src"])
+    db.execute("UPDATE chunks SET canonical_ref=NULL WHERE canonical_ref=? OR substr(canonical_ref,1,?)=?",
+               (key, len(key) + 1, key + "¶"))
+    store.delete_doc(db, key)
+    return counts
+
+
+# @beacon[
 #   id=opc-memory@replace_l1_references,
 #   slice_labels=opc-memory,
 #   kind=ast,

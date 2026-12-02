@@ -61,6 +61,9 @@ def test_every_reply_prefix_is_separate_from_l1_and_has_a_companion():
         assert words[n - 1] not in prefix
         assert companion["edges"][0]["rel"] == "summarizes"
     assert len([e for e in doc["edges"] if e["rel"] == "reply_context"]) == 3
+    mentioned = l1.make_doc(SESSION, user(section("My own answer.", summary="The question concerns [ap:31RYU5].")))
+    assert any(e["rel"] == "mentions" and e["dst"] == "program:[ap:31RYU5]" and e["src_level"] == 3
+               for e in mentioned["companions"][0]["edges"])
 
 
 def test_named_7070630a_source_wins_over_the_chronological_predecessor():
