@@ -5981,6 +5981,8 @@
         rememberOpened:id=>{if(id!=='live')state.roundsOpened={key:roundsKey(),id};},
         wholeText:(item,p)=>roundSource(item),
         readWhole:o=>globalThis.opcItemStars?.readWhole?.({host:$('item-stars'),text:o.text,star:o.item.star,entry:{role:o.item.role,time:o.item.time,seq:o.item.seq,uuid:o.item.uuid},back:'Back to the rounds list (Escape)',onClose:o.onClose}),
+        specOf:(t,text)=>readAloudSpec(t,t.part || 'text',text),
+        open:spec=>globalThis.opcReadAloud?.open(spec),
         offerUndo:(button,o)=>globalThis.opcSeenLatest?.offerUndo?.(doc,button,o) || null};
     }
     // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
@@ -6342,11 +6344,11 @@
     //   id=opc-pane@readAloudTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The 🔊 beside a turn's copy button (and on a thinking block's header) opens read-aloud.js's player for that message: its identity (backend, conversation, record/row id, part), its own text and speaker, and the context read that cuts this conversation's prose at it (a Claude main path's targetRef, any OpenCode session); inside the editor's frame, the editor's own Refine settings. A message's text (never a thinking block) also gets ✓ Read & next / Next unread (readAloudNext).,
+    //   comment=The turn or thinking block's 🔊 delegates exact non-empty words to the Rounds command owner, which captures native identity, context-before and raw time and supplies one rounds playlist for eligible text; the existing player and editor settings remain the host's.,
     // ]
     function readAloud(event,part='text',text=event?.text) {
       if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
-      opcReadAloud.open({...readAloudSpec(event,part,text),...(part==='text'?{next:readAloudNext(event)}:{})});
+      if(roundsOwner)void roundsOwner.readAloud({uuid:event.uuid,seq:event.seq,time:event.time,kind:event.kind,part,text});
     }
     // The player's spec for one message (or thinking block); time stays the raw native event fact, not its caption.
     function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
@@ -6372,44 +6374,10 @@
     //   id=opc-pane@readAloudNext,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more, the unread replies after it alone (seen-latest.js unreadBelow) for the spoken lead-in, and names the upcoming reply that prepare builds the reading of, for the player to make ready one reply ahead (no mark, no ↩, no jump). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row's current source through rowSource, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
+    //   comment=Compatibility delegate to the Rounds command owner's one live playlist: legacy state and markCurrent map to its captured identity, preparation and single-key explicit mark command. This page owns no second next-unread or late-open decision.,
     // ]
     function readAloudNext(event) {
-      const key=roundsKey(),uuid=event.uuid,openable=entry=>speakable({uuid:entry.info.reply?.uuid});
-      // found's reply as its reading opens: the text whole (its row, else wholeText by position) and its own spec.next.
-      const reading=async found=>{
-        const reply=found.entry.info.reply,row=[...state.rows.values()].find(r=>rowUuid(r)===reply.uuid);
-        // The current exact source (Q2): a resident row's current words, never its held DOM; else by position.
-        const text=(row?await rowSource(row):null) ?? await wholeText(reply);
-        const next={kind:'assistant',uuid:reply.uuid,seq:reply.seq,time:reply.time,text};
-        return {...readAloudSpec(next,'text',text),next:readAloudNext(next)};
-      };
-      // The message's round now, in the conversation still on screen with its read store; null hides the buttons.
-      const current=()=>{
-        const reads=state.session && roundsKey()===key?roundReads():null;if(!reads)return null;
-        const row=[...state.rows.values()].find(r=>rowUuid(r)===uuid);
-        const entry=globalThis.opcSeenLatest?.roundOf?.(state.rounds,{uuid,node:row?.node || null});
-        return entry && typeof entry.read==='boolean' && entry.info.readKey?{reads,entry}:null;
-      };
-      return {
-        // more: the unread replies left besides this one, from the pill's own count (state.rounds.total), less this round while unread.
-        // below: the unread replies after this one only (seen-latest.js unreadBelow), the count the spoken lead-in says.
-        // upcoming: the reply Next unread would play now (its uuid), the one the player prepares ahead.
-        state(){const at=current(),found=at && opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);
-          return at?{read:at.entry.read,next:!!found,upcoming:found?found.entry.info.reply.uuid:null,
-            more:Math.max(0,(state.rounds?.total || 0)-(at.entry.read===false?1:0)),below:opcSeenLatest.unreadBelow(state.rounds,at.entry.id)}:null;},
-        // The reading Next unread would open now, without marking, opening or moving anything: pre-fetching's target.
-        async prepare(){const at=current(),found=at && opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);return found?reading(found):null;},
-        async go({markCurrent=false,open}={}) {
-          const at=current();if(!at)throw new Error('this round is no longer in the conversation on screen');
-          const marked=markCurrent && at.entry.read===false;if(marked)void at.reads.set(at.entry.info.readKey,true);
-          const found=opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);
-          if(!found)return (marked?'✓ Marked read · ':'')+'All read';
-          const next=await reading(found);
-          const notice=[marked && '✓ Marked the last one read',found.wrapped && 'No more after this one: going back to the oldest unread'].filter(Boolean).join(' · ');
-          if(open(next,notice) && roundsKey()===key)jumpRound(found.entry.id);
-          return '';
-        }};
+      return roundsOwner?.readAloudNext({uuid:event.uuid,seq:event.seq,time:event.time,kind:event.kind});
     }
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
