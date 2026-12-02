@@ -202,6 +202,12 @@ def decode_turns(row: dict) -> list[dict]:
     return json.loads(raw)
 
 
+def session_turns(row: dict) -> list[dict]:
+    """Fixtures may supply a list; History's sessions.turns is an integer count."""
+    fixture = row.get("turns")
+    return fixture if isinstance(fixture, list) else decode_turns(row)
+
+
 def documents(session: dict, turns: list[dict]):
     previous = None
     for turn in turns:
@@ -222,7 +228,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
     reasons = collections.Counter()
     watermark = after
     for session in sessions:
-        turns = session.get("turns") if "turns" in session else decode_turns(session)
+        turns = session_turns(session)
         counts["sessions"] += 1
         expected = set()
         for turn in turns:
@@ -315,7 +321,7 @@ def day_check(day: str, *, sessions=None, archive_path=None) -> dict:
     total = kept = 0
     unsafe = re.compile(r"^\S+(?: -?\d+)?(?: of \[ap:\w+\])? (?:writes|asks|rules)\b")
     for session in sessions:
-        turns = session.get("turns") if "turns" in session else decode_turns(session)
+        turns = session_turns(session)
         previous = None
         for turn in turns:
             if turn.get("role") == "assistant":

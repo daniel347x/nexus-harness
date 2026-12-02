@@ -113,6 +113,12 @@ def test_history_reader_is_read_only_and_excludes_workers(tmp_path):
     db.close()
 
 
+def test_real_history_turn_count_column_is_not_the_body():
+    turn = {"seq": 0, "role": "user", "text": "These are his dated words."}
+    row = {"turns": 1, "codec": "zlib-json", "body": zlib.compress(json.dumps([turn]).encode())}
+    assert l1.session_turns(row) == [turn]
+
+
 def test_live_reducer_host_role_and_transient_only(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     cwd = "/some_dir/manager-sessions"
