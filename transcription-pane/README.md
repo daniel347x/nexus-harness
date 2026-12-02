@@ -5789,10 +5789,15 @@ An iPad Mini or larger layout keeps growing with its text up to about a third of
 The keyboard's smaller **visual viewport** does not decide this breakpoint. Maximize is still the way
 to see more of a long draft; there is no text-length limit.
 
-**Status never takes space from the conversation or editor, and never pops up.** Every note (the
-routine Refine and Send notes, a Manager switch, a caveat, an error), with the costly-thinking reminder
-beneath it at xhigh or max, goes to **⋯ → Status messages** only, and the text box itself shows the
-Send. From the press until the Manager acknowledges it (or a
+**Status never pops up.** Routine Refine and Send notes, a Manager switch, a caveat and the costly-thinking
+reminder at xhigh or max go to **⋯ → Status messages**. A stopped Send or Refine and a failed draft save
+also stay inline above the box, on that draft, until a successful retry. **Copy diagnostics** beside the
+problem copies the compact Finish trace, origin bytes by storage kind and the recent failed writers and
+their attempted sizes, never saved words or credentials. It sends nothing. An index-only save failure
+keeps the draft pills usable. A failed version write still attempts the independent draft mirror;
+reload can recover a newer mirror of that same draft and writer, even after repairing a stopped Refine mark.
+An origin that still refuses every write cannot promise reload recovery: keep the page open and copy the words.
+The text box itself shows the Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
 is solid green for two seconds; then nothing (the host's answer that it was not delivered, or may not have
 reached the Manager, stops them at once, with no green). It follows the Send's real receipt (a lost reply keeps it
@@ -5810,7 +5815,10 @@ the existing validator's verdict and field checks, identity/state/witness/receip
 short UTF-8 fingerprints and original/submitted match flags, never the message text. Other bulk is named by
 field, size and shape. Invalid JSON gets its error offset and a bounded structure-only excerpt with all
 other characters masked. The full raw record stays behind a separate **local only** disclosure, not a Copy
-choice. Storage, validation, holds and Send are unchanged. Setup, New Manager, Sub-session and model-sheet
+choice. A settled, durable, acknowledged phone record whose draft handling is finished also offers **Dismiss**:
+one deliberate confirmation deletes only those exact bytes. A changed, unresolved or unhandled record stays;
+nothing is resent and no draft is deleted. Validation, holds and receipt matching are unchanged.
+Setup, New Manager, Sub-session and model-sheet
 status text also copies on a tap or through its adjacent **Copy** button. Credential fields and private
 login-renewal forms do not opt into message copying. Native press-and-hold selection remains available.
 These browser-only changes activate with a page reload after merge, no server restart.
@@ -6225,6 +6233,15 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+Phone draft pressure checks: `draft-storage-pressure.test.cjs` covers bounded current/alternate retention,
+legacy original hand-off, index failure, Undo and exact journal snapshots. Browser suites
+`phone-draft-storage-index`, `-mirror`, `-mirror-busy`, `-visible`, `-migration`, `-diagnostics` and `-dismiss`
+run through `run_browser_checks.py --suite NAME`: full-origin reload, X and Restore, newly saved words,
+Refine and 📤, independent mirror recovery, inline failures, bounded Copy and confirmed finished-record deletion.
+`phone-long-dictated-flow` covers the healthy 20 KB multi-chunk flow and its failed-Refine downgrade control.
+The historical `u07-exact` fixtures explicitly seed the pre-retention writer to keep old multi-original
+settlement and foreign-tab cases meaningful; the pressure fixtures exercise the current writer unchanged.
 
 Send-storage checks: `node --test transcription-pane/tests/browser-storage.test.cjs` covers size-only
 diagnostics, byte budgets, one quota retry, desktop reference-index races and both OpenCode prefixes.

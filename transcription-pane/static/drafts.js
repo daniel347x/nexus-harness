@@ -228,7 +228,10 @@
     function applyResult(d, result) {
       if (!result || result.outcome === 'memoryOnly') {
         d.memoryOnly = true;
-        throw new Error('browser storage readback failed');
+        const error = new Error('browser storage readback failed; copy the visible draft before reloading');
+        onStorageError(error, { kind: 'main draft version', draftId: d.id,
+          attemptedBytes: result?.record ? 2 * JSON.stringify(result.record).length : null });
+        throw error;
       }
       d.recordId = result.record.id;
       d.owner = result.record.owner;
@@ -382,6 +385,8 @@
         updatedAt: record.at, alt: altOf(record), mark: meta.mark || null, note: meta.note || '',
         writer: meta.writer || page, recordId: record.id, owner: record.owner, witness: witness || null,
         historyReady: meta.latestTuple === true,
+        loadedWriter: meta.writer || page, loadedAt: record.at,
+        loadedRev: Number.isSafeInteger(meta.facadeRev) ? meta.facadeRev : record.rev,
       };
       const lines = sourceLinesFrom(meta);
       if (lines.length) facade.sourceLines = lines;
@@ -474,7 +479,7 @@
       // Readable drafts remain usable even if bookkeeping cannot be written. Existing own histories can release
       // staging room on reload, but only after the current tuple and the legacy original hand-off are verified.
       for (const d of drafts.values()) retirePast(d);
-      try { persistIndex(); } catch (error) { onStorageError(error); }
+      try { persistIndex(); } catch (error) { onStorageError(error, { kind: 'main draft index', key: INDEX }); }
       return api.active();
     }
 

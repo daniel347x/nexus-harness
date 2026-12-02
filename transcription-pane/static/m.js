@@ -123,7 +123,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
   const composerProblems=new Map();
   let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page,
-    recoverOriginals:handOriginals,onStorageError:error=>composerProblem('Draft recovery: '+error.message,null,'storage')}) : null;
+    recoverOriginals:handOriginals,onStorageError:(error,failure)=>{
+      rememberStorageFailure({kind:'main draft recovery',...failure});
+      composerProblem('Draft recovery: '+error.message,failure?.draftId ?? null,'storage');
+    }}) : null;
   let shownDraft=null, legacyOriginal='';
   // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
   const replySends=new Set(), replySendWaiters=new Set();
@@ -153,14 +156,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
-    if(globalThis.opcBrowserStorage) return opcBrowserStorage.write(localStorage,key,value,keep=>{
-      prunePhoneJournals({all:true,keep});
-      ocApi?.prune?.({all:true,keep});
-    });
     try {
+      if(globalThis.opcBrowserStorage) return opcBrowserStorage.write(localStorage,key,value,keep=>{
+        prunePhoneJournals({all:true,keep});
+        ocApi?.prune?.({all:true,keep});
+      });
       localStorage.setItem(key, value);
       if (read(key) !== value) throw new Error('browser storage readback failed');
     } catch (e) {
+      rememberStorageFailure({kind:'verified browser write',key,attemptedBytes:2*(key.length+value.length)});
+      if (globalThis.opcBrowserStorage) throw e;
       throw new Error('Browser storage is full or unavailable. Copy your draft and Last original somewhere safe; '+
         'do not clear site data while any Send is unresolved. '+e.message);
     }
@@ -207,14 +212,33 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerProblem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One persistent inline composer problem per draft with a storage or operation cause. It only paints existing failures: no hold target timer poll storage confirmation or transport. Routine progress cannot hide a failure; a verified save or successful retry clears its own cause.,
+  //   comment=One persistent inline composer problem per draft with a storage or operation cause and its own compact diagnostic Copy. It only paints existing failures: no hold target timer poll storage confirmation or transport. Routine progress cannot hide a failure; a verified save or successful retry clears its own cause.,
   // ]
   function composerProblem(message,id=drafts ? drafts.activeId() : null,kind='operation') {
-    if (message) composerProblems.set(id,{message:String(message),kind});
+    if (message) composerProblems.set(id,{message:String(message),kind,failure:state.lastStorageFailure || null});
     else if (!kind || composerProblems.get(id)?.kind === kind) composerProblems.delete(id);
     const node=$('composer-problem'); if (!node) return;
     const active=drafts ? drafts.activeId() : null, problem=composerProblems.get(active) || composerProblems.get(null);
-    node.textContent=problem?.message || ''; node.hidden=!problem;
+    const words=node.querySelector('.m-problem-text') || node;
+    words.textContent=problem?.message || ''; node.hidden=!problem;
+  }
+  function rememberStorageFailure(failure) {
+    state.lastStorageFailure={...failure,at:new Date().toISOString()};
+    state.storageFailures=[...(state.storageFailures || []).slice(-7),state.lastStorageFailure];
+  }
+  // @beacon[
+  //   id=opc-pane@phoneFailureDiagnostics,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Copies the retained bounded Finish trace with size-only origin storage numbers and the last eight failed writer identities so a failed mark cannot hide the preceding journal failure. No draft words error payloads credentials or stored values enter this report. Uses the existing report and inline Copy owner with no archive or Send.,
+  // ]
+  function phoneFailureDiagnostics() {
+    const id=drafts ? drafts.activeId() : null, problem=composerProblems.get(id) || composerProblems.get(null);
+    const report=phoneDiagnosticReport(dictation?.diagnostics?.() || [],'');
+    const storage=globalThis.opcBrowserStorage?.measure(localStorage) || {complete:false};
+    return report.text+'\n\nStorage diagnostics (UTF-16 key and value byte estimate; no stored values):\n'+
+      JSON.stringify({problemKind:problem?.kind || null,lastFailedWrite:problem?.failure || state.lastStorageFailure || null,
+        recentFailedWrites:state.storageFailures || [],storage},null,2);
   }
   // @beacon[
   //   id=opc-pane@phoneChangedDraft,
@@ -230,7 +254,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (errors.length) {
       const problem='Draft is visible but not fully saved. Copy it before reloading. '+[...new Set(errors)].join(' ');
       composerProblem(problem,undefined,'storage'); notice(problem,true);
-    } else composerProblem(null,undefined,'storage');
+    } else { composerProblem(null,undefined,'storage'); composerProblem(null,null,'storage'); }
     fitDraft(); renderOlder();
   }
   // @beacon[
@@ -3386,7 +3410,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@renderJournals,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Repaint existing Send holds without changing their rules. Unreadable phone and OpenCode records keep their mounted disclosures and selections by key; Copy produces a small validator-and-state investigation report with message text omitted. Full raw text is a separately labelled local view only. Clipboard feedback stays inline and no copy writes into a draft.,
+  //   comment=Repaint existing Send holds without changing their rules. Set-aside records keep stable disclosures and compact Copy summaries. A fully settled acknowledged handled phone record alone offers deliberate confirmed Dismiss through dismissBadJournal; unresolved records never do. Full raw text remains local only and no display action sends.,
   // ]
   function renderJournals() {
     for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
@@ -3438,14 +3462,49 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       const text=details.querySelector('.m-record-summary'), rawText=details.querySelector('.m-record-raw'), value=raw ?? '';
       if (rawText.value !== value || !text.value) { rawText.value=value; text.value=phoneJournalReport(kind,key,value).text; }
+      let dismiss=details.querySelector('.m-record-dismiss');
+      if (kind === 'phone Send' && dismissibleBadJournal(key,value)) {
+        if (!dismiss) {
+          dismiss=document.createElement('button'); dismiss.type='button'; dismiss.className='m-record-dismiss'; dismiss.textContent='Dismiss';
+          dismiss.title='Delete this finished acknowledged record from this browser; nothing is resent';
+          dismiss.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); dismissBadJournal(key,rawText.value); });
+          details.querySelector('summary').append(dismiss);
+        }
+      } else dismiss?.remove();
     }
     for (const [id,node] of existing) if (!kept.has(id)) node.remove();
+  }
+  function dismissibleBadJournal(key,raw) {
+    try {
+      if (read(key) !== raw) return false;
+      const op=JSON.parse(raw), known=state.journals.get(op.messageUuid);
+      const finished=value=>value?.state === 'settled' && value.receipt?.durable === true &&
+        value.receipt.acknowledged === true && value.handledAck === true;
+      return UUID.test(op.messageUuid) && key === KEYS.send+op.messageUuid && finished(op) && (!known || finished(known));
+    } catch (_) { return false; }
+  }
+  // @beacon[
+  //   id=opc-pane@dismissBadJournal,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Dan may deliberately confirm deletion of one exact set-aside phone record that is settled acknowledged durable and already handled. Rechecks the same bytes and finished state after confirmation; pending uncertain changed unreadable and unhandled records stay. Deletes no draft and invokes no Send or receipt operation.,
+  // ]
+  function dismissBadJournal(key,raw) {
+    if (!dismissibleBadJournal(key,raw) || read(key) !== raw) return;
+    if (!confirm('Dismiss this finished, acknowledged Send record from this browser? Nothing will be resent.')) return;
+    try {
+      if (read(key) !== raw || !dismissibleBadJournal(key,raw)) { renderJournals(); return; }
+      localStorage.removeItem(key);
+      if (read(key) !== null) throw new Error('The finished record could not be removed');
+      const op=JSON.parse(raw);
+      state.badJournals.delete(key); state.journals.delete(op.messageUuid); renderJournals();
+    } catch (error) { composerProblem('Could not dismiss the finished record: '+error.message); notice(error.message,true); }
   }
   // @beacon[
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches durable host UUID/generation/original/submitted evidence after reading this UUID's current stored disposition, including another tab's checked release. Only ACK or safe queued steer clears the unchanged same-Manager draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft; a draft whose words changed after Send stays visible and is not described as cleared, the same rule as the OpenCode receipt. Released late evidence stays without clearing. Routine acceptance/queued/delivered-with-clear remains quiet. The host's withheld or uncertain answer reads not delivered or may not have reached the Manager, as an error; never resent, the hold kept.,
+  //   comment=Matches durable host identity UUID original and submitted evidence with the current stored disposition. Exact ACK and safe queued steer keep their existing draft-clear rules; edits and released late evidence stay. A successfully recorded ACK also clears its draft's inline problem. Withheld or uncertain replies retain the existing hold and never resend.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.
@@ -3495,6 +3554,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         } else { op.note+=' Stored draft differs; text retained.'; routine=false; }
       } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
       op.handledAck=true; saveJournal(op);
+      composerProblem(null,op.witness?.draftId ?? null,null);
     }
     if (op.target.executionId === state.selected) notice(op.note,!!undelivered,'status',routine);
     renderJournals();
@@ -3667,7 +3727,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenCodeSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. Return stops or unconfirmed delivery to Reply, leaving checked release, receipts and draft clearing with their existing owners.,
+  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. Existing catch reasons also paint the inline problem; checked release receipts draft clearing and dispatch remain unchanged.,
   // ]
   async function openCodeSend(id=drafts ? drafts.activeId() : null, origin=null, replyCurrent=null) {
     const original=draftText(id) ?? '', submitted=original.trim();
@@ -3721,6 +3781,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
       if (result.releasedAt) return; // The journal retained late evidence; no old page/draft progress owns the UI now.
       phoneApplyOcReceipt(result);
+      if (ocApi.acknowledged(result)) composerProblem(null,id,null);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
       if (result.notSent) return { reason: result.notSent.reason };
       if (['failed','conflict','uncertain'].includes(result.receipt?.state) || !result.receipt && result.phase === 'uncertain')
@@ -3731,6 +3792,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (record?.releasedAt || state.sending !== flight) return;
       if (!posted) drafts?.mark(id,'failed',note);
       notice(draftWho(id)+note+' · draft kept',true);
+      composerProblem(note+' · draft kept',id);
       return { reason: e.message, uncertain: posted };
       if (!posted && e.outcome === 'changedBinding') await resync(e.message);
     } finally { if (state.sending === flight) state.sending=false; wakeSendWaiters(); renderState(); renderJournals(); }
@@ -6685,9 +6747,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Restore phone drafts journals and controls. Loaded own histories recover through the existing originals holder before retirement; a newer witnessed same-draft mirror recovers failed version writes. An index failure leaves the strip usable and reports inline. Dictated target binding and existing selection conversation gestures and view owners stay unchanged.,
+  //   comment=Restore phone drafts journals and controls and mount the failure-local diagnostic Copy. Loaded own histories recover through the existing originals holder before retirement. A newer same-draft mirror is compared with the loaded snapshot before any stopped-mark repair can change its writer. An index failure leaves the strip usable and reports inline; existing target binding selection gestures and view owners stay unchanged.,
   // ]
   async function phoneStart() {
+    const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
+    if (problemCopy && $('composer-problem')) {
+      problemCopy.element.querySelector('button').textContent='Copy diagnostics';
+      $('composer-problem').querySelector('.m-problem-copy')?.append(document.createTextNode(' '),problemCopy.element);
+    }
     $('draft').addEventListener('compositionstart',()=>{ state.draftComposing=true; });
     $('draft').addEventListener('compositionend',()=>{ state.draftComposing=false; });
     try {
@@ -6712,7 +6779,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const d=drafts.load($('draft').value); shownDraft=d.id;
         const mirror=state.bootMirror;
         if (mirror?.draftId === d.id && typeof mirror.text === 'string' && mirror.text !== d.text &&
-            mirror.writer === d.writer && Number.isFinite(mirror.updatedAt) && mirror.updatedAt > d.updatedAt) {
+            mirror.writer === d.loadedWriter && Number.isFinite(mirror.updatedAt) &&
+            (mirror.updatedAt > d.loadedAt || mirror.updatedAt === d.loadedAt && mirror.draftRev > d.loadedRev)) {
           try { drafts.setText(d.id,mirror.text); }
           catch (error) { composerProblem('Recovered draft is visible but not saved: '+error.message,d.id,'storage'); }
         }

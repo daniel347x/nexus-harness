@@ -17,8 +17,9 @@
       check('Leg 7: an index failure does not hide the recovered draft pill',
         !!f.api.drafts()&&!node('drafts').hidden&&node('draft').value==='These complete words already have a durable version.');
       check('Leg 7: the index failure is visible on the composer',!node('composer-problem')?.hidden&&/storage|Index/i.test(node('composer-problem')?.textContent));
-    } else if(which==='mirror'){
+    } else if(which==='mirror'||which==='mirror-busy'){
       type('The older saved draft.');
+      if(which==='mirror-busy')f.api.drafts().mark(f.api.drafts().activeId(),'refining');
       await sleep(10);f.failVersions=true;
       const words='The complete newer words survive even when the immutable draft write cannot fit. '.repeat(20);
       type(words);
@@ -26,7 +27,7 @@
         JSON.parse(f.storage.get('pane_m_v1:draft')).text===words);
       check('Leg 7: a persistence failure stays visibly on the composer',!node('composer-problem')?.hidden&&/not.*saved/i.test(node('composer-problem')?.textContent));
       f.failVersions=false;await reload();
-      check('Leg 7: reload recovers a newer same-draft mirror rather than the stale saved version',node('draft').value===words&&!!f.api.drafts());
+      check('Leg 7: reload recovers a newer same-draft mirror rather than the stale saved version'+(which==='mirror-busy'?' after a stopped Refine repair':''),node('draft').value===words&&!!f.api.drafts());
     } else if(which==='visible'){
       type('A complete message that cannot be journaled.');
       f.quota=1;const before=f.sends.length;await f.api.send();
@@ -47,7 +48,7 @@
     } else if(which==='dismiss'){
       const key=f.badKeys[1],raw=f.storage.get(key),settled={...JSON.parse(raw),state:'settled',handledAck:true,
         receipt:{durable:true,acknowledged:true,status:'acknowledged'}};
-      const eligible=JSON.stringify(settled);f.storage.set(key,eligible);await f.api.loadManagers();
+      const eligible=JSON.stringify(settled);f.storage.set(key,eligible);await reload();
       const button=()=>[...node('unreadable').querySelectorAll('.m-record-dismiss')][0];
       check('Leg 7: only a settled acknowledged handled set-aside record offers Dismiss',button()?.textContent==='Dismiss'&&
         node('unreadable').querySelectorAll('.m-record-dismiss').length===1);

@@ -77,6 +77,8 @@ SUITES += ('phone-long-dictated-flow',)
 FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
                         for case in ('diagnostics', 'dismiss')})
 SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
+FIXTURE_ALIASES['phone-draft-storage-mirror-busy'] = 'phone-draft-storage.html?case=mirror-busy'
+SUITES += ('phone-draft-storage-mirror-busy',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)
@@ -98,6 +100,7 @@ CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-vie
 CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))
 CDP_SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
+CDP_SUITES += ('phone-draft-storage-mirror-busy',)
 CDP_SUITES += ('rounds-tags', 'rounds-list')
 CDP_SUITES += ('view-tags',)
 CDP_SUITES += ('u25-p55-piece-check',)
