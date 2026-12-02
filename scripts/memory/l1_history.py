@@ -1,0 +1,341 @@
+"""Dan's dated words from read-only History, with the same filter on live turns.
+
+ingest(args, cfg) -> counts dictionary; args.store is the already opened Index.
+live_turns(index, hours=6) -> transient document dictionaries with chunks/edges.
+classify_turn returns Verdict(kind, reason, text, replies_to). A reply wrapper
+without User says is kept, but reason reply:unsure makes every paragraph unsure.
+"""
+from __future__ import annotations
+
+import collections
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
+from usage_db_turns import RECOVERY_RX
+from memory import chunking, edges
+from memory.store import digest, get_meta, set_meta, delete_doc
+
+NY = ZoneInfo("America/New_York")
+
+# Each pattern is start-anchored after optional whitespace. Keep the sender here.
+SCRIPTED_HEADS = (
+    ("opener", re.compile(r"Greetings! Please `?node\.read")),  # Manager opener, manager launch prompt
+    ("watch", re.compile(r"WATCH COVERAGE NOTICE")),  # scripts/engine/seats/health.py
+    ("runon", re.compile(r"RUN-ON TAP (?:DETECTION|TEST)")),  # plugins/run-on safeguard
+    ("upgrade", re.compile(r"UPGRADE WATCH:")),  # scripts/oc_upgrade_watch.py
+    ("account", re.compile(r"AUTOMATED ACCOUNT SWITCH (?:COMPLETE|FAILED)")),  # observer_recovery.py
+    ("strip", re.compile(r"Thumb strip diagnostics")),  # transcription-pane/static/m.js
+    ("notice", re.compile(r"(?:<task-notification>|<subagent sessionID=)")),  # Claude / OpenCode notices
+    ("interrupt", re.compile(r"\[Request interrupted by user")),  # Claude Code
+    ("recovery", RECOVERY_RX),  # usage_db_turns.py, native host recovery continue
+    ("headsup", re.compile(r"Heads-up from \d{3}")),  # Manager's sub-session note
+    ("batch", re.compile(r"(?:(?:📦 Batch|⚡ Urgent) B\d{4}|📥\d+ · )")),  # oc_inbox_agent.py
+    ("halt", re.compile(r"(?:MESSAGE FOR DAN|RTM question · halt)")),  # program halt messages
+    ("desk", re.compile(r"Desk-\d{3,} (?:writes|asks|rules)\b")),  # oc_desk.py, before SENDER_PATTERN gains Desk
+)
+REPLY = re.compile(r"^\*\*↩ REPLY TO AN EARLIER (?:MESSAGE|TOOL CALL)\.\*\*")
+ADDS = re.compile(re.escape(ADDS_LABEL).replace(re.escape("{nnn}"), r"\S+"))
+TERMINAL = re.compile(r'^\s*(?:\$ |daniel347x@|Traceback|  File "|[A-Za-z]+Error:|\d{2}:\d{2}:\d{2}\b)')
+FIRST_PERSON = re.compile(r"\b(?:I|I'm|I'll|I've|me|my|we|let's|you)\b", re.I)
+
+
+@dataclass
+class Verdict:
+    kind: str
+    reason: str
+    text: str
+    replies_to: str | None = None
+
+
+# @beacon[
+#   id=opc-memory@classify_turn,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Classifies one History user turn as Dan, relayed or dropped by the eight ordered rules; strips relay additions and reply wrappers without promoting agent text.,
+# ]
+def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
+    """The first matching rule decides. prev_assistant_text is context, never evidence."""
+    text = str(turn.get("text") or "").strip()
+    if turn.get("role") != "user":
+        return Verdict("drop", "role", "")
+    origin = turn.get("origin")
+    if isinstance(origin, dict):
+        origin = origin.get("kind")
+    if origin in ("task-notification", "synthetic", "relay", "interrupt"):
+        return Verdict("drop", f"origin:{origin}", "")
+    if not text:
+        return Verdict("drop", "empty", "")
+    head = LABEL_HEAD.match(text)
+    if head:
+        if head.group("dan"):
+            body = text[head.end():]
+            tail = LABEL_TAIL.search(body)
+            if tail:
+                body = body[:tail.start()]
+            addition = ADDS.search(body)
+            if addition:
+                body = body[:addition.start()]
+            return Verdict("relayed", "label:dan", body.strip())
+        return Verdict("drop", "label:" + head.group("sender"), "")
+    tail = LABEL_TAIL.search(text)
+    if tail and tail.group("from"):
+        return Verdict("drop", "tail:from", "")
+    for name, pattern in SCRIPTED_HEADS:
+        if pattern.match(text):
+            return Verdict("drop", "head:" + name, "")
+    if REPLY.match(text):
+        target = re.search(r"Turn id:\s*`([^`]+)`", text)
+        says = re.search(r"(?m)^\*\*User says:\*\*[ \t]*", text)
+        return Verdict("dan", "reply" if says else "reply:unsure",
+                       text[says.end():].strip() if says else text,
+                       target.group(1) if target else None)
+    return Verdict("dan", "default", text)
+
+
+def paragraph_class(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if re.match(r"^\s*(?:```|~~~|>)", text):
+        return "pasted"
+    try:
+        value = json.loads(text)
+        if isinstance(value, (dict, list)):
+            return "pasted"
+    except ValueError:
+        pass
+    if LABEL_HEAD.match(text.lstrip()) or re.search(r"\(from .+?, not Dan", text):
+        return "pasted"
+    if lines and sum(bool(TERMINAL.match(line)) for line in lines) * 2 >= len(lines):
+        return "pasted"
+    if sum(line.lstrip().startswith("|") for line in lines) >= 2:
+        return "unsure"
+    if len(re.findall(r"\[ap:[A-Z0-9]{4,8}\]", text)) >= 3 and not FIRST_PERSON.search(text):
+        return "unsure"
+    return "said"
+
+
+def make_doc(session: dict, turn: dict, previous: dict | None = None) -> dict | None:
+    """Build the same labelled page for archive and live reads."""
+    previous = previous or {}
+    verdict = classify_turn(turn, previous.get("text", ""))
+    if verdict.kind == "drop":
+        return None
+    key = f"h:{session['key']}#{turn.get('id') or 's' + str(turn['seq'])}"
+    text, stamp_edges = edges.cut_stamps(verdict.text, key, 1)
+    ts = int(turn.get("ts") or session.get("created_at") or 0)
+    name = session.get("chosen_name") or session.get("title") or session.get("id")
+    opening = f"Dan, {name}, {datetime.fromtimestamp(ts / 1000, NY):%Y-%m-%d %H:%M %Z}, answering the Manager:"
+    cls = "relayed" if verdict.kind == "relayed" else "unsure" if verdict.reason == "reply:unsure" else None
+    paragraphs = chunking.paragraphs(text, classify=(lambda _: cls) if cls else paragraph_class,
+                                     default_class=cls or "said")
+    chunks = [{"text": opening, "class": "context", "retrievable": 0},
+              {"text": previous.get("text", "")[-2400:], "class": "context", "retrievable": 0}, *paragraphs]
+    for seq, chunk in enumerate(chunks):
+        chunk["seq"] = seq
+    target = verdict.replies_to
+    if target and not target.startswith("h:"):
+        target = f"h:{session['key']}#{target}"
+    if not target and previous:
+        target = f"h:{session['key']}#{previous.get('id') or 's' + str(previous.get('seq', 0))}"
+    linked = stamp_edges + edges.replies_to(key, target)
+    for chunk in chunks[2:]:
+        ref = f"{key}¶{chunk['seq']}"
+        linked += edges.mentions(chunk["text"], ref, 1, ts)
+        linked += edges.fate_edges(chunk["text"], ref, 1, ts)
+    heading = re.search(r"(?m)^#{1,6}\s+(.+)", text)
+    meta = {"verdict": verdict.kind, "origin": turn.get("origin"), "history_key": session["key"],
+            "turn_seq": turn["seq"]}
+    fingerprint = json.dumps({"text": text, "chunks": chunks, "meta": meta, "ts": ts},
+                             ensure_ascii=False, sort_keys=True)
+    return {"key": key, "level": 1, "author": "dan", "kind": "turn", "session": name,
+            "event_ts": ts, "title": heading.group(1) if heading else None,
+            "meta_json": meta, "content_sha": digest(fingerprint),
+            "page_sha": digest("\n\n".join(c["text"] for c in chunks)),
+            "chunks": chunks, "edges": linked}
+
+
+def excluded_source(session: dict) -> bool:
+    source = session.get("source_json") or {}
+    if isinstance(source, str):
+        source = json.loads(source)
+    return (source.get("labels") or {}).get("kind") in ("desk", "proxy", "claim-writer")
+
+
+def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> list[dict]:
+    """One read-only pass; close History before decompression, filtering or index writes."""
+    if archive_path is None:
+        from oc_history_settings import load
+        archive_path = load().archive_path
+    body_columns = ", b.codec, b.body" if bodies else ""
+    join = " JOIN bodies b ON b.key=s.key" if bodies else ""
+    for attempt in range(4):
+        try:
+            db = sqlite3.connect(f"file:{Path(archive_path).expanduser()}?mode=ro", uri=True, timeout=1)
+            try:
+                db.row_factory = sqlite3.Row
+                rows = db.execute(f"""SELECT s.*{body_columns} FROM sessions s{join}
+                    WHERE lower(s.role)='manager' AND s.archived_at>? ORDER BY s.archived_at,s.key""",
+                                  (after,)).fetchall()
+                return [dict(row) for row in rows if not excluded_source(dict(row))]
+            finally:
+                db.close()
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() or attempt == 3:
+                raise
+            time.sleep(1)
+    return []
+
+
+def decode_turns(row: dict) -> list[dict]:
+    body = row["body"]
+    raw = zlib.decompress(body) if "zlib" in row.get("codec", "zlib") else body
+    return json.loads(raw)
+
+
+def documents(session: dict, turns: list[dict]):
+    previous = None
+    for turn in turns:
+        if turn.get("role") == "assistant":
+            previous = turn
+        elif turn.get("role") == "user":
+            doc = make_doc(session, turn, previous)
+            if doc:
+                yield doc
+
+
+def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
+    """Incremental archive ingest. Live turns are observed but never written here."""
+    db = args.store
+    after = 0 if getattr(args, "full", False) else int(get_meta(db, "l1_archived_at", 0))
+    sessions = history_rows(after=after, archive_path=archive_path) if sessions is None else sessions
+    counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {}}
+    reasons = collections.Counter()
+    watermark = after
+    for session in sessions:
+        turns = session.get("turns") if "turns" in session else decode_turns(session)
+        counts["sessions"] += 1
+        expected = set()
+        for turn in turns:
+            if turn.get("role") == "user":
+                counts["user_turns"] += 1
+                verdict = classify_turn(turn)
+                if verdict.kind == "drop":
+                    reasons[verdict.reason] += 1
+        for doc in documents(session, turns):
+            expected.add(doc["key"])
+            counts["kept"] += 1
+            counts["chunks"] += len(doc["chunks"])
+            counts["changed"] += db.upsert_doc(doc, doc["chunks"], doc["edges"])
+        # A corrected filter must remove a turn that a previous version kept.
+        prefix = f"h:{session['key']}#"
+        for row in db.execute("SELECT key FROM docs WHERE level=1 AND substr(key,1,?)=?",
+                              (len(prefix), prefix)).fetchall():
+            if row[0] not in expected:
+                delete_doc(db, row[0])
+        watermark = max(watermark, int(session.get("archived_at") or 0))
+        db.commit()
+    edges.copy_of(db)
+    counts["dropped"] = dict(reasons)
+    set_meta(db, "l1_archived_at", watermark)
+    set_meta(db, "last_l1_ingest", json.dumps(counts))
+    db.commit()
+    live_turns(db, hours=cfg.get("live_read_hours", 6))
+    return counts
+
+
+# @beacon[
+#   id=opc-memory@live_turns,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Reads recent Manager transcripts through History's reducer after an observer host role check, returning only unindexed filtered turns as transient pages; an unavailable host only disables the live footer.,
+# ]
+def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None) -> list[dict]:
+    """Read live Manager words without writing them; injectable external seams for tests."""
+    now_ms = now_ms or int(time.time() * 1000)
+    result, names, mtimes = [], set(), []
+    try:
+        if sessions is None:
+            sessions = history_rows(bodies=False)
+        from oc_claude_view import PROJECTS
+        root = Path(projects or PROJECTS)
+        candidates = []
+        folders = set()
+        for session in sessions:
+            source = session.get("source_json") or {}
+            source = json.loads(source) if isinstance(source, str) else source
+            cwd = session.get("cwd") or source.get("cwd")
+            if cwd:
+                folders.add(root / re.sub(r"[^A-Za-z0-9]", "-", cwd))
+        for folder in folders:
+            for path in folder.glob("*.jsonl"):
+                if path.stat().st_mtime * 1000 >= now_ms - hours * 3600000:
+                    candidates.append(path)
+        if candidates and host is None:
+            from oc_backend import connect
+            host = connect(require_seats=False, wait=False)
+        if reducer is None:
+            from oc_history import reduce_claude
+            reducer = reduce_claude
+        by_id = {s.get("id"): s for s in sessions}
+        for path in candidates:
+            eid = "cc-" + path.stem
+            record = host.call("state", execution_id=eid, wait=False)
+            if str(record.get("role", "")).lower() != "manager" or excluded_source({"source_json": record}):
+                continue
+            session = by_id.get(eid, {"key": "claude:" + eid, "id": eid,
+                                     "chosen_name": record.get("chosen_name") or record.get("title")})
+            for doc in documents(session, reducer(path).turns):
+                if db.execute("SELECT 1 FROM docs WHERE key=?", (doc["key"],)).fetchone() is None:
+                    doc["live"] = True
+                    result.append(doc)
+                    names.add(doc["session"])
+                    mtimes.append(path.stat().st_mtime)
+        db.live_info = {"on": True, "turns": len(result), "sessions": sorted(n for n in names if n),
+                        "age_seconds": round(now_ms / 1000 - max(mtimes), 1) if mtimes else 0}
+    except Exception as error:
+        # The observer is best effort; a failed live source never stops keyword search.
+        db.live_info = {"on": False, "reason": f"{type(error).__name__}: {str(error)[:180]}"}
+    return result
+
+
+def day_check(day: str, *, sessions=None, archive_path=None) -> dict:
+    """Real-day fixture report; no source writes and no index changes."""
+    sessions = history_rows(archive_path=archive_path) if sessions is None else sessions
+    dropped, heads, failures = collections.Counter(), [], []
+    total = kept = 0
+    unsafe = re.compile(r"^\S+(?: -?\d+)?(?: of \[ap:\w+\])? (?:writes|asks|rules)\b")
+    for session in sessions:
+        turns = session.get("turns") if "turns" in session else decode_turns(session)
+        previous = None
+        for turn in turns:
+            if turn.get("role") == "assistant":
+                previous = turn
+                continue
+            if turn.get("role") != "user" or datetime.fromtimestamp(
+                    (turn.get("ts") or 0) / 1000, NY).date().isoformat() != day:
+                continue
+            total += 1
+            verdict = classify_turn(turn)
+            if verdict.kind == "drop":
+                dropped[verdict.reason] += 1
+                continue
+            kept += 1
+            heads.append(f"{session.get('chosen_name')} · {turn.get('id') or turn['seq']} · "
+                         f"{verdict.kind} · {' '.join(verdict.text.split())[:100]}")
+            doc = make_doc(session, turn, previous)
+            for c in doc["chunks"]:
+                if c["class"] == "said" and ("not Dan" in c["text"] or "Question from" in c["text"]
+                                             or unsafe.match(c["text"])):
+                    failures.append(f"{doc['key']}¶{c['seq']} · {c['text'][:160]}")
+    return {"day": day, "user_turns": total, "kept": kept, "dropped": dict(dropped),
+            "heads": heads, "failures": failures, "passed": not failures}

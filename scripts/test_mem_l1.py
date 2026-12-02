@@ -1,0 +1,137 @@
+from types import SimpleNamespace
+import json
+import zlib
+
+import pytest
+
+from memory import edges, l1_history as l1, store
+
+SESSION = {"key": "claude:cc-fixture", "id": "cc-fixture", "chosen_name": "Manager-Session-351",
+           "created_at": 1000, "archived_at": 10000}
+
+
+@pytest.mark.parametrize("text", [
+    "Greetings! Please `node.read` the page", "Greetings! Please node.read the page",
+    "WATCH COVERAGE NOTICE: no watch", "RUN-ON TAP DETECTION", "RUN-ON TAP TEST",
+    "UPGRADE WATCH: new version", "AUTOMATED ACCOUNT SWITCH COMPLETE", "AUTOMATED ACCOUNT SWITCH FAILED",
+    "Thumb strip diagnostics are here", "<task-notification>done", "<subagent sessionID=x>",
+    "[Request interrupted by user]", "continue", "Heads-up from 351",
+    "📦 Batch B0231", "⚡ Urgent B0232", "📥25 · question",
+    "MESSAGE FOR DAN", "RTM question · halt",
+    "Inbox-048 writes: a batch", "Conductor -012 of [ap:FEJ9TL] writes: a question",
+    "Seat allocator writes: a notice", "Engine check writes: a check (from Engine check, not Dan)",
+    "Desk-014 rules, under [ap:P]: a ruling", "Manager-Session-351 writes: a steer",
+])
+def test_script_heads_and_labels_drop(text):
+    assert l1.classify_turn({"role": "user", "text": text}).kind == "drop"
+
+
+@pytest.mark.parametrize("origin", ["task-notification", "synthetic", "relay", "interrupt"])
+def test_origins_drop_before_relay(origin):
+    v = l1.classify_turn({"role": "user", "origin": origin, "text": "Dan rules: these are relayed words"})
+    assert v.kind == "drop" and v.reason == "origin:" + origin
+
+
+def test_relay_strips_tail_and_managers_addition():
+    v = l1.classify_turn({"role": "user", "text": 'Dan rules: "Just bring the whole thing live."\n\n'
+        "Manager-Session-351 adds (its reading, not Dan's): An agent's opinion.\n"
+        "(relayed by Manager-Session-351)"})
+    assert v.kind == "relayed" and v.text == '"Just bring the whole thing live."'
+
+
+def test_reply_wrapper_and_unsure():
+    text = '**↩ REPLY TO AN EARLIER MESSAGE.**\nTurn id: `msg-42`\nIt began: “not his words”\n\n'
+    v = l1.classify_turn({"role": "user", "text": text + "**User says:**\nDo it now, please."})
+    assert (v.kind, v.text, v.replies_to) == ("dan", "Do it now, please.", "msg-42")
+    doc = l1.make_doc(SESSION, {"seq": 4, "role": "user", "text": text, "ts": 1000})
+    assert all(c["class"] == "unsure" for c in doc["chunks"][2:])
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("```python\nprint('hello')\n```", "pasted"), ("> an agent wrote these words", "pasted"),
+    ('{"an": "object"}', "pasted"), ("[1, 2, 3]", "pasted"),
+    ("Manager-Session-351 writes: a copied message", "pasted"),
+    ("Copied text (from Engine check, not Dan)", "pasted"),
+    ("$ echo hello\n$ echo world", "pasted"), ("Traceback\nValueError: bad input", "pasted"),
+    ("| a | b |\n| c | d |", "unsure"), ("[ap:AAAA] [ap:BBBB] [ap:CCCC]", "unsure"),
+    ("I want [ap:AAAA] [ap:BBBB] [ap:CCCC] done.", "said"),
+    ("No shadow. Just bring it live.", "said"),
+])
+def test_paragraph_classes(text, expected):
+    assert l1.paragraph_class(text) == expected
+
+
+def test_stamps_and_context_and_edges(tmp_path):
+    text = ("I confirm DR-20261202-014 for [ap:31RYU5].\n\n"
+            "[desk:DR-20261202-014] Agent text is never his words. [/desk:DR-20261202-014]\n\n"
+            "And carry on with the job.")
+    doc = l1.make_doc(SESSION, {"id": "turn-id", "seq": 2, "role": "user", "text": text, "ts": 2000},
+                      {"id": "assistant-id", "seq": 1, "text": "the Manager's prior words"})
+    assert doc["key"] == "h:claude:cc-fixture#turn-id"
+    assert [c["retrievable"] for c in doc["chunks"][:2]] == [0, 0]
+    assert "Agent text" not in "\n".join(c["text"] for c in doc["chunks"])
+    assert any(e["rel"] == "appears_in" for e in doc["edges"])
+    assert any(e["rel"] == "confirms" for e in doc["edges"])
+    assert any(e["rel"] == "replies_to" and e["dst"].endswith("#assistant-id") for e in doc["edges"])
+
+
+def test_missing_stamp_close_stops_at_paragraph_end():
+    text, es = edges.cut_stamps("Before [desk:DR-20261202-001] copied text\n\nAfter.", "wf:page", 3)
+    assert text == "Before \n\nAfter." and es[0]["rel"] == "appears_in"
+
+
+def test_ingest_fakes_and_removes_newly_dropped_turn(tmp_path, monkeypatch):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    session = {**SESSION, "turns": [{"seq": 0, "id": "id", "role": "user", "ts": 2000,
+                                   "text": "These are his original words."}]}
+    args = SimpleNamespace(store=db, full=True)
+    result = l1.ingest(args, {}, sessions=[session])
+    assert result["kept"] == 1
+    assert db.execute("SELECT count(*) FROM fts_l1").fetchone()[0] == 1
+    session["turns"][0]["text"] = "WATCH COVERAGE NOTICE"
+    l1.ingest(args, {}, sessions=[session])
+    assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
+    db.close()
+
+
+def test_history_reader_is_read_only_and_excludes_workers(tmp_path):
+    import sqlite3
+    path = tmp_path / "history.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""CREATE TABLE sessions(key TEXT, role TEXT, archived_at INTEGER, source_json TEXT);
+        CREATE TABLE bodies(key TEXT, codec TEXT, body BLOB);""")
+    for key, role, source in [("a", "Manager", {}), ("b", "manager", {"labels": {"kind": "proxy"}}),
+                              ("c", "worker", {})]:
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (key, role, 5, json.dumps(source)))
+        db.execute("INSERT INTO bodies VALUES(?,?,?)", (key, "zlib", zlib.compress(b"[]")))
+    db.commit()
+    before = path.read_bytes()
+    rows = l1.history_rows(archive_path=path)
+    assert [r["key"] for r in rows] == ["a"] and l1.decode_turns(rows[0]) == []
+    assert path.read_bytes() == before
+    db.close()
+
+
+def test_live_reducer_host_role_and_transient_only(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    cwd = "/some_dir/manager-sessions"
+    folder = tmp_path / "-some-dir-manager-sessions"
+    folder.mkdir()
+    (folder / "fixture.jsonl").write_text("{}\n")
+    session = {**SESSION, "cwd": cwd}
+    class Host:
+        def call(self, method, **kwargs):
+            assert method == "state" and kwargs["wait"] is False
+            return {"role": "Manager"}
+    docs = l1.live_turns(db, sessions=[session], host=Host(), projects=tmp_path,
+                         reducer=lambda p: SimpleNamespace(turns=[
+                             {"seq": 0, "id": "fresh", "role": "user", "text": "These fresh words are mine."}]))
+    assert len(docs) == 1 and docs[0]["live"] and db.live_info["on"]
+    assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
+    class Unavailable:
+        def call(self, *a, **kw):
+            raise RuntimeError("host unavailable")
+    assert l1.live_turns(db, sessions=[session], host=Unavailable(), projects=tmp_path) == []
+    assert not db.live_info["on"] and "host unavailable" in db.live_info["reason"]
+    db.close()

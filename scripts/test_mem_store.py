@@ -51,6 +51,11 @@ def test_rollback_preserves_document(tmp_path):
     with pytest.raises(KeyError):
         db.upsert_doc(d, [{"class": "said"}])
     assert db.doc_text(d["key"]) == chunks[1]["text"]
+    import sqlite3
+    with pytest.raises(sqlite3.IntegrityError):
+        db.upsert_doc({**d, "level": 7}, [{"text": "Invalid replacement.", "class": "said"}])
+    assert db.doc_text(d["key"]) == chunks[1]["text"]
+    assert db.execute("SELECT rowid FROM fts_l1 WHERE fts_l1 MATCH 'original'").fetchall()
     db.close()
 
 
