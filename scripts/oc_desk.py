@@ -21,6 +21,7 @@ import shlex
 import subprocess
 import sys
 import time
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -692,7 +693,7 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
         view, answers = proxy_answers("\n\n".join(buf), round_, index, fresh_days=cfg.get("fresh_days", 30))
         base = path / "rounds" / f"round-{round_['round']}"
         base.with_suffix(".answers.txt").write_text(view + "\n", encoding="utf-8")
-        run["proxy_answers"] = {"round": round_["round"], "answers": answers}
+        run["proxy_round_completed"] = round_["round"]
         write_json(path / "run.json", run)
         if args.json:
             emit({"round": round_["round"], "answers": answers, "view": view}, args)
@@ -771,10 +772,10 @@ def main(argv=None):
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "mode": cmd_mode}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
-    except (ValueError, KeyError, TypeError) as error:
+    except (ValueError, KeyError, TypeError, yaml.YAMLError, FileNotFoundError) as error:
         print("BAD INPUT: " + str(error), file=sys.stderr)
         return 2
-    except (OSError, RuntimeError) as error:
+    except Exception as error:
         print("FAILED: " + str(error), file=sys.stderr)
         return 1
 
