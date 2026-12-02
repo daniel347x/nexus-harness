@@ -1025,7 +1025,7 @@
   //   id=opc-rounds@markAllRead,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=The shared desktop/phone Mark all read command captures currently known unread keys in the one marks client. Its Undo is an inline control beside the command's own button in the rounds surface for ten seconds (armUndoRow; no floating toast), closing over the owner-bound receipt and restoring previous bool/null values even from another conversation; the surface stays open so it is in reach. Partial and uncertain completions retain Undo and are labelled honestly; this is not outline-through-boundary discovery.,
+  //   comment=The phone's known-keys Mark all read command: it captures the unread keys the ledger already knows in the one marks client. Its Undo is an inline control beside the command's own button in the rounds sheet for ten seconds (armUndoRow; no floating toast), closing over the owner-bound receipt and restoring previous bool/null values even from another conversation; the sheet stays open so it is in reach. Partial and uncertain completions retain Undo and are labelled honestly. It is not outline-through-boundary discovery; the desktop's Mark all read is the rounds coordinator's boundary operation (conversation-rounds.js markAllRead).,
   // ]
   async function markAllRead(doc, rounds, reads, tracker, button = null) {
     const keys = (rounds?.rounds || []).filter(entry => entry.read === false && entry.info.readKey).map(entry => entry.info.readKey);

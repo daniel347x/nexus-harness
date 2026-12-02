@@ -6111,7 +6111,7 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=Opens the one desktop Rounds list in either host, aiming at the earliest unread else reading place else newest. The notes pill instead turns on the star filter and aims at the first listed note. Both aim until touched. Only the pop-up focuses the placed row or closes on Escape or an outside press; the docked pane never steals focus.,
+    //   comment=Opens the one desktop Rounds list in either host, aiming at the earliest unread else reading place else newest. The notes pill instead turns on the star filter and aims at the first listed note. Both aim until touched. The outline starts here and nothing in the head waits for it: Mark all read and Play unread act from the tap. Only the pop-up focuses the placed row or closes on Escape or an outside press; the docked pane never steals focus.,
     // ]
     function roundsPanel(open,back=false,reopen=false,firstNote=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || !open && state.roundsDocked || open===!!state.roundsShown && !reopen)return;
