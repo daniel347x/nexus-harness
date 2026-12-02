@@ -1,7 +1,8 @@
 /* The one Rounds owner of a conversation view (C6 → C5): its membership is the model's resident rows as round items from
    their C2 facts, its reads the round-reads store the conversation watches, its ledger the shared engine's. The desktop
-   viewer and both Programs shells feed it, and nothing else does. Mark all read captures the tap boundary and writes
-   through the existing round-reads client, with receipt-based late Undo; no DOM, timer, storage or request of its own. */
+    viewer and both Programs shells feed it, and nothing else does. Mark all read captures the tap boundary and writes
+    through the existing round-reads client, with truthful discovery status and receipt-based late Undo until submitted
+    writes settle; no DOM, timer, storage or request of its own. */
 (function (root) {
   'use strict';
   // The row projection, read lazily: the browser's loaded conversation-row.js, else the module beside this file.
@@ -27,7 +28,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, captured receipts restored even after leaving, Undo offered until submitted writes settle and through its final close window); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
+  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, completion retained once discovery finishes even after leaving, captured receipts restored and Undo offered until submitted writes settle and through its final close window); desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -275,7 +276,7 @@
         boundary: ' · the newest round you saw is gone; tap again for the rest',
       };
       const text = 'Marked ' + op.marked + ' read' +
-        (op.status === 'running' ? ' · finding older rounds…' : endings[op.reason] || '') +
+        (op.status === 'running' ? state.discovered ? '' : ' · finding older rounds…' : endings[op.reason] || '') +
         (op.uncertain ? ' (completion uncertain)' : '');
       // Leaving or outline failure stops discovery, not writes already submitted to the marks client's lane.
       const settled = op.status !== 'running' && !op.chunks.some(chunk => chunk.state === 'inFlight');
@@ -288,11 +289,22 @@
     }
     function advance(op, settling = false) {
       const state = operationState.get(op), inFlight = op.chunks.some(chunk => chunk.state === 'inFlight');
-      const was = op.status;
+      const was = op.status, discovered = state.discovered;
       if (op.status === 'running') {
         const key = descriptor()?.key.join('|'), store = key === op.key ? reads() : null;
         const o = key === op.key ? outline() : null;
-        if (key !== op.key || store && store.session() !== op.witness.sessionKey) {
+        // Discovery can finish before the submitted writes. Remember that fact while this conversation is watched:
+        // later leaving, outline failure or boundary removal cannot make already complete discovery partial.
+        if (!state.discovered && key === op.key && (!store || store.session() === op.witness.sessionKey) &&
+          o?.state === 'completeThrough' && lastLedgerKey === op.key && lastLedger &&
+          (typeof op.witness.boundaryReadTime === 'number' ||
+            lastLedger.rounds.some(entry => entry.info.readKey === op.witness.boundaryReadKey)) &&
+          !discoveryKeys(op, lastLedger).length) state.discovered = true;
+        if (state.discovered) {
+          if (!inFlight) {
+            op.status = op.rejected ? 'stopped' : 'done'; op.reason = op.rejected ? 'rejected' : null;
+          }
+        } else if (key !== op.key || store && store.session() !== op.witness.sessionKey) {
           op.status = 'stopped'; op.reason = 'left';
         } else if (o?.state === 'failed') {
           op.status = 'stopped'; op.reason = 'outline';
@@ -300,8 +312,6 @@
           !lastLedger.rounds.some(entry => entry.info.readKey === op.witness.boundaryReadKey) &&
           op.witness.boundaryReadTime == null) {
           op.status = 'stopped'; op.reason = 'boundary';
-        } else if (!inFlight && o?.state === 'completeThrough' && !discoveryKeys(op, lastLedger).length) {
-          op.status = op.rejected ? 'stopped' : 'done'; op.reason = op.rejected ? 'rejected' : null;
         }
       }
       if (op.status !== 'running') {
@@ -309,7 +319,7 @@
         // An Undo owns its completion barrier, including compensations created by a later receipt.
         if (!inFlight && !op.undoing) state.resolve({marked: op.marked, status: op.status, reason: op.reason});
       }
-      if (was !== op.status && !settling) updateOffer(op);
+      if ((was !== op.status || discovered !== state.discovered) && !settling) updateOffer(op);
     }
     function sendChunk(op, store, keys, discovering = false) {
       const state = operationState.get(op);
@@ -377,7 +387,7 @@
     //   id=opc-conversation@markAllRead,
     //   slice_labels=opc-rounds,opc-conversation,
     //   kind=ast,
-    //   comment=Captures the ledger's newest read-key boundary and session at the tap; submits every known unread key synchronously in marks-client batches then discovers older keys serially through that boundary, with truthful completion, one inline late-Undo offer and no outline wait.,
+    //   comment=Captures the ledger's newest read-key boundary and session at the tap; submits every known unread key synchronously in marks-client batches then discovers older keys serially through that boundary, retains complete discovery while writes settle even after leaving, and offers one inline late Undo with no outline wait.,
     // ]
     function markAllRead({button = null} = {}) {
       const store = reads(), d = descriptor(), ledger = lastLedger;
@@ -395,7 +405,7 @@
       const op = {id: 'u27-op-' + (++operationId), witness, key, chunks: [], sent: new Set(keys),
         status: 'running', reason: null, marked: 0, uncertain: false, rejected: 0, button, done,
         undoing: false, undoPromise: null, undo: () => undoMarkAllRead(op)};
-      operationState.set(op, {resolve, discovering: false, store, offer: null, offered: false});
+      operationState.set(op, {resolve, discovering: false, discovered: false, store, offer: null, offered: false});
       running.add(op);
       // marks.js BATCH is 2000 and is not exported. Submit ALL known groups in this synchronous tap turn:
       // deferring even a later group would let a watch change drop its keys.
