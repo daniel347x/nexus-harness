@@ -519,3 +519,82 @@ test('control evidence distinguishes applied, pending and a one-shot interrupt; 
   storage.setItem('pane_m_v1:no_context','false');
   assert.equal(api.rules.noContext(),false);
 });
+
+// Leg 9 (finding 1, the OpenCode sibling): an exact ACK whose local draft cleanup fails is
+// delivered-but-uncleared — never "text retained" — and an ordinary Send of exactly those words asks
+// once before any second POST. Nothing is remembered; every tap asks again.
+test('Leg 9: an OpenCode ACK whose local clear failed asks before any repeat POST',async()=>{
+  const server=fakePane(),fail={originals:false};
+  class FlakyStorage extends Storage{
+    setItem(k,v){ if(fail.originals&&k==='pane_m_v1:original')throw new DOMException('Fixture originals storage is full','QuotaExceededError'); super.setItem(k,v); }
+  }
+  const f=phoneRules(server,{dom:true,ownership:true,drafts:true,storage:new FlakyStorage()});
+  const target=server.targetFor(SID_A);
+  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+  const store=f.api.drafts(),words='A complete OpenCode delivered message that this phone cannot clear locally.';
+  f.el('draft').value=words;store.load(words);
+  const id=store.activeId();
+  store.setAlt(id,'The original words the cleanup hands to Last original','original');
+  fail.originals=true;
+  await f.api.fixture.send();
+  const key=rec=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+rec.operationId;
+  const saved=()=>[...server.ops.values()].map(rec=>JSON.parse(f.storage.getItem(key(rec)))).filter(Boolean);
+  const first=saved().find(rec=>rec.draftId===id);
+  assert.ok(first,'the Send journalled its draft');
+  assert.equal(first.receipt.acknowledged,true);
+  assert.equal(first.handledAck,true);
+  assert.ok(first.uncleared&&/hand-off/i.test(first.uncleared.reason),'the record carries the uncleared marker and its reason');
+  assert.ok(/could not clear/i.test(first.note)&&!/text retained/i.test(first.note),'never text retained');
+  assert.equal(f.el('draft').value,words,'the delivered words still stand in the box');
+  assert.equal(store.live(id)?.mark,'sent','the chip shows delivered');
+  assert.equal(server.calls.send,1);
+  const second=f.api.fixture.send();
+  await until(()=>!f.el('composer-question').hidden);
+  assert.equal(server.calls.send,1,'no repeat POST while the question is up');
+  f.el('question-no').onclick();
+  const refused=await second;
+  assert.equal(server.calls.send,1,'No sends nothing');
+  assert.ok(refused&&refused.alreadyDelivered);
+  assert.equal(f.el('draft').value,words);
+  const third=f.api.fixture.send();
+  await until(()=>!f.el('composer-question').hidden);
+  f.el('question-yes').onclick();
+  await third;
+  assert.equal(server.calls.send,2,'an explicit Yes re-sends exactly once');
+  const ops=[...server.ops.values()].filter(rec=>rec.kind==='send');
+  assert.notEqual(ops[1].operationId,ops[0].operationId,'as a new operation');
+  assert.ok(saved().every(rec=>rec.handledAck));
+  assert.equal(server.calls.send,2);
+});
+
+// Leg 9 (finding 2, the OpenCode sibling): an execute whose native receipt already acknowledged the
+// delivery is never reclassified as an uncertain reply when the local journal write fails after it.
+// The same operation keeps being checked; nothing is re-POSTed.
+test('Leg 9: an OpenCode ACK followed by a failed local receipt save is delivered, not uncertain',async()=>{
+  const server=fakePane(),fail={journalAck:false};
+  class FlakyStorage extends Storage{
+    setItem(k,v){ if(fail.journalAck&&k.startsWith('pane_m_v1:manager:opencode:send:')&&String(v).includes('"handledAck":true'))throw new DOMException('Fixture OC journal storage is full','QuotaExceededError'); super.setItem(k,v); }
+  }
+  const f=phoneRules(server,{dom:true,ownership:true,drafts:true,storage:new FlakyStorage()});
+  const target=server.targetFor(SID_A);
+  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+  const store=f.api.drafts(),words='An OpenCode delivered message whose local receipt save then fails.';
+  f.el('draft').value=words;store.load(words);
+  const id=store.activeId();
+  fail.journalAck=true;
+  const outcome=await f.api.fixture.send();
+  const key=rec=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+rec.operationId;
+  const records=()=>[...server.ops.values()].map(rec=>JSON.parse(f.storage.getItem(key(rec)))).filter(Boolean);
+  const first=records().find(rec=>rec.draftId===id);
+  assert.ok(first&&first.receipt&&first.receipt.acknowledged===true,'the native receipt stays durable');
+  assert.ok(first.phase!=='uncertain'&&!first.error,'the delivery is never reclassified as uncertain');
+  assert.ok(/delivered/i.test(first.note)&&/could not save the receipt/i.test(first.note),'delivered, with the local save failure');
+  assert.equal(server.calls.send,1);
+  assert.ok(outcome&&outcome.delivered===true,'the Send answers delivered, not uncertain');
+  const receipts=server.calls.receipt;
+  await f.api.pollReceipts();
+  assert.equal(server.calls.send,1,'the follow-up check never re-POSTs');
+  assert.ok(server.calls.receipt>receipts,'the same operation keeps being checked');
+  const queried=f.requests.filter(([url])=>String(url).includes('/api/opencode/receipt'));
+  assert.ok(queried.length>0&&queried.every(([url])=>String(url).includes(first.operationId)),'only this operation is queried');
+});

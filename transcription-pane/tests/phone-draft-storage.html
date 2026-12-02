@@ -123,9 +123,9 @@
       check('Leg 9: the second delivered draft is uncleared before the reload',
         node('draft').value===delivered2&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered2));
       f.failOriginals=false; await reload();
+      await until(()=>!f.api.drafts().get(id2),'the reload-cleared chip retires');
       check('Leg 9: the next reload retries the cleanup and clears the delivered draft',
-        node('draft').value===''&&!f.api.drafts().get(id2)&&f.sends.length===2&&
-        ![...f.api.state.journals.values()].some(o=>o.uncleared));
+        node('draft').value===''&&f.sends.length===2&&![...f.api.state.journals.values()].some(o=>o.uncleared));
     } else if(which==='leg9-edited'){
       // Leg 9, (d): words edited after the delivered Send send as new words with no question (today's rule stands).
       type('The delivered words that a failed cleanup leaves standing.');
@@ -140,7 +140,7 @@
       const asked=node('composer-question');
       await f.api.send();
       check('Leg 9: edited words send as new words with no question',
-        f.sends.length===1&&f.sends[0].submitted===edited.trim()&&(!asked||asked.hidden));
+        f.sends.length===2&&f.sends.at(-1).submitted===edited.trim()&&(!asked||asked.hidden));
       check('Leg 9: the edited draft clears on its own delivered receipt',node('draft').value==='');
     } else if(which==='leg9-save-failure'){
       // Leg 9, finding 2: a real exact ACK followed by a throwing local receipt save. The delivery is never shown as
@@ -152,7 +152,7 @@
       const uuid=f.sends[0].messageUuid,op=f.api.state.journals.get(uuid);
       check('Leg 9: a real ACK with a failed local receipt save is shown delivered, never uncertain',
         op?.state==='settled'&&op?.receipt?.acknowledged===true&&!/uncertain/i.test(op?.note||'')&&
-        /delivered/i.test(op()?.note||'')&&/could not save the receipt/i.test(op?.note||''));
+        /delivered/i.test(op?.note||'')&&/could not save the receipt/i.test(op?.note||''));
       check('Leg 9: one POST, the same UUID, and the delivered words still in the box',
         f.sends.length===1&&f.sends[0].messageUuid===uuid&&node('draft').value===words);
       const before=f.sends.length,queries=(f.receiptQueries=f.receiptQueries||[]).length;
