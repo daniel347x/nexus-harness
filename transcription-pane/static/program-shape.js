@@ -1,5 +1,5 @@
 // A program's shape, drawn by hand as SVG (spec [ap:VXED27] §8, §25 MA; Conversation view's terms [ap:WYIEQK]): the JSON
-// Meta answers for one program (GET /api/program-shape, read by the sidebar when a Running card is pinned) becomes one
+// Meta answers for one program (GET /api/program-shape, read by the sidebar while a Running card is pinned) becomes one
 // row per line, one bar per leg coloured by its status, the Conductors' tenures as dashed ticks, a time axis, and one
 // plain line of text that says what runs now. Pure: it reads nothing but the shape it is given, keeps no timer and
 // builds every node with DOM calls (no markup strings), so a title can never inject anything.
@@ -36,14 +36,18 @@
     const keep = new Set([...lanes].sort((a, b) => last(b) - last(a)).slice(0, MAX_LANES));
     return {lanes: lanes.filter(l => keep.has(l)), hidden: lanes.length - MAX_LANES};
   }
-  // The section: a heading line, the SVG and the one line of text. Answers a div (never throws on a malformed shape).
+  // The section: a heading line ending in the time of Meta's answer (as of HH:MM, local; none when the shape carries
+  // none), so a slow or failed re-read shows; the SVG and the one line of text. Answers a div (never throws on a
+  // malformed shape).
   function render(doc, shape) {
     const box = html(doc, 'div', undefined, 'rs-shape');
     const {lanes, hidden} = lanesOf(shape);
     const legs = lanes.flatMap(l => l.legs.map(g => ({...g, line: l.name})));
     const open = legs.filter(g => g.status === 'running' || g.status === 'dispatched');
+    const asOf = num(shape?.as_of);
     const head = 'Shape · ' + lanes.length + ' line' + (lanes.length === 1 ? '' : 's') + ' · ' + legs.length + ' leg' + (legs.length === 1 ? '' : 's') +
-      (open.length ? ' · ' + open.length + ' open' : '') + (hidden ? ' · ' + hidden + ' older lines not drawn' : '');
+      (open.length ? ' · ' + open.length + ' open' : '') + (hidden ? ' · ' + hidden + ' older lines not drawn' : '') +
+      (asOf !== null ? ' · as of ' + clock(asOf, 0) : '');
     box.append(html(doc, 'div', head, 'rs-shape-head'));
     if (!legs.length) {
       box.append(html(doc, 'div', typeof shape?.coverage === 'string' ? shape.coverage : 'No legs recorded yet.', 'rs-shape-note'));

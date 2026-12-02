@@ -1197,7 +1197,7 @@
     //   id=opc-pane@programShape,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A program's shape for the Running strip's pinned card (spec VXED27 §25 MA, Conversation view's terms WYIEQK): one GET /api/program-shape for one core, Meta's answer, read when the card is pinned (opcSidebar.programShape); no timer, no cache, no walk, never a conversation path.,
+    //   comment=A program's shape for the Running strip's pinned card (spec VXED27 §25 MA, Conversation view's terms WYIEQK): one GET /api/program-shape for one core, Meta's answer, asked by the strip when the card is pinned and again when its repaint finds that program's facts changed (opcSidebar.programShape); no timer, no cache, no walk, never a conversation path.,
     // ]
     function programShape(core) {
       if(!/^[A-Z0-9]{6}$/.test(core || ''))return Promise.reject(new Error('no program core'));

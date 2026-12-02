@@ -78,7 +78,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   failing soft to the local copy; same origin policy as /m on every card route
   GET  /api/program-cards/progress?cores=A,B  the listed programs' progress lines from local cards (the Running strip); local-only
   GET  /api/program-shape?program=CORE  Meta's program(p, shape=True).shape for a pinned Running card (program_shape.py):
-                                  read-only, from Meta's index; one per tap, never polled; 404 unknown, 413 past 1 MiB
+                                  read-only, from Meta's index; on a pin, then only when its listed facts change, never
+                                  polled; 404 unknown, 413 past 1 MiB
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
   GET  /api/program-seal           the seal queue (paused, every queued, running and recent entry) and the last

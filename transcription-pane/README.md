@@ -1007,7 +1007,8 @@ Conductor's own registry tenure, else the number its start stamped, else its sta
 **parent** (who started it: a helper's lead, an OpenCode child's parent, else the Conductor its start named). A session
 Meta's index does not hold yet (the keeper's next pass, about five seconds), and every 📦 History row, reads the same three
 from its immutable launch labels by Meta's rules (`ClaudeFacade._lineage`, `opencode_row`; the `[ap:CORE]-NNN` title prefix
-only when no number was stamped). A row sits under its parent when that is listed, else under its Conductor's slot by
+only when no number was stamped); so does each of the three that Meta's answer leaves empty, field by field, so a session
+Meta indexes but cannot place stays where its labels put it. A row sits under its parent when that is listed, else under its Conductor's slot by
 number; with neither it sits at the program's level, noted *Conductor number not recorded*, never placed by a guess (the
 old 120-second rule that put an unnumbered oc_quick worker under row 001 is gone). **A session whose parent is not
 listed sits one level higher with a dim "started by …, not listed" note: never hidden, never under the wrong parent.**
@@ -1549,7 +1550,8 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
 - `GET /api/program-shape?program=CORE` — one program's shape for a pinned Running card (engine unit 2 §25 MA): Meta's
   `program(p, shape=True).shape` (lines → legs, Conductor tenures, support, markers, `shape_version`), read-only from Meta's
   index (`program_shape.py`); 400 a bad core, 404 no such program, 413 past 1 MiB (never cropped), 503 Meta unreadable.
-  Same origin, GET only, no CORS preflight; asked once per pinned card, never polled.
+  Same origin, GET only, no CORS preflight; asked when a card is pinned and again only when that program's listed facts
+  change while it stays pinned (one at a time), never polled.
 - `GET /api/program-cards/progress?cores=A,B,…` — the Running strip's progress lines and report items, from local cards
   only: `{schemaVersion:1, as_of, progress:{CORE:{text,at,by}}, reports:{CORE:[items]}}`; each map omits a missing part. A core with no card or no progress is
   absent, an empty `cores` is an empty map. At most 64 cores, an optional `[ap:]` prefix; a bad core or any
@@ -2493,9 +2495,12 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
 - **A program's shape, in its pinned card** (a tap on `/m`, **Details** on the desktop; never a hover): its lines as rows,
   each leg a bar coloured by its status (done green, continues blue, partial orange, failed red, superseded grey, running
   violet, dispatched light grey), its Conductors' tenures as dashed ticks, a time axis in local time, and one line naming
-  what is open now; hover or long-press a bar for its leg, socket, status and times. `static/program-shape.js` draws it by
-  hand as SVG (no library) from `GET /api/program-shape`, which the sessions frame reads once per pin
-  (`opcSidebar.programShape`): the strip itself still reads no server, and closing the card forgets it.
+  what is open now; hover or long-press a bar for its leg, socket, status and times. Its head line ends `as of HH:MM`, the
+  time of Meta's answer, so a slow or failed re-read shows. `static/program-shape.js` draws it by hand as SVG (no library)
+  from `GET /api/program-shape`, which the sessions frame reads (`opcSidebar.programShape`) when the card is pinned and,
+  while it stays pinned, again from the strip's own repaint of that card only when the program's facts changed in that
+  Programs list read: never on the strip's one-second tick, one read at a time, the drawing replaced in place (a failed
+  re-read keeps the last one). The strip itself still reads no server, and closing the card forgets it.
 - **▾ Recently finished, under the entries past a dotted line:** full and quick programs and freestanding quick workers,
   forks and forklifts, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
   default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30, 50, 100; remembered,

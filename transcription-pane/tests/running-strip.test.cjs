@@ -287,6 +287,52 @@ test('MA: a pinned program card reads its shape once per tap (phone) or Details 
   assert.equal(fixture({snapshot: SNAP, phone: true}).card.querySelector('.rs-card-shape'), null, 'an older frame: no section');
 });
 
+// MA Leg 2 (ruling [ap:H0ZWT9] 1-2): while the card stays pinned, the shape follows the Programs cycle through the strip's
+// own repaint of that card, only when the pinned item's facts changed, one read at a time, in place, with its as-of time.
+test('MA: a pinned program card re-reads its shape from the repaint only when its own facts change, one read in flight, in place, with its as-of time', async () => {
+  const asks = [], settle = () => new Promise(resolve => setImmediate(resolve));
+  const f = fixture({snapshot: SNAP, phone: true, mode: false, shape: () => new Promise((resolve, reject) => asks.push({resolve, reject}))});
+  const hhmm = t => { const d = new Date(t * 1000); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+  const others = SNAP.items.slice(1), facts = extra => live([program('p:FULL01', 'full', 'Full one', extra), ...others]);
+  f.list.children[0].onclick(); assert.equal(f.state.shapeReads.length, 1);
+  asks.shift().resolve(SHAPE); await settle();
+  const section = f.card.querySelector('.rs-card-shape'), head = () => section.querySelector('.rs-shape-head').textContent;
+  assert.equal(head(), 'Shape · 2 lines · 3 legs · 2 open · as of ' + hhmm(T + 7200), 'the head line names the time of Meta\'s answer');
+  f.advance(5000); f.strip.tick(true); f.advance(60000);
+  assert.equal(f.state.shapeReads.length, 1, 'the 1 s tick, a forced repaint and the minute\'s repaint read nothing while the item is unchanged');
+  f.state.entries['p:FULL01'] = {starred: true}; f.advance(1000);
+  assert.equal(f.state.shapeReads.length, 1, 'a mark is the strip\'s own, not the program\'s facts');
+  f.state.snapshot = facts({busy: 0, waiting: 1}); f.advance(1000);
+  assert.deepEqual(f.state.shapeReads, ['FULL01', 'FULL01'], 'the item\'s own facts changed in that list read: one re-read');
+  f.state.snapshot = facts({busy: 0, waiting: 0}); f.advance(3000);
+  assert.equal(f.state.shapeReads.length, 2, 'one read in flight, never a second beside it');
+  const landed = {...SHAPE, as_of: T + 9000, lanes: [{name: 'build', legs: [SHAPE.lanes[0].legs[0], {...SHAPE.lanes[0].legs[1], landed: T + 8000, status: 'done'}]}]};
+  asks.shift().resolve(landed); await settle();
+  assert.equal(f.card.querySelector('.rs-card-shape'), section, 'the same section, its children replaced in place');
+  assert.equal(head(), 'Shape · 1 line · 2 legs · as of ' + hhmm(T + 9000));
+  assert.match(section.textContent, /Nothing open now\./);
+  assert.equal(f.state.shapeReads.length, 2, 'the answer itself starts nothing');
+  f.advance(60000);
+  assert.equal(f.state.shapeReads.length, 3, 'the change seen while a read was in flight is read at the next repaint of the card');
+  asks.shift().reject(new Error('Meta could not answer')); await settle();
+  assert.equal(f.card.querySelector('.rs-card-shape'), section);
+  assert.equal(head(), 'Shape · 1 line · 2 legs · as of ' + hhmm(T + 9000), 'a failed re-read keeps the last drawing and its time');
+  f.state.snapshot = facts({busy: 1, waiting: 0, progress: {text: '60% · audit', at: 1, by: 'Conductor'}}); f.advance(1000);
+  assert.equal(f.state.shapeReads.length, 4, 'the next change reads again');
+  f.card.lastChild.onclick(); assert.equal(f.card.hidden, true);
+  asks.shift().resolve(SHAPE); await settle();
+  f.state.snapshot = facts({busy: 0, waiting: 1}); f.advance(5000);
+  assert.equal(f.state.shapeReads.length, 4, 'a closed card reads nothing');
+  const desk = fixture({snapshot: SNAP, shape: async () => SHAPE}), deskRow = desk.list.children[0];
+  deskRow.onpointerenter(); desk.fire();
+  desk.state.snapshot = live([program('p:FULL01', 'full', 'Full one', {busy: 0, waiting: 1}), ...others]); desk.advance(1000);
+  assert.deepEqual(desk.state.shapeReads, [], 'a hover card never reads, whatever changes');
+  deskRow.children.find(c => c.className === 'rs-menu').onclick({stopPropagation() {}});
+  menuAction(desk, 'details').onclick(); await settle(); assert.deepEqual(desk.state.shapeReads, ['FULL01']);
+  desk.state.snapshot = live([program('p:FULL01', 'full', 'Full one', {busy: 1, waiting: 1}), ...others]); desk.advance(1000);
+  assert.deepEqual(desk.state.shapeReads, ['FULL01', 'FULL01'], 'desktop Details follows the same cycle');
+});
+
 const finger = (row, extra = {}) => ({target: row, isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 30, ...extra});
 const menuAction = (f, name) => f.card.children.find(node => node.dataset.action === name);
 test('phone hold uses the existing gesture timing, keeps its menu through the release tap and delegates every entry action', async () => {

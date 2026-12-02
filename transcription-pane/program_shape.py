@@ -5,7 +5,8 @@ renderer (static/program-shape.js) to draw.
     read(core, *, meta=None, limit=LIMIT) -> the shape (a JSON dict)    raises NoSuchProgram · TooLarge
 
 It never writes (``oc_meta.open_meta`` opens the store read-only), never reads the Library's shape files (exports,
-never a record), walks no inventory and keeps no timer: it is read once per tap on a Running entry.
+never a record), walks no inventory and keeps no timer: it is read when a Running card is pinned, and again only when
+the pinned program's listed facts change (the strip's own repaint of that card, one read at a time).
 """
 from __future__ import annotations
 

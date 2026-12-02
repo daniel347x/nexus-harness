@@ -43,9 +43,31 @@ class MetaAnswers(unittest.TestCase):
         moved = ClaudeFacade._lineage(stamped, {'program': '[ap:OTHER1]', 'conductor_n': 3, 'parent': LEAD})
         self.assertEqual((moved['program'], moved['conductorN'], moved['parent']), ('OTHER1', 3, LEAD))
         self.assertNotIn('numberSource', moved)                        # Meta answered: no title reading beside it
-        unknown = ClaudeFacade._lineage(stamped, {'program': f'[ap:{CORE}]', 'conductor_n': None, 'parent': None})
-        self.assertNotIn('conductorN', unknown)                        # Meta knows no number: none, never the title's
-        self.assertIsNone(ClaudeFacade._lineage(stamped, {'program': None, 'conductor_n': None, 'parent': None}))
+
+    def test_the_claude_lineage_takes_metas_facts_field_by_field_and_the_labels_where_meta_has_none(self):
+        """The review's P1 ([ap:615J4P]; ruling [ap:H0ZWT9] 3): a session Meta indexes but cannot place never leaves
+        the Programs tree; each of the three facts Meta leaves empty is the labels' reading."""
+        stamped = record('worker', {'kind': 'seat', 'conductor_id': COND, 'title': f'[ap:{CORE}]-001 ▸ seat · t'})
+        own = ClaudeFacade._lineage(stamped)
+        empty = ClaudeFacade._lineage(stamped, {'program': None, 'conductor_n': None, 'parent': None})
+        self.assertEqual(empty, own)                                   # indexed, not placed: its labels' place, whole
+        self.assertEqual((empty['program'], empty['conductorN'], empty['numberSource'], empty['parent']),
+                         (CORE, 1, 'title', COND))
+        numbered = ClaudeFacade._lineage(stamped, {'program': None, 'conductor_n': 4, 'parent': None})
+        self.assertEqual((numbered['program'], numbered['conductorN'], numbered['parent']), (CORE, 4, COND))
+        self.assertNotIn('numberSource', numbered)                     # Meta's number: no title reading beside it
+        parented = ClaudeFacade._lineage(stamped, {'program': f'[ap:{CORE}]', 'conductor_n': None, 'parent': LEAD})
+        self.assertEqual((parented['conductorN'], parented['numberSource'], parented['parent']), (1, 'title', LEAD))
+        labelled = record('worker', {'kind': 'seat', 'program_core': CORE, 'conductor_n': 2}, program='')
+        self.assertEqual(ClaudeFacade._lineage(labelled, {'program': None, 'conductor_n': None, 'parent': None})['program'],
+                         CORE)                                         # the labels' program_core when the record has none
+        freestanding = record('helper', {'kind': 'helper', 'quick': True}, program='', parent=LEAD)
+        alone = ClaudeFacade._lineage(freestanding, {'program': None, 'conductor_n': None, 'parent': None})
+        self.assertEqual((alone.get('program'), alone['parent']), (None, LEAD))   # still in the freestanding forest
+        claimed = ClaudeFacade._lineage(freestanding, {'program': f'[ap:{CORE}]', 'conductor_n': None, 'parent': None})
+        self.assertEqual(claimed['program'], CORE)                     # Meta's program where it has one
+        malformed = ClaudeFacade._lineage(stamped, {'program': 'PROG01', 'conductor_n': 0, 'parent': 'cc-short'})
+        self.assertEqual((malformed['program'], malformed['conductorN'], malformed['parent']), (CORE, 1, COND))
 
     def test_the_claude_lineage_without_meta_reads_its_parent_by_metas_rule(self):
         helper = ClaudeFacade._lineage(record('helper', {'kind': 'helper', 'conductor_id': COND}, parent=LEAD))
@@ -68,6 +90,30 @@ class MetaAnswers(unittest.TestCase):
         placed = opencode_row(helper, by_id, {'program': '[ap:OTHER1]', 'conductor_n': 2, 'parent': COND})
         self.assertEqual((placed['program'], placed['conductorN'], placed['parent']), ('OTHER1', 2, COND))
         self.assertEqual((placed['parentSeat'], placed['conductorId']), (LEAD, COND))   # display facts stay its own
+
+    def test_an_opencode_row_takes_metas_facts_field_by_field_and_the_stamps_where_meta_has_none(self):
+        """The review's P1 ([ap:615J4P]; ruling [ap:H0ZWT9] 3): a session Meta indexes but cannot place keeps its
+        stamp's program, number and parent, never dropping into the freestanding forest."""
+        helper = oc_session('ses_helper00001', f'[ap:{CORE}]-001 ▸ ⚡ quick helper · x',
+                            {'kind': 'helper', 'quick': True, 'program': f'[ap:{CORE}]', 'parent_seat': LEAD,
+                             'conductor_sid': COND, 'conductor_n': 1})
+        by_id = {helper['id']: helper}
+        own = opencode_row(helper, by_id)
+        empty = opencode_row(helper, by_id, {'program': None, 'conductor_n': None, 'parent': None})
+        self.assertEqual(empty, own)                                   # indexed, not placed: its stamp's row, whole
+        self.assertEqual((empty['program'], empty['conductorN'], empty['parent']), (CORE, 1, LEAD))
+        mixed = opencode_row(helper, by_id, {'program': None, 'conductor_n': 2, 'parent': None})
+        self.assertEqual((mixed['program'], mixed['conductorN'], mixed['parent']), (CORE, 2, LEAD))
+        moved = opencode_row(helper, by_id, {'program': '[ap:OTHER1]', 'conductor_n': None, 'parent': COND})
+        self.assertEqual((moved['program'], moved['conductorN'], moved['parent']), ('OTHER1', 1, COND))
+        titled = oc_session('ses_seat0000003', f'[ap:{CORE}]-003 ▸ worker · recheck', {'kind': 'seat'})
+        kept = opencode_row(titled, {titled['id']: titled}, {'program': None, 'conductor_n': None, 'parent': None})
+        self.assertEqual((kept['program'], kept['conductorN'], kept['numberSource']), (CORE, 3, 'title'))
+        answered = opencode_row(titled, {titled['id']: titled}, {'program': None, 'conductor_n': 5, 'parent': None})
+        self.assertEqual(answered['conductorN'], 5)
+        self.assertNotIn('numberSource', answered)                     # Meta's number: no title reading beside it
+        malformed = opencode_row(helper, by_id, {'program': 'OTHER1', 'conductor_n': 1000, 'parent': 'ses_x'})
+        self.assertEqual((malformed['program'], malformed['conductorN'], malformed['parent']), (CORE, 1, LEAD))
 
 
 class BatchAsk(unittest.TestCase):

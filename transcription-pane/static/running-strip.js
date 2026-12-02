@@ -141,7 +141,7 @@
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
-    let shapeFor = null;                          // the pinned program card's shape section: {key, node} (loadShape)
+    let shapeFor = null;                          // the pinned program card's shape: {key, core, node, facts, asking, drawn} (loadShape)
     let liveItems = null;                         // insertion order is the displayed order, not a partially refilled read's order
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
@@ -352,7 +352,8 @@
       list.hidden = !open || snap.source === 'history' || !kids.length;
       if (hover && hover.key !== KEY) {
         const row = rows.get(hover.key) || (recentList.hidden ? null : recentRows.get(hover.key));
-        if (!row || list.hidden || !row.isConnected) hideCard(); else { hover.anchor = row; fillCard(items.get(hover.key) || recentMap.get(hover.key)); place(row); }
+        if (!row || list.hidden || !row.isConnected) hideCard();
+        else { hover.anchor = row; const item = items.get(hover.key) || recentMap.get(hover.key); loadShape(item, true); fillCard(item); place(row); }
       }
     }
     function tick(force = false) {
@@ -447,21 +448,31 @@
       } else parts.push(element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
       renderCard(parts);
     }
-    // A pinned program card's shape (spec VXED27 §25 MA): read once on the tap (or Details) through the sidebar's
-    // opcSidebar.programShape (the strip itself reads no server), drawn by program-shape.js; a hover never reads it, and
-    // closing the card forgets it, so the next tap reads it again. → whether a section was started.
-    function loadShape(item) {
-      const core = (item?.kind === 'full' || item?.kind === 'quick') ? /^\[ap:([A-Z0-9]{6})\]$/.exec(item.handle || '')?.[1] : null;
+    // A pinned program card's shape (spec VXED27 §25 MA) through the sidebar's opcSidebar.programShape (the strip itself
+    // reads no server), drawn by program-shape.js with Meta's as-of time; a hover never reads it, and closing the card
+    // forgets it, so the next tap reads it again. pinCard starts the section; while the card stays pinned, paint's repaint
+    // of it asks again (again) only when that item's own facts (its list read's, never the strip's marks) changed since
+    // the last ask: one ask in flight, its answer replacing the section's children in place; a failed re-read keeps the
+    // last drawing, whose head line still names its time. → whether a read was started.
+    function loadShape(item, again = false) {
       const read = sidebar()?.programShape;
-      if (!core || typeof read !== 'function' || !globalThis.opcProgramShape?.render) return false;   // an older frame: no section
-      const node = element(doc, 'div', 'Shape · loading…', 'rs-card-shape'), shown = () => shapeFor?.node === node;
-      shapeFor = {key: item.key, node};
-      let asked; try { asked = Promise.resolve(read(core)); } catch (error) { asked = Promise.reject(error); }
+      if (typeof read !== 'function' || !globalThis.opcProgramShape?.render) return false;   // an older frame: no section
+      if (again && (!shapeFor || shapeFor.asking || shapeFor.key !== item?.key || !hover?.pinned || hover.menu)) return false;
+      const facts = JSON.stringify({...item, entry: undefined});
+      if (again && facts === shapeFor.facts) return false;
+      if (!again) {
+        const core = (item?.kind === 'full' || item?.kind === 'quick') ? /^\[ap:([A-Z0-9]{6})\]$/.exec(item.handle || '')?.[1] : null;
+        if (!core) return false;
+        shapeFor = {key: item.key, core, node: element(doc, 'div', 'Shape · loading…', 'rs-card-shape'), drawn: false};
+      }
+      const own = shapeFor, shown = () => shapeFor === own;
+      own.asking = true; own.facts = facts;
+      let asked; try { asked = Promise.resolve(read(own.core)); } catch (error) { asked = Promise.reject(error); }
       asked.then(shape => {
-        if (!shown()) return;
-        node.textContent = ''; node.replaceChildren(globalThis.opcProgramShape.render(doc, shape));
-        if (hover?.pinned && hover.key === item.key) place(hover.anchor);
-      }, error => { if (shown()) node.textContent = 'Shape · ' + (error?.message || 'unavailable'); });
+        own.asking = false; if (!shown()) return;
+        own.node.textContent = ''; own.node.replaceChildren(globalThis.opcProgramShape.render(doc, shape)); own.drawn = true;
+        if (hover?.pinned && hover.key === own.key) place(hover.anchor);
+      }, error => { own.asking = false; if (shown() && !own.drawn) own.node.textContent = 'Shape · ' + (error?.message || 'unavailable'); });
       return true;
     }
     function renderCard(nodes) {

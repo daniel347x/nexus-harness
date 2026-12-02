@@ -1125,7 +1125,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record: the tree's three facts (program core, Conductor number, parent) are Meta's answer when the caller has one (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named); the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; without Meta the title prefix is only the fallback for a missing number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; the title prefix is only the fallback when neither Meta nor the labels give a number. Display only.,
     # ]
     @staticmethod
     def _lineage(record, placed=None):
@@ -1133,18 +1133,21 @@ class ClaudeFacade:
         quick-worker forest (a quick worker or helper started with no program: no `program` key), or None for any
         other session.
 
-        ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) decides the program, the
-        Conductor number and the parent when given. Without it every field comes from labels the oc_* scripts stamp at
-        launch (immutable), the parent by Meta's own rule (``rules.started_by``); a value of the wrong shape is
-        dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped, and never
-        for a Conductor fork, which sits beneath its base by its stamped conductor_n and conductor_id."""
+        ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) gives each of the three facts
+        where it has a well-formed value; every other field, and each of the three Meta leaves empty, comes from labels
+        the oc_* scripts stamp at launch (immutable), the parent by Meta's own rule (``rules.started_by``), so a
+        session Meta indexes but cannot place stays where its labels put it. A value of the wrong shape is dropped,
+        never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was given, and never for a
+        Conductor fork, which sits beneath its base by its stamped conductor_n and conductor_id."""
         from engine.meta.rules import session_of, started_by  # Meta's Claude adapter and its "who started it" rule
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+        placed = placed if isinstance(placed, dict) else {}
+        ident = r'(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
         program = record.get('program') if isinstance(record.get('program'), str) else ''
-        if placed is not None:
-            program = placed.get('program') if isinstance(placed.get('program'), str) else ''
+        meta_core = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', placed['program'].strip()) \
+            if isinstance(placed.get('program'), str) else None
         found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
-        core = found.group(1) if found else labels.get('program_core') if placed is None else None
+        core = meta_core.group(1) if meta_core else found.group(1) if found else labels.get('program_core')
         role = str(record.get('role') or '').lower()
         if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
             # Freestanding only when no program was given at all: a malformed one still drops out.
@@ -1163,18 +1166,19 @@ class ClaudeFacade:
             return value if type(value) is int and 1 <= value <= 999 else None
 
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        if placed is not None:   # Meta's answer: its number and its parent, never a label's or a title's beside it
-            n, parent = number(placed.get('conductor_n')), placed.get('parent')
-        else:
+        # Field by field: Meta's number where it has one, else the labels' (a title's only when neither gives one).
+        n = number(placed.get('conductor_n'))
+        if n is None:
             n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
             if n is None and title and core and not fork:
                 prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
                 if prefix and number(int(prefix.group(1))):
                     n, lineage['numberSource'] = int(prefix.group(1)), 'title'
-            parent = started_by(session_of(record), labels.get('launched_by'))
         if n is not None:
             lineage['conductorN'] = n
-        ident = r'(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
+        parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
+        if not (isinstance(parent, str) and re.fullmatch(ident, parent)):
+            parent = started_by(session_of(record), labels.get('launched_by'))
         if isinstance(parent, str) and re.fullmatch(ident, parent):
             lineage['parent'] = parent       # the tree's edge: who started it (§4), Meta's or by Meta's rule
         for key, values in (('conductorId', (labels.get('conductor_id'), record.get('owning_conductor'))),

@@ -165,7 +165,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. The tree's three facts (program, conductorN, parent) are Meta's answer when the caller has one (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID). A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -174,8 +174,9 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
     Plain children inherit only their parent's program, not its other launch labels.
     An absent/cyclic ancestor chain is unattributed. A title on a plain child never
     makes it a parked fork: its existing parent-join attribution takes precedence.
-    ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) decides the tree's three facts
-    when given; without it they are the stamp's, ``parent`` by Meta's own rule (``rules.started_by``).
+    ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) gives each of the tree's three facts
+    where it has a well-formed value; each it leaves empty (or no answer at all) is the stamp's, ``parent`` by Meta's
+    own rule (``rules.started_by``), so a session Meta indexes but cannot place keeps its stamp's place.
     """
     from engine.meta.rules import started_by  # Meta's one "who started it" rule
     from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
@@ -259,14 +260,15 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
     else:
         own = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
         parent = started_by(info, own.get("launched_by"))
-    if placed is not None:       # Meta's answer decides the tree's three facts (spec VXED27 §5 M13)
-        core, n, parent = _core(placed.get("program")), _number(placed.get("conductor_n")), placed.get("parent")
-        row.pop("numberSource", None)
-        for key, value in (("program", core), ("conductorN", n)):
-            if value is None:
-                row.pop(key, None)
-            else:
-                row[key] = value
+    if placed:   # Meta's answer, field by field where it has a value (spec VXED27 §5 M13); else the stamp's stays
+        core, n = _core(placed.get("program")), _number(placed.get("conductor_n"))
+        if core:
+            row["program"] = core
+        if n is not None:
+            row["conductorN"] = n
+            row.pop("numberSource", None)
+        if _identity(placed.get("parent")):
+            parent = placed["parent"]
     if _identity(parent):
         row["parent"] = parent
     times = info.get("time") if isinstance(info.get("time"), dict) else {}
