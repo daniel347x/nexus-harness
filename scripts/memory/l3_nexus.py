@@ -22,6 +22,12 @@ RECORD_HEADING = re.compile(r"^(#{1,6}) (?:\[ap:([A-Z0-9]{4,8})\] (.*)|(📇 Car
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
+# @beacon[
+#   id=opc-memory@GitRead,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Pins one nexus-data commit for changed-path selection and exact blob reads; reuses the first-fill log for file dates and limits incremental metadata walks to the changed commit range without reading the working tree.,
+# ]
 class GitRead:
     """One pinned Git snapshot, read only; no working-tree enumeration."""
 
@@ -373,7 +379,7 @@ async def stream_roots(args, cfg, *, wf=None):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned nexus-data Git commit, replaces vanished records and verifies relays; partitions complete cache exports of configured Manager stream roots and skips unchanged pages without a tab.,
+#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, replacing vanished records and verifying relays; partitions cache-only Manager stream exports and skips unchanged pages.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
