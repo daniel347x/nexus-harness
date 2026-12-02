@@ -496,6 +496,26 @@ def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter
     assert len(peer.initializes) == 1
 
 
+def test_seal_client_reads_a_reply_above_the_sse_limit(monkeypatch):
+    """The concrete client the repaired bookkeeping adapters build reads whole what the SDK rejects:
+    the same controlled peer and patched limit as the transport proof above, on SealClient itself."""
+    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
+    monkeypatch.setattr(oc_view, 'SSE_EVENT_LIMIT', 64 * 1024)
+    peer = Peer(sse=True)
+    peer.reader = big_reader(100 * 1024)
+    with serving(peer) as url:
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+
+        async def run():
+            from oc_seal import SealClient
+            async with SealClient() as wf:
+                return json.loads(await wf.call('node', 'read', {'node_handle': 'big'}))
+        reply = asyncio.run(asyncio.wait_for(run(), 60))
+    assert len(reply['note']) == 100 * 1024
+    assert len(peer.requests) == 1 and len(peer.initializes) == 1
+
+
 def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypatch):
     """The original trap: the SDK's own 1 MiB parser reports a lost reply on every attempt; the cap ends it."""
     peer = Peer(sse=True)

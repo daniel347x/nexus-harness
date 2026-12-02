@@ -151,8 +151,14 @@ def test_dry_run_prints_full_plan_without_effects(tmp_path, quick):
 ])
 def test_scry_refusal_reaches_both_command_errors(
         tmp_path, monkeypatch, capsys, command, dry_run, json_output, message, wire_text):
-    """Use the real runtime inventory and CLI error path, not a mocked planner."""
+    """Use the real runtime inventory and CLI error path, not a mocked planner.
+
+    The fake is installed at oc_seal.SealClient, the concrete client both adapters
+    build in run(); the retired oc_view.Workflowy seam is a loud tripwire, so
+    reverting either adapter import fails here instead of reaching a real daemon.
+    """
     from contextlib import nullcontext
+    import oc_seal
     import oc_view
     from test_conductor_bookkeeping_forms import ReadRuntime
 
@@ -169,7 +175,12 @@ def test_scry_refusal_reaches_both_command_errors(
         return json.dumps(refusal) if wire_text else copy.deepcopy(refusal)
 
     monkeypatch.setattr(wf, "call", scry_only)
-    monkeypatch.setattr(oc_view, "Workflowy", lambda: nullcontext(wf))
+    monkeypatch.setattr(oc_seal, "SealClient", lambda: nullcontext(wf))
+
+    def retired_client():
+        raise AssertionError("the adapter built oc_view.Workflowy; it must construct oc_seal.SealClient")
+
+    monkeypatch.setattr(oc_view, "Workflowy", retired_client)
     runtime_type = B.BookkeepingRuntime
     directory = tmp_path / "journal"
     monkeypatch.setattr(adapter, "BookkeepingRuntime",
