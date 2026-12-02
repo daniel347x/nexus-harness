@@ -228,7 +228,8 @@ def test_all_write_commands_refuse_desk_and_proxy(env, category):
     args = Namespace(store=env.db, claim_id=contents(env)[0]["id"], by_turn=REF,
                      reason="No permission.", run="CW-20261202-120000", json=True)
     before = env.repo.head()
-    for fn in (claims.cmd_claim_revoke, claims.cmd_claim_confirm, claims.cmd_claims_horizon):
+    for fn in (claims.cmd_claim_revoke, claims.cmd_claim_confirm,
+               claims.cmd_claims_horizon, claims.cmd_claims_finish):
         assert fn(args, env.cfg) == 1
         assert env.repo.head() == before
 
@@ -256,3 +257,218 @@ def test_horizon_sections_cap_and_unchanged_commit(env):
     compiled = formats.render_horizon(many, NOW)
     assert len(compiled.encode()) <= 15_360
     assert "left out by cap" in compiled
+
+
+def run_config(env, **settings):
+    env.cfg.update({
+        "seats": {
+            "claim_writer": {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6},
+            "helper_agent": "quick-ds41ollama-flash", "company_helper_agent": "quick-haiku55-high",
+            **settings,
+        },
+        "workflowy": {"working_parent": "[ap:U3KYEY]"},
+        "company_pattern": "Acme Project|AcmeCorp",
+    })
+
+
+def fake_launcher(monkeypatch, calls, *, error=None):
+    real = seats.start_seat
+
+    def start(**kwargs):
+        calls.append(kwargs)
+        if error:
+            raise error
+        return {"execution_id": kwargs["execution_id"], "acknowledged": True}
+
+    def launch(kind, folder, first_message, **kwargs):
+        return real(kind, folder, first_message, **kwargs, start=start,
+                    new_execution_id=lambda: "cc-12345678-1234-1234-1234-123456789abc",
+                    launch_choice=lambda **kw: {"model": kw["model"], "effort": kw["variant"]})
+
+    monkeypatch.setattr(seats, "start_seat", launch)
+
+
+def test_digest_eastern_day_classes_context_abbreviation_and_fate(env):
+    key = "h:claude:cc-fixture#11223344-abcd"
+    said = "I confirm DR-20261202-001 and want the small fix made."
+    pasted = "a pasted block " * 200 + "AcmeCorp"
+    add_turn(env.db, key, text=said, at=NOW - timedelta(hours=2), extra=[
+        {"class": "pasted", "text": pasted}, {"class": "relayed", "text": "Dan rules: " + WORDS},
+        {"class": "unsure", "text": "| A table | not his own words |"}])
+    env.db.add_edges([{"src": key + "¶2", "rel": "confirms", "dst": "ruling:DR-20261202-001"}])
+    env.db.commit()
+    text = claims.build_digest(env.db, "2026-12-02", company_pattern="AcmeCorp")
+    front = yaml.safe_load(text.split("---", 2)[1])
+    assert front["day"] == "2026-12-02"
+    assert front["turns"] == 2 and front["characters"] > len(pasted)
+    assert front["company"] is True
+    assert "### 05:00 EST · Manager-Session-351 · turn 11223344 · " + key in text
+    assert "> answering the Manager: " in text
+    assert "Manager context:" not in text  # Only its last 600 characters.
+    assert "[said ¶2] [answers DR-20261202-001] " + said in text
+    assert f"[pasted ¶3 · {len(pasted):,} characters: {pasted[:200]}…]" in text
+    assert pasted not in text
+    assert "[relayed ¶4]" in text and "[unsure ¶5]" in text
+    assert text.index("turn 11223344") < text.index("turn d394e9cc")
+    # Before 05:00 UTC is still the prior Eastern day.
+    add_turn(env.db, "h:claude:cc-fixture#previous-day", at=NOW.replace(hour=4))
+    assert "previous" not in claims.build_digest(env.db, "2026-12-02")
+    # The printed zone follows daylight saving time, not a hard-coded EST.
+    add_turn(env.db, "h:claude:cc-fixture#summer", at=NOW.replace(month=7))
+    assert "08:00 EDT" in claims.build_digest(env.db, "2026-07-02")
+
+
+def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
+    run_config(env)
+    assert claims.cmd_claims_horizon(Namespace(run=None, json=True), env.cfg) == 0
+    lead = 'Dan said "' + WORDS + '" and "A quotation with no exact original here."'
+    env.db.upsert_doc({"key": "wf:lead", "level": 2, "author": "manager", "kind": "anchor-point",
+                       "event_ts": int(NOW.timestamp() * 1000) - 1000,
+                       "session": "Manager-Session-351", "title": "Manager lead", "ap": "[ap:LEAD]"},
+                      [{"class": "manager", "text": lead}])
+    env.db.commit()
+    add_turn(env.db, "h:claude:cc-fixture#company", text="Acme Project has a restricted-policy requirement.",
+             at=NOW - timedelta(minutes=1))
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    # run is permitted even from a proxy caller.
+    env.identity.update(backend="claude", conversation="cc-proxy", category="proxy", kind="worker")
+    args = Namespace(store=env.db, since="1d", no_wait=True, json=True)
+    assert claims.cmd_claims_run(args, env.cfg) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[-1])
+    folder = Path(env.cfg["state_dir"]) / "claims/runs" / data["run"]
+    record = json.loads((folder / "run.json").read_text())
+    assert record["state"] == "running"
+    assert record["session"] in data["wait_command"]
+    assert record["since"] == int((NOW - timedelta(days=1)).timestamp() * 1000)
+    assert record["until"] == int(NOW.timestamp() * 1000)
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "candidates", "digest-2026-12-01.md", "digest-2026-12-02.md", "drafts", "helpers",
+        "horizon.md", "inventory.md", "l2-leads.md", "run.json"]
+    leads = (folder / "l2-leads.md").read_text()
+    assert "Manager lead · [ap:LEAD] · Manager-Session-351 · ref wf:lead" in leads
+    assert "✓ " + REF in leads and "✗ not found" in leads
+    assert calls[0]["labels"] == {"kind": "claim-writer", "memory_role": "claim-writer", "run": data["run"]}
+    assert calls[0]["model"] == "anthropic/claude-opus-5-5"
+    assert calls[0]["effort"] == "xhigh" and calls[0]["context_target"] == 0.6
+    prompt = calls[0]["prompt"]
+    assert "--parent-seat " + record["session"] in prompt
+    assert "quick-ds41ollama-flash" in prompt and "quick-haiku55-high" in prompt
+    assert "[ap:U3KYEY]" in prompt
+    assert str(claims.REPO / "scripts/oc.sh") in prompt
+    assert "mem claim add --run " + data["run"] in prompt
+    assert "mem claims horizon --run " + data["run"] in prompt
+    assert "mem claims finish --run " + data["run"] in prompt
+    assert "mem search" in prompt and "mem show" in prompt and "mem verify" in prompt
+    company = next(d for d in record["digests"] if d["company"])
+    assert company["agent"] == "quick-haiku55-high"
+    filled = Path(company["helper_prompt"]).read_text()
+    assert company["path"] in filled and company["output"] in filled
+    assert "‹digest path›" not in filled and "‹output path›" not in filled
+
+
+def test_no_l2_leads_is_one_line_and_missing_horizon_is_not_copied(env, monkeypatch):
+    run_config(env)
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=True, json=True), env.cfg) == 0
+    record = claims._previous_runs(env.cfg)[0]
+    folder = claims._run_file(env.cfg, record["run"]).parent
+    assert not (folder / "horizon.md").exists()
+    assert (folder / "l2-leads.md").read_text() == "No level-2 leads are indexed in this window.\n"
+
+
+def test_run_seat_error_is_exit_three_and_failed_without_retry(env, monkeypatch):
+    from oc_backend import SeatError
+
+    run_config(env)
+    calls = []
+    fake_launcher(monkeypatch, calls, error=SeatError("Quota will not admit this seat."))
+    assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=True, json=True), env.cfg) == 3
+    record = claims._previous_runs(env.cfg)[0]
+    assert record["state"] == "failed"
+    assert record["finished_at"] == int(NOW.timestamp() * 1000)
+    assert "Quota" in record["error"]
+    assert len(calls) == 1
+
+
+def test_busy_previous_run_exits_zero_without_ingest_or_new_run(env, monkeypatch, capsys):
+    import oc_claude
+
+    run_config(env)
+    path = claims._run_file(env.cfg, "CW-20261202-110000")
+    claims._save_json(path, {"run": "CW-20261202-110000", "session": "cc-busy", "state": "running",
+                              "until": int(NOW.timestamp() * 1000)})
+    monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": eid == "cc-busy"})
+    monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a busy run must skip ingest"))
+    assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
+    assert "still busy" in capsys.readouterr().out
+    assert len(claims._previous_runs(env.cfg)) == 1
+
+
+@pytest.mark.parametrize(("previous_days", "expected_days"), [(0.2, 1), (3, 3), (10, 7)])
+def test_default_window_clamps_to_one_through_seven_days(previous_days, expected_days):
+    previous = {"until": int((NOW - timedelta(days=previous_days)).timestamp() * 1000)}
+    since, until = claims._window(None, previous, NOW)
+    assert since == int((NOW - timedelta(days=expected_days)).timestamp() * 1000)
+    assert until == int(NOW.timestamp() * 1000)
+    assert claims._window("7d", previous, NOW)[0] == int((NOW - timedelta(days=7)).timestamp() * 1000)
+
+
+def test_finish_counts_real_batches_and_horizon_receipt(env, monkeypatch, capsys):
+    run_config(env)
+    calls = []
+    fake_launcher(monkeypatch, calls)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=True, json=True), env.cfg) == 0
+    run = claims._previous_runs(env.cfg)[0]["run"]
+    capsys.readouterr()
+    assert add(env, draft(), draft(quotes=[{"ref": REF, "text": "A bad invented quotation here."}]), run=run) == 1
+    assert add(env, draft(supersedes=["CLM-20261202-001"]), run=run) == 0
+    assert claims.cmd_claims_horizon(Namespace(run=run, json=True), env.cfg) == 0
+    horizon = env.repo.head()
+    assert claims.cmd_claims_finish(Namespace(run=run, json=True), env.cfg) == 0
+    data = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert data["state"] == "finished"
+    assert data["finished_at"] == int(NOW.timestamp() * 1000)
+    assert data["counts"] == {"written": 2, "refused": 1, "superseded": 1, "topics": ["audits-and-findings"]}
+    assert data["horizon_commit"] == horizon
+    assert len(data["batches"]) == 2
+
+
+def test_run_wait_continues_only_running_and_prints_finished_summary(env, monkeypatch):
+    import oc_claude
+
+    run_config(env)
+    calls, waits = [], []
+    fake_launcher(monkeypatch, calls)
+
+    def wait(eid, **kwargs):
+        waits.append(eid)
+        if len(waits) == 1:
+            return 2
+        run = claims._previous_runs(env.cfg)[0]["run"]
+        assert claims.cmd_claims_finish(Namespace(run=run, json=True), env.cfg) == 0
+        return 0
+
+    monkeypatch.setattr(oc_claude, "wait", wait)
+    assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=False, json=True), env.cfg) == 0
+    assert len(waits) == 2
+
+
+def test_ingest_tolerates_only_unbuilt_a2(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return Namespace(returncode=1, stdout='ingest L1: {"documents": 10}\n'
+                         'ingest L2: not built yet (piece A2)\ningest finished in 1 s\n', stderr="")
+
+    monkeypatch.setattr(claims.subprocess, "run", run)
+    claims._ingest("1,2")
+    assert calls[0][0] == ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest",
+                           "--levels", "1,2", "--no-embed"]
+    assert calls[0][1]["timeout"] == 3600
+    monkeypatch.setattr(claims.subprocess, "run", lambda *a, **kw: Namespace(
+        returncode=1, stdout="ingest L2: not built yet (piece A2)\ningest failed: broken reader", stderr=""))
+    with pytest.raises(RuntimeError, match="broken reader"):
+        claims._ingest("1,2")
