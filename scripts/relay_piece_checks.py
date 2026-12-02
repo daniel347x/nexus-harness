@@ -85,6 +85,22 @@ def attribute_lines(mapping: dict) -> str:
                      for key, value in mapping.items())
 
 
+def _outside_fences(text: str) -> tuple[str, str | None]:
+    """parse_piece_check's fence rule over a text: its lines outside every fence joined by newlines (fence lines dropped), and the kind of a fence still open at its end, or None."""
+    kept, fenced = [], None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            if fenced is None:
+                fenced = stripped[:3]
+            elif stripped.startswith(fenced):
+                fenced = None
+            continue
+        if fenced is None:
+            kept.append(line)
+    return "\n".join(kept), fenced
+
+
 def _heading_matches(name: str, pid: str) -> bool:
     return name == pid or bool(re.fullmatch(rf"{re.escape(pid)}\s*[·:—–-].*", name))
 
@@ -151,7 +167,7 @@ def _delegation_block(note: str) -> dict:
 
 
 def _purpose(runtime, program: str) -> dict:
-    """The program's purpose/SkyView handle and a short applicable text, best effort."""
+    """The program's purpose/SkyView handle and a short applicable text with no fence lines or fenced content, best effort."""
     import oc_relay as R
     handle, text = program, ""
     try:
@@ -162,7 +178,8 @@ def _purpose(runtime, program: str) -> dict:
             _, other = runtime.read(handle)
             note = other
         section = R.section_text(note, "Purpose") or R.section_text(note, "SkyView")
-        text = section if section else "\n".join(note.splitlines()[:8])
+        chosen = section if section else "\n".join(note.splitlines()[:8])
+        text = _outside_fences(chosen)[0]
     except Exception:
         pass
     return {"handle": handle, "text": (text or "").strip()[:2000]}
@@ -266,11 +283,12 @@ def _red_or_unknown(leg: dict) -> list[str]:
 #   id=oc-relay@piece_check_packet,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds the checker packet from the arming-resolved selections and the landing leg only; a missing selection escalates instead of being inferred.,
+#   comment=Builds the checker packet from the arming-resolved selections and the landing leg only; a missing selection escalates instead of being inferred; the rendered packet never ends inside a code fence.,
 # ]
 def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
     """The selected material itself ([ap:24ZVP5]'s checker purpose, warning, scratch
-    procedure and menu preserved), never an instruction to reload whole pages."""
+    procedure and menu preserved), never an instruction to reload whole pages.
+    Its purpose text carries no fenced lines, and an exact excerpt that leaves a fence open is followed by its closing fence, so the packet never ends inside one."""
     import oc_relay as R
     arming = state.get("piece_check") or {}
     sources = (arming.get("sources") or {}).get(piece)
@@ -334,10 +352,12 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
                              if not line.lstrip().startswith("PIECE CHECK · "))
         first = {"handle": prior.get("socket"), "line": prior.get("line"),
                  "verdict": (prior.get("verdict") or {}).get("verdict"), "findings": findings}
+    purpose = dict(arming.get("purpose") or {})
+    purpose["text"] = _outside_fences(purpose.get("text") or "")[0].strip()
     packet = {
         "piece": piece, "number": number,
         "kind": "repair" if piece in (state.get("reopened") or {}) else "build",
-        "purpose": arming.get("purpose") or {}, "ruling": arming.get("ruling"),
+        "purpose": purpose, "ruling": arming.get("ruling"),
         "paragraph": sources["paragraph"], "block": sources["block"],
         "prerequisites": _prerequisites(plan, piece),
         "bindings": sources["bindings"], "contract": sources["contract"],
@@ -379,7 +399,9 @@ def _packet_note(state: dict, packet: dict) -> str:
              f"leg's socket is {leg['socket']}. The source diff: git -C {packet['range']['worktree']} "
              f"diff {frm}..{to}\n\n")
     note += "## The piece\n\n"
-    note += packet["paragraph"].strip() + "\n\n"
+    excerpt = packet["paragraph"].strip()
+    kind = _outside_fences(excerpt)[1]
+    note += excerpt + (f"\n{kind}" if kind else "") + "\n\n"
     note += "Complete piece block (exact field values):\n\n"
     note += attribute_lines(packet["block"]) + "\n\n"
     note += "## Its prerequisites\n\n"
@@ -389,8 +411,11 @@ def _packet_note(state: dict, packet: dict) -> str:
              if packet["bindings"] else "None") + "\n\n"
     note += "## Selected contract windows\n\n"
     for window in packet["contract"]:
+        excerpt = window["text"].strip()
+        kind = _outside_fences(excerpt)[1]
         note += (f"{window['handle']} rev {window['revision']} · lines {window['start_line']}–"
-                 f"{window['end_line']} · sha256 {window['sha256']}\n{window['text'].strip()}\n\n")
+                 f"{window['end_line']} · sha256 {window['sha256']}\n{excerpt}"
+                 + (f"\n{kind}" if kind else "") + "\n\n")
     note += "## The building leg's report (addendum and departures only)\n\n"
     note += f"Leg {leg['leg']} addendum (exact values):\n\n"
     note += attribute_lines(leg["addendum"]) + "\n\n"
@@ -408,8 +433,11 @@ def _packet_note(state: dict, packet: dict) -> str:
              f"Series tests run: {tests['runner']}\n\n")
     if first is not None:
         note += "## The first check\n\n"
+        excerpt = first["findings"].strip()
+        kind = _outside_fences(excerpt)[1]
         note += (f"The first check {first['handle']} ended {first['verdict']}: its line was "
-                 f"{first['line']}. Its findings and reproductions:\n\n{first['findings'].strip()}\n\n")
+                 f"{first['line']}. Its findings and reproductions:\n\n{excerpt}"
+                 + (f"\n{kind}" if kind else "") + "\n\n")
     note += "## Your procedure\n\n"
     note += ("1. Read this packet's material, the diff between the two commits, and the leg's addendum "
              "and departures above.\n")
