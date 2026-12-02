@@ -1,0 +1,124 @@
+"""Rechunk corrected L1 words with a verified migration of incoming references.
+
+Quotation edges carry their exact span in metadata. Copies are recomputed from
+normalized equality, never redirected by paragraph number. An unrecognized
+dependency is reported rather than guessed; its old paragraphs remain until a
+clean migration is available, as the Reply backfill contract allows.
+"""
+from __future__ import annotations
+
+import json
+
+from memory import quote, store
+
+
+class UnclearReference(Exception):
+    pass
+
+
+def quoted_span(db, edge):
+    meta = json.loads(edge.get("meta_json") or "{}")
+    if meta.get("quote"):
+        return meta["quote"]
+    source = db.chunk_by_ref(edge["src"])
+    if source:
+        for item in source.get("meta", {}).get("quotes", []):
+            if isinstance(item, dict) and item.get("ref") == edge["dst"] and item.get("text"):
+                return item["text"]
+    return None
+
+
+def _reduce_verified_count(db, source_ref):
+    source = db.chunk_by_ref(source_ref)
+    if source is None:
+        return
+    meta = source["meta"]
+    counts = meta.get("quotes")
+    if isinstance(counts, dict) and "verified" in counts:
+        counts["verified"] = max(0, int(counts["verified"]) - 1)
+        encoded = store.json_text(meta)
+        db.execute("UPDATE docs SET meta_json=?,content_sha=? WHERE key=?",
+                   (encoded, store.digest(source["content_sha"] + encoded), source["doc_key"]))
+
+
+# @beacon[
+#   id=opc-memory@replace_l1_references,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Replaces corrected L1 chunks atomically while rechecking incoming quoted spans and remapping exact references; copies are rebuilt and an unclear dependency keeps its old paragraphs with an explicit pending receipt.,
+# ]
+def replace_doc(db, doc):
+    key = doc["key"]
+    old = [dict(row) for row in db.execute("""SELECT c.* FROM chunks c JOIN docs d USING(doc_id)
+        WHERE d.key=? ORDER BY c.seq""", (key,))]
+    counts = {"remapped": 0, "reverified": 0, "invalidated": 0, "copies_rebuilt": 0, "pending": []}
+    if not old:
+        return db.upsert_doc(doc, doc["chunks"], doc["edges"]), counts
+    incoming = [dict(row) for row in db.execute(
+        "SELECT * FROM edges WHERE substr(dst,1,?)=?", (len(key) + 1, key + "¶"))]
+    old_outgoing = [dict(row) for row in db.execute(
+        "SELECT * FROM edges WHERE substr(src,1,?)=?", (len(key) + 1, key + "¶"))]
+    old_by_ref = {f"{key}¶{c['seq']}": c for c in old}
+    new_by_norm = {}
+    for chunk in doc["chunks"]:
+        new_by_norm.setdefault(quote.normalize(chunk["text"]), []).append(chunk)
+    exact_map = {}
+    for ref, chunk in old_by_ref.items():
+        matching = new_by_norm.get(quote.normalize(chunk["text"]), [])
+        if matching:
+            match = next((c for c in matching if c["seq"] == chunk["seq"]), matching[0])
+            exact_map[ref] = f"{key}¶{match['seq']}"
+    db.execute("SAVEPOINT l1_reference_migration")
+    try:
+        changed = db.upsert_doc(doc, doc["chunks"], doc["edges"])
+        if not changed:
+            db.execute("RELEASE l1_reference_migration")
+            return False, counts
+        for edge in incoming:
+            # Edges sourced inside this same turn are rebuilt by its reader.
+            if edge["src"] == key or edge["src"].startswith(key + "¶"):
+                continue
+            db.execute("DELETE FROM edges WHERE src=? AND rel=? AND dst=?",
+                       (edge["src"], edge["rel"], edge["dst"]))
+            if edge["rel"] == "copy_of":
+                counts["copies_rebuilt"] += 1
+                continue
+            if edge["rel"] in ("quotes", "relays", "rests_on") and edge["how"] == "verified":
+                span = quoted_span(db, edge)
+                if not span:
+                    raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact quoted span")
+                found = quote.find(db, span, source_ref=key, classes=("said",))
+                counts["reverified"] += 1
+                if not found.found:
+                    counts["invalidated"] += 1
+                    _reduce_verified_count(db, edge["src"])
+                    continue
+                target = found.ref
+                edge["ts"] = found.turn_ts
+            else:
+                target = exact_map.get(edge["dst"])
+                if not target:
+                    raise UnclearReference(f"{edge['rel']} from {edge['src']} has no exact surviving target")
+            counts["remapped"] += target != edge["dst"]
+            edge["dst"] = target
+            store.add_edges(db, [edge])
+        db.execute("UPDATE chunks SET canonical_ref=NULL WHERE substr(canonical_ref,1,?)=?",
+                   (len(key) + 1, key + "¶"))
+        db.execute("RELEASE l1_reference_migration")
+        return changed, counts
+    except UnclearReference as error:
+        db.execute("ROLLBACK TO l1_reference_migration")
+        db.execute("RELEASE l1_reference_migration")
+        counts = {k: 0 for k in ("remapped", "reverified", "invalidated", "copies_rebuilt")}
+        counts["pending"] = [{"ref": key, "reason": str(error)}]
+        # Context and direct source edges can still be corrected without renumbering.
+        safe = {**doc, "chunks": [*doc["chunks"][:2], *(c for c in old if c["class"] != "context")]}
+        safe["meta_json"] = {**doc["meta_json"], "reply_migration_pending": str(error)}
+        safe["edges"] = [*(e for e in doc["edges"] if not e["src"].startswith(key + "¶")), *old_outgoing]
+        safe["content_sha"] = store.digest(store.json_text({"chunks": safe["chunks"], "meta": safe["meta_json"]}))
+        safe["page_sha"] = store.digest("\n\n".join(c["text"] for c in safe["chunks"]))
+        return db.upsert_doc(safe, safe["chunks"], safe["edges"]), counts
+    except BaseException:
+        db.execute("ROLLBACK TO l1_reference_migration")
+        db.execute("RELEASE l1_reference_migration")
+        raise

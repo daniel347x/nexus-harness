@@ -12,6 +12,36 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+## Words, replies and source context
+
+Level 1 contains Dan's turn words and his own App-note spans. Every Reply pill
+is split at `User says`: only the words after it enter his turn. Its complete
+header, opening excerpt, item key and generated summary become a level-3
+`reply-context` document, labelled agent-written, not Dan. His turn links to
+the context block and to the exact source message, using the source conversation's
+identity; the block links to the message it summarizes.
+
+The Manager's assistant messages are also searchable at level 3 as
+`assistant-turn`, author `manager`, one document per native History message.
+Only prose is indexed, including prose on a turn that also made tool calls.
+The independent History watermark is shown beside level 3's Git watermark.
+These records do not meet the Desk's default level-1-and-2 bar.
+
+A named Reply edge means what Dan replied to. An automatic predecessor edge
+means only “the message before his”; it carries no relevance or evidence
+weight. Named Reply and note links bring their related words into retrieval
+and the climb as context, without upgrading the agent's text to Dan's.
+`mem show` and `mem walk` keep that distinction.
+
+The Desk grants level-1 authority only when the exact quoted span is located
+in `said` words, never because a neighbouring reference is labelled `said`.
+Legacy notes without a note date print `date unknown`, return a null JSON
+date, and receive no recency discount or invented star date.
+
+Reply backfill rechecks incoming quotations and rebuilds exact-copy links.
+An unclear reference migration is reported in the ingest receipt; the safe
+context and source-edge corrections still land without guessing a new target.
+
 ## The Desk acts as the Manager
 
 The Desk may do whatever the Manager may do, except what must go to Dan. Its
