@@ -39,7 +39,11 @@ def write(path, text):
 
 @pytest.fixture(autouse=True)
 def outside_the_syncback_window(monkeypatch):
-    """A move into the Library checks the real clock; tests run at a fixed 05:20 local, whatever the hour."""
+    """Freeze receipt/status UTC at T0 and Library moves at 05:20 local, outside SyncBack.
+
+    Snapshot times and assertion offsets use T0, so wall time must never age the fixture past verify's limit.
+    """
+    monkeypatch.setattr(ob, "utc_now", lambda: T0)
     monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 11, 24, 5, 20).astimezone())
 
 
@@ -431,6 +435,9 @@ def test_status_is_ok_after_runs_and_red_when_stale(env):
     run(env, "15m", 15)
     finished = json.loads((env.root / "receipts/last-success.json").read_text())["finished_at"]
     now = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert now == T0, "receipt timestamps use the fixture clock, not the date the tests run"
+    default_report = ob.status_report(env.cfg)
+    assert default_report["checked_at"] == finished and default_report["state"] == "ok", default_report["problems"]
     report = ob.status_report(env.cfg, now=now + timedelta(minutes=5))
     assert report["state"] == "ok", report["problems"]
     assert set(report["groups"]) == set("ABCDEF") and report["snapshots"]["count"] == 4
