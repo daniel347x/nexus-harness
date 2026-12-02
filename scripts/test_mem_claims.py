@@ -146,7 +146,7 @@ def test_superseding_and_id_allocation_share_one_commit(env):
 
 
 def test_inventory_and_ids_ignore_uncommitted_files(env):
-    env.repo.write("memory/claims/fake.md", b"# Fake\n\n## CLM-20261202-999 · Not committed\n")
+    env.repo.write("memory/claims/fake.md", "# Fake\n\n## CLM-20261202-999 · Not committed\n".encode())
     assert add(env, draft()) == 0
     assert contents(env)[0]["id"] == "CLM-20261202-001"
     assert "fake" not in claims.read_topics(env.repo)
