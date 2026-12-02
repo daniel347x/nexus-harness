@@ -143,8 +143,13 @@ def quotation_spans(text):
 # ]
 def verified_page(db, doc, text, context, *, default_class="program", classify=None):
     """Build labelled chunks and evidence edges without ever writing level one."""
+    doc = dict(doc)
     key, level = doc["key"], doc["level"]
     clean, linked = edges.cut_stamps(text, key, level)
+    if doc.get("title"):
+        doc["title"], stamped_title = edges.cut_stamps(doc["title"], key, level)
+        linked.extend(stamped_title)
+    context, _ = edges.cut_stamps(context, key, level)
     paragraphs = chunking.paragraphs(clean, classify=classify, default_class=default_class)
     chunks = [{"seq": 0, "text": context, "class": "context", "retrievable": 0}]
     ranges, cursor = [], 0
@@ -176,7 +181,6 @@ def verified_page(db, doc, text, context, *, default_class="program", classify=N
                        "dst": result.ref, "src_level": level, "dst_level": 1,
                        "how": "verified", "ts": result.turn_ts,
                        "meta_json": {"quote": span, "session": result.session}})
-    doc = dict(doc)
     meta = dict(doc.get("meta_json") or {})
     meta["quotes"] = {"spans": len(spans), "verified": verified}
     doc["meta_json"] = meta
@@ -284,11 +288,12 @@ def unchanged(db, row, *, full=False):
     return bool(previous and modified and modified <= (previous["modified_ts"] or 0))
 
 
-async def _ingest(args, cfg, wf):
+async def _ingest(args, cfg, wf, archive_paths=None):
     source = MemorySource(wf)
     db, level = args.store, 6 if 6 in args.levels else 2
     counts = {"documents": 0, "pages": 0, "unchanged": 0, "docks": 0,
-              "missing_roots": 0, "programs_skipped": 0}
+              "missing_roots": 0, "programs_skipped": 0,
+              "archive_files": 0, "archive_bytes": 0, "archive_files_unchanged": 0}
     full = bool(getattr(args, "full", False))
     now = int(time.time() * 1000)
     if level == 6:
@@ -308,16 +313,20 @@ async def _ingest(args, cfg, wf):
             record_time(row, "created") >= since if since is not None else
             int(SESSION.search(plain(row.get("name")))[1]) >= newest - 2)]
 
-    async def scan(dock, terrain, session=None, sub_session=False):
+    live_ids = set(terrain.by_id) if terrain is not None else set()
+
+    async def scan(dock, terrain, session=None, sub_session=False, archive=None):
         counts["docks"] += 1
         dock_title = plain(dock.get("name", ""))
         for row in terrain.children[dock["id"]]:
+            if archive is not None and row["id"] in live_ids:
+                continue
             if "#prog-root" in plain(row.get("name")).split():
                 counts["programs_skipped"] += 1
                 continue
             match = SESSION.search(plain(row.get("name")))
             if level == 2 and match and match[2]:
-                await scan(row, terrain, match.group(), True)
+                await scan(row, terrain, match.group(), True, archive)
                 continue
             counts["pages"] += 1
             modified = terrain.modified(row["id"])
@@ -326,7 +335,8 @@ async def _ingest(args, cfg, wf):
                 continue
             records = list(terrain.subtree(row["id"]))
             built = page_document(db, records, row["id"], level=level, session=session,
-                                  kind="sub-session" if sub_session else None, dock_name=dock_title)
+                                  kind="sub-session" if sub_session else None, dock_name=dock_title,
+                                  extra_meta={"archive": str(archive)} if archive is not None else None)
             if built and write_doc(db, built):
                 counts["documents"] += 1
             else:
@@ -343,6 +353,25 @@ async def _ingest(args, cfg, wf):
         match = SESSION.search(plain(dock.get("name")))
         await scan(dock, current, match.group() if level == 2 and match else None,
                    bool(match and match[2]))
+    if level == 2 and getattr(args, "archives", False):
+        paths = archive_paths if archive_paths is not None else sorted(
+            ARCHIVE_FOLDER.glob("manager-sessions-*.json"))
+        for path in map(Path, paths):
+            stat = path.stat()
+            signature = f"{stat.st_mtime_ns}:{stat.st_size}"
+            watermark = "l2_archive:" + str(path)
+            if not full and store.get_meta(db, watermark) == signature:
+                counts["archive_files_unchanged"] += 1
+                continue
+            raw = path.read_bytes()
+            archived = Snapshot(json.loads(raw)["nodes"])
+            counts["archive_files"] += 1
+            counts["archive_bytes"] += len(raw)
+            for row in archived.records:
+                match = SESSION.fullmatch(identity(row.get("name"))[0])
+                if match and not match[2]:
+                    await scan(row, archived, match.group(), archive=path)
+            store.set_meta(db, watermark, signature)
     if level == 2:
         store.set_meta(db, "l2_scan_at", now)
     counts.update(source_bytes=source.bytes_read, daemon_calls=source.calls,
@@ -355,14 +384,14 @@ async def _ingest(args, cfg, wf):
 #   id=opc-memory@l2_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Partitions complete cache-only exports into Manager session pages or named level-six Dock pages, skipping unchanged subtree dates before rendering and exact quote verification; retains completed pages and removes Desk stamps without a tab.,
+#   comment=Partitions complete cache exports or requested Library archives into Manager pages and named level-six Dock pages, skipping unchanged sources before rendering and exact quote verification; retains completed pages and cuts Desk stamps without a tab.,
 # ]
-def ingest(args, cfg, *, wf=None):
-    """CLI entry point; ``wf`` is the cache-only test seam."""
+def ingest(args, cfg, *, wf=None, archive_paths=None):
+    """CLI entry point; ``wf`` and ``archive_paths`` are fake-only test seams."""
     async def run():
         if wf is not None:
-            return await _ingest(args, cfg, wf)
+            return await _ingest(args, cfg, wf, archive_paths)
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as connection:
-            return await _ingest(args, cfg, connection)
+            return await _ingest(args, cfg, connection, archive_paths)
     return asyncio.run(run())

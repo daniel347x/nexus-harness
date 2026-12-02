@@ -77,7 +77,7 @@ def claim_document(db, claim, topic, path, modified):
     # The embedder groups claim docs by source path into a topic page.
     meta["topic_title"], meta["topic_header"] = topic["title"], topic["header"]
     doc = {"key": key, "level": 4, "author": "claim-writer", "kind": "claim",
-           "title": claim["heading"], "state": meta.get("state"),
+           "title": chunks[0]["text"], "state": meta.get("state"),
            "program": program_ref(programs[0]) if programs else None, "path": path,
            "event_ts": pages.timestamp(meta.get("said_at")), "modified_ts": modified, "meta_json": meta}
     return pages.finish_doc(doc, chunks, linked)
@@ -127,8 +127,10 @@ def ruling_document(db, ruling, path, modified):
         linked.append(edge(key, "see_also", "ruling:" + target.removeprefix("ruling:"), 5, dst_level=5, ts=ts))
     if program:
         linked.append(edge(key, "about", "program:" + program_ref(program), 5, ts=ts))
+    title, stamped_title = edges.cut_stamps(ruling["title"], key, 5)
+    linked.extend(stamped_title)
     doc = {"key": key, "level": 5, "author": "desk", "kind": "ruling",
-           "title": ruling["title"], "state": meta.get("state"), "program": program,
+           "title": title, "state": meta.get("state"), "program": program,
            "path": path, "event_ts": ts, "modified_ts": modified, "meta_json": meta}
     return pages.finish_doc(doc, chunks, linked)
 

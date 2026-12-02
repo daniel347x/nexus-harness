@@ -13,7 +13,7 @@ import time
 
 import yaml
 
-from memory import labels, store
+from memory import edges, labels, store
 from memory import l2_sessions as pages
 
 
@@ -125,7 +125,7 @@ def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
 #   id=opc-memory@l3_split_records,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Splits a nexus-data book at AP-ID or Card headings outside backtick and tilde fences; chapters remain one record and book records retain nearest shallower parents plus ROOT and CARD keys.,
+#   comment=Splits a nexus-data book at AP-ID or Card headings outside code fences and Desk stamps; chapters remain one record and book records retain nearest shallower parents plus ROOT and CARD keys.,
 # ]
 def split_records(text, path="PROGRAM.md"):
     """Return ordered record dictionaries; only PROGRAM.md is a book."""
@@ -137,6 +137,7 @@ def split_records(text, path="PROGRAM.md"):
         result["ap"] = result["ap"] or ap_core(meta.get("ap"))
         return [result]
     lines, boundaries, fence, offset = body.splitlines(keepends=True), [], None, 0
+    stamp = None
     for line in lines:
         bare = line.rstrip("\r\n")
         marker = FENCE.match(bare)
@@ -145,10 +146,17 @@ def split_records(text, path="PROGRAM.md"):
                 fence = None
         elif marker:
             fence = marker[1]
-        else:
+        elif stamp is None:
             match = RECORD_HEADING.match(bare)
             if match:
                 boundaries.append((offset, match))
+        if stamp is not None:
+            if f"[/desk:{stamp}]" in bare or not bare.strip():
+                stamp = None
+        else:
+            opening = edges.STAMP.search(bare)
+            if opening and f"[/desk:{opening[1]}]" not in bare[opening.end():]:
+                stamp = opening[1]
         offset += len(line)
     root_core = ap_core(meta.get("program") or meta.get("ap"))
     result, stack = [], []
@@ -283,6 +291,12 @@ def delete_path(db, path, retained=(), *, level=3):
     return len(gone)
 
 
+# @beacon[
+#   id=opc-memory@l3_stream_roots,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Indexes Residue Field Notes Board and sub-session pages from complete cache exports with their stream-root labels and real modification dates; unchanged pages are neither rendered nor reverified.,
+# ]
 async def stream_roots(args, cfg, *, wf=None):
     """Read only the configured root pages, with modified-time skips."""
     if wf is None:

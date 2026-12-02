@@ -144,3 +144,38 @@ def test_cache_snapshot_is_complete_orders_priorities_and_tracks_descendant_chan
     assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
     assert "descendant changed" in db.doc_text("wf:page")
     db.close()
+
+
+def test_archive_fixture_and_full_reverification(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    archive = tmp_path / "manager-sessions-001-099.json"
+    rows = [node("old-dock", "Manager-Session-099"),
+            node("old-page", "[ap:OLDPAG] An archived page", "old-dock",
+                 '"Just bring the whole thing live."'),
+            node("child", "A completed child", "old-page", "Archived child text.", completed=True)]
+    archive.write_text(json.dumps({"archive": {"name": "A fake archive"}, "nodes": rows}))
+    wf = FakeWF([node("sessions", "Manager sessions")])
+    first = l2.ingest(args(db, archives=True), cfg(), wf=wf, archive_paths=[archive])
+    assert first["documents"] == 1 and first["archive_files"] == 1
+    doc = db.execute("SELECT * FROM docs").fetchone()
+    assert doc["session"] == "Manager-Session-099"
+    assert json.loads(doc["meta_json"])["archive"] == str(archive)
+    assert "Archived child text." in db.doc_text("wf:old-page")
+    assert "(completed)" in db.chunk_by_ref("wf:old-page¶2")["heading"]
+    second = l2.ingest(args(db, archives=True), cfg(), wf=wf, archive_paths=[archive])
+    assert second["documents"] == 0 and second["archive_files_unchanged"] == 1
+    seed_l1(db)
+    third = l2.ingest(args(db, archives=True, full=True), cfg(), wf=wf, archive_paths=[archive])
+    assert third["documents"] == 1
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 1
+    db.close()
+
+
+def test_stamp_in_title_is_not_copied_to_keyword_index(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    row = node("page", "A page [desk:DR-20261202-001] forbidden stamp words [/desk:DR-20261202-001]",
+               note="The page's own retained words.")
+    l2.write_doc(db, l2.page_document(db, [row], "page", session="Manager-Session-351"))
+    assert "forbidden" not in db.execute("SELECT title FROM docs").fetchone()[0]
+    assert db.execute("SELECT count(*) FROM fts_l2 WHERE fts_l2 MATCH 'forbidden'").fetchone()[0] == 0
+    db.close()

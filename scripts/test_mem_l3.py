@@ -43,6 +43,8 @@ def test_book_split_and_fences_and_parent_keys():
         "### Task without an AP handle\n\nStill the first record.\n\n"
         "```markdown\n## [ap:FAKE01] Not a record\n```\n\n"
         "~~~markdown\n# [ap:FAKE02] Not a root\n~~~\n\n"
+        "[desk:DR-20261202-001]\n## [ap:FAKE03] A stamped copy is not a record\n"
+        "Never index it as program prose.\n[/desk:DR-20261202-001]\n\n"
         "### [ap:CHILD1] Child record\n\nChild text.\n\n"
         "## 📇 Card\n\nThe card.\n\n"
         "## [ap:LAST01] Last record\n\nLast text.")
