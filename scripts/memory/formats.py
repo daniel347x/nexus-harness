@@ -161,17 +161,18 @@ def parse_grill_note(line: str) -> dict:
             note["level"] = int(label[1:])
     if " ref " in answer and note["basis"] == "quoted":
         answer, note["ref"] = answer.rsplit(" ref ", 1)
-    annotation = re.fullmatch(r"(.*) \((.*)\)", answer)
-    if annotation:
-        answer, detail = annotation.groups()
-        if detail.startswith("pointer: "):
-            pointer = detail[len("pointer: "):]
+    if note["basis"] == "fact":
+        annotation = re.fullmatch(r"(.*) \(pointer: (.*)\)", answer)
+        if annotation:
+            answer, pointer = annotation.groups()
             if ", read " in pointer:
                 pointer, checked = pointer.rsplit(", read ", 1)
                 note["checked_at"] = _checked_iso(checked)
             note["pointer"] = pointer
-        else:
-            note["date_text"] = detail
+    elif note["basis"] == "quoted":
+        annotation = re.fullmatch(r"(.*) \(([^()]*)\)", answer)
+        if annotation:
+            answer, note["date_text"] = annotation.groups()
     if note["basis"] == "quoted":
         quote = re.fullmatch(r'(.*?) "(.*)"', answer)
         if quote:
@@ -194,6 +195,12 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
             f"## Grill notes\n{notes}\n")
 
 
+# @beacon[
+#   id=memory-formats@parse_ruling_file,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Reads every ruling YAML field plus line-based grill notes preserving their basis question answer quotation pointer and date text.,
+# ]
 def parse_ruling_file(text: str) -> dict:
     """Return YAML fields plus title and structured notes from §2.5."""
     heading = re.search(r"^# (DR-\d{8}-\d+) · (.*)$", text, re.M)

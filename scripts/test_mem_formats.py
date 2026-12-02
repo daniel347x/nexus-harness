@@ -140,6 +140,16 @@ def test_fact_note_preserves_precise_check_time():
     assert formats.parse_grill_note(formats.render_grill_note(note)) == note
 
 
+def test_note_parentheses_remain_in_the_answer_or_pointer():
+    inferred = {"n": 1, "basis": "inferred", "load_bearing": False,
+                "q": "Does it follow?", "a": "Probably (not a quotation)"}
+    assert formats.parse_grill_note(formats.render_grill_note(inferred)) == inferred
+    fact = {"n": 2, "basis": "fact", "load_bearing": True,
+            "q": "What did it say?", "a": "It passed (the small check).",
+            "pointer": "[ap:JFZB4N] F3 (the test)", "checked_at": "2026-12-02T11:19:00Z"}
+    assert formats.parse_grill_note(formats.render_grill_note(fact)) == fact
+
+
 def test_horizon_sections_order_stale_and_claim_order(claim):
     def row(n, kind, scope="standing", until=None, date="2026-12-02T03:12:04Z", state="active"):
         return {**claim, "id": f"CLM-20261202-{n:03d}", "heading": f"Claim {n}", "kind": kind,
