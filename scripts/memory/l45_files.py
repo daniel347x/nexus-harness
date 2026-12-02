@@ -7,7 +7,7 @@ import re
 
 from memory import edges, formats, quote, store
 from memory import l2_sessions as pages
-from memory.l3_nexus import GitRead, delete_path
+from memory.l3_nexus import GitRead
 from memory.labels import NY
 
 
@@ -28,15 +28,19 @@ def verified_quote(db, text, ref):
 
 
 def replace_document(db, built):
-    """Also replace file-declared edges, which the shared store leaves alone."""
+    """Replace file-declared edges while retaining stamps owned by other pages."""
     doc, chunks, linked = built
     previous = db.execute("SELECT content_sha FROM docs WHERE key=?", (doc["key"],)).fetchone()
     if previous and previous[0] == doc["content_sha"]:
         return False
     db.execute("SAVEPOINT l45_document")
     try:
+        page_stamps = [dict(row) for row in db.execute(
+            "SELECT * FROM edges WHERE src=? AND rel='appears_in' AND dst<>?",
+            (doc["key"], doc["key"]))]
         db.execute("DELETE FROM edges WHERE src=? AND how='declared'", (doc["key"],))
         changed = pages.write_doc(db, built)
+        store.add_edges(db, page_stamps)
         db.execute("RELEASE l45_document")
         return changed
     except BaseException:
@@ -166,8 +170,12 @@ def _ingest(args, cfg, level, *, repo=None):
         vanished = [row[0] for row in db.execute("SELECT key FROM docs WHERE level=? AND path=?", (level, path))
                     if row[0] not in retained]
         for key in vanished:
+            page_stamps = [dict(row) for row in db.execute(
+                "SELECT * FROM edges WHERE src=? AND rel='appears_in' AND dst<>?", (key, key))]
             db.execute("DELETE FROM edges WHERE src=? AND how='declared'", (key,))
-        counts["deleted"] += delete_path(db, path, retained, level=level)
+            store.delete_doc(db, key)
+            store.add_edges(db, page_stamps)
+        counts["deleted"] += len(vanished)
     if previous != reader.sha:
         store.set_meta(db, own_watermark, reader.sha)
     other = store.get_meta(db, f"l{5 if level == 4 else 4}_commit")

@@ -296,3 +296,24 @@ def test_empty_claim_and_ruling_sources_succeed_without_documents(tmp_path):
     assert l45.ingest_rulings(args(db), config(repo))["documents"] == 0
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
     db.close()
+
+
+def test_ruling_refresh_preserves_stamps_owned_by_other_pages(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    seed_l1(db)
+    repo = fixture_repo(tmp_path)
+    path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
+    ruling = ruling_fixture()
+    commit(repo, {path: formats.render_ruling(ruling)})
+    stamp_edge = {"src": "ruling:DR-20261202-001", "rel": "appears_in", "dst": "wf:external-page",
+                  "src_level": 5, "dst_level": 3, "how": "mechanical"}
+    db.upsert_doc({"key": "wf:external-page", "level": 3, "author": "program-agent",
+                   "kind": "steer", "event_ts": 1796200000000},
+                  [{"text": "The program's own retained text.", "class": "program"}], [stamp_edge])
+    l45.ingest_rulings(args(db), config(repo))
+    assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external-page"
+    ruling["state"] = "confirmed"
+    commit(repo, {path: formats.render_ruling(ruling)})
+    l45.ingest_rulings(args(db), config(repo))
+    assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external-page"
+    db.close()
