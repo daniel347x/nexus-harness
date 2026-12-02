@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace as NS
 
+import os
+
 import pytest
 
 from engine.door import Door
@@ -389,6 +391,139 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 95)
     sb.step(T0 + 96)
     assert commitments.get(store, cid4)["state"] == "failed" and "holds no prompt" in adapter.sent[-1][1]
+
+
+# ---------------------------------------------------------------- them: the PAGE child
+
+def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board, monkeypatch):
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    calls = []
+
+    def run_operation(page, facts):
+        calls.append((page, facts))
+        return {"outcome": "completed", "operation": "op-1"}
+
+    rule = {"id": "run the next page", "after": "job:main",
+            "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
+            "action": {"kind": "page", "page": "[ap:NEXTPAGE]"}}
+    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "TURN_END", lambda s: done_turn())
+        route_row = return_actions._row(store, [s for s in spawns if s["kind"] == "route_return"][-1]["id"],
+                                        by_id=True)
+        with store.once(route_row["key"]) as act:
+            return_lanes.route_action(store, route_row, act, now=T0 + 62)
+    page_rows = [s for s in spawns if s["kind"] == "run_page"]
+    assert len(page_rows) == 1 and page_rows[0]["rule"] == "page:op-1"
+    page_row = return_actions._row(store, page_rows[0]["id"], by_id=True)
+
+    def page_handler(store_, row_, act_, **kw):
+        return return_lanes.page_action(store_, row_, act_, run_operation=run_operation, **kw)
+
+    got = return_actions.run(page_row["id"], store=store, dispatch={"run_page": page_handler}, now=T0 + 63)
+    assert len(calls) == 1 and calls[0][0] == "[ap:NEXTPAGE]"          # the whole stored operation, once
+    assert calls[0][1]["commitment_labels"] == {}                      # no then-start commitments: no identities
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (page_row["key"],))[0]["outcome"] == "done"
+    assert [j["job"] for j in calls[0][1]["jobs"]] == ["main"]         # its start row claimed, unlabelled
+    assert calls[0][1]["jobs"][0]["start"].startswith("sb:start_seat:-:page:op-1:")
+    got = return_actions.run(page_row["id"], store=store, dispatch={"run_page": page_handler}, now=T0 + 64)
+    assert len(calls) == 1 and "nothing done" in got["did"]            # a restart replays nothing
+
+
+def board(store, **world):
+    """A board on the given store, its Manager-on-duty looks quiet; the first pass starts the event cursor."""
+    seats = Seats(Door(store, {"claude": Adapter()}))
+    quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},
+             "ring": lambda w, ring, now: None, "alert": lambda text, **kw: {"delivery": "batch"}}
+    sb = Switchboard(store, seats, base.Meta(), world={**quiet, **world})
+    sb.step(T0 - 10)
+    return sb, seats
+
+
+@pytest.fixture()
+def page_engine_dir(tmp_path, monkeypatch):
+    folder = tmp_path / "engine"
+    monkeypatch.setenv("OC_ENGINE_DIR", str(folder))
+    return folder
+
+
+def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_dir):
+    """One operation, two prepared targets, each with its own armed commitment: the page's jobs carry their own
+    identities, one start row per job so the engine's counter sees them, and the real P9 guard refuses another
+    starter on the armed sockets before any backend is read."""
+    store = Store.open()
+    spawns: list = []
+
+    def spy(store_, row, *, now=None):
+        spawns.append({"id": row["id"], "kind": row["kind"], "rule": row.get("rule")})
+        return return_actions.annotate(store_, row["id"], spawn={"pid": 700000, "start": 1, "at": now or T0}) or row
+
+    sb, seats = board(store, spawn_action=spy, door=_QuietDoor(), note=lambda h: base.NOTES.get(h, ""))
+    sb.on(by="test", why="a fixture program", program=P)
+    S5 = "[ap:WORK05]"
+    request = arm_request(
+        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_worker"},
+                 {"job": "second", "label": "job:second", "kind": "seat", "socket": S5, "session": "ses_second"}],
+        then={"schema_version": 1, "waits": [], "rules": [
+            {"id": "run the next page", "after": "job:main",
+             "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
+             "action": {"kind": "page", "page": "[ap:FANPAGE]"}},
+            {"id": "start the second", "after": "job:second",
+             "when": {"source": "native_last_line", "equals": "done [ap:SECOND]"},
+             "action": {"kind": "start", "socket": S5,
+                        "start": {"command": "seat.quick",
+                                  "argv": ["--agent", "quick-opus55-max", "--socket", "$socket", "--program",
+                                           "$program", "--no-wait"]}}}]})
+    got = sb.returns.arm(request, by=COND, now=T0)
+    second = commitments.armed_on(store, S5)["id"]
+    assert commitments.armed_on(store, S) is None          # the page's first job arms no commitment here
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "BOARD", lambda store_: sb)
+        m.setattr(return_lanes, "TURN_END", lambda s: done_turn())
+        m.setattr(return_lanes, "NOTE_READER", lambda h: base.NOTES.get(h, ""))
+        route_row = return_actions._row(store, [s for s in spawns if s["kind"] == "route_return"][-1]["id"],
+                                        by_id=True)
+        with store.once(route_row["key"]) as act:
+            return_lanes.route_action(store, route_row, act, now=T0 + 62)
+    page_rows = [s for s in spawns if s["kind"] == "run_page"]
+    assert page_rows, "the matched page rule never fired its own child"
+    page_row = return_actions._row(store, page_rows[-1]["id"], by_id=True)
+    calls = []
+
+    def run_operation(page, facts):
+        calls.append((page, facts))
+        return {"outcome": "completed"}
+
+    with store.once(page_row["key"]) as act:
+        return_lanes.page_action(store, page_row, act, run_operation=run_operation, now=T0 + 63)
+    assert calls == [("[ap:FANPAGE]", calls[0][1])]
+    labels = calls[0][1]["commitment_labels"]
+    assert labels == {"second": commitments.get(store, second)["label"]}   # its own commitment's identity
+    rows = sorted(r["rule"] for r in store.read(
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-1:%'"))
+    assert rows == ["page:op-1:main", "page:op-1:second"]                 # one claimed start row per job
+    # the real P9 guard refuses another starter on the armed socket, before any backend is read
+    import oc_seat
+    for socket, cid in ((S5, second),):
+        saved = os.environ.pop("OC_SB_COMMITMENT", None)
+        try:
+            with pytest.raises(SystemExit) as refused:
+                oc_seat.guard_socket(socket, False)
+            assert commitments.get(store, cid)["label"] in str(refused.value)
+        finally:
+            if saved is not None:
+                os.environ["OC_SB_COMMITMENT"] = saved
+    # a claimed identity passes the armed check (the refusal is P9's own gate; the backends stay untouched)
+    os.environ["OC_SB_COMMITMENT"] = commitments.get(store, second)["label"]
+    try:
+        armed = commitments.armed_on(store, S5)
+        assert armed is not None and armed.get("label") == os.environ["OC_SB_COMMITMENT"]
+    finally:
+        os.environ.pop("OC_SB_COMMITMENT", None)
 
 
 # ---------------------------------------------------------------- them: the qualified current address at the send

@@ -1090,8 +1090,69 @@ def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, no
                   now=now)
 
 
-def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
-    """The PAGE child's body (contract §§6.3, 6.11): the stored U1 operation invoked once, its per-job P9 identities
-    passed to the launcher boundary, per-job start rows the engine's counter sees. Its body lands with piece D."""
-    from . import return_actions
-    return return_actions.unbuilt("run_page")(store, row, act, now=now, settle=settle)
+# @beacon[
+#   id=engine-sb@return_page_action,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): the stored U1 operation invoked ONCE through its own executor - never its start separately; each fan-out job's P9 identity reaches the launcher boundary as its own OC_SB_COMMITMENT, and one start_seat row per job (tagged page:operation:job) is intended first, so the engine's automatic-start counter sees them; a second-job failure retains the first id and its watch. run_operation (tests) replaces the U1 call.,
+# ]
+def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False, run_operation=None) -> str:
+    """The stored U1 operation, once, with its per-job P9 identities and per-job start rows."""
+    tag = str(row.get("rule") or "")
+    operation = tag[len("page:"):] if tag.startswith("page:") else None
+    if settle:
+        return _close(store, row, act, "done",
+                      {"settled": "the operation is U1's own once-owner; the receipt names it"}, now=now)
+    evidence = row.get("evidence") or {}
+    page = (evidence.get("process") or {}).get("page")
+    program = row.get("program")
+    arms = {}
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        w = watches.view(r)                      # closed rows too: the fired watch keeps its armed records
+        for key, record in (w.get("return_arms") or {}).items():
+            if record.get("operation") == operation and record.get("page"):
+                arms[key] = record
+    arm = next(iter(arms.values()), None)
+    page = page or (arm or {}).get("page")
+    if not page:
+        return _close(store, row, act, "failed", {"why": f"no armed page names operation {operation}"}, now=now)
+    # the per-job P9 identities: every armed target socket's return_start commitment, and one start row per job
+    labels, job_sockets = {}, {}
+    for record in arms.values():
+        t = record.get("target") or {}
+        if t.get("socket"):
+            job_sockets[t.get("job")] = t["socket"]
+            armed = commitments.armed_on(store, t["socket"])
+            if armed is not None and armed.get("rule") in tuple(RETURN_COMMITMENT_RULES) + ("author_to_worker",):
+                labels[t.get("job")] = armed["label"]
+    started = []
+    for job, socket in sorted(job_sockets.items()):
+        start = actions.intend(store, "start_seat", event=None, rule=f"page:{operation}:{job}", program=program,
+                               target=str(socket), now=now)
+        if start is not None:
+            return_actions.intend_once(store, start)
+            started.append({"job": job, "start": start["key"], "label": labels.get(job)})
+    said = f"page {operation}: {len(started)} job(s) claimed"
+    if run_operation is not None:
+        receipt = run_operation(page, {"commitment_labels": labels, "jobs": started})
+        return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
+                                                "labels": labels, "receipt": receipt}, now=now)
+    import asyncio
+
+    def run():
+        from conductor_bookkeeping import BookkeepingRuntime, execute_step
+        from oc_seal import SealClient as Workflowy
+
+        async def go():
+            async with Workflowy() as wf:
+                runtime = BookkeepingRuntime(wf)
+                runtime.commitment_labels = labels
+                return await execute_step(page, runtime=runtime)
+        return asyncio.run(go())
+    try:
+        receipt = run()
+        return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
+                                                "labels": labels, "operation_receipt": str(receipt)[:400]}, now=now)
+    except Exception as error:  # noqa: BLE001 — U1's own receipts keep the effects; the action records the failure
+        return _close(store, row, act, "failed", {"operation": operation, "page": page, "jobs": started,
+                                                  "why": f"{type(error).__name__}: {error}"[:300]}, now=now)

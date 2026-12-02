@@ -4247,7 +4247,7 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.start,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Run exactly the compiled existing owner through oc.sh with durable child output pid and prior input evidence; return its raw first-send outcome and created id without a fallback or replacement launch.,
+    #   comment=Run exactly the compiled existing owner through oc.sh with durable child output pid and prior input evidence; return its raw first-send outcome and created id without a fallback or replacement launch. A detached PAGE executor may set commitment_labels {job key: commitment label} first: each job then starts under its own OC_SB_COMMITMENT (U2 contract YTGG90 §6.11 piece D), and an unset mapping leaves the inherited env byte for byte.,
     # ]
     async def start(self, compiled, *, journal, job):
         """The existing launcher owns admission and sending; this boundary keeps its evidence."""
@@ -4261,9 +4261,11 @@ class BookkeepingRuntime:
             except Exception:
                 receipt["prior_input"] = None
         journal.save()
+        labels = getattr(self, "commitment_labels", None) or {}
+        env = {**os.environ, "OC_SB_COMMITMENT": labels[key]} if key in labels else None
         with log.open("ab", buffering=0) as output:
             child = await asyncio.create_subprocess_exec("bash", self.launcher, compiled["owner"], compiled["verb"],
-                                                         *compiled["argv"], stdout=output, stderr=output)
+                                                         *compiled["argv"], stdout=output, stderr=output, env=env)
             receipt["pid"] = child.pid
             journal.save()
             code = await child.wait()
