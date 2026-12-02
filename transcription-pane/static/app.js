@@ -791,12 +791,9 @@ function authorityIntent() {
   return state.ocManagerTarget ? {backend:'opencode', sessionId:state.ocManagerTarget.sessionId} :
     state.claudeTarget ? {backend:'claude', targetRef:state.claudeTarget.targetRef} : null;
 }
-function launchFence(key, begun = null) {
-  if (begun || !state.launchFences.has(key)) state.launchFences.set(key, begun || choiceFence());
-  return state.launchFences.get(key);
-}
+function launchFence(key, begun) { state.launchFences.set(key, begun); return begun; }
 function launchChosenAway(key, own) {
-  const fence = launchFence(key), pending = state.pendingTarget;
+  const fence = state.launchFences.get(key), pending = state.pendingTarget;
   if (state.choiceEpoch === fence.epoch && (!pending || pending === fence.choice)) return false;
   return !sameIntent(pending ? pending.target : authorityIntent(), own);
 }
@@ -855,18 +852,20 @@ async function handleTargetMessage(event) {
   } finally { renderTarget(); }
 }
 async function initializeTargetState() {
+  const start = choiceFence();
   state.editorId = globalThis.crypto?.randomUUID?.() || ('pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
   globalThis.addEventListener?.('message',handleTargetMessage);
   if (typeof BroadcastChannel === 'function') {
     try { state.targetChannel = new BroadcastChannel('pane-target-v1'); state.targetChannel.onmessage = handleTargetMessage; }
     catch (_) { /* integrated direct relay still works */ }
   }
+  try { if (globalThis.opcOpenCodeManager) for (const r of openCodeManagerApi().entries('launch')) launchFence(r.operationId, start); } catch (_) { /* an unreadable journal: the launch observer reads it the same way and reports it */ }
   try {
     state.backend = ls.get(K.backend, 'opencode') === 'claude' ? 'claude' : 'opencode';
     const managerSaved = JSON.parse(ls.get(K.managerTarget,'null'));
     if (managerSaved?.backend === 'opencode') {
       await acceptOpenCodeManager(managerSaved.target.sessionId,state.targetRevision,()=>true,true,managerSaved.target);
-      restoreLaunch(); renderTarget(); return;
+      restoreLaunch(start); renderTarget(); return;
     }
     const raw = ls.get(K.claudeTarget);
     if (raw) {
@@ -878,7 +877,7 @@ async function initializeTargetState() {
       await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
     }
   } catch (e) { if (e?.superseded) { /* discarded: a newer choice owns the target */ } else { await blockClaudeTarget(e); await recoverClaudeTarget(); } }
-  restoreLaunch();
+  restoreLaunch(start);
   renderTarget();
 }
 
@@ -2189,13 +2188,13 @@ function launchNotSelected(chosen) {
   if (launch.opening) openingNotSent(launch.opening, 'you chose another Manager first');
   state.claudeLaunch = null; saveLaunch(null);
 }
-function restoreLaunch() {
+function restoreLaunch(begun = {choice: null, epoch: 0}) {
   try {
     const saved = JSON.parse(ls.get(K.claudeLaunch, 'null'));
     if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(saved.uuid || '') &&
         typeof saved.name === 'string' && ['launching','waiting'].includes(saved.phase)) {
       state.claudeLaunch = {...saved, phase:'waiting', ...(typeof saved.opening === 'string' ? {} : {opening:undefined})};
-      launchFence(saved.uuid, choiceFence());
+      launchFence(saved.uuid, begun);
     }
     else if (saved) { if (typeof saved.opening === 'string') openingNotSent(saved.opening, 'the saved launch watch ended'); saveLaunch(null); }
   } catch (_) { saveLaunch(null); }
@@ -2280,7 +2279,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; its choice fence begins before journal preparation and follows the operation into adoption. A created receipt remembers the chosen model/thinking without holding adoption; refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
+//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; its choice fence and selection witnesses begin at the click before the opening read and follow the operation into adoption. A created receipt remembers the chosen model/thinking without holding adoption; refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
 // ]
 async function launchOpenCodeManager(given={}) {
   if (state.ocLaunching) return false;
@@ -2291,10 +2290,10 @@ async function launchOpenCodeManager(given={}) {
     if (!name) throw new Error('Type a name first');
     const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
     if (form) form.hidden=true;
+    const fence=choiceFence(), launchSelection=ls.get(K.managerTarget), launchRevision=state.targetRevision;
     const opening=given.opening ?? await newManagerOpening(name);
-    const fence=choiceFence();
     const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
-      {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
+      {launchSelection,launchRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
     launchFence(record.operationId, fence);
     const result=await openCodeManagerApi().execute(record);
     newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+(opening ? ' · its first message goes out once it is selected' : ' · nothing sent'));
@@ -2308,7 +2307,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once then adopts that exact session unless a newer selection won. Every restored watch takes its choice fence before receipt reads; a newer choice of another Manager, pending or withdrawn, settles it not selected and returns its opening once. Missing receipts retire observation with creation unknown; never repeats create. Adoption uses the one Send route and a superseded GET writes no status line.,
+//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once then adopts that exact session unless a newer selection won. Restored watches keep the page start fence and this page's launches keep their click fence; only another page's new record takes a fence at first sight before receipt reads. A newer choice of another Manager, pending or withdrawn, settles the watch not selected and returns its opening once. Missing receipts retire observation with creation unknown; never repeats create. Adoption uses the one Send route and a superseded GET writes no status line.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -2316,7 +2315,7 @@ async function adoptOpenCodeLaunch(given=null) {
   const api=openCodeManagerApi();
   try {
   const records = given ? [given] : api.entries('launch');
-  for (const record of records) if (record?.operationId) launchFence(record.operationId);
+  for (const record of records) if (record?.operationId && !state.launchFences.has(record.operationId)) launchFence(record.operationId, choiceFence());
   for (let record of records) {
     if (record.adopted || record.releasedAt) continue;
     if (!api.acknowledged(record)) record=await api.poll(record);
@@ -2785,13 +2784,13 @@ async function launchedManagerRow(uuid) {
 //   id=opc-pane@adoptLaunchedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Selects a pane-launched Manager once ready through ordinary target validation, shows it in the conversation pane and hands its opening to the one journaled Send. The recorded or restored watch fence covers inventory and authority reads: a newer choice of another Manager, pending or withdrawn, settles the launch not selected and returns its opening; its own Manager's standing choice permits adoption. Missing or failed rows return the text too; the top-row launch status goes once adopted.,
+//   comment=Selects a pane-launched Manager once ready through ordinary target validation, shows it in the conversation pane and hands its opening to the one journaled Send. Adoption uses only the watch fence registered at its click or page start, never a fresh fence; it covers inventory and authority reads. A newer choice of another Manager, pending or withdrawn, settles the launch not selected and returns its opening; its own Manager's standing choice permits adoption. Missing or failed rows return the text too; the top-row launch status goes once adopted.,
 // ]
 async function adoptLaunchedManager() {
   const launch = state.claudeLaunch;
   if (!launch || launch.phase !== 'waiting' || launch.adopting || state.backend !== 'claude') return;
   if (state.sending || state.refineAbort || state.claudeControlSending || state.targetValidationAbort) return; // next poll
-  launch.adopting = true; launchFence(launch.uuid);
+  launch.adopting = true;
   try {
     const row = await launchedManagerRow(launch.uuid);
     if (state.claudeLaunch !== launch) return;
