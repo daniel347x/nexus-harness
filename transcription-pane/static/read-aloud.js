@@ -1836,7 +1836,10 @@
       for (const button of [previous, skipNext, sectionPrevious, sectionNext]) warnRewrite(button, !button.disabled && !button.hidden ? rewriteThinking : null);
       warnRewrite(readNext, !readNext.hidden && !readNext.disabled && now?.next ? rewriteThinking : null);
       prepareAhead(playlistState(preparationOwner()));
-      const on = autoOn(), says = 'Auto-play next: ' + (on ? 'On' : 'Off');
+      // Q4: the switch names what it does for the adapter the two buttons drive — a rounds playlist (and no adapter)
+      // marks each round read; an items playlist only moves on, and never marks.
+      const on = autoOn(), marks = adapter?.kind !== 'items',
+        says = (marks ? 'Auto-play — marks each round read as it finishes · ' : 'Auto-play next: ') + (on ? 'On' : 'Off');
       if (autoToggle.textContent !== says) { autoToggle.textContent = says; autoToggle.setAttribute('aria-pressed', String(on)); }
     }
     let ahead = null;

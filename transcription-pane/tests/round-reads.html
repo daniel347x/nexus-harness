@@ -622,6 +622,53 @@
     });
 
     await capturedReadCases();
+    const cv06=checks.filter(row=>row.name.startsWith('desktop CV-06'));
+    record('U27 P5 CV-06 Undo from B restores only A',cv06.length===13&&cv06.every(row=>row.passed));
+    {
+      const name='U27 P5 MN6 all known keys keep A ownership after a switch';
+      let transport,page;
+      try{
+        const C=fresh();C.later();
+        for(let i=0;i<2001;i++)C.add('assistant',{text:'MN6-'+i+' answer.'});
+        const keys=C.E.filter(event=>event.kind==='assistant'&&event.text.startsWith('MN6-')).map(event=>event.star.key);
+        F.M2=host(9,'Manager','MN6 Manager B');
+        const B=conversation(F.M2.uuid,'mn6-b');B.later();B.round('Btwo');F.EM2=B.E;
+        transport=ConversationHarness.makeReader({fixtures:[],origin:location.origin});RR.transport=transport;
+        await blank();page=await desktop();const fetch=page.dw.fetch;
+        // The large fixture's real outline is contiguous and paged. The old
+        // short fixture intentionally reports a terminal page after each read.
+        page.dw.fetch=async(url,init)=>{
+          const u=new URL(String(url),location.href),q=u.searchParams;
+          if(u.pathname==='/api/claude/events'&&q.get('sessionRef')==='s1'){
+            const at=q.has('fromSeq')?Number(q.get('fromSeq')):q.get('cursor')?.startsWith('u27-forward-')?Number(q.get('cursor').slice(12)):Math.max(0,C.E.length-90);
+            const end=Math.min(C.E.length,at+90),more=end<C.E.length;
+            return new Response(JSON.stringify({schemaVersion:1,backend:'claude',sessionRef:'s1',scopeRef:'scope-s1',fileEpoch:'epoch-s1',
+              leafRef:'leaf',targetRef:'target-s1',
+              events:C.E.slice(at,end).map(event=>({...event})),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',
+              hasMore:more,rowsAhead:more,nextCursor:more?'u27-forward-'+end:null,deltaCursor:'delta',...(q.has('lean')?{lean:true}:{})}));
+          }
+          return fetch.call(page.dw,url,init);
+        };
+        await page.open('s1','MN6-2000 answer.');
+        await until(()=>page.drounds().total===2001,'U27 all known round keys');
+        page.badge.click();await until(()=>!page.de('history-rounds-seen').disabled,'U27 known-key command offered');
+        transport.plan({id:'u27-mn6-first',lane:'ack',path:'/api/marks/round-reads',hold:true});
+        const before=transport.requests.length;page.de('history-rounds-seen').click();
+        await until(()=>transport.pending.size>0,'U27 first known ACK held');
+        await page.open('s3','Btwo answer');
+        await until(()=>page.dw.opcMarks.kind('round-reads').session()===B.session,'U27 B shard watched');
+        const beforeB=JSON.stringify(transport.marks.get('round-reads:'+B.session)?.entries||{});
+        transport.release('u27-mn6-first');
+        await until(()=>keys.every(key=>transport.marks.get('round-reads:'+C.session)?.entries[key]?.read===true),'U27 every accepted A key settled');
+        const writes=transport.requests.slice(before).filter(request=>request.method==='POST'&&request.path==='/api/marks/round-reads');
+        record(name,keys.length===2001&&writes.length===2&&writes.every(request=>request.body.session===C.session)&&
+          Object.keys(writes[0].body.set).length===2000&&Object.keys(writes[1].body.set).length===1&&
+          JSON.stringify(transport.marks.get('round-reads:'+B.session)?.entries||{})===beforeB);
+      }catch(error){record(name,false);checks.at(-1).detail={reason:String(error.stack||error),errors:F.errors,
+        state:page?{session:page.dapi.state.session?.sessionRef,loading:page.dapi.state.loading,rows:page.dapi.state.rows.size,
+          total:page.drounds().total,status:page.de('history-status').textContent,lastError:page.dapi.state.readError}:null};}
+      finally{if(transport)for(const id of [...transport.pending.keys()])transport.release(id);}
+    }
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,u10ReadEvidence:window.u10ReadEvidence,module:window.u26RoundsModule},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

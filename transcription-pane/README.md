@@ -330,12 +330,17 @@ its newest; a ☆ per row and the ★ filter as on the phone, which
 never hides an unread round; each row's item note under it with its ✎, and a starred item's 📝 under its ☆, as on the
 phone): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read state changed), a handle in
 its preview included; a **press-and-hold or right-click** on a row opens that whole message in the ★ list's large reader
-over the viewer (`roundWhole`, as on the phone, below), the panel left open under it; its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
-stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read and
-leaves the panel open with its **Undo** — an inline control beside the button for about 10 s (no toast: Dan, 2026-11-21);
+over the viewer (`roundWhole`, as on the phone, below), the panel left open under it; each readable row's **🔊** (just
+before its ⋯, or where the ⋯ would sit) and its **⋯ → 🔊 Read aloud** open that exact message without jumping, holding or
+marking; its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
+stopped updating); **🔊 Play unread** in the head reads the earliest unread completed reply, then Next unread (nothing
+unread: it opens and writes nothing); **Mark all read** (a Manager conversation) acts from the tap — it marks the unread
+rounds the ledger already knows at once, then finds the older unread rounds up to the newest round it knew, a batch at
+a time, leaving later rounds unread — and leaves the panel open with its **Undo** — an inline control beside the button
+while the operation can still change marks and about 10 s after its last change (no toast: Dan, 2026-11-21);
 ✕, Escape or a click outside only close it.
 **🔔 Rounds** in the desktop header re-hosts this very same list beside the conversation (`roundsHost`), not a second list:
-the pane has the same stars, notes, ⋯ menus, ★ filter, dots, whole-message reader, Mark all read / Undo and Latest / Reconnect.
+the pane has the same stars, notes, ⋯ menus (🔊 Read aloud first), row 🔊s, head Play unread, ★ filter, dots, whole-message reader, Mark all read / Undo and Latest / Reconnect.
 A round tapped leaves it open, keeps its list scroll and rows, and moves ↩ last opened without writing a read mark;
 even a jump that must read a window around an older round keeps the pane's place. Neither scroll follows the other.
 The pill stays: while the pane shows, it brings the first unread round into view there; with nothing unread, it places the
@@ -3894,6 +3899,11 @@ and read by ElevenLabs in a pop-over player.
 - **Where:** 🔊 in the second slot of the head's fixed rail (↩ · 🔊 · ● · 📝 · ☆ · ⋯) on every user and assistant message (shown on hover or keyboard focus; not on
   tool rows or a message still streaming), on the desktop viewer for both backends, and on each thinking block's header
   there; on the phone `/m`, beside the message's Copy (Manager chats and viewed sessions; no thinking button).
+- **From the rounds list:** a readable row (one whose whole message carries a uuid) gets a **🔊** before its **⋯** (or
+  where the ⋯ would sit): it reads that exact message and never jumps, holds or marks; the row's **⋯** menu leads with
+  the same **🔊 Read aloud**. The list's head carries **🔊 Play unread**: the earliest unread completed reply in the
+  ledger, then Next unread; with nothing unread it opens nothing and writes nothing. Both are drawn only where the
+  player is loaded, and opening either writes no read mark.
 - **The pop-over** opens at once over the conversation: a status line (looking for a saved reading · reading the
   conversation before this message · rewriting · synthesizing part N of M · playing), the elapsed time, then the spoken
   text in bordered **paragraph-sized tap blocks**, with real `##`/`###` section headings (the playing block highlighted),
@@ -3976,8 +3986,10 @@ and read by ElevenLabs in a pop-over player.
   A native long reading's internal Previous/Next section controls are separate from these outer round-labelled actions.
   Internal sections/topics never mark or advance the round. Only a genuine logical last-section end reaches the existing
   opted-in outer policy; explicit Read & next still works without proving every earlier section was heard.
-- **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
-  default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel** and says
+- **Auto-play** (the switch under the two buttons; a rounds reading labels it **Auto-play — marks each round read as it
+  finishes · On/Off**, and an `items` reading keeps **Auto-play next: On/Off** and marks nothing; kept in this browser as
+  `pane_read_aloud_autoplay_v1`, **off** by default): a reply that **plays to its end** shows "Next unread plays in 5 s"
+  with one large **Cancel** and says
   "Next unread in five seconds." (the pane server's current ElevenLabs voice: cached by the exact text and synthesis
   voice across devices, requested again for each cue so a changed voice is not shadowed by an old page clip; played
   in the same unlocked audio element; Cancel stops the cue and the countdown together), then goes on
@@ -6317,6 +6329,15 @@ card and note nodes, desktop hover, phone geometry, external definition deletion
 `--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
 with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
 preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
+
+U27's shared round commands have their own targeted files: `node --test transcription-pane/tests/u27-p1-undo-offer.test.cjs`
+(the inline Undo offer and its hold while the operation can still change marks), `u27-p2-autoplay-label.test.cjs` (one
+Auto-play wording per adapter kind), `u27-p3-boundary.test.cjs` and `u27-p4-late-undo.test.cjs` (the boundary Mark all
+read operation: witness, known keys in the tap's turn, serial discovery before the boundary, later rounds untouched and
+late Undo M1–M7), `u27-p6-commands.test.cjs` (one display press for jump and Whole), `u27-p7-playlist.test.cjs` (one
+captured playlist and the listening commands) and `u27-p8-aloud.test.cjs` (the row 🔊's paint slot and dispatch). Their
+named page checks run through `u26_named_checks.py --prefix 'U27 P‹n› '` over `rounds-list`, `rounds-pane`,
+`round-reads`, `rounds-map` and `read-aloud-next`.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and

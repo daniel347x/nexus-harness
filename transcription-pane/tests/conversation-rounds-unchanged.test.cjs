@@ -106,8 +106,9 @@ async function p454Fixture(text) {
   const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
   const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
   assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
-  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
-  assert.ok(settled, 'The shipped outline gate is present.');
+  const declarations = text.split('\n').filter(line => /^\s*const outline(?:Settled|Key)\s*=/.test(line));
+  assert.equal(declarations.length, 1, 'Exactly one shipped outline repaint declaration (outlineSettled before U27 P5, outlineKey after).');
+  const settled = declarations[0];
   vm.runInContext([
     ...['archived', 'bindingIdentity', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
       'roundReads', 'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),

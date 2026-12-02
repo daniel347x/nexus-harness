@@ -296,7 +296,8 @@
     // The player in a page's window: its spec (what it reads), its two buttons and the note line beneath them.
     const player=w=>{const q=s=>w.document.querySelector(s);return {spec:()=>w.opcReadAloud?.current?.spec||null,row:()=>q('.ra-next'),
       read:()=>q('.ra-read-next'),skip:()=>q('.ra-next-unread'),note:()=>q('.ra-next-note')?.textContent||'',
-      shown:()=>{const r=q('.ra-next');return !!r&&!r.hidden&&r.getClientRects().length>0;}};};
+       shown:()=>{const r=q('.ra-next');return !!r&&!r.hidden&&r.getClientRects().length>0;}};};
+    const ROUND_AUTO='Auto-play — marks each round read as it finishes · ';
     // A tap once the buttons are there and enabled (a conversation read again around a round hides them until its rows are back).
     const tap=async(pl,which)=>{await until(()=>pl.shown()&&!pl[which]().disabled,'player '+which+' ready',600);pl[which]().click();};
     // One device's whole walk: P = {w, speak(word), state(word), has(text), total(), flashed(word)}.
@@ -507,7 +508,7 @@
       const stored=()=>{try{return P.w.localStorage.getItem('pane_read_aloud_lead_ins_v1')}catch(_){return null}};
       const autoText=auto.textContent,rate=rateSel.value;
       check(dev+': Spoken lead-ins is a local switch in the actual settings panel, on by default and separate from Auto-play and the rate ['+leadState(lead)+' · '+autoText+' · '+rate+']',
-        !!lead&&leadState(lead)==='on'&&autoText==='Auto-play next: Off'&&rate==='1.35');
+        !!lead&&leadState(lead)==='on'&&autoText===ROUND_AUTO+'Off'&&rate==='1.35');
       await want(false);await until(()=>leadState(lead)==='off'&&stored()==='off',dev+' spoken lead-ins off',600);
       check(dev+': switching spoken lead-ins off leaves Auto-play and the playback rate exactly as they were',auto.textContent===autoText&&rateSel.value===rate&&RR.posts.length===0);
       await want(true);await until(()=>leadState(lead)==='on'&&stored()==='on',dev+' spoken lead-ins on',600);
@@ -541,15 +542,15 @@
       let P=await open(),pl=player(P.w);const playing=word=>pl.spec()?.message===reply(C,word).uuid,toggle=()=>P.w.document.querySelector('.ra-auto');
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
       check(dev+': Auto-play next is under the two buttons, off by default ['+toggle()?.textContent+']',
-        pl.shown()&&toggle()?.textContent==='Auto-play next: Off'&&toggle().getAttribute('aria-pressed')==='false'&&toggle().getBoundingClientRect().height>=44&&toggle().parentElement===pl.row());
+        pl.shown()&&toggle()?.textContent===ROUND_AUTO+'Off'&&toggle().getAttribute('aria-pressed')==='false'&&toggle().getBoundingClientRect().height>=44&&toggle().parentElement===pl.row());
       await playOut(P.w,dev+' Alpha (off)');await sleep(400);
       check(dev+': with auto-play off a reply played to its end advances nothing and marks nothing',playing('Alpha')&&!countdown(P.w)&&RR.posts.length===0&&P.state('Alpha')===false);
       toggle().click();await sleep(60);
-      check(dev+': one tap switches it on ['+toggle().textContent+']',toggle().textContent==='Auto-play next: On'&&toggle().getAttribute('aria-pressed')==='true');
+      check(dev+': one tap switches it on ['+toggle().textContent+']',toggle().textContent===ROUND_AUTO+'On'&&toggle().getAttribute('aria-pressed')==='true');
       // Kept on this device: the page reloaded and the player opened again, still on.
       P=await open();pl=player(P.w);
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens after a reload');await sleep(300);
-      check(dev+': the choice is kept on this device across a reload ['+toggle()?.textContent+']',toggle()?.textContent==='Auto-play next: On');
+      check(dev+': the choice is kept on this device across a reload ['+toggle()?.textContent+']',toggle()?.textContent===ROUND_AUTO+'On');
       // On: played to its end, a countdown with one large Cancel, then Alpha read and Bravo plays, in the same element.
       let element=audioOf(P.w),made=RA.audios.length;
       await playOut(P.w,dev+' Alpha (on)');
@@ -879,6 +880,145 @@
     // titles and exact block jumps, growing append stability, and the new local spoken lead-ins switch in the real panel.
     await scenario('phone Contents',async()=>{const C=build('clear');await contentsChecks('phone',phoneOpen,C);});
     await scenario('desktop Contents',async()=>{const C=build('clear');await contentsChecks('desktop',deskOpen,C);});
+    // U27 records each new id even when its product interface is absent. These
+    // arms still load the actual desktop page, owner, player and marks client.
+    const u27=async(name,body)=>{try{const result=await body();checks.push({name,passed:!!(typeof result==='object'?result.passed:result),
+      ...(typeof result==='object'?{detail:result.detail}:{})});}catch(error){checks.push({name,passed:false,detail:{reason:String(error.stack||error)}});}};
+    const u27Open=async(word='Alpha')=>{const C=build('off'),P=await deskOpen();P.speak(word);
+      await until(()=>P.w.opcReadAloud.current?.player?.playing,'U27 actual desktop player');await sleep(40);return {C,P,view:P.w.opcReadAloud.current};};
+    await u27('U27 P2 Rounds Auto-play shows the marking label Off and On',async()=>{
+      const {P}=await u27Open(),toggle=P.w.document.querySelector('.ra-auto'),off=toggle.textContent,pressed=toggle.getAttribute('aria-pressed');
+      toggle.click();const on=toggle.textContent;
+      return {passed:off===ROUND_AUTO+'Off'&&on===ROUND_AUTO+'On'&&pressed==='false'&&toggle.getAttribute('aria-pressed')==='true',
+        detail:{off,on,pressed}};
+    });
+    await u27('U27 P2 Items retain Auto-play next wording',async()=>{
+      const {P,view}=await u27Open(),source=view.spec,commands=[];
+      const spec={...source,audio:view.audio,playlist:{kind:'items',state:()=>({position:1,count:1,previous:false,next:false,more:null,upcoming:null,
+        labels:{previous:null,next:'No more items',markNext:null}}),prepare:()=>null,go:command=>{commands.push(command);return null;},leadIn:()=>null}};
+      delete spec.next;P.w.opcReadAloud.open(spec);await sleep(60);
+      const toggle=P.w.document.querySelector('.ra-auto'),off=toggle.textContent;toggle.click();
+      return off==='Auto-play next: Off'&&toggle.textContent==='Auto-play next: On'&&commands.length===0&&/nothing is marked/.test(toggle.title);
+    });
+    await u27('U27 P2 A fresh desktop player keeps Auto-play off',async()=>{
+      const {P}=await u27Open(),toggle=P.w.document.querySelector('.ra-auto');
+      return toggle.getAttribute('aria-pressed')==='false'&&P.w.localStorage.getItem('pane_read_aloud_autoplay_v1')===null&&RR.posts.length===0;
+    });
+    await u27('U27 P7 The desktop supplies frozen native facts and playlist without next',async()=>{
+      const C=build('off'),P=await deskOpen(),real=P.w.opcReadAloud,captured=[],observer=Object.create(real);
+      Object.defineProperty(observer,'open',{value:(...args)=>{captured.push(args[0]);return real.open(...args);}});
+      P.w.opcReadAloud=observer;P.speak('Alpha');await until(()=>real.current?.player,'U27 captured page opener');
+      const spec=captured[0],event=reply(C,'Alpha'),native=spec?.native,state=spec?.playlist?.state?.();
+      return {passed:captured.length===1&&spec.text===event.text&&native?.key.backend==='claude'&&native.key.conversation===M.uuid&&
+        native.key.message===event.uuid&&native.key.part==='text'&&native.itemKey===event.star.key&&native.readKey===event.star.key&&
+        native.contextQuery?.before===event.uuid&&native.time===event.time&&spec.time===event.time&&spec.playlist.kind==='rounds'&&
+        state?.upcoming?.message===reply(C,'Bravo').uuid&&state.upcoming.backend==='claude'&&state.upcoming.conversation===M.uuid&&state.upcoming.part==='text'&&
+        !Object.hasOwn(spec,'next'),detail:{native:native||null,playlist:spec?.playlist?.kind||null,hasLegacyNext:!!spec?.next}};
+    });
+    await u27('U27 P7 Next unread and Read and next preserve exact mark ownership',async()=>{
+      const {C,P,view}=await u27Open(),pl=player(P.w),before=RR.posts.length,element=view.audio;
+      await tap(pl,'skip');await until(()=>pl.spec()?.message===reply(C,'Bravo').uuid,'U27 plain Next');
+      const plainNext=RR.posts.length===before&&P.state('Alpha')===false;
+      await tap(pl,'read');await until(()=>pl.spec()?.message===reply(C,'Delta').uuid,'U27 Read and next');await sleep(60);
+      return plainNext&&audioOf(P.w)===element&&RA.audios.length===1&&RR.posts.length===before+1&&RR.posts.at(-1).session===C.session&&
+        JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[C.keyOf('Bravo')]:true});
+    });
+    await u27('U27 P7 R1 a held next reply never opens in B',async()=>{
+      const arms=[];
+      for(const mark of [false,true]){
+        const C=build('off'),P=await deskOpen(),original=P.w.fetch;let release,held=false;
+        const gate=new Promise(resolve=>release=resolve);
+        P.w.fetch=async(url,...args)=>{const u=new URL(String(url),location.href);
+          if(u.pathname==='/api/claude/events'&&u.searchParams.get('sessionRef')==='s1'&&u.searchParams.has('fromSeq')&&!u.searchParams.has('lean')){
+            held=true;await gate;
+          }return original.call(P.w,url,...args);};
+        try{
+          P.speak('Delta');await until(()=>P.w.opcReadAloud.current?.player,'U27 last reply player');
+          const pl=player(P.w);await tap(pl,mark?'read':'skip');await until(()=>held,'U27 next whole text held');await sleep(40);
+          const api=F.desk;await api.browse(api.state.inventory.find(row=>row.sessionRef==='s2'),null,null,{reload:true});
+          await until(()=>!api.state.loading&&api.state.session?.sessionRef==='s2','U27 B selected');
+          const current=P.w.opcReadAloud.current,v=P.w.document.getElementById('history-viewport'),top=v.scrollTop,nodes=[...P.w.document.getElementById('history-events').children];
+          release();await sleep(120);
+          const writes=RR.posts.every(body=>body.session===C.session&&Object.keys(body.set).every(key=>key===C.keyOf('Delta')))&&RR.posts.length===(mark?1:0);
+          arms.push({mark,passed:P.w.opcReadAloud.current===current&&v.scrollTop===top&&writes&&
+            nodes.every((node,index)=>P.w.document.getElementById('history-events').children[index]===node&&!node.classList.contains('reveal-flash')),
+            active:P.w.opcReadAloud.current?.spec?.native?.key||null,writes:RR.posts});
+        }finally{release?.();P.w.fetch=original;P.w.opcReadAloud.close();}
+      }
+      return {passed:arms.length===2&&arms.every(arm=>arm.passed),detail:{arms}};
+    });
+    await u27('U27 P7 R2 preparation requires the whole ReadingKey',async()=>{
+      const arms=[];
+      for(const field of ['conversation','backend','part']){
+        const C=build('off'),P=await deskOpen(),original=P.w.fetch;let release,held=false;
+        const gate=new Promise(resolve=>release=resolve),next=reply(C,'Bravo');
+        P.w.fetch=async(url,...args)=>{const u=new URL(String(url),location.href);
+          if(u.pathname==='/api/read-aloud/item'&&u.searchParams.get('conversation')===M.uuid&&u.searchParams.get('message')===next.uuid&&
+            (u.searchParams.get('part')||'text')==='text'){held=true;const response=await original.call(P.w,url,...args);await gate;return response;}
+          return original.call(P.w,url,...args);};
+        try{
+          P.speak('Alpha');await until(()=>held,'U27 actual next preparation held');
+          const old=P.w.opcReadAloud.current,other={backend:'claude',conversation:M.uuid,message:next.uuid,part:'text',
+            text:'Same message id in a different '+field+'.',time:next.time,doc:P.w.document,audio:old.audio,contextQuery:null};
+          other[field]={conversation:'another-native-conversation',backend:'opencode',part:'thinking:2'}[field];
+          // This is an ordinary public reading input in the actual desktop
+          // player, not a substituted player or a mutable C6 decision builder.
+          P.w.opcReadAloud.open(other);const current=P.w.opcReadAloud.current;
+          release();await until(()=>current.player,'U27 replacement reading');await sleep(60);
+          const active=P.w.opcReadAloud.current;
+          arms.push({field,passed:active===current&&active.spec.native.key[field]===other[field]&&active.spec.native.key.message===next.uuid&&
+            active.audio===old.audio&&RR.posts.length===0,key:active.spec.native.key});
+        }finally{release?.();P.w.fetch=original;P.w.opcReadAloud.close();}
+      }
+      return {passed:arms.every(arm=>arm.passed),detail:{arms}};
+    });
+    await u27('U27 P7 R3 internal topics and sections never mark the outer round',async()=>{
+      const {P,view}=await u27Open(),element=view.audio,source=Array.from({length:4},(_,index)=>'# Topic '+index+'\n\n'+('Section '+index+' words. ').repeat(1400)).join('\n\n');
+      const book=P.w.opcReadAloud.open({...view.spec,audio:element,text:source,document:{identity:'U27 internal sections',modifiedAt:null,gatheredTags:false}});
+      await until(()=>book.plan?.sections.length>=2,'U27 actual section plan');
+      P.w.document.querySelector('.ra-section-row[data-section="0"]').click();await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent),'U27 actual section body');
+      await playOut(P.w,'U27 intermediate section');await until(()=>book.section===1&&book.player?.playing,'U27 internal continuation');
+      P.w.document.querySelector('.ra-section-previous').click();await until(()=>book.section===0&&book.player?.playing,'U27 previous section');
+      const topics=checks.filter(row=>row.name.startsWith('desktop: tapping the second repeated title jumps'));
+      return book.audio===element&&RR.posts.length===0&&book.spec.native.key.message===view.spec.native.key.message&&
+        topics.length===1&&topics.every(row=>row.passed);
+    });
+    await u27('U27 P7 R4 remote marks and new replies refresh count and upcoming',async()=>{
+      const {C,P,view}=await u27Open(),state=()=>view.playlist.state();
+      const before=state(),next=reply(C,'Bravo');
+      RR.docs[C.session][next.star.key]={read:true,at:Date.now()/1000};RR.revs[C.session]=(RR.revs[C.session]||0)+1;
+      await P.w.opcMarks.kind('round-reads').refresh();await until(()=>state()?.upcoming?.message===reply(C,'Delta').uuid,'U27 remote mark reflected');
+      const marked=state();C.round('Foxtrot');await P.poll('Foxtrot answer');await until(()=>state()?.more===3,'U27 new completed reply reflected');
+      return before.more===3&&marked.more===2&&state().more===3&&state().upcoming.message===reply(C,'Delta').uuid&&
+        state().upcoming.backend==='claude'&&state().upcoming.conversation===M.uuid&&state().upcoming.part==='text'&&RR.posts.length===0;
+    });
+    await u27('U27 P7 One player keeps genuine-end marking and zero-mark controls',async()=>{
+      const C=build('off');for(const word of ['Early','Bravo','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:1};
+      const P=await deskOpen();P.speak('Alpha');await until(()=>/^Playing part/.test(P.w.document.querySelector('.ra-state')?.textContent),'U27 only unread body');
+      const doc=P.w.document;
+      doc.querySelector('.ra-play').click();await sleep(20);doc.querySelector('.ra-forward').click();await sleep(20);
+      const quiet=RR.posts.length===0;P.w.opcReadAloud.close();const closed=RR.posts.length===0;
+      P.speak('Alpha');await until(()=>/^Playing part/.test(doc.querySelector('.ra-state')?.textContent),'U27 reopened body');
+      const reopened=P.w.opcReadAloud.current,element=reopened.audio,previousJob=reopened.job;
+      // A real successful Regenerate runs only against the inert local provider
+      // and save routes already used by this fixture's growing-reading arms.
+      RA.growing={message:reply(C,'Alpha').uuid,text:'Regenerated fixture words.',script:['Regenerated fixture words.'],providerCalls:0,saveCalls:0,append:{chunks:[]}};
+      reopened.spec.settings=()=>({provider:'openrouter',model:'fixture/model',apiKey:'inert-fixture-no-provider',thinking:'low'});
+      doc.querySelector('.ra-regenerate').click();await until(()=>reopened.job&&reopened.job!==previousJob&&RA.providerCalls>0,'U27 regeneration job');
+      await reopened.job.promise;await until(()=>reopened.item?.complete,'U27 regenerated body');
+      const regenerated=RR.posts.length===0;RA.growing=null;
+      const cueEvidence=checks.filter(row=>row.name.startsWith('desktop: Cancel stops the cue and the countdown together'));
+      const cueQuiet=cueEvidence.length===1&&cueEvidence[0].passed;
+      doc.querySelector('.ra-auto').click();
+      for(let index=0;index<reopened.item.chunks.length;index++){
+        await until(()=>/^Playing part/.test(doc.querySelector('.ra-state')?.textContent),'U27 complete body part');
+        await playOut(P.w,'U27 genuine outer body part');
+      }
+      await until(()=>RR.posts.length===1,'U27 opted-in exact mark');
+      return quiet&&closed&&regenerated&&cueQuiet&&RR.posts[0].session===C.session&&
+        JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Alpha')]:true})&&audioOf(P.w)===element&&
+        RA.audios.filter(audio=>!audio.paused&&audio.src).length<=1&&doc.querySelectorAll('.ra-overlay').length===1;
+    });
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

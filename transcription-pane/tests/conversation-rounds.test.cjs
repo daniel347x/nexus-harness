@@ -753,6 +753,14 @@ function p451Deferred() {
   return {promise, resolve};
 }
 
+// U27 replaces the old opening gate with a repaint signature. These fixtures
+// evaluate the declaration shipped on the tested tree, never a copied rule.
+function shippedOutlineRepaintDeclaration(text) {
+  const declarations = text.split('\n').filter(line => /^\s*const outline(?:Settled|Key)\s*=/.test(line));
+  assert.equal(declarations.length, 1, 'The shipped outline repaint declaration is present exactly once.');
+  return declarations[0];
+}
+
 async function p451Fixture(hostSource, badgeSource) {
   const {createConversationReader} = require('../static/conversation-reader.js');
   const {createConversation} = require('../static/conversation.js');
@@ -795,13 +803,12 @@ async function p451Fixture(hostSource, badgeSource) {
   let aims = 0, paints = 0;
   Object.assign(context, {state, doc, view: {frameElement: null}, views: new Map(), seen: () => tracker,
     snapshot: () => model.snapshot(), historyRounds: () => context.roundsOwner.rounds(),
-    outlineSettled: () => { const o = context.roundsOwner.outline(); return !!o && (o.ready || o.tried && !o.reading); },
     samePass: (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]),
     archived: () => false, isOpenCode: () => false, conversationKey: () => data.sessionKey,
     $: id => id === 'history-viewport' ? viewport : null, paintReads() {}, roundsHost() {},
     inventory() { trace.push('inventory'); publications.push(plain(state.pillUnread)); },
     aimRounds() { aims++; }, paintRoundsPanel() { paints++; }});
-  vm.runInContext(hostSource + '\n' + badgeSource +
+  vm.runInContext(shippedOutlineRepaintDeclaration(staticSource('sessions.js')) + '\n' + hostSource + '\n' + badgeSource +
     '\nglobalThis.p451Host = roundsHostFacts(); globalThis.p451Badge = latestBadge;', context,
     {filename: 'sessions.js shipped Rounds adapters'});
   const firstNotice = p451Deferred(), shippedHost = context.p451Host;
@@ -980,12 +987,11 @@ async function p452Fixture(text) {
   const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
   const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
   assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
-  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
-  assert.ok(settled, 'The shipped outline gate is present.');
+  const outlineRepaint = shippedOutlineRepaintDeclaration(text);
   vm.runInContext([
     ...['roundsDescriptor', 'roundsHostFacts', 'address', 'envelope', 'roundReads',
       'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
-    settled, text.slice(setupStart, setupEnd),
+    outlineRepaint, text.slice(setupStart, setupEnd),
     'globalThis.p452 = {owner: roundsOwner, badge: latestBadge};',
   ].join('\n'), context, {filename: 'sessions.js shipped repaint adapters'});
   const {owner} = context.p452;
@@ -1193,12 +1199,11 @@ async function p453Fixture(text, {newer = false} = {}) {
   const setupStart = text.indexOf('    const roundsOwner=globalThis.opcConversationRounds');
   const setupEnd = text.indexOf('\n', text.indexOf('    state.outlines=roundsOwner?.outlines', setupStart));
   assert.ok(setupStart >= 0 && setupEnd > setupStart, 'The shipped owner constructor and state accessor are present.');
-  const settled = text.split('\n').find(line => line.startsWith('    const outlineSettled='));
-  assert.ok(settled, 'The shipped outline gate is present.');
+  const outlineRepaint = shippedOutlineRepaintDeclaration(text);
   vm.runInContext([
     ...['archived', 'bindingIdentity', 'descriptorOf', 'roundsDescriptor', 'roundsHostFacts', 'address', 'envelope',
       'roundReads', 'historyRounds', 'samePass', 'latestBadge'].map(name => p452Function(text, name)),
-    settled, text.slice(setupStart, setupEnd),
+    outlineRepaint, text.slice(setupStart, setupEnd),
     'globalThis.p453 = {owner: roundsOwner, pass: historyRounds};',
   ].join('\n'), context, {filename: 'sessions.js shipped counted adapters'});
   const {owner, pass} = context.p453, resident = data.events.slice(20);

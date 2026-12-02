@@ -1,6 +1,10 @@
 /* The one Rounds owner of a conversation view (C6 → C5): its membership is the model's resident rows as round items from
    their C2 facts, its reads the round-reads store the conversation watches, its ledger the shared engine's. The desktop
-   viewer and both Programs shells feed it, and nothing else does. Pure: no DOM, timer, storage or request of its own. */
+    viewer and both Programs shells feed it, and nothing else does. Mark all read captures the tap boundary and writes
+    through the existing round-reads client, with truthful discovery status and receipt-based late Undo until submitted
+     writes settle. Jump, Whole and listening share one display press; only a current successful jump closes the pop-up.
+     Listening captures native facts before text awaits and consumes the live ledger through one rounds playlist.
+     No DOM, timer, storage or request of its own. */
 (function (root) {
   'use strict';
   // The row projection, read lazily: the browser's loaded conversation-row.js, else the module beside this file.
@@ -26,7 +30,7 @@
   //   id=opc-conversation@createConversationRounds,
   //   slice_labels=opc-rounds,opc-conversation,
   //   kind=ast,
-  //   comment=The one Rounds owner of a conversation view (C6): membership and exact order facts from the model's rows, patch-derived changed stretches consumed by one shared-engine pass, the round-reads store and ledger; desktop viewer and both Programs shells; and the conversation's outline (contiguous coverage of one projection and epoch, ordinary fallback, retained on failure and retried, no cap), its certified totals and a Programs row's count; empty indexing or validating pages, or empty pages saying rows are ahead, stay partial and resume at the next existing start or refresh.,
+  //   comment=The one Rounds owner of a conversation view (C6): model membership and incremental shared-engine ledger, round-reads client and boundary Mark all read with late Undo (known keys in the tap turn then serial older discovery, completion retained once discovery finishes even after leaving, captured receipts restored and Undo offered until submitted writes settle and through its final close window); one display press for frozen-target jump, Whole, Read Aloud and Play unread, captured native listening facts and one live rounds playlist with a legacy next delegate, current successful pop-up close and requested pop-up row refocus only; desktop viewer and both Programs shells; contiguous outline coverage of one projection and epoch with ordinary fallback and retained progress on failure, certified totals and a Programs row's count; empty indexing or validating pages stay partial and resume at the next existing start or refresh.,
   // ]
   function createConversationRounds({model = null, descriptor = () => null, marks = () => null, host = {}, itemReader = null} = {}) {
     // itemReader is C6's later command inlet; U26 reads nothing through it.
@@ -35,6 +39,8 @@
     let orderFacts = null, positions = new Map(), sent = null, seam = null, placeable = true;
     const changed = new Set(), removed = new Map();
     const outlines = new Map(), outlineState = new WeakMap();
+    let lastLedger = null, lastLedgerKey = null, operationId = 0, presses = 0;
+    const running = new Set(), operationState = new WeakMap();
     let patches = 0, totalKey = null, latestTotal = null, latestReads = false, retainedTotal = null, latestCoverage = null;
     const count = {value: null, partial: true, refreshing: false, unsupported: false,
       sig: undefined, revision: null, counted: null, reads: null, peekAt: null, failedAt: null};
@@ -247,7 +253,323 @@
       latestReads = !!store; latestTotal = ledger.total;
       latestCoverage = {items: current, view, epoch: run.epoch};
       if (viewerComplete()) retainedTotal = latestTotal;
+      lastLedger = ledger; lastLedgerKey = d.key.join('|');
+      for (const op of running) pump(op, ledger);
       return ledger;
+    }
+    // Only read-key identity survives an epoch or binding renewal. When the boundary has gone, raw reply time
+    // is the fallback; a missing time is never evidence that an entry preceded the tap.
+    function discoveryKeys(op, ledger) {
+      if (!ledger || lastLedgerKey !== op.key) return [];
+      const rows = ledger.rounds, at = rows.findIndex(entry => entry.info.readKey === op.witness.boundaryReadKey);
+      return (at >= 0 ? rows.slice(0, at + 1) : rows.filter(entry =>
+        entry.info.readTime != null && op.witness.boundaryReadTime != null &&
+        entry.info.readTime <= op.witness.boundaryReadTime))
+        .filter(entry => entry.read === false && typeof entry.info.readKey === 'string' && !op.sent.has(entry.info.readKey))
+        .map(entry => entry.info.readKey);
+    }
+    function updateOffer(op) {
+      const state = operationState.get(op);
+      if (op.undoing) return;
+      const endings = {
+        outline: ' · older rounds could not be read; tap again later',
+        left: ' · stopped when you left this conversation; tap again there for the rest',
+        rejected: ' · ' + op.rejected + ' were not saved; tap again for the rest',
+        boundary: ' · the newest round you saw is gone; tap again for the rest',
+      };
+      const text = 'Marked ' + op.marked + ' read' +
+        (op.status === 'running' ? state.discovered ? '' : ' · finding older rounds…' : endings[op.reason] || '') +
+        (op.uncertain ? ' (completion uncertain)' : '');
+      // Leaving or outline failure stops discovery, not writes already submitted to the marks client's lane.
+      const settled = op.status !== 'running' && !op.chunks.some(chunk => chunk.state === 'inFlight');
+      if (state.offer) state.offer.say(text, {settled});
+      else if (!state.offered && op.chunks.some(chunk => chunk.receipt?.chunks.some(part =>
+        part.state === 'confirmed' || part.state === 'uncertain'))) {
+        state.offered = true;
+        state.offer = host.offerUndo?.(op.button, {text, undo: () => op.undo(), settled}) || null;
+      }
+    }
+    function advance(op, settling = false) {
+      const state = operationState.get(op), inFlight = op.chunks.some(chunk => chunk.state === 'inFlight');
+      const was = op.status, discovered = state.discovered;
+      if (op.status === 'running') {
+        const key = descriptor()?.key.join('|'), store = key === op.key ? reads() : null;
+        const o = key === op.key ? outline() : null;
+        // Discovery can finish before the submitted writes. Remember that fact while this conversation is watched:
+        // later leaving, outline failure or boundary removal cannot make already complete discovery partial.
+        if (!state.discovered && key === op.key && (!store || store.session() === op.witness.sessionKey) &&
+          o?.state === 'completeThrough' && lastLedgerKey === op.key && lastLedger &&
+          (typeof op.witness.boundaryReadTime === 'number' ||
+            lastLedger.rounds.some(entry => entry.info.readKey === op.witness.boundaryReadKey)) &&
+          !discoveryKeys(op, lastLedger).length) state.discovered = true;
+        if (state.discovered) {
+          if (!inFlight) {
+            op.status = op.rejected ? 'stopped' : 'done'; op.reason = op.rejected ? 'rejected' : null;
+          }
+        } else if (key !== op.key || store && store.session() !== op.witness.sessionKey) {
+          op.status = 'stopped'; op.reason = 'left';
+        } else if (o?.state === 'failed') {
+          op.status = 'stopped'; op.reason = 'outline';
+        } else if (!inFlight && lastLedgerKey === op.key && lastLedger &&
+          !lastLedger.rounds.some(entry => entry.info.readKey === op.witness.boundaryReadKey) &&
+          op.witness.boundaryReadTime == null) {
+          op.status = 'stopped'; op.reason = 'boundary';
+        }
+      }
+      if (op.status !== 'running') {
+        running.delete(op);
+        // An Undo owns its completion barrier, including compensations created by a later receipt.
+        if (!inFlight && !op.undoing) state.resolve({marked: op.marked, status: op.status, reason: op.reason});
+      }
+      if ((was !== op.status || discovered !== state.discovered) && !settling) updateOffer(op);
+    }
+    function sendChunk(op, store, keys, discovering = false) {
+      const state = operationState.get(op);
+      if (discovering) state.discovering = true;
+      for (const key of keys) op.sent.add(key);
+      const chunk = {keys, promise: null, receipt: null, state: 'inFlight'};
+      op.chunks.push(chunk);
+      // Issue the setter now, not from a promise callback: it captures the watched session synchronously.
+      // Register the in-flight chunk first: the client's optimistic notification can synchronously pump the owner.
+      const promise = chunk.promise = store.setMany(Object.fromEntries(keys.map(key => [key, true])));
+      const settled = () => {
+        if (discovering) state.discovering = false;
+        advance(op, true);
+        // Decide the ending before the first offer: a final known chunk starts with the settled text.
+        updateOffer(op);
+        pump(op, lastLedger);
+      };
+      chunk.after = promise.then(receipt => {
+        chunk.receipt = receipt;
+        const parts = receipt?.chunks || [];
+        op.marked += parts.filter(part => part.state === 'confirmed').reduce((n, part) => n + part.keys.length, 0);
+        op.uncertain ||= parts.some(part => part.state === 'uncertain');
+        op.rejected += receipt ? parts.filter(part => part.state === 'rejected').reduce((n, part) => n + part.keys.length, 0) : keys.length;
+        chunk.state = parts.some(part => part.state === 'uncertain') ? 'uncertain' :
+          !receipt || parts.some(part => part.state === 'rejected') ? 'rejected' : 'confirmed';
+        settled();
+        if (op.undoing && parts.some(part => part.state === 'confirmed' || part.state === 'uncertain'))
+          return chunk.compensation = store.undo(receipt);
+      }, () => {
+        chunk.state = 'rejected'; op.rejected += keys.length;
+        settled();
+      });
+    }
+    function pump(op, ledger) {
+      advance(op);
+      if (op.undoing || op.status !== 'running' || operationState.get(op).discovering) return;
+      const store = reads();
+      if (!store || store.session() !== op.witness.sessionKey) return;
+      const keys = discoveryKeys(op, ledger).slice(0, 2000); // marks.js BATCH (not exported).
+      if (keys.length) sendChunk(op, store, keys, true);
+      advance(op);
+    }
+    // @beacon[
+    //   id=opc-conversation@undoMarkAllRead,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Stops discovery and restores every confirmed or uncertain receipt to its captured session; late receipts compensate on settlement, and the same Undo promise and operation completion wait for every write-back.,
+    // ]
+    function undoMarkAllRead(op) {
+      if (op.undoPromise) return op.undoPromise;
+      const state = operationState.get(op);
+      op.undoing = true; op.status = 'stopped'; op.reason = 'undone';
+      running.delete(op);
+      state.offer?.close();
+      for (const chunk of op.chunks) {
+        if (!chunk.compensation && chunk.receipt?.chunks.some(part => part.state === 'confirmed' || part.state === 'uncertain'))
+          chunk.compensation = state.store.undo(chunk.receipt);
+      }
+      op.undoPromise = Promise.all(op.chunks.map(chunk => chunk.after))
+        .then(() => Promise.all(op.chunks.map(chunk => chunk.compensation))).then(() => undefined);
+      op.undoPromise.then(() => state.resolve({marked: op.marked, status: op.status, reason: op.reason}));
+      return op.undoPromise;
+    }
+    // @beacon[
+    //   id=opc-conversation@markAllRead,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Captures the ledger's newest read-key boundary and session at the tap; submits every known unread key synchronously in marks-client batches then discovers older keys serially through that boundary, retains complete discovery while writes settle even after leaving, and offers one inline late Undo with no outline wait.,
+    // ]
+    function markAllRead({button = null} = {}) {
+      const store = reads(), d = descriptor(), ledger = lastLedger;
+      if (!store || !d || !ledger || lastLedgerKey !== d.key.join('|')) return null;
+      const key = d.key.join('|'), existing = [...running].find(op => op.key === key);
+      if (existing) return existing;
+      const boundary = ledger.rounds.findLast(entry => typeof entry.info.readKey === 'string');
+      if (!boundary) return null;
+      const witness = {sessionKey: store.session(), boundaryReadKey: boundary.info.readKey,
+        boundaryReadTime: boundary.info.readTime ?? null};
+      const keys = ledger.rounds.filter(entry => entry.read === false && typeof entry.info.readKey === 'string')
+        .map(entry => entry.info.readKey);
+      let resolve;
+      const done = new Promise(yes => { resolve = yes; });
+      const op = {id: 'u27-op-' + (++operationId), witness, key, chunks: [], sent: new Set(keys),
+        status: 'running', reason: null, marked: 0, uncertain: false, rejected: 0, button, done,
+        undoing: false, undoPromise: null, undo: () => undoMarkAllRead(op)};
+      operationState.set(op, {resolve, discovering: false, discovered: false, store, offer: null, offered: false});
+      running.add(op);
+      // marks.js BATCH is 2000 and is not exported. Submit ALL known groups in this synchronous tap turn:
+      // deferring even a later group would let a watch change drop its keys.
+      for (let at = 0; at < keys.length; at += 2000) sendChunk(op, store, keys.slice(at, at + 2000));
+      pump(op, ledger);
+      return op;
+    }
+    // Display intent is separate from mark completion; Mark all read neither takes nor cancels a press.
+    function press() { return {n: ++presses, key: descriptor()?.key.join('|') ?? null, epoch: host.epoch?.() ?? null}; }
+    function isCurrent(p) { return p.n === presses && descriptor()?.key.join('|') === p.key; }
+    async function land(frozen, id, p) {
+      host.rememberOpened?.(id);
+      const landed = await host.show(frozen);
+      if (landed === true && isCurrent(p)) host.closePopup();
+    }
+    // @beacon[
+    //   id=opc-conversation@jump,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Freezes the ledger reply or supplied message row under one display press; the host lands it without marking, and only its still-current successful landing closes the pop-up.,
+    // ]
+    function jump({id, message = null, item = null}) {
+      const p = press(), entry = lastLedger?.rounds.find(entry => entry.id === id);
+      const at = message || (id === 'live' ? lastLedger?.live : entry?.info.reply) || item;
+      if (!at) return Promise.resolve();
+      return land({seq: at.seq, uuid: at.uuid, epoch: p.epoch}, id, p);
+    }
+    // @beacon[
+    //   id=opc-conversation@readWhole,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Opens the host's existing whole-message reader synchronously from one display press; requested refocus returns only to a connected pop-up row, never to the docked pane.,
+    // ]
+    function readWhole({item, li = null}) {
+      const p = press();
+      host.readWhole({item, text: host.wholeText(item, p),
+        onClose: ({refocus} = {}) => { if (refocus && host.popup?.() && li?.isConnected) host.focusRow(li); }});
+    }
+    const openable = entry => typeof entry.info.reply?.uuid === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(entry.info.reply.uuid);
+    const listenTarget = reply => ({...reply, kind: 'assistant', part: 'text'});
+    // @beacon[
+    //   id=opc-conversation@captureListen,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Captures the page's native identity, item and read keys, context-before, raw time and base spec synchronously; joining awaited words reads no page facts and adds the one live rounds playlist only for a stored text round.,
+    // ]
+    function captureListen(target) {
+      const base = host.specOf(target, ''), key = descriptor()?.key.join('|') ?? null;
+      const store = reads(), entry = lastLedgerKey === key ? root.opcSeenLatest?.roundOf?.(lastLedger, {uuid: target.uuid}) : null;
+      const time = typeof base.time === 'number' ? base.time : null;
+      const native = {key: {backend: base.backend, conversation: base.conversation, message: base.message, part: target.part || 'text'},
+        itemKey: entry?.info.reply?.star?.key ?? target.star?.key ?? null, readKey: entry?.info.readKey ?? null,
+        contextQuery: base.contextQuery ? {...base.contextQuery, before: base.contextQuery.before ?? base.message} : null, time};
+      const id = entry?.id, hasPlaylist = native.key.part === 'text' && !!store && !!entry;
+      return text => {
+        const spec = {...base, text, native, time};
+        if (hasPlaylist) spec.playlist = roundsPlaylist({key, id, native, spec});
+        return spec;
+      };
+    }
+    // @beacon[
+    //   id=opc-conversation@roundsPlaylist,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=One rounds playlist over live membership and marks with frozen reading identity: prepare captures before text and has no display intent, go marks only the current read key when asked and checks its press before open and landing; lead-ins retain raw time and unread-below facts.,
+    // ]
+    function roundsPlaylist({key, id, native, spec}) {
+      const current = () => {
+        if (descriptor()?.key.join('|') !== key || lastLedgerKey !== key) return null;
+        const store = reads(), ledger = lastLedger, entry = ledger?.rounds.find(entry => entry.id === id);
+        return store && entry ? {store, ledger, entry} : null;
+      };
+      const nextOf = at => at && root.opcSeenLatest.nextUnread(at.ledger, id, openable);
+      return {
+        kind: 'rounds',
+        state() {
+          const at = current(); if (!at) return null;
+          const found = nextOf(at), more = Math.max(0, at.ledger.total - (at.entry.read === false ? 1 : 0));
+          return {position: null, count: null, previous: false, next: !!found, more,
+            upcoming: found ? {backend: native.key.backend, conversation: native.key.conversation,
+              message: found.entry.info.reply.uuid, part: 'text'} : null,
+            labels: {previous: null, next: more > 0 ? 'Next unread · ' + more + ' more' : 'No more unread', markNext: '✓ Read & next'}};
+        },
+        async prepare() {
+          const found = nextOf(current()); if (!found) return null;
+          const reply = listenTarget(found.entry.info.reply), join = captureListen(reply);
+          const text = await host.wholeText(reply);
+          if (descriptor()?.key.join('|') !== key) return null;
+          return join(text);
+        },
+        async go({direction, mark, open}) {
+          if (direction !== 'next') return null;
+          const g = press(), at = current();
+          if (!at) throw new Error('this round is no longer in the conversation on screen');
+          const marked = mark && at.entry.read === false;
+          if (marked) void at.store.set(at.entry.info.readKey, true);
+          const found = nextOf(at);
+          if (!found) return (marked ? '✓ Marked read · ' : '') + 'All read';
+          const reply = listenTarget(found.entry.info.reply), join = captureListen(reply);
+          const text = await host.wholeText(reply, g);
+          if (!isCurrent(g)) return '';
+          const next = join(text);
+          const notice = [marked && '✓ Marked the last one read',
+            found.wrapped && 'No more after this one: going back to the oldest unread'].filter(Boolean).join(' · ');
+          if (open(next, notice) && isCurrent(g))
+            void land({seq: reply.seq, uuid: reply.uuid, epoch: g.epoch}, found.entry.id, g);
+          return '';
+        },
+        leadIn(next) {
+          const nextKey = next.native?.key || {backend: next.backend, conversation: next.conversation,
+            message: next.message, part: next.part || 'text'};
+          const same = ['backend', 'conversation', 'message', 'part'].every(field => nextKey[field] === native.key[field]) &&
+            next.text === spec.text;
+          const entry = root.opcSeenLatest?.roundOf?.(lastLedger, {uuid: nextKey.message});
+          return {time: next.time, conversation: null, document: null, modifiedAt: null, section: null,
+            transition: same ? 'start' : next.time < spec.time ? 'wrapped' : 'next',
+            below: entry ? root.opcSeenLatest.unreadBelow(lastLedger, entry.id) : null};
+        },
+      };
+    }
+    function readAloudSpec(target, text) { return captureListen(target)(text); }
+    // Shared by direct listening and Play unread so each command takes exactly one display press.
+    async function listen(target, p) {
+      const join = captureListen(target);
+      if (typeof target.text === 'string') { host.open(join(target.text)); return; }
+      const text = await host.wholeText(target, p);
+      if (!isCurrent(p)) return;
+      host.open(join(text));
+    }
+    // @beacon[
+    //   id=opc-conversation@readAloud,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=One display press opens exact supplied words synchronously or captures native facts before awaiting whole text; a newer press or conversation suppresses late publication without marking.,
+    // ]
+    function readAloud(target) { return listen(target, press()); }
+    // @beacon[
+    //   id=opc-conversation@playUnread,
+    //   slice_labels=opc-rounds,opc-conversation,
+    //   kind=ast,
+    //   comment=Opens the earliest unread openable reply in ledger order under one display press, independent of the shown star filter; no unread reply opens and writes nothing, and late text cannot publish into a newer intent.,
+    // ]
+    function playUnread() {
+      const p = press(), entry = lastLedger?.rounds.find(entry => entry.read === false && openable(entry));
+      if (!entry) return false;
+      return listen(listenTarget(entry.info.reply), p);
+    }
+    // Compatibility only: both shapes consume the same live playlist and the same single-key mark command.
+    function readAloudNext(target) {
+      const spec = readAloudSpec(target, ''), playlist = spec.playlist;
+      const id = root.opcSeenLatest?.roundOf?.(lastLedger, {uuid: spec.native.key.message})?.id;
+      return {
+        state() {
+          const s = playlist?.state(); if (!s) return null;
+          const entry = lastLedger.rounds.find(entry => entry.id === id);
+          return {read: entry.read, next: s.next, upcoming: s.upcoming?.message ?? null, more: s.more,
+            below: root.opcSeenLatest.unreadBelow(lastLedger, entry.id)};
+        },
+        prepare: () => playlist?.prepare() ?? null,
+        go: ({markCurrent = false, open} = {}) => playlist?.go({direction: 'next', mark: markCurrent, open}) ?? null,
+        leadIn: next => playlist?.leadIn(next) ?? null,
+      };
     }
     function total() {
       const d = descriptor();
@@ -309,7 +631,8 @@
         if (count.value !== before) host.changed?.();
       }
     }
-    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh,
+    return Object.freeze({items, bounds, reads, rounds, start, outline, outlineView, outlines, total, due, refresh, markAllRead, jump, readWhole,
+      readAloud, playUnread, readAloudSpec, readAloudNext,
       reset() { cleared = true; sent = seam = null; placeable = false; }, dispose() { off?.(); }});
   }
 

@@ -2922,7 +2922,7 @@ for (const [name, prefs, shouldCue] of [['missing', {}, true], ['on', { pane_rea
   try {
     await until(() => view.player?.playing);
     assert.equal(rig.requests.filter(r => r.path === '/api/read-aloud/cue').length, shouldCue ? 1 : 0);
-    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play next: Off');
+    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play — marks each round read as it finishes · Off');
     assert.equal(view.rate, 1.35);
     rig.api.settingsPanel(rig.page.body, { doc: rig.page.doc });
     const toggle = rig.page.body.querySelector('.ra-set-lead-ins');
@@ -3161,7 +3161,7 @@ test('U59 C9: changing Spoken lead-ins during a speaking countdown stops only sp
     press(rig.page.body.querySelector('.ra-set-lead-ins'));
     assert.equal(rig.page.body.querySelector('.ra-countdown').hidden, false, 'speech off is not countdown Cancel');
     assert.equal(view.audio.paused, true); assert.equal(view.rate, 1.75); assert.equal(view.item.text, 'Exact retained countdown words.');
-    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play next: On');
+    assert.equal(rig.page.body.querySelector('.ra-auto').textContent, 'Auto-play — marks each round read as it finishes · On');
     assert.deepEqual(marks, []);
     for (let second = 0; second < 5; second++) await rig.countdownTick();
     assert.deepEqual(marks, [true], 'the existing explicit Auto-play opt-in still owns the eventual mark');

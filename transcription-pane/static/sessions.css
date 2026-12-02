@@ -906,6 +906,8 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 #history-rounds-close { flex:none; padding:1px 8px; }
 /* A narrow column: the counts take a line of their own under the title and buttons, or they stand one letter wide. */
 @container (max-width:260px) { #history-rounds .rounds-head { flex-wrap:wrap; gap:2px 10px; } #history-rounds-title { flex:1; } #history-rounds-summary { flex-basis:100%; order:1; } }
+/* A narrow column: Play unread is its speaker alone, on the counts' own line, so the head keeps its two lines. */
+@container (max-width:260px) { #history-rounds-summary:has(+ #history-rounds-play:not([hidden])) { flex:1 1 calc(100% - 40px); } #history-rounds #history-rounds-play { order:1; padding:0 4px; font-size:var(--fs-small); line-height:1; } #history-rounds #history-rounds-play .rounds-play-label { display:none; } }
 #history-rounds-list { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px; overflow-y:auto; overscroll-behavior:contain; }
 #history-rounds-list:empty { flex:none; } /* the "No finished round" line under the head, the foot still at the bottom */
 /* A row: [read dot] [the jump] [☆], and under the jump its item's note (and under the ☆ its 📝), placed in a grid so the
@@ -928,6 +930,12 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 #history-rounds-list > li > .round-more { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0;
   border:0; border-radius:0 8px 0 6px; background:transparent; color:var(--text-dim); font-size:15px; line-height:1; cursor:pointer; user-select:none; }
 #history-rounds-list > li > .round-more:is(:hover,:focus-visible,[aria-expanded=true]) { background:var(--surface-3); color:var(--text); }
+/* The row's 🔊 (seen-latest.js paintRounds' aloud callback): over the jump's top right like the ⋯, a sibling never inside
+   it, left of the ⋯ when there is one; its head keeps room for both so the preview, the dot and the ☆ never move. */
+#history-rounds-list > li > .round-aloud { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0; border:0; border-radius:6px; background:transparent; color:var(--text-dim); font-size:14px; line-height:1; cursor:pointer; user-select:none; }
+#history-rounds-list > li > .round-aloud:has(+ .round-more) { margin-right:26px; }
+#history-rounds-list > li > .round-aloud:is(:hover,:focus-visible) { background:var(--surface-3); color:var(--text); }
+#history-rounds-list > li:has(> .round-aloud + .round-more) .round-head { padding-right:42px; }
 #history-rounds-list .round-wake { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #history-rounds-list .round-meta { flex:none; font-size:var(--fs-small); color:var(--text-dim); font-variant-numeric:tabular-nums; }
 /* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
@@ -968,7 +976,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 /* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button; gold once starred. */
 #history-rounds-list .round-star { flex:none; width:30px; padding:0; font-size:16px; border:0; border-radius:6px; background:var(--surface-2); color:var(--text-dim); cursor:pointer; }
 #history-rounds-list .round-star[aria-pressed=true],#history-rounds-starred[aria-pressed=true] { color:#ffd75e; }
-#history-rounds-starred { flex:none; padding:1px 8px; }
+#history-rounds-starred,#history-rounds-play { flex:none; padding:1px 8px; }
 #history-rounds .round-note-actions button { padding:3px 6px; font-size:var(--fs-small); }
 @container (max-width:180px) {
   #history-rounds .round-note-actions { column-gap:4px; }

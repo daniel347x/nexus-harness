@@ -1008,6 +1008,73 @@
       runaway.length>10&&runaway.length<30&&dapi.state.used<=capBytes&&runaway.at(-1)===29&&runaway.every((s,i)=>i===0||s===runaway[i-1]+1)&&!dapi.atStart()&&!dapi.state.next);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
+  // An earlier legacy phone red must not turn the desktop U27 row into an
+  // unexecuted tail. This second boot uses the actual page and scripts, with
+  // only the origin transport and Library inert. Original verdicts stay above.
+  await (async()=>{
+    const name='U27 P5 Boundary discovery follows the shared outline';let release,win;
+    try{
+      const base=new URL('../static/',location.href),read=async file=>(await fetch(new URL(file,base))).text(),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+      const names=['sessions.html','sessions.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+        'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js',
+        'marks.js','item-stars.js','seen-latest.js','conversation-reader.js','conversation-row.js','conversation.js',
+        'conversation-presenter.js','conversation-selection.js','conversation-rounds.js','read-aloud-doc.js','read-aloud.js','sessions.js'];
+      const assets=Object.fromEntries(await Promise.all(names.map(async file=>[file,await read(file)])));
+      const uuid='55555555-5555-4555-8555-555555555555',session='claude:cc-'+uuid,E=[],values={},writes=[],errors=[];
+      let revision=0;const gate=new Promise(resolve=>release=resolve);
+      const add=(kind,text,extra={})=>{const seq=E.length,event={seq,uuid:'boundary-'+seq,recordRef:'boundary-'+seq,scope:'main',
+        kind,text,calls:[],partial:false,status:'stored',time:1761000000+seq,...extra};
+        if((kind==='user'||kind==='assistant')&&text)event.star={key:'item:'+session+'@'+event.uuid,ref:'ref-'+seq};
+        E.push(event);return event;};
+      for(let i=1;i<=60;i++){add('user','Question '+i);add('assistant','Boundary '+i+' answer.');add('result','',{receipt:{subtype:'success',is_error:false}});}
+      const keys=E.filter(event=>event.kind==='assistant').map(event=>event.star.key);
+      const A={sessionRef:'u27-map',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,
+        title:'U27 boundary map fixture',lifecycle:'live',capabilities:{history:true},scopes:[{scopeRef:'u27-main',label:'main'}]};
+      const reply=data=>new Response(JSON.stringify(data));
+      window.u27MapFetch=async(url,init={})=>{
+        const u=new URL(String(url),location.href),q=u.searchParams;
+        if(u.pathname==='/api/claude/sessions')return reply({schemaVersion:1,backend:'claude',sessions:[A],hasMore:false,status:'complete'});
+        if(u.pathname==='/api/claude/events'){
+          if(q.has('lean'))await gate;
+          const at=q.has('fromSeq')?Number(q.get('fromSeq')):q.get('cursor')?Number(q.get('cursor').split(':')[1]):Math.max(0,E.length-90);
+          const end=Math.min(E.length,at+100),more=end<E.length;
+          return reply({schemaVersion:1,backend:'claude',sessionRef:A.sessionRef,scopeRef:'u27-main',fileEpoch:'u27-map-epoch',
+            leafRef:'u27-leaf',targetRef:null,events:E.slice(at,end),status:'complete',change:'append',hasMore:more,rowsAhead:more,
+            nextCursor:more?'page:'+end:null,deltaCursor:'delta:'+end,branches:[],traces:[],diagnostics:[],...(q.has('lean')?{lean:true}:{})});
+        }
+        if(u.pathname==='/api/marks/round-reads'){
+          if(init.method==='POST'){const body=JSON.parse(init.body);writes.push(body);for(const[key,value]of Object.entries(body.set)){
+            if(value===null)delete values[key];else values[key]={read:value,at:1900000000};}revision++;}
+          return reply({schemaVersion:1,kind:'round-reads',session,since:1760500000,revision:String(revision),reads:values});
+        }
+        if(u.pathname.startsWith('/api/marks/'))return reply({schemaVersion:1,kind:u.pathname.split('/').at(-1),revision:'1',entries:{},retainedNotes:{},retainedNoted:{}});
+        if(u.pathname==='/api/pins')return reply({schemaVersion:1,pins:{}});
+        if(u.pathname==='/api/tool-selection')return reply({epoch:'u27-mail',revision:0,selection:null});
+        if(u.pathname.startsWith('/api/read-aloud/'))return reply({schemaVersion:1,backend:'read-aloud',configured:false,rewrite:null});
+        throw Error('No live route permitted: '+url);
+      };
+      window.u27MapErrors=errors;
+      const setup=`window.fetch=(...args)=>parent.u27MapFetch(...args);window.BroadcastChannel=class{postMessage(){}close(){}};window.fixture={};addEventListener('error',event=>parent.u27MapErrors.push(event.message));addEventListener('unhandledrejection',event=>parent.u27MapErrors.push(String(event.reason)));`;
+      const scripts=[setup,...names.slice(2,-1).map(file=>assets[file]),assets['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.fixture.api=history;')];
+      const frame=document.getElementById('desk');
+      frame.srcdoc=assets['sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+assets['sessions.css']+'</style></head>')
+        .replace('</body>',()=>scripts.map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
+      await new Promise(resolve=>frame.onload=resolve);win=frame.contentWindow;const api=win.fixture.api,doc=win.document;
+      await until(()=>api?.state.inventory.length===1,'U27 map actual inventory');
+      await api.browse(A);await until(()=>!api.state.loading&&api.state.rounds?.total>0,'U27 map resident replies');
+      doc.getElementById('history-latest-badge').click();await sleep(40);
+      const button=doc.getElementById('history-rounds-seen'),known=api.state.rounds.rounds.filter(entry=>entry.read===false).map(entry=>entry.info.readKey);
+      if(button.hidden||button.disabled){checks.push({name,passed:false,detail:{reason:'Product control is disabled while the actual outline is held',known:known.length,errors}});return;}
+      button.click();await until(()=>known.every(key=>values[key]?.read===true),'U27 map known setters');
+      const late=add('assistant','A reply completed after the tap.');add('result','',{receipt:{subtype:'success',is_error:false}});
+      api.state.nextPoll=0;await until(()=>api.state.rounds.rounds.some(entry=>entry.info.readKey===late.star.key),'U27 map late reply');
+      release();await until(()=>keys.every(key=>values[key]?.read===true),'U27 map older discoveries');
+      checks.push({name,passed:known.length>0&&known.length<keys.length&&writes.every(body=>body.session===session&&!Object.hasOwn(body.set,late.star.key))&&
+        !values[late.star.key]&&errors.length===0,detail:{known:known.length,boundaryKeys:keys.length,writes,errors}});
+    }catch(error){checks.push({name,passed:false,detail:{reason:String(error.stack||error)}});}
+    finally{release?.();}
+  })();
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
