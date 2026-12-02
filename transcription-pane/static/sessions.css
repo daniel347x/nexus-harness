@@ -421,7 +421,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 /* One rectangle ABOVE the opaque sticky head: complete on a collapsed root too.
    No layout border, extra outline or click target; the head keeps its sticky/hover rules. */
 .program.active-program { position:relative; border-radius:5px; }
-.program.active-program::after { content:""; position:absolute; inset:0; z-index:2; border:1.5px solid var(--active-outline); border-radius:inherit; pointer-events:none; }
+.program.active-program::after { content:""; position:absolute; inset:0; z-index:2; border:3px solid #ffe34d; border-radius:inherit; pointer-events:none; }
 .session-item.in-active-program { box-shadow:inset 0 0 0 1px var(--active-outline); }
 .halt-flag { flex:none; align-self:center; margin-left:5px; font-size:var(--flag-fs, 11px); line-height:13px; cursor:help; }
 .glance-halt { margin:2px 0 4px; padding:3px 6px; border:1px solid var(--halt-border); border-radius:4px; background:var(--halt-bg); color:var(--halt-text); font-weight:600; overflow-wrap:anywhere; }
@@ -446,6 +446,9 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-meter-age[data-age=old] { color:var(--program-age-old); }
 .program-meter-tail { flex:none; width:var(--program-meter-live-space); }
 .tree-children { margin-left:var(--tree-indent); border-left:1px solid var(--tree-line); }
+/* Inset the whole program tree once, not each level: every session's right frame clears the program outline.
+   Bottom padding contains the final row's 3px margin, leaving the same 6px inset even when the last row is nested. */
+.program > .tree-children { margin-right:6px; padding-bottom:3px; }
 .tree-node { position:relative; }
 /* If a row has both launch-tree and native-subagent expanders, stack them in the SAME reserved gutter;
    even this row's role word and metadata keep the common text edge. */

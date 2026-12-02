@@ -240,6 +240,13 @@
       Math.abs(left(ocHelperRow())-left(itemOf('waits on its Conductor')))<=1&&
       itemOf('-001').querySelector('.role-word').textContent==='Conductor:'&&itemOf('a nested worker').querySelector('.role-word').textContent==='Quick worker:'&&
       ocHelperRow().querySelector('.role-word').textContent==='Helper:'&&itemOf('-001').querySelector('.session-models').textContent.includes('Opus 5.5 · high'));
+    {
+      const p=program.getBoundingClientRect(),items=[...program.querySelectorAll('.session-item')].map(n=>n.getBoundingClientRect()),frame=w.getComputedStyle(program,'::after');
+      check('program borders: phone sessions at every depth clear the right edge and the final nested session clears the bottom by 6 px',
+        items.length>=6&&items.every(r=>Math.abs(p.right-r.right-6)<0.6)&&Math.abs(p.bottom-Math.max(...items.map(r=>r.bottom))-6)<0.6);
+      check('program borders: the phone inherits the 3 px bright yellow running overlay without changing the program layout border',
+        frame.borderTopWidth==='3px'&&frame.borderTopColor==='rgb(255, 227, 77)'&&frame.pointerEvents==='none'&&w.getComputedStyle(program).borderTopWidth==='0px');
+    }
 
     check('busy is the host’s own open turn; waiting is a closed turn with a background task, and the recogniser names the session it waits on',
       itemOf('-001').classList.contains('active')&&!itemOf('-001').querySelector('.waiting-flag')&&
