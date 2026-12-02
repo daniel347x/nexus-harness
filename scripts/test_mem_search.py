@@ -203,3 +203,13 @@ def test_transient_keyword_phrases_and_stream_age():
     header = labels.hit_header({"level": 3, "kind": "residue", "event_ts": NOW,
                                 "modified_ts": NOW, "text": "a line"}, now_ms=NOW)
     assert "0 d ago" in header and "no date per line" in header
+
+
+def test_embed_dispatch_logs_returned_costs(tmp_path, monkeypatch, capsys):
+    cfg = {**CFG, "index_path": str(tmp_path / "index.sqlite3"), "state_dir": str(tmp_path / "state")}
+    monkeypatch.setattr(oc_mem.config, "load", lambda: cfg)
+    monkeypatch.setattr(oc_mem, "lazy", lambda module, name: (
+        lambda args, cfg: {"chunks": 3, "tokens": 120, "dollars": 0.001}))
+    assert oc_mem.main(["embed", "--levels", "1"]) == 0
+    record = json.loads((tmp_path / "state/ingest.log").read_text())
+    assert record["tokens"] == 120 and record["dollars"] == 0.001 and record["counts"]["chunks"] == 3

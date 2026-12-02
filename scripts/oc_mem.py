@@ -496,9 +496,23 @@ def main(argv=None):
             return 0
         if args.command == "embed":
             started = time.monotonic()
-            result = dispatch("embed", "probe" if args.probe else "embed_pending", args, cfg)
+            fn = lazy("embed", "probe" if args.probe else "embed_pending")
+            details = {}
+            if fn is None:
+                print("not built yet (piece B)")
+                result = 1
+            else:
+                returned = fn(args, cfg)
+                if isinstance(returned, dict):
+                    details = returned
+                    print(json.dumps(returned, ensure_ascii=False))
+                    result = returned.get("exit_code", 0)
+                else:
+                    result = returned or 0
             append_log(Path(cfg["state_dir"]), {"at": int(time.time() * 1000), "command": "embed",
-                "seconds": round(time.monotonic() - started, 3), "exit_code": result, "tokens": 0, "dollars": 0})
+                "levels": args.levels, "counts": details, "seconds": round(time.monotonic() - started, 3),
+                "exit_code": result, "tokens": details.get("tokens", 0 if fn is None else None),
+                "dollars": details.get("dollars", 0 if fn is None else None)})
             return result
         if args.command in ("claim", "claims"):
             action = getattr(args, args.command + "_command")
