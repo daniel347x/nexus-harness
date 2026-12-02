@@ -205,7 +205,7 @@ const nativeShell = (pid, sessionID, id = "sh_" + pid, started = 1) => ({
 })
 const ROOT_CASES = [
   ["rm -rf ./temporary", false], ["rm -r -f /scratch/program/cache", false], ["rm --recursive --force /outside", true],
-  ["rm -rf ../../outside", true], ["rm -rf /work/tree-other", true], ["rm -r /outside", false], ["rm -f /outside", false],
+  ["rm -rf ../../outside", true], ["rm -rf /work/tree-other", true], ["rm -r /outside", true], ["rm -R /outside", true], ["rm -r ./temporary", false], ["rm -f /outside", false],
   ["git reset --hard HEAD", true], ["git reset --soft HEAD", false], ["git push --force origin topic", true],
   ["git push --force-with-lease origin topic", true], ["git push origin +HEAD:topic", true], ["git push origin topic", false],
   ["git -C /outside branch -D old", true], ["git -C/work/tree branch -D old", false], ["git branch -D old", false],

@@ -327,11 +327,12 @@ export async function commandRefusal(input: unknown, nativeDirectory: unknown,
         const flags = args.filter((word) => !word.dynamic && word.value.startsWith("-") && !word.value.startsWith("--"))
           .map((word) => word.value.slice(1)).join("")
         const has = (flag: string) => args.some((word) => !word.dynamic && word.value === flag)
-        if ((flags.toLowerCase().includes("r") || has("--recursive")) && (flags.includes("f") || has("--force"))) {
+        // Recursive, with or without -f: with no terminal, rm -r never prompts and deletes as rm -rf does.
+        if (flags.toLowerCase().includes("r") || has("--recursive")) {
           const roots = await getRoots()
           if (roots) for (const target of args.filter((word) => !word.dynamic && !word.glob && !word.value.startsWith("-"))) {
             const path = resolvePath(target.value, segment.cwd)
-            if (path && !under(path, [roots.worktree, roots.scratch])) return "relay leg guard (C2): rm -rf outside the worktree and scratch roots refused"
+            if (path && !under(path, [roots.worktree, roots.scratch])) return "relay leg guard (C2): recursive rm outside the worktree and scratch roots refused"
           }
         }
       }
