@@ -860,12 +860,14 @@ async function initializeTargetState() {
     catch (_) { /* integrated direct relay still works */ }
   }
   try { if (globalThis.opcOpenCodeManager) for (const r of openCodeManagerApi().entries('launch')) launchFence(r.operationId, start); } catch (_) { /* an unreadable journal: the launch observer reads it the same way and reports it */ }
+  // Restore only the earlier page's watch, before a launch in this page can replace it.
+  restoreLaunch(start);
   try {
     state.backend = ls.get(K.backend, 'opencode') === 'claude' ? 'claude' : 'opencode';
     const managerSaved = JSON.parse(ls.get(K.managerTarget,'null'));
     if (managerSaved?.backend === 'opencode') {
       await acceptOpenCodeManager(managerSaved.target.sessionId,state.targetRevision,()=>true,true,managerSaved.target);
-      restoreLaunch(start); renderTarget(); return;
+      renderTarget(); return;
     }
     const raw = ls.get(K.claudeTarget);
     if (raw) {
@@ -877,7 +879,6 @@ async function initializeTargetState() {
       await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
     }
   } catch (e) { if (e?.superseded) { /* discarded: a newer choice owns the target */ } else { await blockClaudeTarget(e); await recoverClaudeTarget(); } }
-  restoreLaunch(start);
   renderTarget();
 }
 
