@@ -526,20 +526,10 @@ def test_project_map_paths_are_exact_and_accept_windows_spellings(clone_env, clo
         assert "named by a Project Map" in row["clones"][0]["detail"]
 
 
-def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clone, capsys, monkeypatch):
+def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clone, capsys):
     other = clone_env.wf.add("[ap:OTHER1]", "Other program", root_note())
-    clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other)
-    original = clone_env.wf.call
-
-    async def call(family, verb, params):
-        text = await original(family, verb, params)
-        if (family, verb) == ("node", "scry") and params["root_handle"] == other:
-            value = json.loads(text)
-            value["children"][0]["completed"] = True
-            return json.dumps(value)
-        return text
-
-    monkeypatch.setattr(clone_env.wf, "call", call)
+    child = clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other)
+    clone_env.wf.nodes[child]["completed"] = True  # same witness in either scry transport
     register(clone_env, str(clone.parent))
     assert clone_env.run() == 0
     row = reply(capsys)["development_artifacts"]["paths"][0]
