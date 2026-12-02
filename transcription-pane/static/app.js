@@ -3683,12 +3683,6 @@ async function controlClaude(operation,value) {
 }
 
 // ---------------------------------------------------------------- Send (OpenCode path preserved)
-// @beacon[
-//   id=opc-pane@send,
-//   slice_labels=opc-pane,
-//   kind=ast,
-//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Bound Sends and automatic Replies keep their existing waits and target and draft guards. Return a stop or unconfirmed result to Reply without changing journal, receipts or legacy focus return.,
-// ]
 // A Send under the pending Manager choice binds to that choice: it waits on the existing renderTarget waiters until
 // the choice validates (then the Send continues to it) or fails (then it stops with the words kept). It returns the
 // stop's reason without writing it, so send() speaks last: the validation's own 'Ready' line can never outlive it.
@@ -3704,6 +3698,12 @@ async function awaitPendingChoice(draftId, choice) {
   if (draftText(draftId) !== full) return stop('The draft changed while the Manager was being confirmed; Send again · draft retained');
   return null;
 }
+// @beacon[
+//   id=opc-pane@send,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. A Send pressed while a Manager choice is pending binds to that choice: it waits on the existing target waiters for the choice's validation, then continues to it or stops with the words kept and the stop written last. Bound Sends and automatic Replies keep their existing waits and target and draft guards. Return a stop or unconfirmed result to Reply without changing journal, receipts or legacy focus return.,
+// ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null) {
   const chained = chainFocus !== undefined;
   let focused = chained ? chainFocus : document.activeElement;
