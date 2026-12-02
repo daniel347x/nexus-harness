@@ -211,9 +211,10 @@ TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P7
 INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
 ARCHIVE_CAP = 200_000       # the daily archive's notice names every held program whole (Dan's ruling [ap:32YZXP])
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
+DESK_PERMISSION = "[ap:9CZAZP]"    # the memory's Desk's one delegation: Dan's standing permission (piece D step 0)
 SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
                   r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+|Seat allocator"
-                  r"|Sentinel tripwire|Standing seats|Switchboard|Inbox-\d{3,}")
+                  r"|Sentinel tripwire|Standing seats|Switchboard|Inbox-\d{3,}|Desk-\d{3,}")
 LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>writes|asks|rules)"
                         r"(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?|Dan (?P<dan>writes|asks|rules)): ")
 LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?)(?: via (?P<via>Inbox-\d{3,}))?, not Dan"
@@ -334,7 +335,7 @@ def close_relayed_ask(text: str) -> str:
 #   id=oc_steer@compose,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. `via` keeps the primary's own head and names the inbox in the tail. `adds` puts the relaying Manager's own reading below Dan's words under ADDS_LABEL. A worker reminder sits just before the suffix.,
+#   comment=The one composer of LABEL_HEAD … LABEL_TAIL: sender None relays Dan; otherwise SENDER speaks for itself. Seat allocator writes: has its own suffix and may carry its registered page as a reply route in an inbox notice. The memory's Desk (Desk-NNN) speaks as itself with `rules, under` its standing permission, or writes, never Dan's. `via` keeps the primary's own head and names the inbox in the tail. `adds` puts the relaying Manager's own reading below Dan's words under ADDS_LABEL. A worker reminder sits just before the suffix.,
 # ]
 def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
             under: str | None = None, reply: str | None = None, reminder: str | None = None,
@@ -393,7 +394,7 @@ STEER_KINDS = {"rules": "relay", "writes": "steer", "asks": "question"}
 #   id=oc_steer@steer_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, Standing seats' and the Switchboard's sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
+#   comment=The send stamp of one steer: LABEL_HEAD rules → relay, writes → steer, asks → question; no label → null. Seat allocator's composed label stamps sender allocator and sender_kind allocator, and Sentinel tripwire's sender tripwire and sender_kind script, the memory's Desk's own label sender Desk-NNN and sender_kind script, Standing seats' and the Switchboard's sender engine and sender_kind script, and the inbox's relay of the primary's answer (a `via Inbox-NNN` tail) sender Inbox-NNN and sender_kind inbox, independently of the calling session (the engine's keeper sends relays); every other sender keeps its caller identity. Carried in OpenCode metadata and capable Claude receipts; a stamp problem warns once and never stops the steer.,
 # ]
 def steer_stamp(message: str, who: dict | None, *, say: bool = True) -> dict:
     import oc_stamp
@@ -405,6 +406,8 @@ def steer_stamp(message: str, who: dict | None, *, say: bool = True) -> dict:
         sender, sender_kind = "tripwire", "script"
     elif m and m.group("sender") in (STANDING_SENDER, SWITCHBOARD_SENDER):
         sender, sender_kind = "engine", "script"
+    elif m and re.fullmatch(r"Desk-\d{3,}", m.group("sender") or ""):
+        sender, sender_kind = m.group("sender"), "script"
     elif (tail := LABEL_TAIL.search(message or "")) and (tail.group("via") or tail.group("rvia")):
         # the inbox's relay of the primary's answer (`via Inbox-NNN` in its tail), whichever process sends it (the
         # engine's keeper, or the inbox's own `tick --now`): the watches read its wake cause as `relay` (spec §15.2)
@@ -441,7 +444,8 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
     --asks and --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply
     route to a Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead. Any other
     session (one known only by its id included) speaks for itself and never relays Dan's ruling. The inbox agent's one
-    ruling, --rules --under INBOX_PERMISSION, is its own label under that permission.
+    ruling, --rules --under INBOX_PERMISSION, is its own label under that permission. The memory's Desk (--desk NNN)
+    is Desk-NNN, its ruling only under DESK_PERMISSION, never Dan's.
     --allocator always speaks as Seat allocator, with no delegation or reply route, regardless of caller.
     `relay` (the inbox agent's fan-out, from code only: {number, via, dan, under}) is the primary's own label, the
     words and authority it wrote in its batch reply, with the inbox named in the tail and the Manager on duty as the
@@ -473,6 +477,11 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
         return {"sender": who["label"], "under": under, "reply": who.get("reply"), "reminder": WORKER_REMINDER,
                 "kind": f"{who['label']} rules, under {under} · its own, under Dan's standing permission (never "
                         "Dan's or the primary's)"}
+    if kind == "desk":
+        return {"sender": who["label"], "under": under if rules else None, "reply": who["reply"],
+                "reminder": WORKER_REMINDER,
+                "kind": f"{who['label']} {'rules, under ' + under if rules else WRITES} · the memory's Desk: a proxy "
+                        "ruling for Dan, never Dan's"}
     owner = kind in ("conductor", "worker", "lead seat")
     return {"sender": who["label"], "under": None, "reply": who.get("reply"),
             "reminder": OWNER_REMINDER if owner else WORKER_REMINDER,
@@ -1370,7 +1379,7 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on either backend. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Resolve a program, explicit session or current standing agent page and send on either backend. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
@@ -1395,16 +1404,23 @@ async def run(args: argparse.Namespace) -> int:
         return 1
     text = read_text_source(args.file)
     args.adds = read_text_source(adds_file) if adds_file else None
+    who = identify()
+    if getattr(args, "desk", None):
+        if args.rules and getattr(args, "under", None) != DESK_PERMISSION:
+            print(f'REFUSED: --desk --rules needs the Desk\'s standing permission, --under "{DESK_PERMISSION}" '
+                  "(a proxy ruling for Dan, never Dan's). Nothing sent.")
+            return 1
+        who = {**who, "kind": "desk", "label": f"Desk-{int(args.desk):03d}", "reply": "oc.sh steer --manager",
+               "manager": False, "fork": False, "stamp": None, "program": None, "socket": None}
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
-    who = identify()
     kind = oc_managers.kind_of(who)
     under = getattr(args, "under", None)
     relays_dan = args.rules and not under and (bool(relay.get("dan")) if relay else not allocator and (
         kind in ("manager", "unknown") or (kind == "session" and bool(who.get("fork")))))
     if relays_dan and (warning := unquoted_rules_warning(text)):
         print(warning)
-    if under and kind not in ("manager", "inbox") and not relay:
+    if under and kind not in ("manager", "inbox", "desk") and not relay:
         print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
               f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
         return 1
@@ -1458,7 +1474,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table (delivery_class, engine.seats.policy): at once goes straight to the primary whoever is on duty (the tripwire, the allocator's money and runaway kinds, an opening for Dan or an RTM halt), log only is journalled and never sent, batch goes to the Manager on duty as before (its item records the class). Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
+#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table (delivery_class, engine.seats.policy): at once goes straight to the primary whoever is on duty (the tripwire, the allocator's money and runaway kinds, an opening for Dan or an RTM halt), log only is journalled and never sent, batch goes to the Manager on duty as before (its item records the class). Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. The memory's Desk keeps its fixed Desk-NNN sender for card notices to the primary. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1475,7 +1491,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     who = state["caller"]
     allocator = getattr(args, "allocator", False)
     tripwire = getattr(args, "tripwire", False)
-    fixed = ALLOCATOR_SENDER if allocator else TRIPWIRE_SENDER if tripwire else None   # automation, never the caller
+    fixed = ALLOCATOR_SENDER if allocator else TRIPWIRE_SENDER if tripwire else (
+        f"Desk-{int(args.desk):03d}" if getattr(args, "desk", None) else None)   # automation, never the caller
     kind = oc_managers.kind_of(who)
     non = bool(fixed) or kind in oc_managers.NON_MANAGER
     caller_label = fixed or who.get("label", "the caller")
@@ -1959,6 +1976,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tripwire", action="store_true",
                     help="speak as Sentinel tripwire, not Dan (oc_tripwire's trip message): --manager --asks only, "
                          "to the current primary itself (never the inbox's batch), up to 8,000 characters")
+    ap.add_argument("--desk", metavar="NNN",
+                    help="speak as Desk-NNN, the memory's Desk (oc_desk.py): --rules only with --under "
+                         "DESK_PERMISSION, to a program; --asks to a program or --manager primary; never Dan's")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
                                                       "[ap:X]:' (never Dan's); from the inbox agent, only "

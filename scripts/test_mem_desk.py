@@ -1,10 +1,14 @@
 """Desk tests use only temporary indexes, repositories and injected transports."""
 from copy import deepcopy
 import json
+from pathlib import Path
 
 import pytest
 
 from memory import desk_records as records, formats, store
+from memory.gitwriter import MemoryWriter
+from oc_export_git import Repo
+import oc_desk
 
 NOW = 1796211000000
 WORDS = "No shadow. Just bring it live."
@@ -180,3 +184,202 @@ def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path):
     path.mkdir()
     (path / "desk-modes.yaml").write_text("default: {bar: [1], grill: required}\n")
     assert records.load_modes(tmp_path)["default"]["bar"] == [1]
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    repo = Repo(tmp_path / "nexus")
+    repo.init()
+    return {"nexus_data": str(repo.path), "state_dir": str(tmp_path / "state"),
+        "index_path": str(tmp_path / "index.sqlite3"), "fresh_days": 30,
+        "workflowy": {"permission_page": "[ap:9CZAZP]", "working_parent": "[ap:U3KYEY]"},
+        "seats": {"desk": {"model": "fake/desk", "effort": "xhigh", "context_target": 0.6},
+                  "proxy": {"model": "fake/proxy", "effort": "high", "context_target": 0.6}}}
+
+
+def caller(category="terminal", run=None):
+    return lambda: {"category": category, "run": run, "labels": {}, "identity": {"label": "test caller"}}
+
+
+def args(*words):
+    return oc_desk.build_parser().parse_args(words)
+
+
+def launch(tmp_path, cfg, *, extra=()):
+    item = tmp_path / "item.md"
+    item.write_text("Should the Desk start in shadow mode?")
+    launches = []
+
+    def start(kind, directory, first, **kwargs):
+        launches.append((kind, directory, first("cc-fake"), kwargs))
+        return {"execution_id": "cc-fake"}
+
+    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:31RYU5]", *extra),
+                           cfg, start_seat=start, caller_details=caller()) == 0
+    directory, record = oc_desk.read_run(cfg)
+    return directory, record, launches
+
+
+def test_run_starts_real_seat_shape_modes_own_id_and_status(tmp_path, cfg, capsys):
+    directory, run, launches = launch(tmp_path, cfg, extra=("--json",))
+    assert run["format"] == "desk-run/1" and run["state"] == "running" and run["desk"] == "Desk-001"
+    assert run["session"] == run["desk_session"] == "cc-fake"
+    assert launches[0][0] == "desk" and launches[0][1] == directory
+    assert "Your own id for helper --parent-seat: cc-fake" in launches[0][2]
+    assert "Bar: 1,2 · Grill Me: auto" in launches[0][2]
+    assert "[ap:U3KYEY]" in launches[0][2]
+    assert "Horizon is not present" in launches[0][2]
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["reply_lines"] == [run["items"][0]["ref"] + " (noted)"]
+    assert oc_desk.cmd_status(args("status", "--run", run["run"], "--json"), cfg) == 0
+    assert json.loads(capsys.readouterr().out)["run"] == run["run"]
+
+
+def test_run_dry_run_writes_nothing(tmp_path, cfg, capsys):
+    item = tmp_path / "item.md"
+    item.write_text("A harmless hand question.")
+    before = Repo(Path(cfg["nexus_data"])).head()
+    def forbidden(*a, **kw):
+        raise AssertionError("dry run must not launch")
+    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:31RYU5]", "--dry-run"),
+                           cfg, start_seat=forbidden, caller_details=caller()) == 0
+    output = capsys.readouterr().out
+    assert "Desk-NNN (dry run)" in output and "DK-… (dry run)" in output
+    assert not Path(cfg["state_dir"]).exists()
+    assert Repo(Path(cfg["nexus_data"])).head() == before
+
+
+def test_role_targets_pass_validation_but_are_not_accepted(tmp_path, cfg, capsys):
+    batch = {"format": "desk-batch/1", "batch": "B0231", "source": "engine", "items": [
+        {"ref": "B0231.1", "text": "Question for a program.", "program": "[ap:31RYU5]", "future": True},
+        {"ref": "B0231.2", "text": "Allocator question.", "reply": "role:allocator"}]}
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps(batch))
+    assert oc_desk.cmd_run(args("run", "--batch-file", str(path), "--json"), cfg,
+        start_seat=lambda *a, **k: {"execution_id": "cc-fake"}, caller_details=caller()) == 0
+    run = json.loads(capsys.readouterr().out)
+    assert run["items"][0]["accepted"] and not run["items"][1]["accepted"]
+    assert "role target (allocator)" in run["items"][1]["why"]
+    assert run["reply_lines"] == ["B0231.1 (noted)"]
+    assert oc_desk.read_json(oc_desk.run_dir(cfg, run["run"]) / "batch.json") == batch
+
+
+def test_seat_failure_is_exit_three_and_is_not_retried(tmp_path, cfg, capsys):
+    from oc_claude import SeatError
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps({"format": "desk-batch/1", "items": [
+        {"ref": "B1.1", "text": "Question.", "program": "[ap:31RYU5]"}]}))
+    count = []
+    def fail(*a, **kw):
+        count.append(1)
+        raise SeatError("No quota right now.")
+    assert oc_desk.cmd_run(args("run", "--batch-file", str(path)), cfg,
+        start_seat=fail, caller_details=caller()) == 3
+    assert len(count) == 1
+    assert oc_desk.read_run(cfg)[1]["state"] == "failed"
+
+
+def write_draft(directory, run, draft, *, outcome="settled"):
+    draft = deepcopy(draft)
+    draft.update(item=run["items"][0]["ref"], outcome=outcome)
+    if outcome == "to-dan":
+        draft["recommend"] = "Bring it live."
+    path = directory / "drafts/1.yaml"
+    path.write_text(formats._dump(draft))
+    return path
+
+
+def test_rule_commit_exists_before_send_and_finish_syncs(tmp_path, cfg, db, draft, capsys):
+    directory, run, _ = launch(tmp_path, cfg)
+    file = write_draft(directory, run, draft)
+    events = []
+    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    class Writer:
+        def commit(self, files, message):
+            sha = real.commit(files, message)
+            events.append("commit")
+            assert "Reason:" in message and "Level: 5" in message and "Written-By: desk cc-fake" in message
+            return sha
+    def send(argv):
+        assert events == ["commit"]
+        paths = oc_desk.ruling_files(cfg)
+        assert len(paths) == 1
+        assert "DR-" in oc_desk.git(cfg["nexus_data"], "show", "HEAD:" + paths[0])
+        message = Path(argv[argv.index("--file") + 1]).read_text()
+        assert "[desk:DR-" in message and "Not Dan. Level 5." in message
+        events.append("send")
+        return 0, "delivered"
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file)), cfg, db=db,
+        caller_details=caller("desk", run["run"]), writer=Writer(), steer_fn=send,
+        ingest=lambda c: {"exit": 1, "output": "not built yet (piece A2)"}) == 0
+    assert events == ["commit", "send"]
+    result = oc_desk.read_run(cfg, run["run"])[1]
+    assert result["items"][0]["sent"] == "delivered"
+    assert result["level5_ingest"]["exit"] == 1
+    def never(*a, **kw):
+        raise AssertionError("no cards means no Manager notice")
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg,
+        caller_details=caller(), steer_fn=never) == 0
+    ruling = oc_desk.read_rulings(cfg)[0][1]
+    assert ruling["sent"]["state"] == "delivered"
+    assert oc_desk.read_run(cfg, run["run"])[1]["state"] == "finished"
+
+
+@pytest.mark.parametrize("category,own,expected", [
+    ("terminal", True, 0), ("manager", True, 0), ("desk", True, 0),
+    ("desk", False, 1), ("proxy", True, 1), ("claim-writer", True, 1), ("other", True, 1)])
+def test_rule_caller_categories_and_dry_run(tmp_path, cfg, db, draft, category, own, expected):
+    directory, run, _ = launch(tmp_path, cfg)
+    file = write_draft(directory, run, draft)
+    before = Repo(Path(cfg["nexus_data"])).head()
+    counters = oc_desk.read_json(Path(cfg["state_dir"]) / "counters.json")
+    def never(*a, **kw):
+        raise AssertionError("a dry or refused rule must not commit or send")
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file), "--dry-run"), cfg,
+        db=db, caller_details=caller(category, run["run"] if own else "another run"), steer_fn=never) == expected
+    assert Repo(Path(cfg["nexus_data"])).head() == before
+    assert oc_desk.read_json(Path(cfg["state_dir"]) / "counters.json") == counters
+
+
+def test_cards_finish_fates_and_modes(tmp_path, cfg, db, draft, capsys):
+    directory, run, _ = launch(tmp_path, cfg)
+    file = write_draft(directory, run, draft, outcome="to-dan")
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file)), cfg, db=db,
+        caller_details=caller(), ingest=lambda c: {"exit": 0}) == 0
+    notices = []
+    def send(argv):
+        notices.append(argv)
+        assert argv[:3] == ["--manager", "primary", "--desk"]
+        assert len(Path(argv[-1]).read_text()) < 1500
+        return 0, "logged only"
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg,
+        caller_details=caller(), steer_fn=send) == 0
+    assert len(notices) == 1
+    assert oc_desk.cmd_cards(args("cards", "--open"), cfg) == 0
+    assert "Recommended: Bring it live." in capsys.readouterr().out
+    rid = oc_desk.read_rulings(cfg)[0][1]["id"]
+    original = deepcopy(oc_desk.read_rulings(cfg)[0][1])
+    assert oc_desk.cmd_fate(args("overrule", rid, "--note", "Dan chose otherwise."), cfg,
+                            caller_details=caller()) == 0
+    updated = oc_desk.read_rulings(cfg)[0][1]
+    for key in original.keys() - {"state", "fate"}:
+        assert original[key] == updated[key]
+    assert updated["state"] == "overruled"
+    assert oc_desk.cmd_mode(args("mode", "[ap:31RYU5]", "--bar", "1", "--grill", "required"), cfg,
+                            caller_details=caller()) == 0
+    assert records.load_modes(cfg["nexus_data"])["programs"]["[ap:31RYU5]"]["bar"] == [1]
+    assert oc_desk.cmd_mode(args("mode", "--show"), cfg) == 0
+
+
+def test_desk_target_worker_and_counter_seed(tmp_path, cfg):
+    item = {"ref": "B1.1", "text": "A question.", "reply": 'oc.sh steer "[ap:31RYU5]" --sid cc-worker'}
+    argv = oc_desk.steer_argv(item, "Desk-014", "returned", tmp_path / "message.txt")
+    assert "--sid" in argv and "--force" in argv and "--asks" in argv
+    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    rel = "memory/rulings/2026/12/02/DR-20261202-005--none--seed.md"
+    real.commit({rel: b"written: {desk: Desk-023}\n"}, "Seed.")
+    assert oc_desk.allocate(cfg, "desk") == 24
+    assert oc_desk.allocate(cfg, "DR-20261202", day="20261202") == 6
+    path = Path(cfg["nexus_data"]) / "memory/rulings/2026/12/02/DR-20261202-009--none--other.md"
+    path.write_text("An uncommitted allocation.")
+    assert oc_desk.allocate(cfg, "DR-20261202", day="20261202") == 10

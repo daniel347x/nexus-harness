@@ -1,0 +1,613 @@
+"""Dan's Desk: one fresh seat per batch, committed stamped rulings and cards.
+
+Commands accept (args, cfg), returning §10's exit code. External boundaries are
+keyword-injectable for tests: start_seat, caller_details, writer, steer and ingest.
+No command has a shadow default. Only an explicit --dry-run suppresses a run or
+ruling; run's dry run writes nothing at all.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+from copy import deepcopy
+from datetime import datetime, timezone
+import fcntl
+import io
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from memory import config, desk_records as records, formats, seats, store
+from memory.gitwriter import MemoryWriter
+
+REPO = Path(__file__).resolve().parent.parent
+DESK_PERMISSION = "[ap:9CZAZP]"
+
+
+def emit(value, args):
+    if getattr(args, "json", False) or isinstance(value, dict):
+        print(json.dumps(value, ensure_ascii=False))
+    else:
+        print(value)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    side = path.with_name("." + path.name + ".tmp")
+    side.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    side.replace(path)
+
+
+def git(nexus, *args, check=True):
+    result = subprocess.run(["git", "-C", str(nexus), *args], capture_output=True, text=True, timeout=120)
+    if check and result.returncode:
+        raise RuntimeError(result.stderr.strip() or "nexus-data Git read failed")
+    return result.stdout
+
+
+def run_dir(cfg, run):
+    return Path(cfg["state_dir"]) / "desk/runs" / run
+
+
+def read_run(cfg, name=None):
+    root = Path(cfg["state_dir"]) / "desk/runs"
+    if name is None:
+        names = sorted(root.glob("DK-*/run.json"))
+        if not names:
+            raise ValueError("no Desk run yet")
+        return names[-1].parent, read_json(names[-1])
+    path = run_dir(cfg, name)
+    return path, read_json(path / "run.json")
+
+
+def allocate(cfg, key, *, day=None):
+    """Allocate Desk and DR counters under the specified local counters lock."""
+    state = Path(cfg["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "counters.json.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = state / "counters.json"
+        counters = read_json(path) if path.exists() else {}
+        highest = int(counters.get(key, 0))
+        nexus = Path(cfg["nexus_data"])
+        if key == "desk" and key not in counters:
+            text = git(nexus, "grep", "-h", "-o", "-E", r"Desk-[0-9]{3,}", "HEAD", "--",
+                       "memory/rulings", check=False)
+            folder = nexus / "memory/rulings"
+            if folder.exists():
+                text += "\n".join(p.read_text(encoding="utf-8") for p in folder.rglob("*.md"))
+            highest = max([highest, *[int(n) for n in re.findall(r"Desk-(\d{3,})", text)]])
+        elif day:
+            rel = f"memory/rulings/{day[:4]}/{day[4:6]}/{day[6:8]}"
+            names = git(nexus, "ls-tree", "-r", "--name-only", "HEAD", "--", rel)
+            folder = nexus / rel
+            if folder.exists():
+                names += "\n" + "\n".join(p.name for p in folder.glob("DR-*.md"))
+            highest = max([highest, *[int(n) for n in re.findall(rf"DR-{day}-(\d+)", names)]])
+        counters[key] = highest + 1
+        write_json(path, counters)
+        return highest + 1
+
+
+def target_of(item):
+    """Normalize the inbox's address syntax without executing its command text."""
+    reply = str(item.get("reply") or "")
+    if reply.startswith("role:") or str(item.get("program") or "").startswith("role:"):
+        role = (reply if reply.startswith("role:") else item["program"]).split(":", 1)[1]
+        return {"role": role}
+    if re.search(r"→\s*(?:role:)?allocator\b", reply):
+        return {"role": "allocator"}
+    target, sid, socket = item.get("program"), item.get("sid"), None
+    if reply.startswith(("program:", "socket:")):
+        kind, value = reply.split(":", 1)
+        target = target or value
+        socket = value if kind == "socket" else None
+    elif "steer" in reply:
+        words = shlex.split(reply)
+        for flag in ("--sid", "--socket"):
+            if flag in words:
+                value = words[words.index(flag) + 1]
+                if flag == "--sid":
+                    sid = value
+                else:
+                    socket = value
+        if "--manager" in words:
+            return {"role": words[words.index("--manager") + 1] if words.index("--manager") + 1 < len(words)
+                    else "manager"}
+        if not target:
+            start = next((i for i, w in enumerate(words) if w == "steer"), -1)
+            target = next((w for w in words[start + 1:] if re.fullmatch(r"\[ap:[A-Z0-9]+\]", w)), None)
+    return {"target": target or socket, "sid": sid, "socket": socket}
+
+
+def load_batch(args):
+    if args.batch_file:
+        batch = read_json(args.batch_file)
+    elif args.batch:
+        import oc_inbox_agent
+        batch = records.batch_from_inbox(args.batch, oc_inbox_agent.read_log(journal=False))
+    else:
+        if not args.program:
+            raise ValueError("--item-file requires --program")
+        at = records.iso()
+        ident = "H" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        batch = {"format": "desk-batch/1", "batch": ident, "source": "hand", "made_at": at,
+                 "items": [{"ref": ident + ".1", "text": Path(args.item_file).read_text(encoding="utf-8"),
+                            "program": args.program, "sender": getattr(args, "from_") or "terminal",
+                            "at": at}]}
+    if not isinstance(batch, dict) or not isinstance(batch.get("items"), list):
+        raise ValueError("desk-batch/1 requires a mapping with an items list")
+    if any(not isinstance(item, dict) for item in batch["items"]):
+        raise ValueError("each batch item must be a mapping")
+    return formats.validate_desk_batch(batch)
+
+
+def first_message(batch, run, label, path, cfg, modes, session):
+    lines = [f"You are the Desk (session {session}), working one batch.",
+             f"Run: {run} · label: {label} · folder: {path}",
+             f"Your own id for helper --parent-seat: {session}",
+             f"Working pages for helper sockets: {cfg.get('workflowy', {}).get('working_parent')}",
+             f"Permission page: {cfg.get('workflowy', {}).get('permission_page')}",
+             f"Batch: {batch.get('batch')} · source: {batch.get('source', 'hand')}",
+             "Open cards first: oc.sh desk cards --open --json",
+             f"Rule: oc.sh desk rule --run {run} --file drafts/1.yaml",
+             f"Grill Me: oc.sh desk ask-proxy --run {run} --round-file rounds/round-1.yaml",
+             f"Finish: oc.sh desk finish --run {run}", ""]
+    for item in batch["items"]:
+        address = target_of(item)
+        if address.get("role"):
+            continue
+        mode = records.mode_for(modes, item.get("program"))
+        lines += [f"## {item['ref']} · {item.get('sender') or 'sender not supplied'}",
+                  f"Program: {item.get('program') or address.get('target')}",
+                  f"Bar: {','.join(map(str, mode['bar']))} · Grill Me: {mode['grill']}",
+                  "Pass this bar explicitly as --bar in every decision search.",
+                  json.dumps(item, ensure_ascii=False), ""]
+    horizon = Path(cfg["nexus_data"]) / "memory/horizon.md"
+    lines.append(f"Horizon: {horizon}" if horizon.exists() else "Horizon is not present yet; omit it.")
+    return "\n".join(lines)
+
+
+def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manager", "terminal")):
+    details = (caller_details or seats.caller_details)()
+    category = details["category"]
+    if category not in categories:
+        return f"caller category {category} may not write Desk records"
+    if run and category == "desk" and details.get("run") != run:
+        return "a Desk may write only its own run"
+    return None
+
+
+# @beacon[
+#   id=opc-memory@desk_run,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Validates a batch marks standing role targets unaccepted and starts one real fresh Desk seat returning desk-run/1 at once; explicit dry run only prints the first message and writes nothing.,
+# ]
+def cmd_run(args, cfg, *, start_seat=None, caller_details=None):
+    if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
+        print("REFUSED: " + reason)
+        return 1
+    batch = load_batch(args)
+    modes = records.load_modes(cfg["nexus_data"])
+    dry = args.dry_run
+    run = "DK-… (dry run)" if dry else "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    label = "Desk-NNN (dry run)" if dry else f"Desk-{allocate(cfg, 'desk'):03d}"
+    path = run_dir(cfg, run)
+    items = []
+    for item in batch["items"]:
+        target = target_of(item)
+        if target.get("role"):
+            items.append({"ref": item["ref"], "accepted": False,
+                          "why": f"role target ({target['role']}): answered by the Manager as before"})
+        else:
+            items.append({"ref": item["ref"], "accepted": True, "outcome": None, "ruling": None, "sent": None})
+    if dry:
+        print(first_message(batch, run, label, path, cfg, modes, "cc-… (dry run)"))
+        return 0
+    # A second launch in the same second gets the next UTC second-shaped id.
+    while path.exists():
+        stamp = datetime.strptime(run[3:], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() + 1
+        run = "DK-" + datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        path = run_dir(cfg, run)
+    for child in ("drafts", "rounds"):
+        (path / child).mkdir(parents=True, exist_ok=True)
+    run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": None, "state": "starting",
+                  "batch": batch.get("batch"), "started_at": records.iso(), "finished_at": None, "items": items,
+                  "reply_lines": [f"{item['ref']} (noted)" for item in items if item["accepted"]],
+                  "desk_session": None, "proxy_session": None,
+                  "mode_by_program": {str(item.get("program")): records.mode_for(modes, item.get("program"))
+                                      for item in batch["items"]}}
+    write_json(path / "batch.json", batch)
+    write_json(path / "cards.json", [])
+    write_json(path / "run.json", run_record)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            seat = (start_seat or seats.start_seat)("desk", path,
+                lambda eid: first_message(batch, run, label, path, cfg, modes, eid),
+                **cfg["seats"]["desk"], extra_labels={"run": run, "desk": label})
+        # The seat can already be writing its receipts; merge the session fields
+        # into its current record rather than overwriting it with our launch copy.
+        run_record = read_json(path / "run.json")
+        run_record.update(session=seat["execution_id"], desk_session=seat["execution_id"])
+        if run_record["state"] == "starting":
+            run_record["state"] = "running"
+    except Exception as error:
+        from oc_claude import SeatError
+        if not isinstance(error, SeatError):
+            raise
+        run_record = read_json(path / "run.json")
+        run_record.update(state="failed", why=str(error))
+        write_json(path / "run.json", run_record)
+        emit(run_record, args)
+        return 3
+    write_json(path / "run.json", run_record)
+    emit(run_record, args)
+    if not args.json:
+        print("\n".join(run_record["reply_lines"]))
+    return 0
+
+
+def cmd_status(args, cfg):
+    _, record = read_run(cfg, args.run)
+    emit(record, args)
+    return 0
+
+
+def steer(argv):
+    """Use the existing steer owner in process, not a second delivery path."""
+    import oc_steer
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            ns = oc_steer.build_parser().parse_args(argv)
+            rc = asyncio.run(oc_steer.run(ns))
+        except SystemExit as error:
+            rc = error.code if isinstance(error.code, int) else 1
+    return int(rc or 0), buf.getvalue()
+
+
+def steer_argv(item, label, outcome, path):
+    import oc_steer
+    address = target_of(item)
+    if address.get("role"):
+        raise ValueError("a role target stays with the Manager")
+    argv = [address["target"]]
+    if hasattr(oc_steer, "DESK_PERMISSION"):
+        argv += ["--desk", label.split("-")[1]]
+        argv += ["--asks"] if outcome == "returned" else ["--rules", "--under", oc_steer.DESK_PERMISSION]
+    else:
+        argv += ["--asks"]
+    argv += ["--record", "--file", str(path)]
+    if address.get("sid"):
+        argv += ["--sid", address["sid"], "--force"]
+    if address.get("socket"):
+        argv += ["--socket", address["socket"]]
+    return argv
+
+
+def send_state(rc, output):
+    if rc:
+        return "failed"
+    return "queued" if re.search(r"\b(queued|pending)\b", output, re.I) else "delivered"
+
+
+def commit_message(subject, reason, session, level=5):
+    return f"memory · {subject}\n\nReason: {reason}\nLevel: {level}\nWritten-By: {session}\n"
+
+
+def ingest_level5(cfg):
+    completed = subprocess.run(["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest", "--levels", "5", "--no-embed"],
+                               capture_output=True, text=True, timeout=900)
+    return {"exit": completed.returncode, "output": completed.stdout + completed.stderr}
+
+
+# @beacon[
+#   id=opc-memory@desk_rule,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Checks caller and draft computes evidence renders and commits one ruling before sending its stamped message then saves the receipt and best-effort level-five ingest result; explicit dry run commits and sends nothing.,
+# ]
+def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None):
+    if reason := caller_allowed(args.run, caller_details=caller_details):
+        print("REFUSED: " + reason)
+        return 1
+    path, run = read_run(cfg, args.run)
+    draft = formats._load(Path(args.file).read_text(encoding="utf-8"))
+    reasons = records.validate_draft(draft)
+    if reasons:
+        print("\n".join("REFUSED: " + reason for reason in reasons))
+        return 1
+    batch = read_json(path / "batch.json")
+    item = next((i for i in batch["items"] if i["ref"] == draft["item"]), None)
+    accepted = next((i for i in run["items"] if i["ref"] == draft["item"] and i["accepted"]), None)
+    if item is None or accepted is None:
+        print("REFUSED: item is not an accepted item of this run")
+        return 1
+    modes = records.load_modes(cfg["nexus_data"])
+    modes["fresh_days"] = cfg.get("fresh_days", 30)
+    effective_draft = {**draft, "program": item.get("program")}
+    index = db if db is not None else store.open_index(cfg=cfg)
+    try:
+        evaluation = records.evaluate(effective_draft, index, modes)
+    finally:
+        if db is None:
+            index.close()
+    if not evaluation.allowed:
+        print("\n".join("REFUSED: " + reason for reason in evaluation.reasons))
+        return 1
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    rid = f"DR-{day}-NNN" if args.dry_run else f"DR-{day}-{allocate(cfg, 'DR-' + day, day=day):03d}"
+    ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
+        session=run.get("session") or "starting", to=target_of(item).get("target"),
+        label=f"{run['desk']} {'writes' if draft['outcome'] == 'returned' else 'rules, under ' + DESK_PERMISSION}")
+    ruling["grill"]["proxy_session"] = run.get("proxy_session")
+    text = formats.render_ruling(ruling)
+    message = records.compose_message(ruling)
+    if args.dry_run:
+        print(text + "\n## Composed message\n" + message)
+        return 0
+    rel = formats.ruling_path(rid, item.get("program"), draft["title"])
+    commit = (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit({rel: text.encode()},
+        commit_message(f"L5 · {rid} · {draft['outcome']} · {item.get('program')}",
+                       f"oc.sh desk rule ({run['desk']}, run {run['run']})", "desk " + (run.get("session") or "starting")))
+    # This call is deliberately after MemoryWriter.commit has returned.
+    state, output = "none", ""
+    if draft["outcome"] in ("settled", "going-ahead", "returned"):
+        message_path = path / "drafts" / (rid + ".message.txt")
+        message_path.write_text(message, encoding="utf-8")
+        try:
+            rc, output = (steer_fn or steer)(steer_argv(item, run["desk"], draft["outcome"], message_path))
+            state = send_state(rc, output)
+        except Exception as error:
+            state, output = "failed", str(error)
+    elif draft["outcome"] == "to-dan":
+        cards = read_json(path / "cards.json")
+        cards.append(rid)
+        write_json(path / "cards.json", cards)
+    accepted.update(outcome=draft["outcome"], ruling=rid, sent=state, receipt=output,
+                    path=rel, commit=commit, sent_at=records.iso())
+    write_json(path / "run.json", run)
+    try:
+        run["level5_ingest"] = (ingest or ingest_level5)(cfg)
+    except Exception as error:
+        run["level5_ingest"] = {"exit": 1, "output": str(error)}
+    write_json(path / "run.json", run)
+    emit({"ruling": rid, "outcome": draft["outcome"], "bar_met": evaluation.bar_met, "sent": state}, args)
+    return 1 if state == "failed" else 0
+
+
+def ruling_files(cfg):
+    return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
+
+
+def read_rulings(cfg):
+    return [(path, formats.parse_ruling_file(git(cfg["nexus_data"], "show", "HEAD:" + path)))
+            for path in ruling_files(cfg)]
+
+
+def sync_receipts(cfg, path, run, *, writer=None):
+    files = {}
+    for item in run["items"]:
+        if item.get("path"):
+            text = git(cfg["nexus_data"], "show", "HEAD:" + item["path"])
+            ruling = formats.parse_ruling_file(text)
+            ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
+            updated = formats.render_ruling(ruling)
+            if updated != text:
+                files[item["path"]] = updated.encode()
+    if files:
+        (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(files,
+            commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"])))
+    run["receipts_synced"] = True
+    write_json(path / "run.json", run)
+
+
+def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
+    if reason := caller_allowed(args.run, caller_details=caller_details):
+        print("REFUSED: " + reason)
+        return 1
+    path, run = read_run(cfg, args.run)
+    unfinished = [i["ref"] for i in run["items"] if i["accepted"] and not i.get("ruling")]
+    if unfinished:
+        print("REFUSED: items still need rulings: " + ", ".join(unfinished))
+        return 1
+    run.update(state="finished", finished_at=records.iso(), receipts_synced=False)
+    write_json(path / "run.json", run)
+    sync_receipts(cfg, path, run, writer=writer)
+    cards = [r for _, r in read_rulings(cfg) if r["id"] in read_json(path / "cards.json") and r["state"] == "active"]
+    if cards and not run.get("card_notice"):
+        notice = records.card_notice(run, cards, sum(i.get("outcome") == "settled" for i in run["items"]))
+        notice_path = path / "cards.message.txt"
+        notice_path.write_text(notice, encoding="utf-8")
+        rc, output = (steer_fn or steer)(["--manager", "primary", "--desk", run["desk"].split("-")[1],
+                                       "--asks", "--file", str(notice_path)])
+        run["card_notice"] = {"state": send_state(rc, output), "output": output}
+        if re.search(r"log(?:ged)? only", output, re.I):
+            print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
+    write_json(path / "run.json", run)
+    emit(run, args)
+    return 1 if (run.get("card_notice") or {}).get("state") == "failed" else 0
+
+
+def cmd_cards(args, cfg):
+    cards = [r for _, r in read_rulings(cfg) if r["outcome"] == "to-dan" and r["state"] != "wiped"
+             and (not args.open or r["state"] == "active")]
+    if args.json:
+        emit(cards, args)
+    else:
+        print("\n\n".join(records.card_text(r) for r in cards) or "No open cards." if args.open else
+              "\n\n".join(records.card_text(r) for r in cards) or "No cards.")
+    return 0
+
+
+def cmd_settled(args, cfg):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([hdw])", args.since)
+    if not match:
+        raise ValueError("--since must be a duration such as 24h, 7d or 1w")
+    age = float(match[1]) * {"h": 3600, "d": 86400, "w": 604800}[match[2]]
+    cutoff = time.time() * 1000 - age * 1000
+    rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in ("settled", "going-ahead")
+               and r["state"] != "wiped" and records.millis(r["written"]["at"]) >= cutoff]
+    if args.json:
+        emit(rulings, args)
+    else:
+        lines = []
+        for r in rulings:
+            words = "; ".join(f'{n.get("date_text")}: "{n["quote"]}"' for n in r["notes"] if n["basis"] == "quoted"
+                              and n["load_bearing"])
+            lines.append(f"{r['id']} · {r['item'].get('program')} · {r['question']} · {r['outcome']} · {words}\n"
+                         f"overrule: oc.sh desk overrule {r['id']}")
+        print("\n".join(lines) or "No proxy rulings in this window.")
+    return 0
+
+
+def cmd_mode(args, cfg, *, caller_details=None, writer=None):
+    modes = records.load_modes(cfg["nexus_data"])
+    if args.show:
+        print(json.dumps(modes, ensure_ascii=False) if args.json else formats.write_modes(modes), end="\n")
+        return 0
+    if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
+        print("REFUSED: " + reason)
+        return 1
+    if not args.program or not (args.bar or args.grill):
+        raise ValueError('mode requires a program and --bar or --grill; use --show to read')
+    selected = records.mode_for(modes, args.program)
+    if args.bar:
+        selected["bar"] = parse_bar(args.bar)
+    if args.grill:
+        selected["grill"] = args.grill
+    selected.update(set_by=(caller_details or seats.caller_details)()["identity"].get("label") or "terminal",
+                    at=records.iso())
+    modes.setdefault("programs", {})[args.program] = selected
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(
+        {"memory/desk-modes.yaml": formats.write_modes(modes).encode()},
+        commit_message(f"desk-modes · {args.program} bar {','.join(map(str, selected['bar']))} · grill {selected['grill']}",
+                       "oc.sh desk mode", selected["set_by"], "-"))
+    emit(selected, args)
+    return 0
+
+
+def cmd_fate(args, cfg, *, caller_details=None, writer=None):
+    if reason := caller_allowed(caller_details=caller_details):
+        print("REFUSED: " + reason)
+        return 1
+    found = next(((p, r) for p, r in read_rulings(cfg) if r["id"] == args.ruling), None)
+    if found is None:
+        raise ValueError("ruling not found: " + args.ruling)
+    path, ruling = found
+    state, key = {"close": ("answered", "answered_by"), "confirm": ("confirmed", "confirmed_by"),
+                  "overrule": ("overruled", "overruled_by"), "wipe": ("wiped", "wiped")}[args.command]
+    ruling["state"] = state
+    ruling["fate"][key] = args.by_turn or records.iso()
+    ruling["fate"]["note"] = args.note
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit({path: formats.render_ruling(ruling).encode()},
+        commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command"))
+    emit({"ruling": args.ruling, "state": state, "fate": ruling["fate"]}, args)
+    return 0
+
+
+def parse_bar(text):
+    try:
+        result = [int(n) for n in text.split(",")]
+    except ValueError:
+        raise ValueError("bar must name levels 1 through 6, comma separated") from None
+    if not result or any(n not in range(1, 7) for n in result):
+        raise ValueError("bar must name levels 1 through 6, comma separated")
+    return result
+
+
+def cmd_ask_proxy(args, cfg):
+    print("Grill Me is not built yet (piece D step 3).")
+    return 1
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    source = run.add_mutually_exclusive_group(required=True)
+    source.add_argument("--batch-file")
+    source.add_argument("--batch")
+    source.add_argument("--item-file")
+    run.add_argument("--program")
+    run.add_argument("--from", dest="from_")
+    run.add_argument("--dry-run", action="store_true")
+    status = commands.add_parser("status")
+    status.add_argument("--run")
+    rule = commands.add_parser("rule")
+    rule.add_argument("--run", required=True)
+    rule.add_argument("--file", required=True)
+    rule.add_argument("--dry-run", action="store_true")
+    proxy = commands.add_parser("ask-proxy")
+    proxy.add_argument("--run", required=True)
+    round_source = proxy.add_mutually_exclusive_group(required=True)
+    round_source.add_argument("--round-file")
+    round_source.add_argument("--collect", action="store_true")
+    proxy.add_argument("--max", type=float, default=540)
+    finish = commands.add_parser("finish")
+    finish.add_argument("--run", required=True)
+    cards = commands.add_parser("cards")
+    cards.add_argument("--open", action="store_true")
+    settled = commands.add_parser("settled")
+    settled.add_argument("--since", default="24h")
+    mode = commands.add_parser("mode")
+    mode.add_argument("program", nargs="?")
+    mode.add_argument("--show", action="store_true")
+    mode.add_argument("--bar")
+    mode.add_argument("--grill", choices=("off", "auto", "required"))
+    for command in ("close", "confirm", "overrule", "wipe"):
+        fate = commands.add_parser(command)
+        fate.add_argument("ruling")
+        fate.add_argument("--by-turn")
+        fate.add_argument("--note")
+    for command in commands.choices.values():
+        command.add_argument("--json", action="store_true")
+    return parser
+
+
+# @beacon[
+#   id=opc-memory@desk_main,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure; finished unsynced receipts are recovered by writing commands.,
+# ]
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = config.load()
+        # Read-only commands and explicit dry runs remain read-only. A subsequent
+        # writing command repairs a run interrupted during its finish sync.
+        if args.command not in ("status", "cards", "settled") and not getattr(args, "dry_run", False) and not (
+                args.command == "mode" and args.show):
+            if seats.caller_category() in ("desk", "manager", "terminal"):
+                for path in (Path(cfg["state_dir"]) / "desk/runs").glob("DK-*/run.json"):
+                    run = read_json(path)
+                    if run["state"] == "finished" and not run.get("receipts_synced"):
+                        sync_receipts(cfg, path.parent, run)
+        fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
+              "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "mode": cmd_mode}.get(
+                  args.command, cmd_fate)
+        return fn(args, cfg)
+    except (ValueError, KeyError, TypeError) as error:
+        print("BAD INPUT: " + str(error), file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as error:
+        print("FAILED: " + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -484,3 +484,105 @@ def test_adds_and_the_ruling_cannot_both_read_stdin(monkeypatch):
     with pytest.raises(SystemExit) as error:
         oc_steer.main()
     assert error.value.code == 2
+
+
+# ------------------------------------------------------------------------------------ the memory's Desk
+
+DESK_WHO = {**ADHOC, "kind": "desk", "label": "Desk-014", "reply": "oc.sh steer --manager", "manager": False,
+            "fork": False, "stamp": None, "program": None, "socket": None}
+
+
+def desk_message(rules=True, to_worker=False, text=TEXT):
+    """One Desk steer as --desk 014 composes it: its own label, and rules only under the Desk's permission."""
+    v = oc_steer.voice(DESK_WHO, rules, None, oc_steer.DESK_PERMISSION, to_worker=to_worker)
+    return oc_steer.compose(text, rules, None, worker_reminder=to_worker, sender=v["sender"], under=v["under"],
+                            reply=v["reply"], reminder=v["reminder"])
+
+
+def test_a_desk_message_round_trips_every_reader_and_is_never_dans():
+    assert oc_steer.DESK_PERMISSION == "[ap:9CZAZP]"
+    message = desk_message()
+    assert message == (f"Desk-014 rules, under [ap:9CZAZP]: {TEXT} (from Desk-014, not Dan; reply with "
+                       "oc.sh steer --manager)")
+    head, tail = oc_steer.LABEL_HEAD.match(message), oc_steer.LABEL_TAIL.search(message)
+    assert (head["sender"], head["kind"], head["under"], head["dan"]) == ("Desk-014", "rules", "[ap:9CZAZP]", None)
+    assert (tail["from"], tail["via"], tail["relay"], tail["reply"]) == ("Desk-014", None, None,
+                                                                         "oc.sh steer --manager")
+    assert not message.startswith("Dan ") and not oc_steer.dans_words(message)
+    assert not oc_steer.manager_sent(message, DESK_WHO)
+    record = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": message}}
+    assert oc_claude_view.queued_message(record)["origin"] == "steer"
+    assert oc_claude_view.STEER_HEAD.match(message)
+    assert oc_steer.voice(DESK_WHO, True, None, oc_steer.DESK_PERMISSION)["kind"] == (
+        "Desk-014 rules, under [ap:9CZAZP] · the memory's Desk: a proxy ruling for Dan, never Dan's")
+
+
+def test_a_desk_asks_is_the_desks_own_message_too():
+    assert desk_message(rules=False) == (f"Desk-014 writes: {TEXT} (from Desk-014, not Dan; reply with oc.sh "
+                                         "steer --manager)")
+    assert oc_steer.rules_refusal(DESK_WHO, "[ap:PROG01]", under=oc_steer.DESK_PERMISSION) is None
+
+
+@pytest.mark.parametrize("rules, kind", [(True, "relay"), (False, "steer")])
+def test_a_desk_send_stamps_it_as_the_desks_own_script(rules, kind):
+    stamp = oc_steer.steer_stamp(desk_message(rules=rules), DESK_WHO, say=False)
+    assert (stamp["kind"], stamp["sender"], stamp["sender_kind"]) == (kind, "Desk-014", "script")
+
+
+def test_a_desk_message_to_a_worker_keeps_the_workers_reminder():
+    message = desk_message(to_worker=True)
+    assert message == (f"Desk-014 rules, under [ap:9CZAZP]: {TEXT}\n\n{oc_steer.WORKER_REMINDER}\n"
+                       "(from Desk-014, not Dan; reply with oc.sh steer --manager)")
+
+
+def desk_args(argv):
+    return oc_steer.build_parser().parse_args([*argv, "--file", "steer.md"])
+
+
+@pytest.mark.parametrize("argv", [["[ap:PROG01]", "--rules", "--desk", "014"],
+                                  ["[ap:PROG01]", "--rules", "--desk", "014", "--under", "[ap:OTHER1]"],
+                                  ["--manager", "primary", "--rules", "--desk", "014"]])
+def test_desk_rules_without_the_permission_are_refused_before_any_routing(monkeypatch, capsys, argv):
+    import asyncio
+
+    async def no_routing(*args, **kwargs):
+        pytest.fail("must refuse before manager routing")
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(ADHOC))
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: TEXT)
+    monkeypatch.setattr(oc_steer, "run_manager", no_routing)
+    assert asyncio.run(oc_steer.run(desk_args(argv))) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("REFUSED:") and "Nothing sent." in out and oc_steer.DESK_PERMISSION in out
+
+
+def test_desk_asks_reach_manager_routing_with_the_desks_label(monkeypatch):
+    import asyncio
+    calls = {}
+
+    async def fake_run_manager(args, text, handle, **kwargs):
+        calls.update({"args": args, "text": text, "handle": handle})
+        return 0
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(ADHOC))
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: TEXT)
+    monkeypatch.setattr(oc_steer, "run_manager", fake_run_manager)
+    assert asyncio.run(oc_steer.run(desk_args(["--manager", "primary", "--asks", "--desk", "014"]))) == 0
+    assert (calls["handle"], calls["text"], calls["args"].desk) == ("primary", TEXT, "014")
+
+
+def test_desk_rules_under_its_permission_pass_the_gate_to_a_program(monkeypatch, capsys):
+    import asyncio
+
+    class Reached(Exception):
+        pass
+
+    async def resolve(*args, **kwargs):
+        raise Reached
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(ADHOC))
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: TEXT)
+    monkeypatch.setattr(oc_steer, "standing_role", lambda *_: None)
+    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: {})
+    monkeypatch.setattr(oc_steer, "resolve_conductor", resolve)
+    args = desk_args(["[ap:PROG01]", "--rules", "--desk", "014", "--under", oc_steer.DESK_PERMISSION])
+    with pytest.raises(Reached):
+        asyncio.run(oc_steer.run(args))
+    assert "REFUSED" not in capsys.readouterr().out
