@@ -1,0 +1,119 @@
+"""The memory's exact-path writer, sharing nexus-data's export lock (§6)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path, PurePosixPath
+import time
+from typing import Callable
+
+from oc_export_git import Busy, GitError, Repo
+
+
+def _paths(repo: Repo, paths) -> list[str]:
+    """Keep writes and recovery inside memory/, except the root README."""
+    result = sorted(paths)
+    root = repo.path.resolve()
+    for rel in result:
+        path = PurePosixPath(rel)
+        if (path.is_absolute() or ".." in path.parts
+                or not (rel == "README.md" or (path.parts and path.parts[0] == "memory" and len(path.parts) > 1))
+                or not (repo.path / rel).resolve().is_relative_to(root)):
+            raise ValueError(f"memory path required: {rel}")
+    return result
+
+
+def _commit(repo: Repo, message: str) -> str | None:
+    if not repo.staged():
+        return None
+    repo.git("-c", "user.name=nexus-data memory", "-c", "user.email=nexus-data@localhost",
+             "commit", "-q", "--no-verify", "--no-status", "-F", "-", input_text=message)
+    return repo.head()
+
+
+# @beacon[
+#   id=memory-gitwriter@recover,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Under the caller's export lock commits only surviving intent paths with the memory author then clears the intent.,
+# ]
+def recover(repo: Repo, state_dir: Path) -> str | None:
+    """Recover an interrupted write. The caller must already hold repo's lock."""
+    intent = Path(state_dir) / "git-intent.json"
+    if not intent.exists():
+        return None
+    record = json.loads(intent.read_text(encoding="utf-8"))
+    paths = _paths(repo, record["paths"])
+    paths = [rel for rel in paths if (repo.path / rel).exists()]
+    try:
+        if repo.staged():
+            repo.reset_index()
+        repo.add(paths)
+        sha = _commit(repo, f"memory · recovered · {len(paths)} files\n\n"
+                      "Reason: recovered an interrupted memory write\n"
+                      "Level: -\nWritten-By: memory recovery\n")
+    except BaseException:
+        repo.reset_index()
+        raise
+    intent.unlink()
+    return sha
+
+
+# @beacon[
+#   id=memory-gitwriter@MemoryWriter,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Writes exact memory paths under the export's polled lock with intent recovery isolated staging and memory-authored commits; never pushes.,
+# ]
+class MemoryWriter:
+    """One local Git writer; clock and sleep are injectable for lock tests."""
+
+    def __init__(self, nexus_path: Path, state_dir: Path, *,
+                 sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic):
+        self.nexus_path = Path(nexus_path)
+        self.state_dir = Path(state_dir)
+        self.sleep = sleep
+        self.clock = clock
+
+    def _lock(self, repo: Repo, wait_s: float) -> None:
+        deadline = self.clock() + wait_s
+        while True:
+            try:
+                repo.lock(wait=False)
+                return
+            except Busy:
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    raise Busy(f"nexus-data busy: {wait_s:g} s") from None
+                self.sleep(min(2, remaining))
+
+    def commit(self, files: dict[str, bytes], message: str, *,
+               lock_wait_s: float = 900) -> str | None:
+        """Return the committed SHA, or None for unchanged bytes; never push."""
+        repo = Repo(self.nexus_path)
+        paths = _paths(repo, files)
+        self._lock(repo, lock_wait_s)
+        intent = self.state_dir / "git-intent.json"
+        try:
+            recover(repo, self.state_dir)
+            if repo.staged():
+                repo.reset_index()
+            try:
+                self.state_dir.mkdir(parents=True, exist_ok=True)
+                side = intent.with_name(".git-intent.json.tmp")
+                side.write_text(json.dumps({"paths": paths, "message": message,
+                                            "at": int(time.time() * 1000)}, ensure_ascii=False) + "\n",
+                                encoding="utf-8")
+                os.replace(side, intent)
+                for rel in paths:
+                    repo.write(rel, files[rel])
+                repo.add(paths)
+                sha = _commit(repo, message)
+            except BaseException:
+                repo.reset_index()
+                raise
+            intent.unlink()
+            return sha
+        finally:
+            repo.unlock()
