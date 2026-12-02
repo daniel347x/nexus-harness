@@ -5,6 +5,9 @@ import io
 import json
 import math
 from pathlib import Path
+import sys
+import threading
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
@@ -12,7 +15,7 @@ import numpy as np
 import pytest
 
 import oc_mem
-from memory import embed, search, store
+from memory import embed, search, store, vectors
 
 SENTINEL = "sk-or-SENTINEL-never-print-this-test-credential"
 
@@ -249,3 +252,211 @@ def test_cost_estimate_is_labelled():
     usage = embed.usage_counts({}, ["a" * 360])
     assert usage["tokens"] == 100 and usage["dollars"] == pytest.approx(0.000012)
     assert usage["tokens_estimated"] and usage["dollars_estimated"]
+
+
+def put(db, cid, axis=0, model=embed.MODEL):
+    vector = np.zeros(1024, dtype="<f2")
+    vector[axis] = 1
+    db.execute("INSERT OR REPLACE INTO vec VALUES(?,?,?,?)", (cid, embed.SPACE, model, vector.tobytes()))
+    store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+    db.commit()
+    return vector
+
+
+def test_source_shape_rebuild_and_meaning_header(db, cfg, monkeypatch):
+    rows = add(db)
+    query_vector = put(db, rows[1]["chunk_id"])
+    put(db, rows[2]["chunk_id"], axis=1)
+    monkeypatch.setattr(embed, "query_vectors", lambda texts, **kw: {
+        "vectors": np.stack([query_vector for _ in texts]), "model": "fixture · contextual",
+        "mode": "contextual", "reason": None})
+    first = vectors.source(db, ["other wording", "a second phrasing"], [1, 2], cfg=cfg)
+    assert set(first["lists"]) == {1} and len(first["lists"][1]) == 2
+    assert first["lists"][1][0][0] == (rows[1]["chunk_id"], 1)
+    matrix, ids = vectors.level_matrix(db, 1, cfg)
+    assert isinstance(matrix, np.memmap) and isinstance(ids, np.memmap)
+    metadata_path = vectors.cache_paths(cfg, 1)[2]
+    generation = json.loads(metadata_path.read_text())["generation"]
+    put(db, rows[2]["chunk_id"], axis=0)
+    second = vectors.source(db, ["other wording"], [1], cfg=cfg)
+    assert len(second["lists"][1][0]) == 2
+    assert json.loads(metadata_path.read_text())["generation"] != generation
+    answer = search.search(db, search.Query("completely unrelated vocabulary", levels=[1]), cfg)
+    assert answer["levels"]["1"] and "meaning #1" in search.render_text(answer)
+    assert "meaning ✓ fixture · contextual" in search.render_text(answer)
+
+
+def test_up_to_200_per_phrasing(db, cfg, monkeypatch):
+    rows = add(db, texts=[{"text": f"Paragraph number {i}", "class": "said"} for i in range(230)])
+    for row in rows:
+        put(db, row["chunk_id"])
+    monkeypatch.setattr(embed, "query_vectors", lambda texts, **kw: {
+        "vectors": np.ones((len(texts), 1024), dtype="<f2"), "model": "fixture", "mode": "flat"})
+    result = vectors.source(db, ["one", "two"], [1], cfg=cfg)
+    assert [len(ranked) for ranked in result["lists"][1]] == [200, 200]
+
+
+def test_bad_cache_rebuild_and_bad_stored_vector_fail_open(db, cfg, monkeypatch):
+    rows = add(db)
+    q = put(db, rows[1]["chunk_id"])
+    monkeypatch.setattr(embed, "query_vectors", lambda *a, **kw: {
+        "vectors": q[None], "model": "fixture", "mode": "contextual"})
+    assert vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
+    vectors.cache_paths(cfg, 1)[0].write_bytes(b"broken")
+    assert vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
+    db.execute("UPDATE vec SET v=?", (b"broken",))
+    store.set_meta(db, "vec_generation", 10)
+    db.commit()
+    result = vectors.source(db, ["shadow"], [1], cfg=cfg)
+    assert not result["lists"] and "meaning vectors unavailable" in result["reason"]
+    answer = search.search(db, search.Query("shadow", levels=[1]), cfg)
+    assert answer["levels"]["1"] and "keyword only" in search.render_text(answer)
+
+
+def test_missing_numpy_and_empty_vectors_never_call_provider(db, cfg, monkeypatch):
+    add(db)
+    def never(*a, **k):
+        raise AssertionError("the provider must not be called")
+    monkeypatch.setattr(embed, "query_vectors", never)
+    result = vectors.source(db, ["shadow"], [1], cfg=cfg)
+    assert not result["lists"] and "no vectors yet" in result["reason"]
+    def missing():
+        raise embed.EmbeddingError("numpy is not installed")
+    monkeypatch.setattr(embed, "numpy_module", missing)
+    answer = search.search(db, search.Query("shadow", levels=[1]), cfg)
+    assert answer["levels"]["1"] and "numpy is not installed" in search.render_text(answer)
+
+
+@pytest.mark.parametrize("status", [429, 500, None])
+def test_query_failure_keyword_only_footer_contains_no_key(db, cfg, monkeypatch, capsys, status):
+    rows = add(db)
+    put(db, rows[1]["chunk_id"])
+    def fail(req, timeout):
+        if status:
+            raise HTTPError(embed.URL, status, SENTINEL, {}, io.BytesIO(SENTINEL.encode()))
+        raise RuntimeError(SENTINEL)
+    client = http_client(fail)
+    delays = []
+    client.sleep = delays.append
+    original = embed.make_client
+    monkeypatch.setattr(embed, "make_client", lambda cfg, provider=None: (
+        client if provider != "local" else original(cfg, "local")))
+    answer = search.search(db, search.Query("shadow", levels=[1]), cfg)
+    text, wire = search.render_text(answer), search.render_json(answer)
+    assert answer["levels"]["1"] and "keyword only" in text
+    assert str(status or "RuntimeError") in answer["footer"]["meaning_reason"]
+    assert SENTINEL not in text + wire + str(list(db.execute("SELECT * FROM meta")))
+    assert SENTINEL not in capsys.readouterr().out
+    assert delays == []  # One hosted query call, not document-fill retry delays.
+
+
+def test_no_key_search_survives(db, cfg, monkeypatch):
+    rows = add(db)
+    put(db, rows[1]["chunk_id"])
+    def no_key(*a, **kw):
+        raise embed.EmbeddingError("OpenRouter credential unavailable: AuthNeededError")
+    monkeypatch.setattr(embed, "make_client", no_key)
+    answer = search.search(db, search.Query("shadow", levels=[1]), cfg)
+    assert answer["levels"]["1"] and "AuthNeededError" in answer["footer"]["meaning_reason"]
+
+
+def test_query_local_fallback_uses_same_space_in_both_directions(db, cfg, monkeypatch):
+    rows = add(db)
+    q = put(db, rows[1]["chunk_id"], model=embed.MODEL)
+    put(db, rows[2]["chunk_id"], axis=1, model=embed.LOCAL_MODEL)
+    class Queries(FakeClient):
+        def __init__(self, local):
+            super().__init__()
+            self.model = embed.LOCAL_MODEL if local else embed.MODEL
+        def embed(self, pages, **kwargs):
+            assert kwargs["input_type"] == "query"
+            return q[None], {"tokens": 0, "dollars": 0}
+    cfg["embed"]["provider"] = "local"
+    monkeypatch.setattr(embed, "make_client", lambda cfg, provider=None: Queries(provider == "local"))
+    result = vectors.source(db, ["words"], [1], cfg=cfg)
+    assert result["lists"][1][0][0][0] == rows[1]["chunk_id"]
+    cfg["embed"]["provider"] = "openrouter"
+    q[:] = 0
+    q[1] = 1
+    result = vectors.source(db, ["words"], [1], cfg=cfg)
+    assert result["lists"][1][0][0][0] == rows[2]["chunk_id"]
+    def hosted_fails(cfg, provider=None):
+        if provider != "local":
+            raise embed.EmbeddingError("429", status=429)
+        return Queries(True)
+    monkeypatch.setattr(embed, "make_client", hosted_fails)
+    result = vectors.source(db, ["words"], [1], cfg=cfg)
+    assert embed.LOCAL_MODEL in result["model"] and result["lists"]
+
+
+def test_local_subprocess_protocol_fake_runner(tmp_path, cfg):
+    runner = tmp_path / "runner.py"
+    runner.write_text("import sys,json\nfor line in sys.stdin:\n"
+        " r=json.loads(line)\n"
+        " pages=r['input'] if r['input_type']=='document' else [r['input']]\n"
+        " data=[{'document_index':d,'chunk_index':c,'embedding':[1.0]+[0.0]*1023}"
+        " for d,p in enumerate(pages) for c,t in enumerate(p)]\n"
+        " print(json.dumps({'data':data}),flush=True)\n")
+    client = embed.LocalClient(cfg, runner=[sys.executable, "-u", str(runner)])
+    try:
+        one, usage = client.embed([["a", "b"], ["c"]])
+        pid = client._process.pid
+        two, _ = client.embed([["a", "b"]], input_type="query", mode="flat")
+        assert one.shape == (3, 1024) and two.shape == (2, 1024)
+        assert client._process.pid == pid and usage["dollars"] == 0
+    finally:
+        client.close()
+    assert client._process is None
+
+
+def test_split_chunk_failure_keeps_it_pending_and_completed_requests_commit(db, cfg, monkeypatch):
+    text = "```text\n" + "x" * 10000 + "\n```"
+    rows = add(db, texts=[{"text": "Opening", "class": "context"},
+                         {"text": "s" * 2000, "class": "said"},
+                         {"text": text, "class": "said"}])
+    cfg["embed"].update(max_page_tokens=1500, max_request_tokens=1500, max_request_pages=1, concurrency=1)
+    class FailPart(FakeClient):
+        def embed(self, pages, **kwargs):
+            if pages[0][0].startswith("Opening") and any("```" in t for p in pages for t in p):
+                raise embed.EmbeddingError("503", status=503)
+            return super().embed(pages, **kwargs)
+    monkeypatch.setattr(embed, "make_client", lambda *a: FailPart())
+    result = embed.embed_pending(args(db), cfg)
+    assert result["chunks"] == 1 and result["remaining_selected"] == 1
+    assert [r[0] for r in db.execute("SELECT chunk_id FROM vec")] == [rows[1]["chunk_id"]]
+    monkeypatch.setattr(embed, "make_client", lambda *a: FakeClient())
+    assert embed.embed_pending(args(db), cfg)["chunks"] == 1
+    assert db.execute("SELECT count(*) FROM vec").fetchone()[0] == 2
+
+
+def test_four_requests_in_flight_and_sqlite_only_on_main_thread(db, cfg, monkeypatch):
+    add(db, texts=[{"text": f"Paragraph {i}", "class": "said"} for i in range(8)])
+    for i in range(7):
+        add(db, key=f"h:other#{i}")
+    cfg["embed"]["max_request_pages"] = 1
+    active, peak = 0, 0
+    lock = threading.Lock()
+    class Concurrent(FakeClient):
+        def embed(self, pages, **kwargs):
+            nonlocal active, peak
+            if not pages[0][0].startswith("A synthetic"):
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.02)
+                with lock:
+                    active -= 1
+            return super().embed(pages, **kwargs)
+    monkeypatch.setattr(embed, "make_client", lambda *a: Concurrent())
+    record = embed.embed_pending(args(db), cfg)
+    assert record["chunks"] == 22 and peak == 4
+
+
+def test_changed_page_witness_does_not_store_stale_vectors(db):
+    rows = add(db)
+    wanted = {r["chunk_id"] for r in rows if r["retrievable"]}
+    pages = list(embed.document_pages(db, rows[0]["doc_id"], wanted, {}, "contextual"))
+    matrix, _ = FakeClient().embed([p.texts for p in pages])
+    db.execute("UPDATE docs SET page_sha='changed'")
+    assert embed.save_vectors(db, pages, matrix, embed.MODEL) == 0
+    assert not db.execute("SELECT 1 FROM vec").fetchone()

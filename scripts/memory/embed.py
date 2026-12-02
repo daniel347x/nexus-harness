@@ -11,9 +11,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import re
+import selectors
+import subprocess
 import sys
+import threading
 import time
 from urllib import error, request
 
@@ -154,16 +158,18 @@ class HostedClient:
         nested = input_type == "document" and mode == "contextual"
         payload = {"model": self.model, "input_type": input_type, "dimensions": DIMENSIONS,
                    "input": pages if nested else flat}
-        for attempt in range(len(RETRY_SECONDS) + 1):
+        # Search §5.4 asks once, then falls back locally or to keywords immediately.
+        retries = RETRY_SECONDS if input_type == "document" else ()
+        for attempt in range(len(retries) + 1):
             try:
                 response = self._once(payload)
                 matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)])
                 return matrix, usage_counts(response, flat)
             except EmbeddingError as exc:
-                if attempt == len(RETRY_SECONDS) or not (
+                if attempt == len(retries) or not (
                         exc.status == 429 or isinstance(exc.status, int) and 500 <= exc.status < 600):
                     raise
-                self.sleep(RETRY_SECONDS[attempt])
+                self.sleep(retries[attempt])
 
     def close(self):
         pass
@@ -175,6 +181,7 @@ class Target:
     key: str
     page_sha: str
     norm_sha: str
+    parts: int = 1
 
 
 @dataclass
@@ -233,11 +240,11 @@ def document_pages(db, doc_id, wanted, settings, mode):
     wire_chars = max(1, int(max_tokens * 3.6) - len(opening) - 302)
     page, previous = Page(), ""
     for row in rows:
-        target = (Target(row["chunk_id"], doc["key"], doc["page_sha"], row["norm_sha"])
-                  if row["chunk_id"] in wanted else None)
         text = row["text"]
         cut = min(4000, wire_chars) if re.match(r"^\s*(```|~~~)", text) else wire_chars
         parts = [text[i:i + cut] for i in range(0, len(text), cut)] or [""]
+        target = (Target(row["chunk_id"], doc["key"], doc["page_sha"], row["norm_sha"], len(parts))
+                  if row["chunk_id"] in wanted else None)
         if mode == "flat":
             if row["retrievable"]:
                 for part in parts:
@@ -308,10 +315,10 @@ def make_client(cfg, provider=None):
     return HostedClient(cfg)
 
 
-def save_vectors(db, batch, matrix, model):
+def save_vectors(db, batch, matrix, model, partials=None):
     """One SQLite writer, a page witness, one durable commit for each HTTP request."""
     np = numpy_module()
-    grouped = {}
+    grouped = partials if partials is not None else {}
     for target, weight, vector in zip(
             [target for page in batch for target in page.targets],
             [weight for page in batch for weight in page.weights], matrix):
@@ -319,7 +326,9 @@ def save_vectors(db, batch, matrix, model):
             grouped.setdefault(target, []).append((weight, vector))
     saved = 0
     try:
-        for target, parts in grouped.items():
+        for target, parts in list(grouped.items()):
+            if len(parts) != target.parts:
+                continue
             vector = sum(weight * value.astype(np.float32) for weight, value in parts)
             vector /= np.linalg.norm(vector)
             blob = vector.astype("<f2").tobytes()
@@ -328,6 +337,7 @@ def save_vectors(db, batch, matrix, model):
                 WHERE c.chunk_id=? AND c.retrievable=1 AND d.key=? AND d.page_sha=? AND c.norm_sha=?""",
                 (SPACE, model, blob, target.chunk_id, target.key, target.page_sha, target.norm_sha))
             saved += cur.rowcount
+            del grouped[target]
         if saved:
             set_meta(db, "vec_generation", int(get_meta(db, "vec_generation", 0)) + 1)
         db.commit()
@@ -406,6 +416,7 @@ def embed_pending(args, cfg) -> dict:
             # LocalClient serializes its persistent model subprocess.
             if getattr(args, "provider", None) == "local" or isinstance(client, globals().get("LocalClient", ())):
                 concurrency = 1
+            partials = {}
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 active = {}
                 def submit():
@@ -425,7 +436,7 @@ def embed_pending(args, cfg) -> dict:
                         try:
                             matrix, usage = future.result()
                             add_usage(record, usage)
-                            record["chunks"] += save_vectors(db, batch, matrix, client.model)
+                            record["chunks"] += save_vectors(db, batch, matrix, client.model, partials)
                         except Exception as exc:
                             record["failed_requests"] += 1
                             record.update(reason="embedding request failed: " + failure_name(exc), exit_code=1)
@@ -440,3 +451,106 @@ def embed_pending(args, cfg) -> dict:
         if client is not None:
             client.close()
     return finish_record(db, record, started, quiet=getattr(args, "json", False))
+
+
+class LocalClient:
+    """One model process per command, JSON lines in and out, no server or extra deps."""
+
+    def __init__(self, cfg: dict, *, runner=None, popen=None):
+        self.model = cfg.get("embed", {}).get("local_model", LOCAL_MODEL)
+        self.binding = "local Perplexity model · shared space " + SPACE
+        self._lock = threading.Lock()
+        self._process = None
+        self._popen = popen or subprocess.Popen
+        self._command = runner or [str(Path(cfg["cache_dir"]) / "venv/bin/python"),
+                                  "-u", str(Path(__file__).with_name("embed_local.py"))]
+        if runner is None and not all(Path(p).is_file() for p in (self._command[0], self._command[-1])):
+            raise EmbeddingError("local embedder venv or runner is missing")
+
+    def embed(self, pages, *, input_type="document", mode="contextual"):
+        with self._lock:
+            try:
+                if self._process is None:
+                    self._process = self._popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                        env={**os.environ, "TOKENIZERS_PARALLELISM": "false"})
+                process = self._process
+                flat = [text for page in pages for text in page]
+                wire_pages = pages if mode == "contextual" else [[text] for text in flat]
+                payload = {"model": self.model, "input_type": input_type, "dimensions": DIMENSIONS,
+                           "input": flat if input_type == "query" else wire_pages}
+                process.stdin.write(json.dumps(payload) + "\n")
+                process.stdin.flush()
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    if not ready.select(timeout=600):
+                        raise EmbeddingError("local embedding timed out")
+                response = json.loads(process.stdout.readline())
+                if not isinstance(response, dict) or response.get("error"):
+                    raise EmbeddingError("local model could not embed")
+                lengths = [len(p) for p in wire_pages] if input_type == "document" else [len(flat)]
+                matrix = parse_vectors(response, lengths)
+                return matrix, {"tokens": sum(estimated_tokens(text) for text in flat), "dollars": 0.0,
+                                "tokens_estimated": True, "dollars_estimated": False}
+            except EmbeddingError:
+                raise
+            except Exception as exc:
+                raise EmbeddingError("local embedding failed: " + type(exc).__name__) from None
+
+    def close(self):
+        process = self._process
+        if process is None:
+            return
+        try:
+            process.stdin.close()
+            process.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        finally:
+            process.stdout.close()
+            self._process = None
+
+
+# @beacon[
+#   id=opc-memory@query_vectors,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Embeds all search phrasings in one hosted query request, falls back to the installed local Perplexity model in the same 1,024-value space, and returns a secret-free reason instead of failing keyword search.,
+# ]
+def query_vectors(phrasings: list[str], *, cfg: dict | None = None, mode="contextual") -> dict:
+    """Return {vectors, model, mode, reason}; vectors is a normalized ndarray or None."""
+    client = None
+    try:
+        numpy_module()
+        if cfg is None:
+            from memory.config import load
+            cfg = load()
+        provider = cfg.get("embed", {}).get("provider", "openrouter")
+        try:
+            client = make_client(cfg, provider)
+            matrix, _ = client.embed([phrasings], input_type="query", mode="flat")
+        except Exception as exc:
+            reason = "query embedding failed: " + failure_name(exc)
+            if client is not None:
+                client.close()
+                client = None
+            if provider == "local":
+                return {"vectors": None, "reason": reason, "mode": mode}
+            try:
+                client = make_client(cfg, "local")
+                matrix, _ = client.embed([phrasings], input_type="query", mode="flat")
+            except Exception as local_error:
+                return {"vectors": None, "mode": mode, "reason": reason +
+                        "; local fallback unavailable: " + failure_name(local_error)}
+        return {"vectors": matrix, "model": client.model + " · " + mode,
+                "mode": mode, "reason": None}
+    except Exception as exc:
+        return {"vectors": None, "mode": mode, "reason": "query embedding failed: " + failure_name(exc)}
+    finally:
+        if client is not None:
+            client.close()
