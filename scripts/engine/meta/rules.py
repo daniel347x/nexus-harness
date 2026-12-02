@@ -1081,9 +1081,10 @@ def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | Non
         return "sealed"
     if open_work:
         return "running"
-    if card and card.get("state") in ("done", "halted") and not (
-            card.get("resumed_at") is not None and (card.get("at") or 0) < card["resumed_at"]):
-        return card["state"]
+    from oc_seal_status import card_verdict      # the card's current verdict, one rule (its owner until R8 e)
+    verdict = card_verdict({"result": card, "resumed_at": card.get("resumed_at")}) if card else None
+    if verdict:
+        return verdict
     return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
 
 
