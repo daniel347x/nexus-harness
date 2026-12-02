@@ -327,6 +327,7 @@ class ReturnLanes:
             raise ReturnRuleError("on_return is opaque JSON-compatible data, not prose.", code="malformed_rule",
                                   field="on_return")
         watches_made, commitments_made, receipts = [], [], []
+        opened = []
         for target in targets:
             label = str((target or {}).get("label") or f"job:{(target or {}).get('job')}")
             key = f"{operation}:{label}"
@@ -349,10 +350,15 @@ class ReturnLanes:
                 watches_made += list(existing.get("watch_ids") or [])
                 commitments_made += list((existing.get("commitments") or {}).values())
                 continue
-            made = self._arm_target(program, target, label, key, record, by=by, now=now)
+            made = self._open_target(program, target, label, key, record, by=by, now=now)
+            opened.append(made)
             watches_made += made["watches"]
-            commitments_made += made["commitments"]
-            receipts.append({"armed": key, "watch": made["watch"], "commitments": made["commitment_map"]})
+            receipts.append({"armed": key, "watch": made["watch"]})
+        for made in opened:                                   # commitments after every record is written, so a
+            made_now = self._commit_then(made, by=by, now=now)  # rule:ID or job:KEY after resolves its own target
+            commitments_made += made_now["commitments"]
+            made["commitment_map"] = made_now["commitment_map"]
+            receipts[-len(opened) + opened.index(made)]["commitments"] = made_now["commitment_map"]
         return {"operation": operation, "watches": watches_made, "commitments": commitments_made,
                 "receipts": receipts}
 
@@ -365,10 +371,9 @@ class ReturnLanes:
                 return {**record, "watch_ids": [w["id"]]}
         return None
 
-    def _arm_target(self, program: str, target: dict, label: str, key: str, record: dict, *, by: str,
-                    now: float) -> dict:
-        """One target's watch, its armed record, and each authored start's commitment (identical existing
-        ``author_to_worker``-arranged commitment joined; a conflicting one refused)."""
+    def _open_target(self, program: str, target: dict, label: str, key: str, record: dict, *, by: str,
+                     now: float) -> dict:
+        """One target's watch and its armed record (contract §5.2: the arm lives in ``sb_watches.body``)."""
         t = target or {}
         kind = t.get("kind", "seat")
         session, series, socket = t.get("session"), t.get("series"), t.get("socket")
@@ -379,65 +384,86 @@ class ReturnLanes:
                              rule=RETURN_WATCH_RULE, now=now)
         arms = dict(w.get("return_arms") or {})
         arms[key] = record
-        after_watch = w["id"]
+        watches.update(self.store, w["id"], return_arms=arms,
+                       return_target={"kind": kind, "session": session, "series": series, "socket": socket,
+                                      "job": t.get("job")})
+        return {"watch": w["id"], "watches": [w["id"]], "record": record, "program": program}
+
+    def _commit_then(self, made: dict, *, by: str, now: float) -> dict:
+        """One target's authored starts as commitments, after every arm record of the request is written: a
+        ``job:KEY`` or ``wait:KEY`` after resolves its own watch; a ``rule:ID`` after waits for its producing start
+        (its commitment when that start is established, never before its id exists)."""
+        record, program = made["record"], made["program"]
         commitment_map, pending = {}, {}
         for rule in record["then"].get("rules") or []:
             if rule["action"]["kind"] != "start":
                 continue
             after = rule["after"]
-            watch_id = after_watch
             after_session = None
-            if after["kind"] in ("job", "wait"):
-                other = self._target_watch(program, after.get("key"), operation=record["operation"])
+            if after["kind"] == "job":
+                row, other = self._record_of_label(program, record["operation"], after.get("key"))
                 if other is not None:
-                    watch_id, after_session = other["id"], other.get("target")
+                    after_session = (other.get("target") or {}).get("session")
+            elif after["kind"] == "wait":
+                other = next((w for w in record["then"].get("waits") or [] if w.get("key") == after.get("key")),
+                             None)
+                if other is not None:
+                    after_session = (other.get("target") or {}).get("session")
             elif after["kind"] == "rule":
-                pending[rule["id"]] = rule                    # its commitment when its producing start is established
+                pending[rule["id"]] = rule
                 continue
-            else:                                             # a clock rule's schedule is stored, not a commitment
+            else:                                         # a clock rule's schedule is stored, not a commitment
                 continue
-            cid = self._commit_start(program, rule, watch_id=watch_id, after=after_session, by=by, now=now)
+            cid = self._commit_start(program, rule, after=after_session, by=by, now=now)
             commitment_map[rule["id"]] = cid
-        body = {"return_arms": arms, "return_target": {"kind": kind, "session": session, "series": series,
-                                                       "socket": socket, "job": t.get("job")},
-                "pending_starts": {**(w.get("pending_starts") or {}), **pending}}
-        watches.update(self.store, w["id"], **body)
-        return {"watch": w["id"], "watches": [w["id"]], "commitments": list(commitment_map.values()),
-                "commitment_map": commitment_map}
+        if commitment_map or pending:
+            self._merge_arm(record, commitments=commitment_map, pending=pending)
+        return {"commitments": list(commitment_map.values()), "commitment_map": commitment_map}
 
-    def _target_watch(self, program: str, key: str, *, operation: str) -> dict | None:
-        """The armed watch of one label of this operation (a job:KEY or wait:KEY after)."""
+    def _record_of_label(self, program: str, operation: str, key):
+        """The armed record of one label of this operation (a ``job:KEY`` after), with its watch row."""
         for w in watches.live(self.store):
             if w.get("rule") != RETURN_WATCH_RULE or _core(w.get("program")) != _core(program):
                 continue
-            for arm_key, record in (w.get("return_arms") or {}).items():
-                if record.get("operation") != operation:
+            for arm_key, rec in (w.get("return_arms") or {}).items():
+                if rec.get("operation") != operation:
                     continue
-                if record.get("label") == key or (record.get("label") == f"job:{key}"):
-                    return w
-                if (record.get("target") or {}).get("job") == key:
-                    return w
-        return None
+                if rec.get("label") in (key, f"job:{key}") or (rec.get("target") or {}).get("job") == key:
+                    return w, rec
+        return None, None
 
-    def _commit_start(self, program: str, rule: dict, *, watch_id, after, by: str, now: float) -> int:
+    def _merge_arm(self, record: dict, **fields) -> None:
+        key = f"{record['operation']}:{record['label']}"
+        for w in watches.live(self.store):
+            arms = w.get("return_arms") or {}
+            if key in arms:
+                arms[key] = {**arms[key], **fields}
+                pending = {**(w.get("pending_starts") or {}), **fields.get("pending", {})}
+                watches.update(self.store, w["id"], return_arms=arms, pending_starts=pending)
+                return
+
+    def _commit_start(self, program: str, rule: dict, *, after, by: str, now: float) -> int:
         """One authored start as a Switchboard commitment (contract §6.2): compiled through U1's real owner, one live
-        commitment per socket; an identical existing arrangement is joined, a conflicting one refused."""
+        commitment per socket; an identical existing arrangement is joined, a conflicting one refused. The commitment
+        keeps no watch of its own: it fires from its ``after`` session's turn end, and the return watch on that
+        target outlives it — a failed start must never close the return watch."""
         action = rule["action"]
         compiled = compile_then_start(rule, refs={"socket": action["socket"], "program": program,
                                                   "page": None})          # $page is not a start token of U1's list
         agent = (compiled.get("parsed") or {}).get("agent")
+        command = [compiled["verb"], *compiled.get("argv")]   # the commitment's command is the whole launcher line
         held = commitments.armed_on(self.store, action["socket"])
         if held is not None:
-            if held.get("rule") in RETURN_COMMITMENT_RULES | ("author_to_worker",) and \
-                    held.get("program") == program and held.get("command") == compiled.get("argv") and \
+            if held.get("rule") in tuple(RETURN_COMMITMENT_RULES) + ("author_to_worker",) and \
+                    held.get("program") == program and held.get("command") == command and \
                     (held.get("after") or None) == (after or None):
                 return held["id"]                     # the same arrangement: joined, never a second owner
             raise ReturnRuleError(
                 f"[ap:{held.get('socket')}] is already armed by {held['label']} ({held['state']}) with a different "
                 "arrangement; a conflicting hand-off cannot run and is refused, never a second owner.",
                 code="input_conflict", field=f"then.rules[{rule['id']}].action.socket")
-        c = commitments.make(self.store, program=program, socket=action["socket"], watch=watch_id, agent=agent,
-                             command=compiled.get("argv"), made_by=by, rule="return_start", now=now,
+        c = commitments.make(self.store, program=program, socket=action["socket"], watch=None, agent=agent,
+                             command=command, made_by=by, rule="return_start", now=now,
                              body={"after": after, "author_socket": None, "rule_id": rule["id"]})
         return c["id"]
 
@@ -504,12 +530,15 @@ class ReturnLanes:
             return self._not_started(c, "suspended", why, self.sb.rules.text("suspended", commitment=c["label"],
                                                                              n=c["id"], why=why), cause, now)
         if failed is None:
-            row = actions.intend(self.store, "run_return_start", event=cause["id"], commitment=c["id"],
+            # One dispatch per commitment: the action key is the commitment's, so a later turn end of the same
+            # after-session cannot re-fire it while its start is still in flight (the settlement dispatcher fires it).
+            row = actions.intend(self.store, "run_return_start", event=None, commitment=c["id"],
                                  program=c["program"], target=target, now=now)
             if row is None:
                 return []
             row = return_actions.annotate(self.store, row["id"],
-                                          process={"intent": "spawn", "commitment": c["label"]})
+                                          process={"intent": "spawn", "commitment": c["label"],
+                                                   "cause": cause.get("id")})
             if row is None:
                 return []
             return_actions.intend_once(self.store, row)
@@ -568,12 +597,20 @@ class ReturnLanes:
         return [f"{c['label']}: started {target} on {c.get('agent')}; its return is watched by the return loop"]
 
     def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float) -> list[str]:
-        """A U2 commitment that did not start: its new state and its line queued for its Conductor's next message.
-        The qualified delivery (a wake at the send, resolved fresh in the child) is the routing piece's; until then,
-        and for a switched-off board, the line is queued — never a bare-resolve wake."""
+        """A U2 commitment that did not start: its new state and its line. A definite failure tells its Conductor
+        once, through the qualified delivery (the engine's current address, resolved at the send — never a bare
+        _resolve wake); held and suspended stay live, their line queued for the Conductor's next message."""
         commitments.change(self.store, c["id"], state, reason=reason, now=now)
         if state in commitments.ENDED:
             self.sb._release(c, now)
+        if state == "failed":
+            got = deliver(self.sb, c["program"], text, event=(cause or {}).get("id"),
+                          rule=f"return:{c['label']}", now=now, fresh=False)   # the pass's own notice: the indexed
+                                                                                 # view, never a fresh read in it
+            if "delivered" in got:
+                return [f"{c['label']}: {state} ({reason}); its Conductor {got.get('delivered')} told"]
+            digest.add(self.store, c["program"], text, held=True, now=now)   # never a lost notice: the successor's
+            return [f"{c['label']}: {state} ({reason}); its notice held ({got.get('held')})"]   # first message
         digest.add(self.store, c["program"], text, now=now)
         return [f"{c['label']}: {state} ({reason})"]
 
@@ -657,11 +694,13 @@ class ReturnLanes:
 #   comment=Lane 2's delivery (contract YTGG90 §6.7; the adjudicator's note 0GBBAR §6): the current Conductor resolved by the engine's qualified answer — acting_conductor on a FRESH Meta view, in the caller's own process, never the bare .conductor field and never _resolve — then the existing wake action, digest attachment and Door (_wake's pre-resolved session). UNKNOWN holds pending on the row: never a failed wake, never a death, never an older row, never a started successor. A Conductor proven not live, or a sealed program, holds its notice as a held digest line for the successor (While nobody was here:), the Manager alert remaining conductor_gone's own route.,
 # ]
 def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=None, rule=None, now=None,
-            again: bool = False) -> dict:
-    """One lane-2 notice to the program's current Conductor, resolved fresh here. → what happened:
-    ``delivered`` with the wake's receipt, ``held-unknown`` or ``held-nobody`` with its reason."""
+            again: bool = False, fresh: bool = True) -> dict:
+    """One lane-2 notice to the program's current Conductor, resolved here by the qualified rule. ``fresh`` (the
+    route child's send) re-reads Meta now; the pass's own notices resolve on the engine's latest indexed view — the
+    same qualified rule, never a Workflowy read inside the pass. → ``delivered`` with the wake's receipt,
+    ``held-unknown`` or ``held-nobody`` with its reason."""
     try:
-        view = sb.meta.program(program, fresh=True)
+        view = sb.meta.program(program, fresh=fresh)
     except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
         return _hold(sb, watch_id, "unknown", f"its registry could not be read ({type(error).__name__})", now=now)
     current, why = acting_conductor(view)
@@ -999,3 +1038,60 @@ def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None
     actions.finish(store, row, state, receipt=evidence,
                    evidence={**({"claim": claim} if claim else {}), **evidence}, now=now)
     return f"{row.get('kind')} {row.get('id')}: {state}"
+
+
+# @beacon[
+#   id=engine-sb@return_start_action,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U2's armed-start child (contract YTGG90 §6.11): the one starter is the engine's own actions.start_seat with its exact OC_SB_COMMITMENT, run here in the child — never in the pass; a dead child's row is settled by that same owner's reconciliation (a session on the socket adopted, none recorded failed, an unreadable socket pending), never started a second time. runner/sessions_on (tests) replace the native boundaries.,
+# ]
+def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False, runner=None,
+                 sessions_on=None) -> str:
+    """A U2 commitment's start, in the child: ``actions.start_seat`` with its exact ``OC_SB_COMMITMENT``."""
+    cid = row.get("commitment")
+    c = commitments.get(store, cid) if cid else None
+    if c is None:
+        return _close(store, row, act, "failed", {"why": f"its commitment {cid} is gone"}, now=now)
+    if settle:
+        return _settle_start(store, row, act, c, sessions_on=sessions_on, now=now)
+    start = actions.intend(store, "start_seat", event=None, commitment=c["id"], program=c["program"],
+                           target=f"[ap:{c['socket']}]", now=now)
+    if start is None:
+        return _settle_start(store, row, act, c, sessions_on=sessions_on, now=now)   # a dead child's intent: settle
+    try:
+        got = actions.start_seat(store, return_actions._view(store.read(
+            "SELECT * FROM sb_actions WHERE id=?", (start["id"],))[0]), c,
+            sessions_on=sessions_on, runner=runner, now=now)
+    except Exception as error:  # noqa: BLE001 — an intent already recorded by a dead child: reconcile, never re-run
+        return _settle_start(store, row, act, c, sessions_on=sessions_on, now=now,
+                             why=f"{type(error).__name__}: {error}")
+    state = {"done": "done", "failed": "failed"}.get(got["state"], "intended")
+    if state == "intended":
+        return _close(store, row, act, "done", {"start": got["key"], "outcome": "unknown"}, now=now)
+    return _close(store, row, act, state, {"start": got["key"], **(got.get("evidence") or {})}, now=now)
+
+
+def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, now=None, why: str = "") -> str:
+    """A dead start child's settlement, through the one starter's own reconciliation (contract §6.11): a session on
+    its socket is adopted; none is recorded failed, never started again; a socket that cannot be listed whole stays
+    pending for the next pass."""
+    start = actions.start_of(store, c["id"])
+    if start is not None and start["state"] not in ("intended", "would"):
+        return _close(store, row, act, "done", {"start": start["key"], **(start.get("evidence") or {})}, now=now)
+    key = start["key"] if start is not None else f"sb:start_seat:-:{c['id']}"
+    try:
+        said = actions.settle_start(store, key, sessions_on=sessions_on, now=now)
+    except Exception as error:  # noqa: BLE001 — an unreadable socket proves nothing: the intent waits
+        return _close(store, row, act, "done", {"start": key, "outcome": "pending",
+                                                "why": f"{type(error).__name__}: {error}"}, now=now)
+    state = "done" if "done" in said else "failed"
+    return _close(store, row, act, state, {"start": key, "settled": said, **({"why": why} if why else {})},
+                  now=now)
+
+
+def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
+    """The PAGE child's body (contract §§6.3, 6.11): the stored U1 operation invoked once, its per-job P9 identities
+    passed to the launcher boundary, per-job start rows the engine's counter sees. Its body lands with piece D."""
+    from . import return_actions
+    return return_actions.unbuilt("run_page")(store, row, act, now=now, settle=settle)

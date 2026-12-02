@@ -31,6 +31,20 @@ OLDER = "cc-older000-0000-4000-8000-000000000001"
 NEWER = "cc-newer000-0000-4000-8000-000000000002"
 
 
+class _QuietDoor:
+    """The mirror's capture door, quiet and local: what ``_tell`` writes stays in the test."""
+
+    def __init__(self):
+        self.nodes = {}
+
+    def create(self, program, title, note):
+        self.nodes[program] = f"mirror-{len(self.nodes) + 1}"
+        return self.nodes[program]
+
+    def rewrite(self, node, note):
+        return node
+
+
 class Stub:
     """A test-only lane-3 provider: it records the contexts it was given and answers as its ``answer`` says."""
 
@@ -55,7 +69,7 @@ def lanes_board():
         spawns.append({"id": row["id"], "kind": row["kind"], "rule": row.get("rule"), "key": row["key"]})
         return return_actions.annotate(store, row["id"], spawn={"pid": 700000, "start": 1, "at": now or T0}) or row
 
-    sb, store, meta, seats, adapter, notes, runs = base.opted(spawn_action=spy)
+    sb, store, meta, seats, adapter, notes, runs = base.opted(spawn_action=spy, door=_QuietDoor())
     return sb, store, meta, seats, adapter, notes, runs, spawns
 
 
@@ -231,6 +245,150 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     said = route_child(store, arm_and_event(), turn=done_turn("an outcome no rule names"))
     done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
     assert "the policy could not be read" in done["boundary"]["reason"]
+
+
+# ---------------------------------------------------------------- them: the armed start is the engine's own
+
+def start_request(operation="op-1", socket=S, rule_id="start the prepared job", command="seat.quick",
+                  argv=None, after="job:main", **over):
+    rule = {"id": rule_id, "after": after,
+            "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
+            "action": {"kind": "start", "socket": socket,
+                       "start": {"command": command,
+                                 "argv": argv or ["--agent", "quick-opus55-max", "--socket", "$socket",
+                                                  "--program", "$program", "--no-wait"]}}}
+    over.setdefault("input_sha256", ("d" * 60) + f"{len(operation):04d}")
+    return arm_request(operation=operation, then={"schema_version": 1, "waits": [], "rules": [rule]}, **over)
+
+
+def run_child(store, action_row, **kw):
+    with store.once(action_row["key"]) as act:
+        return return_lanes.start_action(store, action_row, act, **kw)
+
+
+def test_commitment_start_reuses_the_engine_owner(lanes_board, child_on_lanes_board, monkeypatch):
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn())
+    notes[S] = "session_role: IMPLEMENTER\nBuild the prepared thing."      # the prepared job's own prompt
+    got = sb.returns.arm(start_request(), by=COND, now=T0)
+    cid, = got["commitments"]
+    c = commitments.get(store, cid)
+    assert c["rule"] == "return_start" and c["socket"] == "WORK01"
+    assert c["command"] == ["quick", "--agent", "quick-opus55-max", "--socket", S, "--program", P,
+                            "--no-wait"]
+    assert commitments.armed_on(store, S)["id"] == cid                     # P9's read names it
+
+    # an identical existing arrangement joins; a conflicting one is refused, never a second owner
+    same = sb.returns.arm(start_request(operation="op-9", input_sha256="e" * 64), by=COND, now=T0 + 1)
+    assert same["commitments"] == [cid]
+    from relay_piece_checks import ReturnRuleError
+    with pytest.raises(ReturnRuleError) as conflict:
+        sb.returns.arm(start_request(operation="op-8", argv=["--agent", "quick-sol61-low", "--socket", "$socket",
+                                                             "--program", "$program", "--no-wait"]), by=COND,
+                       now=T0 + 2)
+    assert conflict.value.code == "input_conflict"
+
+    # the after-session's turn end runs the checks in the pass and dispatches its own child; nothing starts there
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    assert runs == [] and sorted(s["kind"] for s in spawns) == ["route_return", "run_return_start"]
+    assert commitments.get(store, cid)["state"] == "armed"                 # fired only by its own child
+
+    # the child starts through the engine's own starter, with its exact OC_SB_COMMITMENT
+    child_row = return_actions._row(store, [s for s in spawns if s["kind"] == "run_return_start"][0]["id"], by_id=True)
+    runs2: list = []
+    said = run_child(store, child_row, runner=lambda argv, env: runs2.append((argv, env)) or (0, "ses_new"),
+                     sessions_on=lambda s: [], now=T0 + 62)
+    assert runs2 == [(c["command"], {"OC_SB_COMMITMENT": c["label"]})]
+    assert store.read("SELECT state FROM sb_actions WHERE kind='start_seat'")[0]["state"] == "done"
+
+    # the settlement dispatcher's U2 kind: the next return watch and the factual line, never the default doorbell
+    sb.step(T0 + 63)
+    assert commitments.get(store, cid)["state"] == "fired"
+    opened, = [w for w in watches.live(store) if w.get("target") == S]
+    assert opened["rule"] == "return_route" and opened["owner"] == f"conductor:{P}"
+    assert [w for w in watches.live(store) if w.get("rule") == "doorbell"] == []
+    line, = [d for d in digest.queued(store, P) if "as the return rule arranged" in d["text"]]
+    assert c["label"] in line["text"]
+
+    # a start definitely refused: its commitment failed and its Conductor told once — the one owned lane-2 notice
+    S2 = "[ap:WORK02]"
+    meta.sockets[S2] = {"status": "done"}
+    notes[S2] = "session_role: IMPLEMENTER\nBuild it."
+    got2 = sb.returns.arm(start_request(operation="op-2", input_sha256="0" * 64, socket=S2), by=COND, now=T0 + 10)
+    cid2, = got2["commitments"]
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
+    sb.step(T0 + 81)
+    child2 = return_actions._row(store, spawns[-1]["id"], by_id=True)
+    run_child(store, child2, runner=lambda argv, env: (1, "no such agent"), sessions_on=lambda s: [], now=T0 + 82)
+    sb.step(T0 + 83)                                       # the settlement dispatcher: failed, the Conductor told
+    assert commitments.get(store, cid2)["state"] == "failed"
+    assert [s for s, _ in adapter.sent] == [COND] and "did not start" in adapter.sent[0][1]
+    notices = [a for a in store.events() if a.get("kind") == "action.done" and a.get("action") == "wake"
+               and not a.get("would")]
+    sb.step(T0 + 84)
+    run_child(store, child2, runner=lambda argv, env: (1, "no such agent"), sessions_on=lambda s: [], now=T0 + 85)
+    sb.step(T0 + 86)
+    assert len([a for a in store.events() if a.get("kind") == "action.done" and a.get("action") == "wake"
+                and not a.get("would")]) == len(notices) == 1      # one notice, never two
+
+
+def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_lanes_board, monkeypatch):
+    """U2-F1's behaviour, kept exactly: a prepared resume onto a socket already holding a session is refused by the
+    U2 check and wakes the Conductor (P9 does not cover oc_seat resume — no exemption and no new resume guard); a
+    resume into a fresh socket works; a prompt changed since arming is not an ``unchanged since arming`` failure."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn())
+    # a resume whose socket already holds a session: refused, the Conductor told
+    R1 = "[ap:RESUME01]"
+    meta.sockets[R1] = {"sessions": ["ses_there"], "status": "done"}
+    notes[R1] = "session_role: IMPLEMENTER\nFinish it."
+    got = sb.returns.arm(start_request(operation="op-r1", input_sha256="1" * 64, socket=R1, rule_id="resume held",
+                                       command="seat.resume", argv=["ses_there", "--socket", "$socket", "--no-wait"]),
+                         by=COND, now=T0)
+    cid, = got["commitments"]
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    assert commitments.get(store, cid)["state"] == "failed"
+    assert "socket_never_started" in adapter.sent[0][1] and [s for s, _ in adapter.sent] == [COND]
+    assert runs == []                                                # P9 covers starts, never a resume: no guard ran
+
+    # a resume into a fresh socket works through the same child
+    R2 = "[ap:RESUME02]"
+    meta.sockets[R2] = {"status": "done"}
+    notes[R2] = "session_role: IMPLEMENTER\nFinish it."
+    got = sb.returns.arm(start_request(operation="op-r2", input_sha256="2" * 64, socket=R2, rule_id="resume fresh",
+                                       command="seat.resume", argv=["ses_gone", "--socket", "$socket", "--no-wait"]),
+                         by=COND, now=T0 + 5)
+    cid2, = got["commitments"]
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
+    sb.step(T0 + 71)
+    runs2: list = []
+    start_children = [s for s in spawns if s["kind"] == "run_return_start"]
+    run_child(store, return_actions._row(store, start_children[-1]["id"], by_id=True),
+              runner=lambda argv, env: runs2.append((argv, env)) or (0, "ses_resumed"),
+              sessions_on=lambda s: [], now=T0 + 72)
+    assert runs2 and runs2[0][0][:2] == ["resume", "ses_gone"] and runs2[0][1] == {"OC_SB_COMMITMENT":
+                                                                                   commitments.get(store, cid2)["label"]}
+
+    # a prompt changed since arming is not a failure: the prepared job's own check asks for a prompt, not a fingerprint
+    S3 = "[ap:WORK03]"
+    meta.sockets[S3] = {"status": "done"}
+    notes[S3] = "session_role: IMPLEMENTER\nBuild it, version one."
+    got = sb.returns.arm(start_request(operation="op-3", input_sha256="3" * 64, socket=S3), by=COND, now=T0 + 10)
+    notes[S3] = "session_role: IMPLEMENTER\nBuild it, version two — changed since arming."
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
+    sb.step(T0 + 91)
+    assert [s["kind"] for s in spawns[-1:]] == ["run_return_start"]   # dispatched: changed since arming is fine
+
+    # an unwritten prompt is still a failure (the author's own rule keeps its authored-output checks)
+    S4 = "[ap:WORK04]"
+    meta.sockets[S4] = {"status": "done"}
+    got = sb.returns.arm(start_request(operation="op-4", input_sha256="4" * 64, socket=S4), by=COND, now=T0 + 15)
+    cid4, = got["commitments"]
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 95)
+    sb.step(T0 + 96)
+    assert commitments.get(store, cid4)["state"] == "failed" and "holds no prompt" in adapter.sent[-1][1]
 
 
 # ---------------------------------------------------------------- them: the qualified current address at the send
