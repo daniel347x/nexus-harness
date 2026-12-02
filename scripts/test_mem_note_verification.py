@@ -173,13 +173,15 @@ def test_complete_json_fence_is_accepted_but_partial_objects_are_not_salvaged():
         check.response_rows('{"notes":[{"id":"one"}')
 
 
-def test_one_malformed_batch_row_does_not_discard_other_notes_confirmations():
+def test_one_malformed_reply_does_not_discard_other_notes_confirmations():
     requests = [request(id="one"), request(id="two"), request(id="three")]
     def call(system, user, **kwargs):
         response = json.loads(answer(json.loads(user))["text"])
-        response["notes"][1] = "A malformed row."
+        if response["notes"][0]["id"] == "two":
+            response["notes"][0] = "A malformed row."
         return {"text": json.dumps(response)}
     result, receipt = check.verify(requests, call=call)
+    assert receipt["calls"] == 3
     assert len(receipt["failures"]) == 1 and receipt["failures"][0]["source"] == "two"
     assert result["one"]["spans"][0]["kind"] == result["three"]["spans"][0]["kind"] == "dan"
     assert result["two"]["spans"][0]["kind"] == "summary"

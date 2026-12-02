@@ -221,7 +221,7 @@ def response_rows(text):
 #   comment=Independently checks note authorship with whole notes and annotated excerpts in sealed Opus high calls; reuses successful exact decisions and reasons while failed calls stay at L3 and are retried at the next ingest.,
 # ]
 def verify(requests, *, call=note_parts.sealed_call, cfg=None):
-    """One independent call per packed batch; failed calls remain pending for the next ingest."""
+    """One independent call per note; failed calls remain pending for the next ingest."""
     results, pending = {}, []
     receipt = {"model": note_parts.MODEL, "effort": note_parts.EFFORT, "calls": 0,
                "seconds": 0.0, "usage": {}, "routes": [], "cash_dollars": 0, "cached": 0,
@@ -315,7 +315,9 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
                     ensure_ascii=False), encoding="utf-8")
                 temporary.replace(path)
 
-    batches = [pending[start:start + 6] for start in range(0, len(pending), 6)]
+    # Keep native replies to one note: a malformed JSON envelope must not defer
+    # other notes, and successful decisions never need another call.
+    batches = [[request] for request in pending]
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(attempt, batches))
     return results, receipt

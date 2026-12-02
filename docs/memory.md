@@ -126,7 +126,7 @@ own words. A failed partition is retried once; a second failure keeps the whole
 note at L3 and names it in the ingest report. No words are guessed into L1.
 The report includes notes classified, own spans admitted, agent parts and flags.
 
-An independent sealed Opus 5.5 high check then reads the whole note and its
+An independent sealed Opus 5.5 high call per note then reads the whole note and its
 annotated message excerpt. It confirms each proposed own-word span and checks
 short first-person or evaluative boundary asides, including quoted fragments.
 Only confirmed exact substrings enter L1; all other text stays at L3, with each
