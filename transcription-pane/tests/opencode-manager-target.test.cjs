@@ -42,7 +42,7 @@ const workerRow=(id,extra={})=>({id,kind:'seat',quick:true,program:null,title:'�
   model:'openrouter/deepseek/deepseek-v4.1-flash',directory:'/fixture/manager-sessions',createdAt:1792000000000,busy:false,...extra});
 
 function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClaude=claude,embedded=true,sidebarOnly=false}={}) {
-  const elements=new Map(),requests=[],messages=[],bcMessages=[],timers=new Map(),listeners=[];let time=1792000600000,timerId=0;
+  const elements=new Map(),requests=[],messages=[],bcMessages=[],timers=new Map(),timerDelays=new Map(),listeners=[];let time=1792000600000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.offsetTop=0;this.offsetHeight=0;
       this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
@@ -69,7 +69,7 @@ function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClau
     addEventListener(){},defaultView:view,body:sidebarOnly?{dataset:{view:'programs'}}:null};
   const resp=(data,status=200)=>new Response(JSON.stringify(data),{status});
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,URL,Response,Date:class extends Date{static now(){return time;}},
-    setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
+    setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);timerDelays.set(timerId,ms);return timerId;},clearTimeout:i=>{timers.delete(i);timerDelays.delete(i);},setInterval(){},
     BroadcastChannel:class{postMessage(m){bcMessages.push(m);}},fetch:async(url,options)=>{
       requests.push({url,method:options?.method||'GET'});
       if(!url.startsWith('/'))throw new Error('unexpected offline request '+url);
@@ -80,7 +80,7 @@ function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClau
       if(u.pathname==='/api/opencode/manager'){
         const record=managers[q.id];
         if(!record || !record.reply || record.revoked)return resp({schemaVersion:1,backend:'opencode',status:'not-manager',error:'This session is not an owned root OpenCode Manager; it stays view-only'},409);
-        return resp(record.reply());
+        return resp(await record.reply()); // a reply may be a held promise: the test drives the real validation's completion
       }
       if(u.pathname==='/api/opencode/events'){
         const record=managers[q.id];
@@ -96,7 +96,7 @@ function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClau
   ctx.document=doc;
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
-  return {api,ctx,el,requests,messages,bcMessages,timers,parent,origin,direct:data=>({data,source:parent,origin}),
+  return {api,ctx,el,requests,messages,bcMessages,timers,timerDelays,parent,origin,direct:data=>({data,source:parent,origin}),
     emit(data,{source=parent}={}){for(const fn of listeners)fn({data,source,origin});},
     flush,now:()=>time,box:value=>box=value,
     fire(id){const f=timers.get(id);assert.ok(f,'timer '+id+' is live');return f();}};
@@ -109,6 +109,57 @@ const unfoldSections=f=>{for(const key of [...f.api.state.sections.collapsed]){c
 const unfoldPinned=f=>{const chip=find(f.el('sessions-pinned'),'session-children-fold')[0];if(chip?.onclick)chip.onclick();};
 const helloOf=f=>f.messages.filter(m=>m.type==='hello').at(-1);
 const applyPresence=(f,hello,editorId='editor-1',revision=7)=>f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId,targetRevision:revision}));
+const tick=async(n=6)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
+const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});return {promise,resolve,reject};};
+const jsonResponse=(data,status=200)=>{const raw=JSON.stringify(data);return {ok:status<400,status,json:async()=>JSON.parse(raw),text:async()=>raw};};
+// The newest numbered Manager can live in the pinned section: read both sides of the real list.
+const ocRow=(f,text)=>[...find(f.el('sessions-pinned'),'oc-item'),...find(f.el('sessions-list'),'oc-item')].find(item=>item.textContent.includes(text));
+// The real app.js editor (pane-fixture) with an offline full-id Manager route and the production OpenCode journal
+// adapter. A gate holds one validation GET until the test releases it; nothing here reimplements a product step.
+function ocEditor({managers={}}={}) {
+  const {pane}=require('./pane-fixture.cjs'),editor=pane(),origin='http://127.0.0.1:9911';
+  editor.ctx.location={origin};
+  const requests=[],gates=new Map(),records=new Map();let serial=0;
+  const gate=sid=>{const g=deferred();(gates.get(sid)||gates.set(sid,[]).get(sid)).push(g);return g;};
+  const answer=data=>data instanceof Error?Promise.reject(data):
+    data && typeof data.ok==='boolean' && typeof data.json==='function'?data:jsonResponse(data);
+  editor.ctx.fetch=async(url,options={})=>{
+    const body=options.body?JSON.parse(options.body):null;
+    requests.push({url,method:options.method||'GET',body});
+    const u=new URL(url,'http://pane'),route=u.pathname,sid=u.searchParams.get('id');
+    if(route==='/api/opencode/manager'){
+      const queued=gates.get(sid);
+      if(queued?.length)return answer(await queued.shift().promise);
+      if(managers[sid]===undefined)throw new Error('no Manager fixture for '+sid);
+      return answer(managers[sid]);
+    }
+    if(route==='/api/opencode/manager-models')return jsonResponse({schemaVersion:1,backend:'opencode',models:[]});
+    if(route==='/api/opencode/intent'){
+      const nativeId='msg_'+(++serial).toString(16).padStart(12,'0')+'ABCDEFGHIJKLMN';
+      const record={schemaVersion:1,backend:'opencode',operationId:body.operationId,kind:body.kind,intent:body,nativeId,state:'prepared',acknowledged:false};
+      records.set(body.operationId,record);return jsonResponse(record);
+    }
+    if(route==='/api/opencode/send'){
+      const record=records.get(body.operationId);
+      record.state='delivered';record.acknowledged=true;return jsonResponse(record);
+    }
+    throw new Error('unexpected offline editor request '+url);
+  };
+  return {editor,requests,gate,records,origin};
+}
+// The frame's parent is the real editor: hello/target messages cross the actual same-origin frame boundary and the
+// frame's targetIntent reaches the production opcTargetIntent; with no bridge the property is genuinely absent.
+function wireEditorFrame(f,editor,{bridge=true}={}) {
+  const toFrame=[],targetOrigins=[],work=[],calls=[];
+  const child={postMessage:(data,targetOrigin)=>{toFrame.push(data);targetOrigins.push(targetOrigin);f.api.targetMessage(f.direct(data));}};
+  editor.el('claude-sessions-frame').contentWindow=child;
+  f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));};
+  if(bridge&&typeof editor.ctx.opcTargetIntent==='function')
+    f.parent.opcTargetIntent=intent=>{calls.push(clone(intent));return editor.ctx.opcTargetIntent(intent)===true;};
+  else delete f.parent.opcTargetIntent;
+  const drain=async()=>{for(let round=0;round<8;round++){const now=work.splice(0);if(now.length)await Promise.allSettled(now);await tick(4);}};
+  return {child,toFrame,targetOrigins,work,calls,drain};
+}
 
 // ---------------------------------------------------------------- 1 · root Manager vs worker
 test('a listed root OpenCode Manager GET-validates by its full sid and auto-targets the parent editor; a worker stays view only',async()=>{
@@ -137,12 +188,12 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   const hello=helloOf(f);assert.ok(hello,'the viewer discovers its actual parent editor');
   applyPresence(f,hello);
   const action=f.api.state.targetAction;assert.ok(action,'the validated Manager auto-targets');
-  f.fire(action.timer);
-  const target=f.messages.filter(m=>m.type==='target').at(-1);assert.equal(target.backend,'opencode');assert.equal(target.sessionId,SID);
+  // P3 posts on the first direct presence: the target is already emitted, and its own ACK ends the action.
+  const target=f.messages.filter(m=>m.type==='target').at(-1);assert.ok(target,'the first direct presence posts the target at once');
+  assert.equal(target.backend,'opencode');assert.equal(target.sessionId,SID);
   assert.equal(target.automatic,true);assert.equal(target.targetRef,undefined);
   assert.deepEqual(Object.keys(target).sort(),['actionId','actionRevision','automatic','backend','clientId','editorId','schemaVersion','sessionId','targetRevision','type'].sort());
-  const sent=f.api.state.targetAction;
-  f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:hello.clientId,editorId:sent.editorId,actionId:sent.id,actionRevision:sent.sequence,applied:true,reason:'Ready: sending directly to OpenCode Manager Manager-Session-216'}));
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:target.clientId,editorId:target.editorId,actionId:target.actionId,actionRevision:target.actionRevision,applied:true,reason:'Ready: sending directly to OpenCode Manager Manager-Session-216'}));
   assert.match(f.el('target-status').textContent,/Ready: sending directly to OpenCode Manager/);
 
   // The ordinary worker is not validated, is not targetable and posts nothing.
@@ -340,16 +391,18 @@ test('targeting is posted only to the actual same-origin parent editor; Broadcas
   // A duplicate pane tab answers over BroadcastChannel only: discovery, never authority.
   const hello=helloOf(f);
   f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'other-tab',targetRevision:2}});
-  const first=f.api.state.targetAction;f.fire(first.timer);
+  const first=f.api.state.targetAction;
   assert.equal(f.messages.filter(m=>m.type==='target').length,0,'no parent presence, no applied target');
-  assert.match(f.el('target-status').textContent,/no parent editor answered/);
+  assert.equal(first.editorId,null,'another tab is discovery only, never authority');
+  assert.ok(first.editors.has('other-tab'));
+  assert.equal(f.api.state.targetAction,first,'the action keeps waiting for the actual parent editor');
   assert.ok(f.bcMessages.some(m=>m.type==='hello'),'the duplicate-tab discovery hello is still sent');
   // A deliberate manual action addresses the real parent editor only; a later tab answer never receives it.
   f.api.useTarget();const manual=f.api.state.targetAction;const manualHello=helloOf(f);
   f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:manualHello.clientId,requestId:manualHello.requestId,editorId:'other-tab',targetRevision:3}});
   applyPresence(f,manualHello,'parent-editor',9);
-  f.fire(manual.timer);
   const target=f.messages.filter(m=>m.type==='target').at(-1);
+  assert.ok(target,'the first direct presence posts the target at once');
   assert.equal(target.editorId,'parent-editor');assert.equal(target.targetRevision,9);assert.equal(target.automatic,undefined);
   assert.deepEqual(Object.keys(target).sort(),['actionId','actionRevision','backend','clientId','editorId','schemaVersion','sessionId','targetRevision','type'].sort());
   assert.equal(target.targetRef,undefined);assert.equal(target.uuid,undefined);assert.equal(target.executionId,undefined,'no Claude field is fabricated');
@@ -370,13 +423,16 @@ test('a delayed native Claude target action is suppressed when a validated OpenC
   const f=fixture({programs:[managerRow(SID)],claude:[claudeRow],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
   await f.api.browse(claudeRow);await f.flush();
   const native=f.api.state.targetAction;assert.ok(native,'the live Claude Manager auto-targets first');
-  const lateTimer=f.timers.get(native.timer);assert.ok(lateTimer);
+  const nativeHello=helloOf(f);
   await f.api.openOpenCode(SID);await f.flush();
   assert.equal(f.api.state.targetAction?.backend,'opencode');
-  lateTimer();                                          // the old 1.5 s callback fires after the switch
-  assert.equal(f.messages.filter(m=>m.type==='target'&&m.targetRef===CLAUDE_TARGET).length,0,'a late native action never retargets the editor under an OpenCode Manager');
-  const hello=helloOf(f);applyPresence(f,hello);const oc=f.api.state.targetAction;f.fire(oc.timer);
-  const posted=f.messages.filter(m=>m.type==='target').at(-1);
+  // The native action's own presence arrives genuinely late, after the new choice replaced it: it can
+  // neither speak for the OpenCode action nor deliver a stale Claude target.
+  applyPresence(f,nativeHello,'late-claude-editor',3);
+  assert.equal(f.messages.filter(m=>m.type==='target'&&m.targetRef===CLAUDE_TARGET).length,0,'a late native presence never retargets the editor under an OpenCode Manager');
+  assert.equal(f.api.state.targetAction.editorId,null,'the stale native presence does not speak for the OpenCode choice');
+  const hello=helloOf(f);assert.notEqual(hello,nativeHello);applyPresence(f,hello,'parent-editor',9);
+  const posted=f.messages.filter(m=>m.type==='target').at(-1);assert.ok(posted,'the OpenCode choice posts on its own direct presence');
   assert.equal(posted.backend,'opencode');assert.equal(posted.sessionId,SID);assert.equal(posted.targetRef,undefined);
 });
 
@@ -401,11 +457,12 @@ test('the real editor adopts the validated OpenCode Manager over the same frame 
   // The editor is the actual same-origin parent frame; replies come back through the frame.
   const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};
   editor.el('claude-sessions-frame').contentWindow=child;
-  f.parent.postMessage=data=>work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));
-  await f.api.openOpenCode(SID);await f.flush();await Promise.all(work);
-  assert.ok(f.api.state.targetAction,'the viewer queued the validated Manager target');
-  assert.ok(f.api.state.targetAction.editorId,'the real editor answered the hello with its presence');
-  f.fire(f.api.state.targetAction.timer);await f.flush();await Promise.all(work);
+  f.parent.postMessage=data=>{f.messages.push(data);work.push(editor.api.handleTargetMessage({data,source:child,origin:f.origin}));};
+  await f.api.openOpenCode(SID);await f.flush();await Promise.all(work);await tick();
+  // P3 delivers the target on the first direct presence, and the editor's final ACK ends the viewer's
+  // action by itself: no discovery timer is fired, and the retired intermediate action is not required.
+  assert.equal(f.api.state.targetAction,null,'the real editor’s final ACK finishes the viewer action');
+  assert.match(f.el('target-status').textContent,/Ready: sending directly to OpenCode Manager/);
   assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
   assert.equal(editor.api.state.ocManager.title,'Manager-Session-216');
   assert.equal(editor.el('send-btn').disabled,false,'the editor shows the validated Manager Send even when the viewer history read fails');
@@ -513,4 +570,288 @@ test('phone Programs retains the last chosen Manager family and falls back to th
   f.api.selectManagerFamily(higher,[recent,higher]);
   assert.deepEqual(pinned(),['Manager-Session-219']);
   assert.equal(f.requests.length,before,'the phone reuses its already-read picker rows: no extra reads');
+});
+
+// ---------------------------------------------------------------- U41 · the Manager-choice handoff
+const clickManager=(f,text)=>{const item=ocRow(f,text);assert.ok(item,text+' is listed');item.children[0].onclick();};
+// P1: a validation that resolves below a newer choice is discarded, and its mismatched acceptance never
+// aborts the newer validation; the editor ACKs the contract's superseded message.
+test('U41 P1 · an OpenCode validation below the pending choice cannot reinstate A',async()=>{
+  const A='ses_managerlateA01',B='ses_managerlateB02',C='ses_managerlateC03',D='ses_managerlateD04';
+  const {editor,gate,requests}=ocEditor({managers:{[A]:managerState(A),[B]:managerState(B),[C]:managerState(C),[D]:managerState(D)}});
+  const replies=[],child={postMessage:data=>replies.push(data)};
+  editor.el('claude-sessions-frame').contentWindow=child;editor.api.state.editorId='editor';
+  const deliver=data=>editor.api.handleTargetMessage({data,source:child,origin:'http://127.0.0.1:9911'});
+  const target=(n,sid)=>({schemaVersion:1,type:'target',clientId:'viewer',editorId:'editor',actionId:'choice'+n,actionRevision:n,targetRevision:editor.api.state.targetRevision,backend:'opencode',sessionId:sid,automatic:true});
+  const intent=fields=>{assert.equal(typeof editor.ctx.opcTargetIntent,'function','the editor provides the bridge');return editor.ctx.opcTargetIntent(fields);};
+  const ack=n=>replies.filter(m=>m.type==='ack'&&m.actionId==='choice'+n).at(-1);
+  // A's GET is in flight when B becomes the pending choice; A's success must neither restore A nor abort B.
+  const gateA=gate(A),aFlight=deliver(target(1,A));
+  assert.equal(intent({clientId:'viewer',selectionRevision:2,target:{backend:'opencode',sessionId:B}}),true);
+  const gateB=gate(B),bFlight=deliver(target(2,B));
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,B);
+  const revision=editor.api.state.targetRevision,status=editor.el('status').textContent,reads=requests.length;
+  await assert.rejects(editor.api.acceptOpenCodeManager(A,revision,()=>true),
+    error=>error.superseded===true&&error.message==='a newer Manager choice won; not applied',
+    'A mismatched acceptance is discarded before fetching or aborting B');
+  assert.equal(requests.length,reads);
+  assert.equal(editor.api.state.targetValidationAbort.signal.aborted,false);
+  gateA.resolve(managerState(A));
+  await aFlight;await tick();
+  assert.equal(ack(1).applied,false);
+  assert.equal(ack(1).reason,'a newer Manager choice won; not applied');
+  assert.equal(editor.api.state.ocManagerTarget,null,'the late A success never becomes authority');
+  assert.equal(editor.api.state.targetValidationAbort.signal.aborted,false,'the mismatched acceptance never aborts B');
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,B);
+  assert.equal(editor.api.state.targetRevision,revision,'A stale success never advances targetRevision');
+  assert.equal(editor.api.state.claudeTargetError,null);
+  assert.equal(editor.el('status').textContent,status,'A stale validation emits no editor status');
+  gateB.resolve(managerState(B));
+  await bFlight;await tick();
+  assert.equal(ack(2).applied,true);
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,B);
+  // A's late failure is discarded the same way, and the newer choice D keeps its validation.
+  const gateC=gate(C),cFlight=deliver(target(3,C));
+  assert.equal(intent({clientId:'viewer',selectionRevision:4,target:{backend:'opencode',sessionId:D}}),true);
+  const gateD=gate(D),dFlight=deliver(target(4,D));
+  gateC.resolve(jsonResponse({schemaVersion:1,backend:'opencode',status:'not-manager',error:'This session is not an owned root OpenCode Manager; it stays view-only'},409));
+  await cFlight;await tick();
+  assert.equal(ack(3).applied,false);
+  assert.equal(ack(3).reason,'a newer Manager choice won; not applied');
+  assert.equal(editor.api.state.ocManagerTarget,null,'the late A error never restores a target');
+  assert.equal(editor.api.state.targetValidationAbort.signal.aborted,false,'the late failure never aborts D');
+  gateD.resolve(managerState(D));
+  await dFlight;await tick();
+  assert.equal(ack(4).applied,true);
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,D);
+});
+// P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
+test('U41 P3 · cold_editor_answers_early_hello',async()=>{
+  const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
+  await f.api.openOpenCode(SID);await f.flush();
+  const hello=helloOf(f);assert.ok(hello,'the frame asks its parent before any editor is listening');
+  assert.equal(f.messages.filter(m=>m.type==='presence').length,0,'the early hello is lost: no editor answered it');
+  const {editor}=ocEditor({managers:{[SID]:managerState(SID)}});
+  const broadcast=[];
+  editor.ctx.BroadcastChannel=class {postMessage(message){broadcast.push(clone(message));}};
+  const wired=wireEditorFrame(f,editor);
+  const startupRevision=editor.api.state.targetRevision;
+  const initializing=editor.api.initializeTargetState();
+  assert.deepEqual(wired.toFrame[0],{schemaVersion:1,type:'presence',clientId:null,requestId:null,editorId:editor.api.state.editorId,targetRevision:startupRevision},'the editor’s start-up presence answers the lost hello before awaiting validation');
+  assert.equal(wired.targetOrigins[0],f.origin,'The startup presence uses the exact parent origin');
+  await initializing;
+  await f.flush();await wired.drain();
+  assert.equal(f.api.state.targetAction,null,'the cold editor’s own presence completes the handshake');
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
+  assert.deepEqual(broadcast,[],'The startup presence is never posted on BroadcastChannel');
+  assert.match(f.el('target-status').textContent,/Ready: sending directly to OpenCode Manager/);
+});
+// P3.2 (preserved): BroadcastChannel presences are discovery only; they never set the action's editor and
+// never post a target, whatever they claim.
+test('U41 P3 · bc_presence_never_authority',async()=>{
+  const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
+  await f.api.openOpenCode(SID);await f.flush();
+  const action=f.api.state.targetAction,hello=helloOf(f);assert.ok(action&&hello);
+  const bc=(editorId,revision)=>f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId,targetRevision:revision}});
+  bc('other-tab',2);bc('another-tab',3);
+  f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:null,requestId:null,
+    editorId:'another-startup-tab',targetRevision:4}});
+  assert.equal(action.editorId,null,'BroadcastChannel discovery never grants target authority');
+  assert.equal(action.sent,false);
+  assert.ok(action.editors.has('other-tab')&&action.editors.has('another-tab'),'both tabs are discovered');
+  assert.equal(f.api.state.targetAction,action,'the action keeps waiting for the actual parent editor');
+  assert.equal(f.messages.filter(m=>m.type==='target').length,0,'no discovered tab receives a target');
+});
+// P3.3: the first direct presence is the whole discovery; the retained 13 s ACK timer and the pending ACK
+// remain the only bounds on the action.
+test('U41 P3 · target goes on the first direct presence with no discovery wait',async()=>{
+  const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
+  await f.api.openOpenCode(SID);await f.flush();
+  const hello=helloOf(f),presence={schemaVersion:1,type:'presence',clientId:hello.clientId,
+    requestId:hello.requestId,editorId:'parent-editor',targetRevision:7};
+  for(const event of [
+    {data:presence,source:{},origin:f.origin},
+    {data:presence,source:f.parent,origin:'http://wrong-origin'},
+    ...[{schemaVersion:2},{clientId:'another-client'},{requestId:'another-request'},
+      {editorId:17},{editorId:'x'.repeat(129)},{targetRevision:1.5}].map(change=>f.direct({...presence,...change})),
+  ]) {
+    f.api.targetMessage(event);
+    assert.equal(f.messages.filter(m=>m.type==='target').length,0,'A malformed or non-parent presence cannot post a target');
+  }
+  applyPresence(f,hello,'parent-editor',7);
+  const target=f.messages.filter(m=>m.type==='target').at(-1);
+  assert.ok(target,'the first direct presence posts the target at once');
+  assert.deepEqual(Object.keys(target).sort(),['actionId','actionRevision','automatic','backend','clientId','editorId','schemaVersion','sessionId','targetRevision','type'].sort());
+  assert.equal(target.backend,'opencode');assert.equal(target.sessionId,SID);assert.equal(target.automatic,true);
+  assert.equal(target.editorId,'parent-editor');assert.equal(target.targetRevision,7);assert.equal(target.targetRef,undefined);
+  assert.equal(f.timerDelays.get(f.api.state.targetAction.timer),13000,'The existing ACK observation timer remains exactly 13 seconds');
+  const count=f.messages.filter(m=>m.type==='target').length;
+  applyPresence(f,hello,'parent-editor',8);
+  assert.equal(f.messages.filter(m=>m.type==='target').length,count,'a later presence never posts a second target');
+  // The retained 13 s ACK timer is the action's own bound: an unanswered action ends, never reselecting.
+  f.fire(f.api.state.targetAction.timer);
+  assert.match(f.el('target-status').textContent,/Target ACK timed out/);
+  assert.equal(f.api.state.targetAction,null);
+  // A wrong ACK changes nothing; the retained pending ACK stops the timer and keeps the action for its final ACK.
+  f.api.useTarget(undefined,true);
+  const manual=f.api.state.targetAction,manualHello=helloOf(f);
+  applyPresence(f,manualHello,'parent-editor',9);
+  const posted=f.messages.filter(m=>m.type==='target').at(-1);assert.ok(posted);
+  const ack=fields=>f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:posted.clientId,editorId:posted.editorId,actionId:posted.actionId,actionRevision:posted.actionRevision,...fields}));
+  for(const fields of [{schemaVersion:2},{clientId:'another-client'},{editorId:'another-editor'},
+    {actionId:'not-this-action'},{actionRevision:posted.actionRevision-1},{applied:'true'}]) {
+    ack({applied:false,reason:'Wrong ACK must not settle the current action',pending:true,...fields});
+    assert.equal(f.api.state.targetAction,manual,'An ACK must name the exact current action');
+  }
+  const validAck={schemaVersion:1,type:'ack',clientId:posted.clientId,editorId:posted.editorId,
+    actionId:posted.actionId,actionRevision:posted.actionRevision,applied:true};
+  for(const event of [{data:validAck},{data:validAck,source:{},origin:f.origin},
+    {data:validAck,source:f.parent,origin:'http://wrong-origin'}]) {
+    f.api.targetMessage(event);assert.equal(f.api.state.targetAction,manual,'Only the exact same-origin parent may ACK');
+  }
+  ack({applied:false,reason:'Connecting · checking the selected Manager again',pending:true});
+  assert.equal(f.api.state.targetAction,manual,'a pending ACK leaves the action waiting for its final ACK');
+  assert.match(f.el('target-status').textContent,/Connecting · checking the selected Manager again/);
+  ack({applied:true,reason:'Ready: sending directly to OpenCode Manager Manager-Session-216'});
+  assert.equal(f.api.state.targetAction,null);
+  assert.match(f.el('target-status').textContent,/^Ready: sending directly to OpenCode Manager/);
+});
+// P4.1: the click itself calls the real parent bridge, while the frame's real full-id validation GET is held.
+test('U41 P4 · an OpenCode Manager choice reaches the bridge before the frame validation await',async()=>{
+  const hold=deferred();let holdSettled=false;hold.promise.then(()=>holdSettled=true,()=>holdSettled=true);
+  const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>hold.promise}}});
+  await f.api.ocList();unfoldSections(f);
+  const {editor}=ocEditor({managers:{[SID]:managerState(SID)}});
+  const wired=wireEditorFrame(f,editor);
+  await editor.api.initializeTargetState();
+  clickManager(f,'Manager-Session-216');
+  const calls=[...wired.calls],pendingAtClick=editor.api.state.pendingTarget&&{...editor.api.state.pendingTarget};
+  const getIssued=f.requests.some(r=>r.url==='/api/opencode/manager?id='+SID),heldOpen=!holdSettled;
+  hold.resolve(managerState(SID));
+  await f.flush();await wired.drain();
+  assert.equal(calls.length,1,'the click task calls the real parent bridge exactly once');
+  assert.equal(calls[0].selectionRevision,1);
+  assert.deepEqual(calls[0].target,{backend:'opencode',sessionId:SID});
+  assert.equal(typeof calls[0].clientId,'string');assert.ok(calls[0].clientId.length>0&&calls[0].clientId.length<=128);
+  assert.ok(getIssued&&heldOpen,'the bridge ran before the real full-id validation GET answered');
+  assert.deepEqual(pendingAtClick,{clientId:calls[0].clientId,selectionRevision:1,target:{backend:'opencode',sessionId:SID},failed:null,retry:null});
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,SID,'the held validation then completes the established handshake');
+  assert.equal(f.api.state.targetAction,null);
+});
+// P4.2: a choice whose frame validation finds no Manager (and a changed-witness reselect) is withdrawn
+// through the bridge; a stale withdrawal never clears a newer choice.
+test('U41 P4 · an OpenCode choice whose frame validation finds no Manager is withdrawn',async()=>{
+  const C='ses_managergoneC03',D='ses_managerkeptD04';let witness=WITNESS;
+  const f=fixture({programs:[managerRow(C,{title:'Manager-Session-208'}),managerRow(D,{title:'Manager-Session-209'})],managers:{
+    [C]:{page:()=>openCodePage(C),reply:null},
+    [D]:{page:()=>openCodePage(D),reply:()=>managerState(D,{witness})}}});
+  await f.api.ocList();unfoldSections(f);
+  const {editor}=ocEditor({managers:{[C]:managerState(C),[D]:managerState(D)}});
+  const wired=wireEditorFrame(f,editor);
+  await editor.api.initializeTargetState();
+  const intent=fields=>{assert.equal(typeof editor.ctx.opcTargetIntent,'function','the editor provides the bridge');return editor.ctx.opcTargetIntent(fields);};
+  // C's frame validation answers 409: the current choice is withdrawn through the same real bridge.
+  clickManager(f,'Manager-Session-208');await f.flush();await wired.drain();
+  assert.equal(wired.calls.length,2,'one choice, then its withdrawal');
+  assert.deepEqual(wired.calls[0].target,{backend:'opencode',sessionId:C});
+  assert.equal(wired.calls[1].target,null);
+  assert.equal(wired.calls[1].selectionRevision,wired.calls[0].selectionRevision);
+  assert.equal(editor.api.state.pendingTarget,null);
+  assert.equal(editor.api.state.nativeTargetStatus,'Target not applied: the selected Manager did not validate');
+  assert.equal(editor.api.state.ocManagerTarget,null);
+  // D becomes the authority; a later changed-witness reselect of it is withdrawn too.
+  clickManager(f,'Manager-Session-209');await f.flush();await wired.drain();
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,D);
+  const before=wired.calls.length;
+  witness='b'.repeat(64);
+  clickManager(f,'Manager-Session-209');await f.flush();await wired.drain();
+  assert.equal(wired.calls.length,before+2,'the changed-witness choice withdraws itself');
+  assert.equal(wired.calls.at(-1).target,null);
+  assert.equal(editor.api.state.pendingTarget,null);
+  // A stale withdrawal for an older press never clears the newer choice.
+  const newer=wired.calls.at(-2);
+  assert.equal(intent({clientId:newer.clientId,selectionRevision:newer.selectionRevision+1,target:{backend:'opencode',sessionId:D}}),true);
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,D);
+  assert.equal(intent({clientId:newer.clientId,selectionRevision:newer.selectionRevision,target:null}),false,'a stale withdrawal is refused');
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,D);
+});
+// P4.3: an absent bridge changes nothing; the choice still arrives by presence and the editor records it
+// in pendingTarget's E6 slot while its own validation runs.
+test('U41 P4 · with no bridge the choice still reaches the editor by presence',async()=>{
+  const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
+  await f.api.ocList();unfoldSections(f);
+  const {editor,gate}=ocEditor({managers:{[SID]:managerState(SID)}});
+  const wired=wireEditorFrame(f,editor,{bridge:false});
+  await editor.api.initializeTargetState();
+  const held=gate(SID);
+  assert.equal('opcTargetIntent' in f.parent,false,'the frame sees no bridge at all');
+  clickManager(f,'Manager-Session-216');await f.flush();await tick();
+  const pending=editor.api.state.pendingTarget,authority=editor.api.state.ocManagerTarget;
+  held.resolve(managerState(SID));
+  await f.flush();await wired.drain();
+  assert.ok(pending,'the editor records the target’s choice when its target arrives (E6)');
+  assert.equal(pending.selectionRevision,null);
+  assert.deepEqual(pending.target,{backend:'opencode',sessionId:SID});
+  assert.equal(pending.failed,null);
+  assert.equal(authority,null,'nothing is authority before the editor’s own validation');
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,SID);
+  assert.equal(editor.api.state.pendingTarget,null,'publishing clears the E6 slot');
+  assert.equal(f.api.state.targetAction,null);
+});
+// P5.3: a Send pressed while B validates by its real full-id GET waits, then posts once to B through the
+// production OpenCode journal; a same-Manager reselect keeps authority and waits the same way.
+test('U41 P5 · an OpenCode B validates by GET and the waiting Send goes to B',async()=>{
+  const A='ses_managerboundA05',B='ses_managerboundB06';
+  const f=fixture({programs:[managerRow(A,{title:'Manager-Session-216',createdAt:1792000000000}),managerRow(B,{title:'Manager-Session-217',createdAt:1792000001000})],managers:{
+    [A]:{page:()=>openCodePage(A,{title:'Manager-Session-216'}),reply:()=>managerState(A,{title:'Manager-Session-216'})},
+    [B]:{page:()=>openCodePage(B,{title:'Manager-Session-217'}),reply:()=>managerState(B,{title:'Manager-Session-217'})}}});
+  await f.api.ocList();unfoldSections(f);
+  const {editor,requests,gate}=ocEditor({managers:{[A]:managerState(A,{title:'Manager-Session-216'}),[B]:managerState(B,{title:'Manager-Session-217'})}});
+  const wired=wireEditorFrame(f,editor);
+  await editor.api.initializeTargetState();
+  // Establish A through the real existing validation owner, independently of P3's new timing.
+  await editor.api.acceptOpenCodeManager(A);
+  clickManager(f,'Manager-Session-216');await f.flush();await wired.drain();
+  assert.equal(editor.api.state.ocManagerTarget?.sessionId,A,'A holds the editor’s Send authority');
+  // Choosing B retires A at the click; the editor's own full-id B validation is held while the frame's GET answers.
+  const heldB=gate(B);
+  clickManager(f,'Manager-Session-217');
+  editor.box.value='to B, once';
+  const sending=editor.api.send();await f.flush();await tick();
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/send').length,0,
+    'A Send pressed after B is chosen never posts to the previous OpenCode Manager A');
+  assert.ok(wired.calls.at(-1),'B records a bridge intent in the click task');
+  assert.deepEqual(wired.calls.at(-1).target,{backend:'opencode',sessionId:B});
+  assert.ok(editor.api.state.pendingTarget,'the editor holds the pending B choice');
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,B);
+  assert.equal(editor.api.state.ocManagerTarget,null,'A is retired at the click');
+  assert.equal(editor.el('send-btn').disabled,false,'Send stays available while B is pending');
+  assert.match(editor.el('status').textContent,/Waiting for the selected Manager to be confirmed/);
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/send').length,0,'no Send posts while B is unconfirmed');
+  assert.ok(f.requests.some(r=>r.url==='/api/opencode/manager?id='+B),'the frame validates B by its full-id GET');
+  heldB.resolve(managerState(B,{title:'Manager-Session-217'}));
+  await f.flush();await wired.drain();await sending;await tick();
+  const posts=requests.filter(r=>r.url==='/api/opencode/send');
+  assert.equal(posts.length,1,'the waiting Send posts exactly once, to B');
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/intent').at(-1).body.target.sessionId,B);
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/intent').at(-1).body.original,'to B, once');
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,B);
+  assert.equal(editor.box.value,'','the sent draft cleared');
+  // Same-Manager reselect: authority stays, Send stays available, and its revalidation holds the next Send once.
+  const heldAgain=gate(B),postsBefore=posts.length;
+  clickManager(f,'Manager-Session-217');
+  assert.deepEqual(wired.calls.at(-1).target,{backend:'opencode',sessionId:B});
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,B,'reselecting the authority’s Manager keeps it');
+  await f.flush();await tick();
+  assert.equal(editor.api.state.pendingTarget.target.sessionId,B);
+  assert.equal(editor.el('send-btn').disabled,false,'Send stays available during the same-Manager revalidation');
+  editor.box.value='second words';
+  const sending2=editor.api.send();await tick();
+  assert.match(editor.el('status').textContent,/Waiting for the selected Manager to be confirmed/);
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/send').length,postsBefore,'no second POST before the revalidation answers');
+  heldAgain.resolve(managerState(B,{title:'Manager-Session-217'}));
+  await f.flush();await wired.drain();await sending2;await tick();
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/send').length,postsBefore+1,'the reselected Manager’s Send posts exactly once');
+  assert.equal(requests.filter(r=>r.url==='/api/opencode/intent').at(-1).body.target.sessionId,B);
+  assert.equal(editor.api.state.ocManagerTarget.sessionId,B);
 });

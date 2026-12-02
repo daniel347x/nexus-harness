@@ -75,6 +75,7 @@ SUITES += ('running-strip',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
+SUITES += ('u41-handshake', 'u41-send-binds')
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -146,6 +147,10 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
+# U41 observes real click tasks and native same-origin frame messages.
+CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
+# Match the existing trusted-input driver's observation room, not an application deadline.
+CDP_OBSERVER_MS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 90000))
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real

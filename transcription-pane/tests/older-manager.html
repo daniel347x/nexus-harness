@@ -32,7 +32,8 @@
     const OC_OLDER=oc('a','Manager-Session-243'),OC_NEWEST=oc('b','Manager-Session-248');
     const witness=id=>(id===OC_OLDER.id?'a':'b').repeat(64);
     window.bannerFixture={errors:[],calls:[],stores:{editor:new Map(),viewer:new Map()},claude:[OLDER,CURRENT,SUB,OLDER_SUB,SLEEPING,ENDED,WORKER],oc:[OC_OLDER],
-      posts:[],receipts:new Map(),ack:true,refuse:false,failTarget:null,intents:[],sends:[],ocAck:true,ops:new Map(),seq:0,confirms:0};const f=bannerFixture;
+      posts:[],receipts:new Map(),ack:true,refuse:false,failTarget:null,intents:[],sends:[],ocAck:true,ops:new Map(),seq:0,confirms:0,
+      holdTarget:null,heldTarget:false,releaseTarget:null,validationFailures:0};const f=bannerFixture;
     const env=x=>({schemaVersion:1,backend:'claude',...x}),ocEnv=x=>({schemaVersion:1,backend:'opencode',...x});
     const byId=id=>f.claude.find(r=>r.executionId===id),identity=r=>({targetRef:r.targetRef,executionId:r.executionId,generation:r.generation,uuid:r.uuid});
     f.transport=async(url,opts={})=>{
@@ -41,7 +42,10 @@
       else if(u.pathname==='/api/opencode/programs')d=ocEnv({status:'complete',sessions:f.oc,observedAt:now});
       else if(u.pathname==='/api/claude/target'||u.pathname==='/api/claude/events'){
         const row=f.claude.find(r=>r.targetRef===q.get('targetRef')||r.sessionRef===q.get('sessionRef'))||CURRENT;
-        if(u.pathname==='/api/claude/target'&&row===f.failTarget)return new Response(JSON.stringify({error:'the fixture host refuses this target'}),{status:409});
+        if(u.pathname==='/api/claude/target'&&row===f.failTarget){f.validationFailures++;return new Response(JSON.stringify({error:'the fixture host refuses this target'}),{status:409});}
+        // The real validation GET can be held by a case that needs a longer pending choice (E45); the
+        // response and the editor's ACK follow only once that case releases it.
+        if(u.pathname==='/api/claude/target'&&f.holdTarget===row){f.heldTarget=true;await new Promise(release=>{f.releaseTarget=release;});f.heldTarget=false;}
         d=env({...row,target:row,targetInfo:row,status:'complete',events:[{seq:0,recordRef:'r0',uuid:'message0',kind:'assistant',text:'A conversation.',calls:[]}],
           change:'snapshot',deltaCursor:'delta',hasMore:false,branches:[],traces:[],diagnostics:[]});
       }else if(u.pathname==='/api/claude/state')d=env({...byId(q.get('executionId')),liveState:{state:'ready',native_session_state:'idle',primary_turn_open:false,settings_unverified:false}});
@@ -164,9 +168,11 @@
 
     await section('going immediately after a delivered Send never resends it',async()=>{
       const posts=f.posts.length,intents=f.intents.length,sends=f.sends.length,draftCount=parent.drafts().list().length;
-      move.click();move.click();await sleep(10);
-      check('the tap says it is moving and cannot be repeated',move.disabled&&/^Moving to 247/.test(move.textContent));
-      await until(()=>!st.managerMove,'the navigation');await settle();
+      move.click();move.click();
+      // P5's Go returns once the row's own open has begun the pending choice; the outcome is the actual
+      // validated target and its final ACK, never the retired move helper's own completion.
+      await until(()=>st.claudeTarget?.executionId===CURRENT.executionId,'the validated target');
+      await quiet();await settle();
       check('even a double tap after delivery sends nothing to either backend and stages no draft',f.posts.length===posts&&f.intents.length===intents&&f.sends.length===sends&&parent.drafts().list().length===draftCount);
       check('it took the row’s own path: the conversation and the validated target are the current Manager, the banner gone',hs.session?.executionId===CURRENT.executionId&&st.claudeTarget?.executionId===CURRENT.executionId&&!shown());
       check('the empty box stays empty and keeps its focus',box.value===''&&d.activeElement===box);
@@ -188,13 +194,28 @@
       await until(()=>f.posts.length>posts,'the refused Send');await quiet();await sleep(40);f.refuse=false;
       check('a refused Send keeps the text in the box and says so ['+el('status').textContent+']',box.value==='the host refuses this'&&/not submitted/.test(el('status').textContent)&&/draft retained/.test(el('status').textContent));
       check('one attempt, no resend',f.posts.length===posts+1);
-      await select(OLDER);await edit('the target refuses');f.failTarget=CURRENT;posts=f.posts.length;move.click();
-      await until(()=>/Not moved to Manager-Session-247/.test(el('status').textContent),'the stopped move',1000);const said=el('status').textContent;
-      f.failTarget=null;await parent.pollClaudeManager();await quiet();  // the ordinary retry of a pending selection, which sends nothing
-      check('the current Manager cannot be selected: nothing sent, the words kept, and it says so ['+said+']',box.value==='the target refuses'&&f.posts.length===posts&&/your words are kept/.test(said));
-      await select(OLDER);await edit('edited while moving');posts=f.posts.length;move.click();await sleep(300);await edit('edited while moving, and more');
-      await until(()=>!st.managerMove,'the stopped move');await sleep(20);
-      check('text edited while the move runs is not sent behind Dan’s back; it stays in the box',f.posts.length===posts&&box.value==='edited while moving, and more'&&/text changed/.test(el('status').textContent));
+      await select(OLDER);await edit('the target refuses');f.failTarget=CURRENT;posts=f.posts.length;
+      const failures=f.validationFailures;move.click();
+      // The actual validation GET's refusal is the barrier; P5's bound Send then stops with its own exact text.
+      const failureStop='Not sent: the selected Manager is not confirmed (Connecting · checking the selected Manager again; draft retained) · draft retained';
+      await until(()=>f.validationFailures>failures&&!st.targetValidationAbort,'the real target GET refusal');
+      const said=el('status').textContent;f.failTarget=null;
+      // Settle the actual retry before the assertion, on both versions. The old move can then send
+      // after its failed validation, which is an additional product red, not a fixture left waiting.
+      await parent.pollClaudeManager();await quiet();
+      check('the current Manager cannot be selected: nothing sent, the words kept, and it says so ['+said+']',box.value==='the target refuses'&&f.posts.length===posts&&said===failureStop);
+    });
+
+    await section('text edited while moving',async()=>{
+      await select(OLDER);await edit('edited while moving');const posts=f.posts.length;
+      f.holdTarget=CURRENT;f.heldTarget=false;move.click();
+      await until(()=>f.heldTarget,'the current Manager validation GET in flight');
+      check('the tap says it is moving and cannot be repeated',move.disabled&&/^Moving to 247/.test(move.textContent));
+      await edit('edited while moving, and more');
+      f.holdTarget=null;f.releaseTarget();f.releaseTarget=null;
+      const draftChanged='The draft changed while the Manager was being confirmed; Send again · draft retained';
+      await until(()=>!st.managerMove,'the move finished after the released validation');await quiet();
+      check('text edited while the move runs is not sent behind Dan’s back; it stays in the box',f.posts.length===posts&&box.value==='edited while moving, and more'&&el('status').textContent===draftChanged);
       await edit('');
     });
 
@@ -252,7 +273,11 @@
       await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');await parent.send();await quiet();await until(()=>box.value==='','the older OpenCode draft clearing');paint();
       check('a delivered OpenCode Send also leaves only Go to',move.textContent==='Go to 248'&&/Nothing is sent/.test(move.title));
       const counts=[f.posts.length,f.intents.length,f.sends.length],draftIds=new Set(parent.drafts().list().map(draft=>draft.id));
-      move.click();await until(()=>!st.managerMove,'the OpenCode navigation');await quiet();
+      move.click();
+      // The old quiet/!managerMove pair could be true before the frame's OpenCode GET even began: observe
+      // the actual new OpenCode target and its final ACK, then judge the no-POST/no-new-draft outcome.
+      await until(()=>st.ocManagerTarget?.sessionId===OC_NEWEST.id,'the OpenCode target');
+      await until(()=>!hs.targetAction,'the OpenCode ACK');await quiet();
       check('Go to after an OpenCode delivery selects the current Manager without any POST or staged draft',
         st.ocManagerTarget?.sessionId===OC_NEWEST.id&&!shown()&&f.posts.length===counts[0]&&f.intents.length===counts[1]&&f.sends.length===counts[2]&&parent.drafts().list().every(draft=>draftIds.has(draft.id)));
     });

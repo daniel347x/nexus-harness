@@ -267,3 +267,425 @@ test('a Claude read\'s refusal never passes for the provider rejecting the Refin
   assert.match(f.el('status').textContent,/refine failed: same-origin request only/);
   assert.equal(f.api.state.claudeTargetError,null,'not a lost target: no recovery');
 });
+
+// U41: actual editor/selection boundaries; fixture actors only schedule IO.
+const U41 = require('./u41-target-fixture.cjs');
+const u41TargetRead = (request, t) => request.path === '/api/claude/target' &&
+  request.query.targetRef === t.targetRef;
+const u41Ack = f => f.messages.map(message => message.data).filter(message => message.type === 'ack');
+const u41Outcome = promise => promise.then(value => ({value}), error => ({error}));
+
+test('U41 P1 · late_a_validation_cannot_reinstate_a', async t => {
+  for (const answer of ['success', 'rejection']) await t.test(answer, async child => {
+    const A = U41.manager('A', 410), B = U41.manager('B', 411);
+    const f = U41.editor(child, {records:[A, B]});
+    const holdA = f.hold(request => u41TargetRead(request, A));
+    const old = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, 0, () => true));
+    await holdA.entered;
+    assert.equal(f.intent(B, 2), true);
+    const revision = f.api.state.targetRevision, choice = f.api.state.pendingTarget;
+    const holdB = f.hold(request => u41TargetRead(request, B));
+    const newer = u41Outcome(f.api.acceptClaudeTarget(B.targetRef, revision, () => true));
+    await holdB.entered;
+    const controller = f.api.state.targetValidationAbort, reads = f.requests.length;
+    const mismatch = await u41Outcome(f.api.acceptClaudeTarget(A.targetRef, revision, () => true));
+    assert.equal(mismatch.error?.superseded, true, 'A mismatched restoration is superseded before another validation is aborted');
+    assert.equal(f.requests.length, reads);
+    assert.equal(controller.signal.aborted, false);
+    if (answer === 'success') holdA.release();
+    else holdA.reject(Error('A authority transport failed after the newer press'));
+    const displaced = await old;
+    assert.equal(displaced.error?.superseded, true);
+    assert.equal(displaced.error.message, 'a newer Manager choice won; not applied');
+    assert.equal(f.api.state.claudeTarget, null);
+    assert.equal(f.api.state.targetRevision, revision);
+    assert.equal(f.api.state.pendingTarget, choice);
+    assert.equal(f.api.state.claudeTargetError, null);
+    assert.equal(f.storage.has(f.api.K.claudeTarget), false);
+    holdB.release(); assert.ok((await newer).value);
+    assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+    assert.equal(f.api.state.pendingTarget, null);
+  });
+});
+
+test('U41 P1 · the bridge records the choice and retires A without authority', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  assert.equal(typeof f.ctx.opcTargetIntent, 'function', 'The bridge exists immediately after script evaluation, before main or initialization');
+  const bridge = f.ctx.opcTargetIntent;
+  for (const bad of [undefined, null, false, 0, 'choice', {},
+    {clientId:'', selectionRevision:1, target:U41.intentOf(B)},
+    {clientId:'x'.repeat(129), selectionRevision:1, target:U41.intentOf(B)},
+    ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map(selectionRevision =>
+      ({clientId:'frame', selectionRevision, target:U41.intentOf(B)})),
+    {clientId:'frame', selectionRevision:1, target:{backend:'claude', targetRef:'short'}},
+    {clientId:'frame', selectionRevision:1, target:{backend:'claude', targetRef:'T'.repeat(65)}},
+    {clientId:'frame', selectionRevision:1, target:{backend:'opencode', sessionId:'ses_bad!'}},
+    {clientId:'frame', selectionRevision:1, target:{backend:'opencode', sessionId:'ses_a'}},
+    {clientId:'frame', selectionRevision:1, target:{backend:'opencode', sessionId:'ses_' + 'a'.repeat(65)}},
+    {clientId:'frame', selectionRevision:1, target:{backend:'other', targetRef:B.targetRef}}]) {
+    const before = [...f.storage], revision = f.api.state.targetRevision;
+    assert.doesNotThrow(() => assert.equal(bridge(bad), false));
+    assert.equal(f.api.state.pendingTarget, null);
+    assert.deepEqual([...f.storage], before); assert.equal(f.api.state.targetRevision, revision);
+  }
+  for (const target of [{backend:'claude', targetRef:'T'.repeat(24)},
+    {backend:'claude', targetRef:'T'.repeat(64)},
+    {backend:'opencode', sessionId:'ses_' + 'a'.repeat(8)},
+    {backend:'opencode', sessionId:'ses_' + 'a'.repeat(64)}]) {
+    const clientId = 'c'.repeat(128), selectionRevision = Number.MAX_SAFE_INTEGER;
+    assert.equal(bridge({clientId, selectionRevision, target}), true,
+      'The specified upper client and revision bounds and target length boundaries remain usable');
+    assert.deepEqual(U41.copy(f.api.state.pendingTarget.target), target);
+    assert.equal(bridge({clientId, selectionRevision, target:null}), true);
+    assert.equal(f.api.state.pendingTarget, null);
+  }
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.box.value = '  Unsent words 雪\nsecond paragraph  '; f.api.saveDraft();
+  const stored = [...f.storage], revision = f.api.state.targetRevision, reads = f.requests.length;
+  const input = {backend:'claude', targetRef:B.targetRef};
+  assert.equal(bridge({clientId:'frame', selectionRevision:3, target:input}), true);
+  const choice = f.api.state.pendingTarget;
+  assert.deepEqual(U41.copy(choice), {clientId:'frame', selectionRevision:3,
+    target:input, failed:null, retry:null});
+  assert.notEqual(choice.target, input);
+  input.targetRef = A.targetRef;
+  assert.equal(choice.target.targetRef, B.targetRef);
+  assert.equal(f.api.state.claudeTarget, null); assert.equal(f.api.state.claudeTargetHint, null);
+  assert.equal(f.api.state.ocManagerTarget, null); assert.equal(f.api.state.targetRevision, revision);
+  assert.deepEqual([...f.storage], stored); assert.equal(f.requests.length, reads);
+  assert.deepEqual(u41Ack(f), []); assert.equal(f.box.value, '  Unsent words 雪\nsecond paragraph  ');
+  assert.equal(bridge({clientId:'frame', selectionRevision:2, target:U41.intentOf(A)}), false);
+  assert.equal(bridge({clientId:'frame', selectionRevision:2, target:null}), false);
+  assert.equal(bridge({clientId:'other', selectionRevision:3, target:null}), false);
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(bridge({clientId:'frame', selectionRevision:3, target:null}), true);
+  assert.equal(choice.failed, 'Target not applied: the selected Manager did not validate');
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.api.state.nativeTargetStatus, choice.failed);
+  await f.api.acceptClaudeTarget(A.targetRef, revision, () => true);
+  const authority = f.api.state.claudeTarget;
+  assert.equal(f.intent(A, 4), true);
+  assert.equal(f.api.state.claudeTarget, authority, 'Reselecting the authority Manager records intent without revoking its authority');
+  assert.equal(f.intent(null, 4), true);
+  const oc = {backend:'opencode', sessionId:'ses_u41reselect001', witness:'a'.repeat(64)};
+  f.api.state.ocManagerTarget = oc;
+  assert.equal(f.intent(oc, 5), true);
+  assert.equal(f.api.state.ocManagerTarget, oc);
+});
+
+test('U41 P1 · a restoration below the pending choice is discarded quietly', async t => {
+  for (const answer of ['success', 'rejection']) await t.test(answer, async child => {
+    const A = U41.manager('A', 410), B = U41.manager('B', 411);
+    const storage = new Map([['pane_backend_v1', 'claude'],
+      ['pane_claude_target_v1', JSON.stringify(A)]]);
+    const f = U41.editor(child, {storage, records:[A, B]});
+    const held = f.hold(request => u41TargetRead(request, A));
+    const restoring = f.api.initializeTargetState();
+    await held.entered;
+    assert.equal(f.intent(B, 2), true);
+    const choice = f.api.state.pendingTarget, revision = f.api.state.targetRevision;
+    const status = f.el('status').textContent, native = f.api.state.nativeTargetStatus;
+    if (answer === 'success') held.release(); else held.reject(Error('The saved A read failed late'));
+    await restoring;
+    assert.equal(f.api.state.pendingTarget, choice); assert.equal(f.api.state.claudeTarget, null);
+    assert.equal(f.api.state.targetRevision, revision); assert.equal(f.api.state.claudeTargetError, null);
+    assert.equal(f.el('status').textContent, status); assert.equal(f.api.state.nativeTargetStatus, native);
+    assert.equal(f.requests.some(request => request.path === '/api/claude/sessions'), false);
+    // A recovery hint is permitted direct-state test setup; recovery itself stays real.
+    f.api.state.claudeTargetHint = A;
+    const count = f.requests.length; await f.api.recoverClaudeTarget();
+    assert.equal(f.requests.length, count, 'Recovery does not discover below a pending choice');
+    assert.equal(f.api.state.pendingTarget, choice);
+  });
+});
+
+test('U41 P2 · a target from an older choice after a newer press is refused as superseded', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.box.value = 'Words for the new choice'; f.api.draftChanged();
+  assert.equal(f.intent(B, 2), true);
+  const choice = f.api.state.pendingTarget, revision = f.api.state.targetRevision;
+  const draftRevision = f.api.state.draftRevision, reads = f.requests.length;
+  const status = f.el('status').textContent, native = f.api.state.nativeTargetStatus;
+  await f.receive(f.targetMessage(A, {automatic:true}));
+  assert.deepEqual(u41Ack(f).map(({applied, reason}) => ({applied, reason})),
+    [{applied:false, reason:'a newer Manager choice won; not applied'}]);
+  assert.equal(f.requests.length, reads); assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetRevision, revision); assert.equal(f.api.state.draftRevision, draftRevision);
+  assert.equal(f.api.state.claudeTargetError, null); assert.equal(f.api.state.claudeTarget, null);
+  assert.equal(f.el('status').textContent, status); assert.equal(f.api.state.nativeTargetStatus, native);
+});
+
+test('U41 P2 · a failed automatic Claude choice is retried through pendingTarget and ACKed once valid', async t => {
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[B]});
+  f.api.state.backend = 'claude'; f.box.value = 'Keep the retry words 雪';
+  assert.equal(f.intent(B), true);
+  const choice = f.api.state.pendingTarget, held = f.hold(request => u41TargetRead(request, B));
+  const selecting = f.receive(f.targetMessage(B, {automatic:true}));
+  await held.entered; held.release(U41.response({error:'The target read is temporarily unavailable'}, 503)); await selecting;
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(choice.failed, 'Connecting · checking the selected Manager again; draft retained');
+  assert.equal(choice.retry.ref, B.targetRef); assert.equal(typeof choice.retry.current, 'function');
+  assert.equal(u41Ack(f).length, 1); assert.equal(u41Ack(f)[0].pending, true);
+  await f.api.pollClaudeManager();
+  assert.equal(f.api.state.pendingTarget, null); assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+  assert.deepEqual(u41Ack(f).map(ack => ack.applied), [false, true]);
+  await f.api.pollClaudeManager();
+  assert.equal(u41Ack(f).length, 2, 'A settled retry emits its final ACK only once');
+  assert.equal(f.posts.length, 0); assert.equal(f.box.value, 'Keep the retry words 雪');
+});
+
+test('U41 P2 · a bridge-less target records its choice and a newer target replaces a failed one', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  const held = f.hold(request => u41TargetRead(request, A));
+  const choosing = f.receive(f.targetMessage(A, {automatic:true}));
+  await held.entered;
+  const choice = f.api.state.pendingTarget;
+  assert.ok(choice, 'E6 records a bridge-less choice while its actual validation GET is pending');
+  assert.equal(choice.selectionRevision, null); assert.deepEqual(U41.copy(choice.target), U41.intentOf(A));
+  held.release(U41.response({error:'A did not validate'}, 503)); await choosing;
+  assert.ok(choice.failed); assert.equal(f.api.state.pendingTarget, choice);
+  await f.receive(f.targetMessage(B));
+  assert.equal(f.api.state.pendingTarget, null); assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+  const authority = f.api.state.claudeTarget, again = f.hold(request => u41TargetRead(request, B));
+  const reselect = f.receive(f.targetMessage(B)); await again.entered;
+  assert.equal(f.api.state.pendingTarget.selectionRevision, null);
+  assert.equal(f.api.state.claudeTarget, authority);
+  again.release(); await reselect;
+  const revision = f.api.state.targetRevision, count = f.requests.length;
+  await f.receive(f.targetMessage(A, {targetRevision:revision - 1}));
+  assert.equal(f.api.state.pendingTarget, null); assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+  assert.equal(f.api.state.targetRevision, revision); assert.equal(f.requests.length, count);
+  const negative = f.targetMessage(A), ackCount = u41Ack(f).length;
+  for (const event of [{data:negative}, {data:negative, source:{}, origin:f.origin},
+    {data:negative, source:f.child, origin:'http://wrong-origin'},
+    {data:{...negative, body:'forbidden'}, source:f.child, origin:f.origin},
+    {data:{...negative, editorId:'another-editor'}, source:f.child, origin:f.origin}])
+    await f.api.handleTargetMessage(event);
+  assert.equal(f.requests.length, count); assert.equal(u41Ack(f).length, ackCount);
+  const duplicate = f.targetMessage(A);
+  duplicate.actionRevision = f.api.state.targetActions.get(duplicate.clientId);
+  await f.receive(duplicate);
+  assert.equal(u41Ack(f).at(-1).reason, 'old action; not applied');
+  while (f.api.state.targetActions.size < 32) {
+    const clientId = 'u41-preserved-client-' + f.api.state.targetActions.size;
+    await f.receive({...f.targetMessage(A, {targetRevision:revision - 1}), clientId});
+  }
+  await f.receive({...f.targetMessage(A), clientId:'u41-client-over-the-existing-limit'});
+  assert.equal(u41Ack(f).at(-1).reason, 'editor client limit; reload history');
+  assert.equal(f.api.state.targetActions.size, 32);
+  assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+  assert.equal(f.requests.length, count);
+});
+
+test('U41 P4 · a manual Use as Send target press is the newest choice through the bridge', async t => {
+  const f = await U41.frame(t), e = U41.editor(t, {records:[f.A, f.B]});
+  await e.api.acceptClaudeTarget(f.A.targetRef, 0, () => true);
+  const linked = U41.connect(e, f);
+  await f.api.browse(f.A); await linked.settled();
+  assert.equal(e.api.state.claudeTarget?.targetRef, f.A.targetRef);
+  const held = e.hold(request => u41TargetRead(request, f.B));
+  const browsing = f.api.browse(f.B);
+  assert.equal(e.api.state.pendingTarget?.target.targetRef, f.B.targetRef);
+  await held.entered;
+  await f.api.browse(f.A, null, null, {readOnly:true});
+  const previous = e.api.state.pendingTarget;
+  f.el('history-target').onclick();
+  assert.notEqual(e.api.state.pendingTarget, previous);
+  assert.equal(e.api.state.pendingTarget?.target.targetRef, f.A.targetRef,
+    'The manual press records itself in its own click task, before a target message');
+  await U41.drain();
+  assert.equal(e.api.state.claudeTarget?.targetRef, f.A.targetRef);
+  held.release(); await browsing; await linked.settled();
+  assert.equal(e.api.state.claudeTarget.targetRef, f.A.targetRef);
+  assert.equal(e.posts.length, 0);
+  assert.equal(e.messages.map(message => message.data).some(message =>
+    message.type === 'ack' && message.applied === false && message.reason === 'old action; not applied'), false);
+});
+
+test('U41 P5 · same_task_send_after_choice_binds_b', async t => {
+  const f = await U41.frame(t), e = U41.editor(t, {records:[f.A, f.B]});
+  await e.api.acceptClaudeTarget(f.A.targetRef, 0, () => true);
+  const linked = U41.connect(e, f), held = e.hold(request => u41TargetRead(request, f.B));
+  const words = '  Same task words 雪\nThe whole second paragraph.  ';
+  e.box.value = words; e.api.draftChanged();
+  const browsing = f.api.browse(f.B);
+  const sending = e.api.send(); // No await or message delivery between the choice and Send.
+  await U41.drain();
+  assert.equal(e.posts.some(request => request.body.executionId === f.A.executionId), false,
+    'A Send after B was chosen must never post to A in the discovery gap');
+  assert.equal(e.api.state.pendingTarget?.target.targetRef, f.B.targetRef);
+  assert.equal(e.el('send-btn').disabled, false, 'Validation of a new choice does not disable Send');
+  await held.entered; held.release();
+  await browsing; await linked.settled(); await sending;
+  assert.equal(e.posts.length, 1); assert.equal(e.posts[0].body.targetRef, f.B.targetRef);
+  assert.equal(e.posts[0].body.original, words); assert.equal(e.posts[0].body.submitted, words.trim());
+});
+
+test('U41 P5 · pending_b_send_waits_then_sends_or_keeps_words', async t => {
+  for (const mode of ['success', 'failure', 'automatic failure', 'draft edit']) await t.test(mode, async child => {
+    const A = U41.manager('A', 410), B = U41.manager('B', 411);
+    const f = U41.editor(child, {records:[A, B]});
+    await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+    const words = '  Exact pending words 雪\nParagraph two Ω.  ';
+    f.box.value = words; f.api.draftChanged();
+    assert.equal(f.intent(B), true);
+    const held = f.hold(request => u41TargetRead(request, B));
+    const selecting = f.receive(f.targetMessage(B, {automatic:mode === 'automatic failure'}));
+    await held.entered;
+    let finished = false;
+    const send = f.api.send().then(value => { finished = true; return value; });
+    await f.api.send(); await U41.drain();
+    assert.equal(finished, false, 'Send waits for this choice instead of returning a connecting refusal');
+    assert.equal(f.el('send-btn').disabled, false); assert.equal(f.posts.length, 0);
+    assert.equal(f.el('status').textContent, 'Waiting for the selected Manager to be confirmed; this Send goes there · draft retained');
+    if (mode === 'draft edit') { f.box.value = words + '\nMore dictation.'; f.api.draftChanged(); }
+    if (mode.includes('failure')) held.release(U41.response({error:'B validation failed'}, 503));
+    else held.release();
+    await selecting; const result = await send;
+    if (mode === 'success') {
+      assert.equal(f.posts.length, 1); assert.equal(f.posts[0].body.targetRef, B.targetRef);
+      assert.equal(f.posts[0].body.original, words);
+    } else {
+      assert.equal(f.posts.length, 0);
+      assert.equal(f.box.value, mode === 'draft edit' ? words + '\nMore dictation.' : words);
+      assert.ok(result?.reason);
+      assert.match(f.el('status').textContent, mode === 'draft edit' ?
+        /The draft changed while the Manager was being confirmed; Send again · draft retained/ :
+        /Not sent: the selected Manager is not confirmed .* · draft retained/);
+      if (mode === 'automatic failure') {
+        await f.api.pollClaudeManager();
+        assert.equal(f.api.state.claudeTarget.targetRef, B.targetRef);
+        assert.equal(f.posts.length, 0, 'A later retry never resurrects the stopped Send');
+      }
+    }
+  });
+});
+
+test('U41 P5 · repeated A→B→A choices send only to the newest', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  const oldARead = f.hold(request => u41TargetRead(request, A));
+  const oldA = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true, true));
+  await oldARead.entered;
+  assert.equal(f.intent(B, 2), true);
+  const readB = f.hold(request => u41TargetRead(request, B));
+  const choosingB = f.receive(f.targetMessage(B, {automatic:true})); await readB.entered;
+  const words = 'Words remain bound to the chosen object 雪'; f.box.value = words;
+  const sendB = f.api.send();
+  assert.equal(f.intent(A, 3), true); await U41.drain();
+  assert.ok((await sendB)?.reason); assert.equal(f.posts.length, 0); assert.equal(f.box.value, words);
+  const sendA = f.api.send();
+  await f.receive(f.targetMessage(A)); await sendA;
+  const revision = f.api.state.targetRevision;
+  assert.equal(f.posts.length, 1); assert.equal(f.posts[0].body.targetRef, A.targetRef);
+  readB.release(); oldARead.reject(Error('Old A rejected after the final A choice'));
+  await choosingB; assert.equal((await oldA).error?.superseded, true);
+  assert.equal(f.api.state.targetRevision, revision); assert.equal(f.api.state.claudeTarget.targetRef, A.targetRef);
+  assert.equal(f.api.state.claudeTargetError, null); assert.equal(f.posts.length, 1);
+});
+
+test('U41 P5 · a pane restart while B is pending keeps the words', async t => {
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[B]});
+  f.api.state.backend = 'claude'; f.box.value = '  Words across a pane restart 雪  ';
+  assert.equal(f.intent(B), true);
+  const held = f.hold(request => u41TargetRead(request, B));
+  const selecting = f.receive(f.targetMessage(B, {automatic:true})); await held.entered;
+  const send = f.api.send(); await U41.drain();
+  assert.match(f.el('status').textContent, /^Waiting for the selected Manager/);
+  held.release(U41.response({schemaVersion:1, backend:'claude', status:'stale',
+    error:'host handle expired after the fixture pane restart'}, 409));
+  await selecting; assert.ok((await send)?.reason);
+  assert.equal(f.posts.length, 0); assert.equal(f.box.value, '  Words across a pane restart 雪  ');
+  assert.match(f.el('status').textContent, /selected Manager is not confirmed.*draft retained/);
+  await f.api.pollClaudeManager();
+  assert.equal(f.posts.length, 0, 'Revalidation is never an automatic resend');
+});
+
+test('U41 P5 · the older-Manager move sends through the bound wait', async t => {
+  for (const mode of ['draft', 'go']) await t.test(mode, async child => {
+    const f = await U41.frame(child), e = U41.editor(child, {records:[f.A, f.B], older:true});
+    await e.api.acceptClaudeTarget(f.A.targetRef, 0, () => true);
+    const linked = U41.connect(e, f), held = e.hold(request => u41TargetRead(request, f.B));
+    assert.equal(f.api.currentManager({executionId:f.A.executionId})?.id, f.B.executionId,
+      'The fixture current Manager is the real frame lookup of B');
+    e.box.value = mode === 'draft' ? '  Move these unsent words 雪  ' : '';
+    e.ctx.document.activeElement = e.box;
+    let finished = false;
+    const moving = e.api.moveToCurrentManager().then(value => { finished = true; return value; });
+    await U41.drain();
+    if (mode === 'draft') {
+      assert.match(e.el('status').textContent, /^Waiting for the selected Manager/,
+        'The move reaches ordinary Send now, not a separate selection polling helper');
+      assert.equal(finished, false); assert.equal(e.posts.length, 0);
+    } else {
+      assert.equal(finished, true, 'Empty Go returns after opening the pending choice, without waiting for validation');
+      assert.equal(e.posts.length, 0);
+    }
+    assert.equal(e.api.state.pendingTarget?.target.targetRef, f.B.targetRef);
+    await held.entered; held.release(); await linked.settled(); await moving;
+    assert.equal(e.api.state.claudeTarget.targetRef, f.B.targetRef);
+    assert.equal(e.posts.length, mode === 'draft' ? 1 : 0);
+    if (mode === 'draft') assert.equal(e.posts[0].body.original, '  Move these unsent words 雪  ');
+  });
+});
+
+test('U41 P7 · MN1 resolved target choices leave zero eligible slots and protected records survive', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const O = {backend:'opencode', sessionId:'ses_u41retirement001',
+    witness:'a'.repeat(64), title:'Manager-Session-412'};
+  const storage = new Map(), f = U41.editor(t, {storage, records:[A, B, O]});
+  assert.equal(f.api.state.pendingTarget, null, 'The sole pending intent slot is initialized in memory');
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  const words = '  Protected unsent words 雪\nFull second paragraph Ω.  ';
+  f.box.value = words; f.api.saveDraft(); assert.equal(f.api.retainOriginal(words, 'U41 protected original'), true);
+  const unresolved = {schemaVersion:1, target:U41.copy(A), messageUuid:require('node:crypto').randomUUID(),
+    original:'Full unresolved receipt original 雪', submitted:'Full unresolved receipt original 雪',
+    at:Date.now(), frozen:f.api.freezeRefineTarget(), acknowledged:false, uncertain:true};
+  f.api.saveClaudeJournal(f.api.K.claudeSend, unresolved, true);
+  const targetKeys = new Set(['pane_backend_v1', 'pane_claude_target_v1', 'pane_manager_target_v1']);
+  const protectedEntries = [...storage].filter(([key]) =>
+    key === f.api.K.draft || key === f.api.K.recovery || key.startsWith('pane_claude_send_v1'));
+  assert.ok(protectedEntries.some(([key]) => key === f.api.K.recovery));
+  assert.ok(protectedEntries.some(([key]) => key.startsWith('pane_claude_send_v1')));
+  let current = f, choices = 0;
+  const backendChoices = {claude:0, opencode:0};
+  for (let generation = 1; generation <= 3; generation++) {
+    A.generation = B.generation = generation;
+    O.witness = String(generation).repeat(64);
+    current.register(A); current.register(B); current.register(O);
+    for (let index = 0; index < 24; index++) {
+      const target = index % 3 === 0 ? O : index % 2 ? A : B;
+      backendChoices[target.backend]++;
+      assert.equal(current.intent(target, ++choices), true);
+      const pending = current.api.state.pendingTarget;
+      if (index === 0) {
+        const held = current.hold(request => target.backend === 'opencode' ?
+          request.path === '/api/opencode/manager' && request.query.id === target.sessionId :
+          u41TargetRead(request, target));
+        const accepting = current.receive(current.targetMessage(target)); await held.entered;
+        assert.equal(current.api.state.pendingTarget, pending, 'An unresolved validation is protected, never retired as resolved');
+        held.release(); await accepting;
+      } else await current.receive(current.targetMessage(target));
+      assert.equal(current.api.state.pendingTarget, null);
+    }
+    for (const [key, value] of protectedEntries) assert.equal(storage.get(key), value, key);
+    const next = U41.editor(t, {storage, records:[A, B, O]}); next.box.value = words;
+    assert.equal(next.api.state.claudeTarget, null, 'Saved target metadata alone is not live authority');
+    await next.api.initializeTargetState(); current = next;
+  }
+  const eligible = [...storage].filter(([key]) => /target/i.test(key) && !targetKeys.has(key));
+  assert.deepEqual(eligible, [], 'The total eligible resolved target-intent inventory is empty across all generations');
+  for (const [key, value] of protectedEntries) assert.equal(storage.get(key), value, key);
+  assert.equal(current.api.state.pendingTarget, null);
+  t.diagnostic(JSON.stringify({choices, backendChoices, generations:3, reloads:3, eligibleResolvedSlots:eligible.length,
+    eligibleSerializedBytes:eligible.reduce((sum, [key, value]) => sum + Buffer.byteLength(key + value), 0),
+    singletonTargetKeys:[...storage].filter(([key]) => targetKeys.has(key))
+      .map(([key, value]) => ({key, serializedBytes:Buffer.byteLength(value)})),
+    protectedRecords:protectedEntries.map(([key, value]) => ({key, serializedBytes:Buffer.byteLength(value),
+      retainedExactly:storage.get(key) === value})), allKeys:[...storage.keys()].sort()}));
+});

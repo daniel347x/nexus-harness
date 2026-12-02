@@ -332,14 +332,14 @@ test('index saturation displays later-history marker while indexed prefix pages 
   assert.equal(f.api.state.next,null);assert.match(f.el('history-status').textContent,/Later history not indexed/);
 });
 test('target direct parent presence/ACK is metadata-only; another tab answering first never receives it',async()=>{
-  const f=fixture();await f.api.browse(session);f.api.useTarget();const first=f.messages[0];
-  assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);const absent=[...f.timers.values()].at(-1);absent();assert.match(f.el('target-status').textContent,/not applied: no parent editor/);
+  const f=fixture();await f.api.browse(session);
+  f.api.useTarget();const first=f.messages[0];
+  assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);
   f.api.useTarget();const hello=f.messages.at(-1);
   f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'another-editor',targetRevision:2}});
-  assert.equal(f.messages.filter(m=>m.type==='target').length,0);
+  assert.equal(f.messages.filter(m=>m.type==='target').length,0,"another tab's presence is discovery only; no target is posted to it");
   f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:9}));
-  [...f.timers.values()].at(-1)();
-  const action=f.messages.at(-1);assert.equal(action.targetRevision,9);assert.deepEqual(Object.keys(action).sort(),['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].sort());
+  const action=f.messages.at(-1);assert.equal(action.type,'target');assert.equal(action.targetRevision,9);assert.deepEqual(Object.keys(action).sort(),['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].sort());
   f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:first.clientId,editorId:'editor',actionId:first.requestId,actionRevision:1,applied:true}));assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
   f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true}});assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
   f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}));assert.match(f.el('target-status').textContent,/another pane tab is open; target applied here only/);
@@ -352,7 +352,7 @@ test('integrated target delivery still works when BroadcastChannel duplicate dis
   const f=fixture();await f.api.browse(session);f.api.state.channel=null;f.api.useTarget();
   const hello=f.messages.at(-1);assert.equal(f.messages.length,1);
   f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'parent',targetRevision:3}));
-  [...f.timers.values()].at(-1)();const action=f.messages.at(-1);
+  const action=f.messages.at(-1);assert.equal(action.type,'target');
   f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'parent',actionId:action.actionId,actionRevision:action.actionRevision,applied:true}));
   assert.match(f.el('target-status').textContent,/Ready:/);assert.doesNotMatch(f.el('target-status').textContent,/other.*tab|here only/);assert.equal(action.targetRevision,3);
 });
@@ -443,7 +443,8 @@ test('production history sender and pane receiver handshake only across their ow
   editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
   f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));
   assert.equal(editor.api.state.backend,'opencode');assert.equal(editor.api.state.targetRevision,0);
-  f.api.useTarget();await Promise.all(work);[...f.timers.values()].at(-1)();await f.flush();await Promise.all(work);
+  f.api.useTarget();await Promise.all(work);await f.flush();await Promise.all(work);
+  assert.ok(f.messages.some(m=>m.type==='target'&&m.targetRef===target),'the first direct presence delivered the real target');
   assert.equal(editor.api.state.backend,'claude');assert.equal(editor.api.state.claudeTarget.targetRef,target);assert.match(f.el('target-status').textContent,/Ready:/);
   assert.equal(editor.box.value,'draft stays');assert.equal(editor.el('send-btn').disabled,true);assert.equal(editor.api.state.targetRevision,1);
   await f.api.browse(session);assert.equal(editor.api.state.targetRevision,1);assert.equal(editor.api.state.claudeTarget.targetRef,target);
@@ -462,7 +463,9 @@ test('Dan: fresh live Manager is first and one row selection targets real app.js
   f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
   await f.api.list();openSections(f);const buttons=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
   const browsing=f.api.browse(live);await f.flush();assert.equal(f.api.state.loading,true);assert.ok(f.messages.some(m=>m.type==='hello'));
-  await Promise.all(work);f.timers.get(f.api.state.targetAction.timer)();await f.flush();await Promise.all(work);
+  await Promise.all(work);await f.flush();await Promise.all(work);
+  assert.ok(f.messages.some(m=>m.type==='target'&&m.targetRef===live.targetRef),'the direct presence delivered the target while the cold history stayed held');
+  assert.equal(f.api.state.targetAction,null,'the final ACK settled the frame action');
   assert.equal(editor.api.state.claudeTarget.executionId,live.executionId);assert.equal(editor.el('send-btn').disabled,false);assert.match(editor.el('status').textContent,/Ready: sending to Manager-Session-new/);
   assert.equal(f.el('target-status').dataset.error,'false');assert.doesNotMatch(f.el('target-status').textContent,/here only|another.*tab/);assert.equal(editor.box.value,'dictation stays');
   assert.equal(f.api.state.loading,true);release();await browsing;
@@ -515,10 +518,9 @@ test('Dan 216: selecting a reconnectable ended Manager replaces the previous Sen
       assert.notEqual(options?.method,'POST','selecting a conversation never reconnects or sends');
       return {ok:true,text:async()=>JSON.stringify(targetData)};
     };
-    await f.api.browse(row);await f.flush();await Promise.all(work);
-    const action=f.api.state.targetAction;
-    assert.ok(action,'the reconnectable Manager selection must target the editor, not leave 215 selected');
-    f.timers.get(action.timer)();await f.flush();await Promise.all(work);
+    await f.api.browse(row);await f.flush();await Promise.all(work);await f.flush();
+    assert.ok(f.messages.some(m=>m.type==='target'&&m.targetRef===t.targetRef),'the reconnectable Manager selection targeted the editor, not 215');
+    assert.match(f.el('target-status').textContent,/Ready:/,'the final ACK settled the selection');
     assert.equal(editor.api.state.claudeTarget.executionId,row.executionId);
     assert.equal(editor.api.reconnectableManager(),true);
     assert.equal(editor.el('send-btn').disabled,false);
