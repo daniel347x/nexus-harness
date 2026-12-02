@@ -74,7 +74,7 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-11-14 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
+  checked: '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
     + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
     + 'again that evening, the boom\'s two modes, `-v --no-summary` and `ask`, against `oc_view*.py` and `oc_ask.py` as built; '
@@ -1220,22 +1220,24 @@ window.opcHelpContent = {
           {
             id: 'boom-pane', cat: 'boom', name: '📱 The App\'s 💥 Boom pane',
             in: 'Nothing: you open View ⋯ → 💥 Boom, on the desktop or the phone.',
-            lives: 'The App runs the compact boom and, for a program you tap, the verbose one. There is no question box yet.',
-            back: 'The compact list as cards; tap a program for its [[standing account]].',
+            lives: 'The App runs the compact boom and, for a program you tap, its standing account or a stored question’s answer. Its own question box bypasses the Manager.',
+            back: 'The compact list as cards; tap a program for its [[standing account]], every stored question and Ask a new question.',
             brief: [
               {title: 'What it is', lines: [
-                'The compact boom and each program\'s standing account, in the App. There is no question box yet.',
+                'The compact boom, each program’s standing account and every question boom about it, whoever asked. Pick a dated question to read its stored answer.',
+                'Refresh opens two choices: Fetch the latest, or Run a new standing account. The account keeps its own age while a newer one is being written.',
+                'Beside the question list, ⋯ → Ask a new question opens the App’s standard edit and Refine components, with this program’s context best effort. Dictate with Wispr Flow on desktop or 🎙 on the phone. Send question goes directly to the program’s boom, never the Manager.',
               ]},
             ],
             fields: [
               ['How it runs', 'Nothing to run yourself. The App\'s server runs `oc.sh view --json` for the list and `oc.sh view --json -v "[ap:PROG]"` for a program.'],
-              ['The long answer lives', 'On screen. The pane itself writes nothing.'],
+              ['The long answer lives', 'On screen and in the boom’s existing account and question history. A new question’s answer is kept by the CLI for good.'],
               ['What comes back', 'A program\'s Card, its standing account from the boom\'s cache, its Conductors\' latest words and its busy sessions.'],
-              ['The doorbell', 'Nothing: the pane shows a snapshot, and ↻ reads again.'],
+              ['The doorbell', 'No Manager message: the App observes its requested build in the background. Its answer joins the question list when ready; after leaving the page, Fetch the latest picks it up.'],
               ['Where it is written', 'Code: `transcription-pane/boom_bridge.py`, `static/boom.js`.'],
             ],
             fine: [
-              '- The server keeps a program\'s payload for 10 minutes; a program\'s ↻ skips that.',
+              '- The server keeps a program’s payload for 10 minutes; Fetch the latest skips that reuse. Run a new standing account deliberately rebuilds it.',
               '- Opening a program can start a background build of its standing account, exactly as a verbose boom would.',
             ],
           },
@@ -3354,7 +3356,7 @@ window.opcHelpContent = {
       why: [
         '**One wake answers many messages.** Every message that wakes the primary makes it read its whole conversation again, hundreds of thousands of tokens. One batch about every 15 minutes, answered in one reply with no tool call, turns many wakes into one. {{ib-batch|The batch}}',
         '**The inbox decides only what its halt bar clearly answers.** It settles bookkeeping and, best effort, rules on a halt its [[halt bar]] clearly answers, under your standing permission and labelled so. Everything in doubt goes to the primary: holding is the default. {{ib-sorts|What it settles}}',
-        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
+        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
         '**When it is not covering, messages go straight to the primary.** `oc.sh standing health` says whether it covers. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
       ],
     },
@@ -3558,10 +3560,11 @@ window.opcHelpContent = {
           {
             id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text "…"',
             in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
-            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire.',
+            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire; the engine check.',
             back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',
             fields: [
               ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question, death or error stop goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
+              ['The engine check', 'When `oc-engine` has not passed for five minutes (hung, stopped, restarting, or its store unreadable), the engine check (`oc-engine-check.timer`, every minute, outside the keeper) tells the primary at once, and once more when passes resume. It never waits for the batch: the keeper that sends the batch is what stopped.'],
             ],
             fine: [
               '- Those and nothing else: everything else waits for the batch, even when it sounds important, and a message no row names goes in the batch.',
@@ -3833,6 +3836,22 @@ window.opcHelpContent = {
               ['In Workflowy', 'After each batch, the day\'s history is copied under the inbox\'s session page as `📜 Inbox log · YYYY-MM-DD`: open it in the App\'s 📄 View. Each batch is kept there too, as `📨 Steer · for the Manager …`.'],
               ['What is open now', '`oc.sh inbox_agent queue`: the messages the next batch carries.'],
               ['On disk', 'The engine\'s store, `~/.local/state/opencode-companion/engine/engine.sqlite3`: who holds the inbox, its queue (open messages, batches, the batch window), the watches and the journal. The history is `~/.local/state/opencode-companion/inbox-agent/log.jsonl`, only ever appended to, read with the store\'s journal.'],
+            ],
+          },
+          {
+            id: 'ib-c-desk', cat: 'ib-record', name: 'The Desk\'s decisions', cmd: 'oc.sh desk history --since 24h',
+            in: 'Every ruling the [[Desk]] made on the batches\' questions, newest first, whatever its outcome.',
+            lives: 'In the App: **View ⋯ → ⚖️ Desk decisions**, on the desktop and the phone. Filters: the window (hour, 6 hours, day, week, all), the outcome (settled, going ahead, a card for you, parked, returned), and under **More** the state, the program, the evidence and words. Each card shows the program, the question, the ruling, when it was asked, ruled and sent, and its overrule command with **Copy**.',
+            back: '**Code** reads the ruling files; nothing here changes a ruling.',
+            fields: [
+              ['The levels', 'A ruling is always L5 (*a proxy ruling · Not Dan*). Beside it, one badge per [[evidence level]] it rests on, with its count: green **L1 · Dan\'s own words**, then L2 to L6, and the facts apart; *none of Dan\'s own words* when its quotations are all below L1. Its fold lists each grill note with its own badge, **✓ verified** and when the words were said. A ruling with no such data shows no badge.'],
+              ['Evidence filter', '*Rests on Dan\'s own words (L1)*, *Quoted words below L1 only*, or *No quoted words* (facts, or nothing).'],
+              ['Overrule', '`oc.sh desk overrule DR-…`, for you or the Manager to run; the view only shows it. A returned, overruled or wiped ruling has none.'],
+              ['On disk', 'nexus-data, `memory/rulings/YYYY/MM/DD/DR-*.md`, one record each; `oc.sh desk history --json` reads every one (`desk settled` lists only the settled).'],
+            ],
+            fine: [
+              '- The App\'s server runs `oc.sh desk history --json` off the request thread and reuses a window\'s reading for 15 seconds; ↻ reads again. A narrower window shows at once from a wider one already read.',
+              '- Code: `scripts/oc_desk.py` (`cmd_history`, over `read_rulings`); `transcription-pane/desk_history.py`; `static/desk-history.js`.',
             ],
           },
           {
@@ -6062,6 +6081,7 @@ window.opcHelpContent = {
               ['**I**', 'The facts to rebuild the machine: the versions of OpenCode, Claude Code, uv, Node and the global npm packages; the lists of installed packages and systemd units; four `/etc` files; three ignored files of the companion\'s own repository; the uncommitted work in the checkouts under the home folder. And five Windows Startup shortcuts.', 'WSL and Windows', 'Every day'],
               ['**J**', 'The Claude Code program itself, and the known-good copy kept for a rollback.', 'WSL', 'Every day, when its version changed'],
               ['**K**', 'Every Git clone under `__repos`: its history and its uncommitted work.', 'The E: drive', 'Every day'],
+              ['**L**', 'The engine\'s Library folder, `ManagerLibrary\\engine`: each program\'s diary and shape, exports of the engine\'s journal.', 'The Manager Library, on E:', 'Every day'],
             ],
           }},
           {note: '**The daily run at 05:15 copies A to D again, whole.** That is the daily base. Every exact path is in one file: `groups` in `config/backup.json`.'},
@@ -6859,7 +6879,7 @@ window.opcHelpContent = {
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
             brief: [
               {title: 'A release', lines: [
-                'For a full program, choose **📤 Release** beside Seal in its **⋯** menu in Programs or Running, or select several and use **Actions ▾ → Release**: after a two-day grace, its already-frozen finished pages may leave when the daily archive runs; unfinished and pinned pages stay, and later work cancels the release. **Revoke release** undoes a Release recorded here while its receipt is kept; for a release made elsewhere, use `--revoke` on the command below.',
+                'For a full program, choose **📤 Release** beside Seal in its **⋯** menu in Programs or Running, or select several and use **Actions ▾ → Release**: after a two-day grace, its already-frozen finished pages may leave when the daily archive runs; unfinished and pinned pages stay, and later work cancels the release. **Revoke release** undoes a Release recorded here while its record is kept; for a release made elsewhere, use `--revoke` on the command below.',
                 '- It covers only what was frozen **before** it.',
                 '- **Work ends it.** One write of real work in the program, and the program counts as running again: the two work days apply.',
                 '- `--revoke` undoes it for whatever has not moved.',
@@ -7370,9 +7390,11 @@ window.opcHelpContent = {
         {term: 'Watch', also: ['the watch', '#mgr-watch'], text: 'Your about-hourly check that every program is alive, and quota, so the primary need not wake for it: a `#mgr-watch` sub-session page when one is open, else the inbox, whose findings ride its batch. `oc.sh managers` names it on its `Watch:` line.'},
         {term: 'Batch', also: ['batches', 'B0007'], text: 'The inbox\'s one message to the primary carrying everything held: `📦 Batch B0007 · N items` (`⚡ Urgent` for an urgent one), a line per item, `B0007.1`, `B0007.2` … Not a boom packet\'s block id, which looks the same.'},
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
+        {term: 'Desk', also: ['the Desk', 'Desk-NNN', 'Desk ruling', 'Desk rulings', 'Desk decision', 'Desk decisions'], text: 'Your Manager memory\'s proxy for you: a fresh frontier session for each of the inbox\'s batches that rules on the programs\' questions on your behalf, labelled *a proxy ruling for Dan, by the Desk. Not Dan. Level 5.* Each ruling is one file in nexus-data (`memory/rulings/…/DR-…md`) with its outcome (settled, going ahead, a card for you, parked, returned), its state and what it rests on. `oc.sh desk overrule DR-…` overrules one. In the App: View ⋯ → ⚖️ Desk decisions.'},
+        {term: 'Evidence level', also: ['evidence levels', 'L1 to L6'], text: 'Where a piece of evidence lives, fixed by its source: L1 your own words, L2 the Manager\'s Anchor Points, L3 program records, L4 claims, L5 the Desk\'s rulings, L6 your Anchor Docks. A Desk ruling is always L5, and never rests on another ruling; it rests on quotations checked word for word at their levels, and on facts with pointers.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
-        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire. No other exceptions.'},
+        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. No other exceptions.'},
       ]},
       {title: 'Program shapes', terms: [
         {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},
@@ -7437,7 +7459,7 @@ window.opcHelpContent = {
       ]},
       {title: 'Archiving and backups', terms: [
         {term: 'Snapshot', also: ['snapshots'], text: 'One run of the backup: a dated folder in `E:\\WSL-Backup\\snapshots\\`, a restore point on its own.'},
-        {term: 'Backup group', also: ['backup groups'], text: 'One kind of thing the backup copies, lettered A to K, each on its own schedule: `groups` in `config/backup.json`.'},
+        {term: 'Backup group', also: ['backup groups'], text: 'One kind of thing the backup copies, lettered A to L, each on its own schedule: `groups` in `config/backup.json`.'},
         {term: 'Daily base', text: 'The 05:15 snapshot, which holds groups A to D whole. The 15-minute snapshots after it carry only the transcripts changed since.'},
         {term: 'Thinning', also: ['thinned'], text: 'How the backup drops old snapshots, so that recent history is dense and old history sparse: it keeps 8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly and 12 monthly (`ladder` in `config/backup.json`).'},
         {term: 'Shrink alarm', text: 'The backup\'s latch when something it copies suddenly shrinks by over 30 % or disappears: all thinning stops, so a deletion never rotates the good copies out. Cleared with `oc.sh backup ack`.'},

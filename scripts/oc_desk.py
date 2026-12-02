@@ -11,7 +11,7 @@ import argparse
 import asyncio
 import contextlib
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import json
@@ -398,9 +398,21 @@ def ruling_files(cfg):
     return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
 
 
-def read_rulings(cfg):
-    return [(path, formats.parse_ruling_file(git(cfg["nexus_data"], "show", "HEAD:" + path)))
-            for path in ruling_files(cfg)]
+def read_rulings(cfg, *, errors=None, since_day=None):
+    """Every committed ruling at HEAD as (path, ruling). since_day ("YYYYMMDD") skips the day folders before it.
+    With errors (a list), a file that does not read is recorded there as {path, error} and skipped, never raised."""
+    rulings = []
+    for path in ruling_files(cfg):
+        day = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
+        if since_day and day and "".join(day.groups()) < since_day:
+            continue
+        try:
+            rulings.append((path, formats.parse_ruling_file(git(cfg["nexus_data"], "show", "HEAD:" + path))))
+        except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
+            if errors is None:
+                raise
+            errors.append({"path": path, "error": str(error)})
+    return rulings
 
 
 def sync_receipts(cfg, path, run, *, writer=None):
@@ -458,12 +470,26 @@ def cmd_cards(args, cfg):
     return 0
 
 
-def cmd_settled(args, cfg):
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)([hdw])", args.since)
+def since_cutoff(since, *, everything=False):
+    """--since as an epoch-millisecond cutoff: a duration such as 24h, 7d or 1w; with everything, 0 or all is None."""
+    if everything and since in ("0", "all"):
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([hdw])", since)
     if not match:
-        raise ValueError("--since must be a duration such as 24h, 7d or 1w")
-    age = float(match[1]) * {"h": 3600, "d": 86400, "w": 604800}[match[2]]
-    cutoff = time.time() * 1000 - age * 1000
+        raise ValueError("--since must be a duration such as 24h, 7d or 1w" + (", or 0 for everything" if everything else ""))
+    return time.time() * 1000 - float(match[1]) * {"h": 3600, "d": 86400, "w": 604800}[match[2]] * 1000
+
+
+def written_ms(ruling):
+    """When the Desk wrote the ruling, in epoch milliseconds; None when its record carries no readable time."""
+    try:
+        return records.millis(ruling["written"]["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def cmd_settled(args, cfg):
+    cutoff = since_cutoff(args.since)
     rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in ("settled", "going-ahead")
                and r["state"] != "wiped" and records.millis(r["written"]["at"]) >= cutoff]
     if args.json:
@@ -476,6 +502,36 @@ def cmd_settled(args, cfg):
             lines.append(f"{r['id']} · {r['item'].get('program')} · {r['question']} · {r['outcome']} · {words}\n"
                          f"overrule: oc.sh desk overrule {r['id']}")
         print("\n".join(lines) or "No proxy rulings in this window.")
+    return 0
+
+
+# @beacon[
+#   id=opc-memory@desk_history,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Read-only `desk history [--since 24h|7d|0] [--json]`: every ruling of every outcome and state through read_rulings (day folders before the window skipped; a file that does not read is listed as unreadable, never fatal) whose written.at falls in the window, newest first. --json is {schemaVersion 1, since, count, rulings (each record as parsed), unreadable}; the Manager App's ⚖️ Desk decisions reads it through desk_history.py.,
+# ]
+def cmd_history(args, cfg):
+    cutoff = since_cutoff(args.since, everything=True)
+    since_day = None if cutoff is None else (
+        datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
+    unreadable = []
+    rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day)
+               if cutoff is None or (written_ms(r) or 0) >= cutoff]
+    rulings.sort(key=lambda r: (written_ms(r) or 0, str(r.get("id") or "")), reverse=True)
+    if args.json:
+        emit({"schemaVersion": 1, "since": args.since, "count": len(rulings), "rulings": rulings,
+              "unreadable": unreadable}, args)
+        return 0
+    lines = []
+    for r in rulings:
+        item = r.get("item") or {}
+        lines.append(f"{r.get('id')} · {r.get('outcome')} · {r.get('state')} · {item.get('program') or 'none'} · "
+                     f"{r.get('question') or r.get('title') or ''}")
+        if r.get("outcome") != "returned" and r.get("state") not in ("overruled", "wiped"):
+            lines.append(f"  overrule: oc.sh desk overrule {r.get('id')}")
+    lines += [f"unreadable: {e['path']}: {e['error']}" for e in unreadable]
+    print("\n".join(lines) or "No Desk rulings in this window.")
     return 0
 
 
@@ -734,6 +790,8 @@ def build_parser():
     cards.add_argument("--open", action="store_true")
     settled = commands.add_parser("settled")
     settled.add_argument("--since", default="24h")
+    history = commands.add_parser("history")
+    history.add_argument("--since", default="24h", help="a duration such as 1h, 24h or 7d; 0 for every ruling")
     mode = commands.add_parser("mode")
     mode.add_argument("program", nargs="?")
     mode.add_argument("--show", action="store_true")
@@ -761,7 +819,7 @@ def main(argv=None):
         cfg = config.load()
         # Read-only commands and explicit dry runs remain read-only. A subsequent
         # writing command repairs a run interrupted during its finish sync.
-        if args.command not in ("status", "cards", "settled") and not getattr(args, "dry_run", False) and not (
+        if args.command not in ("status", "cards", "settled", "history") and not getattr(args, "dry_run", False) and not (
                 args.command == "mode" and args.show):
             if seats.caller_category() in ("desk", "manager", "terminal"):
                 for path in (Path(cfg["state_dir"]) / "desk/runs").glob("DK-*/run.json"):
@@ -769,7 +827,8 @@ def main(argv=None):
                     if run["state"] == "finished" and not run.get("receipts_synced"):
                         sync_receipts(cfg, path.parent, run)
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
-              "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "mode": cmd_mode}.get(
+              "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
+              "mode": cmd_mode}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
     except (ValueError, KeyError, TypeError, yaml.YAMLError, FileNotFoundError) as error:

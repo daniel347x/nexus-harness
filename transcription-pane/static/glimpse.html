@@ -26,7 +26,9 @@
   <link rel="stylesheet" href="/nexus-md/photoswipe/photoswipe.css" onerror="glimpseLightboxFailed(this)">
   <link rel="stylesheet" href="/nexus-md/glimpse-lightbox.css" onerror="glimpseLightboxFailed(this)">
   <link rel="stylesheet" href="/note-editor.css">
+  <link rel="stylesheet" href="/boom-question.css">
   <link rel="stylesheet" href="/boom.css">
+  <link rel="stylesheet" href="/desk-history.css">
   <link rel="stylesheet" href="/glimpse.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
@@ -48,7 +50,7 @@
         <button id="g-roots-open" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="g-roots-panel" aria-label="Recent roots"><span class="g-roots-icon" aria-hidden="true">🕘</span><span id="g-roots-count"></span></button>
         <button id="g-saved-open" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="g-roots-panel" aria-label="Saved views" title="Saved views: the views you kept with ★" hidden><span class="g-roots-icon" aria-hidden="true">★</span></button>
         <!-- ⋯ View's menu (glimpse.js toggleMenu): every other control, one tap away in every mode. -->
-        <button id="g-menu-open" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="g-menu" aria-label="More: Recent roots, Saved views, Boom, Docks, slice groups, paste a handle or spec, where it lives, Find, Source, Copy MD, Refresh, Options" title="More: 🕘 Recent roots · ★ Saved views · 💥 Boom · ⚓ Docks · Slice groups · Paste a handle or spec · where it lives · Find · Source · Copy MD · Refresh · Options"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+        <button id="g-menu-open" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="g-menu" aria-label="More: Recent roots, Saved views, Boom, Desk decisions, Docks, slice groups, paste a handle or spec, where it lives, Find, Source, Copy MD, Refresh, Options" title="More: 🕘 Recent roots · ★ Saved views · 💥 Boom · ⚖️ Desk decisions · ⚓ Docks · Slice groups · Paste a handle or spec · where it lives · Find · Source · Copy MD · Refresh · Options"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
         <!-- Maximize (glimpse.js toggleMaximized): the document fills View (on the phone the screen above the text box) and
              only this row stays; the same button, in the same place, brings everything back. -->
         <button id="g-max" type="button" aria-pressed="false" aria-label="Maximize: only this row and the document" title="Maximize: only this row and the document (the same button brings everything back)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -126,7 +128,7 @@
       </div>
     </section>
     <!-- ⋯ View's menu, dropped from its button on the header row, in two parts: where to go (Recent roots, Saved views, Boom,
-         Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find, Source, Copy MD, Refresh, Options).
+         Desk decisions, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find, Source, Copy MD, Refresh, Options).
          Every item opens its own sheet or panel, never a fold inside a fold; Source closes it to show the document, Copy MD
          keeps it open to show its receipt. A tap outside, Escape or ⋯ again closes it. Items keep their whole wrapped
          height; a menu taller than the frame scrolls inside itself. -->
@@ -135,6 +137,7 @@
         <button id="g-menu-roots" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🕘</span><span class="g-menu-label">Recent roots</span><small>opened lately, on the phone and the desktop</small></button>
         <button id="g-menu-saved" type="button" role="menuitem" hidden><span class="g-menu-icon" aria-hidden="true">★</span><span class="g-menu-label">Saved views</span><small>the views you kept with ★</small></button>
         <button id="g-menu-boom" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">💥</span><span class="g-menu-label">Boom</span><small>what is running and what waits on you</small></button>
+        <button id="g-menu-desk" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⚖️</span><span class="g-menu-label">Desk decisions</span><small>every ruling the Desk made for you, and what each rests on</small></button>
         <button id="g-menu-docks" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⚓</span><span class="g-menu-label">Docks</span><small>your favorite Docks, or every Dock</small></button>
         <button id="g-menu-groups" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🧩</span><span class="g-menu-label">Slice groups</span><small>every slice group, in its sections</small></button>
         <button id="g-menu-paste" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">📋</span><span class="g-menu-label">Paste a handle or spec…</span><small>a node, subtree, Dock, parcel or estate</small></button>
@@ -227,6 +230,13 @@
     <section id="g-boom" class="g-sheet g-sheet-full" role="dialog" aria-modal="true" aria-label="Boom: what is running and what waits on you" hidden>
       <div class="g-sheet-panel"><div id="g-boom-host"></div></div>
     </section>
+    <!-- ⚖️ The Desk's decisions (⋯ → Desk decisions), over the whole frame: every ruling the Desk wrote, newest first, with
+         its filters and the level of what each rests on. desk-history.js owns what it shows; this sheet only hosts it (it
+         keeps its filters and readings while closed), and a handle opened from it is a fresh root here (glimpse.js).
+         Read-only: nothing in it changes a ruling. -->
+    <section id="g-desk" class="g-sheet g-sheet-full" role="dialog" aria-modal="true" aria-label="The Desk's decisions: every ruling, newest first" hidden>
+      <div class="g-sheet-panel"><div id="g-desk-host"></div></div>
+    </section>
     <!-- Where the node on screen lives: the daemon's node.ancestors chain (H1 = root, ⚓ ⭐ Ⓛ 🗺️ 📄), by the shared renderer.
          A handle in it opens in View (and closes this). -->
     <section id="g-anc" class="g-sheet" role="dialog" aria-modal="true" aria-labelledby="g-anc-title" hidden>
@@ -259,6 +269,17 @@
   <script src="/view-pickers.js"></script>
   <!-- 💥 Boom's component (opcBoom), mounted into the Boom sheet the first time it opens. -->
   <script src="/boom.js"></script>
+  <!-- ⚖️ The Desk's decisions (opcDeskHistory), mounted into its sheet the first time it opens. -->
+  <script src="/desk-history.js"></script>
+  <!-- Standalone View can host the same question box; framed View opens the outer App's instance. -->
+  <script src="/refine-defaults.js"></script>
+  <script src="/refine-core.js"></script>
+  <script src="/refine-settings.js"></script>
+  <script src="/context-service.js"></script>
+  <script src="/edit-records.js"></script>
+  <script src="/note-editor.js"></script>
+  <script src="/dictation.js"></script>
+  <script src="/boom-question.js"></script>
   <script src="/glimpse.js" onerror="const a=document.getElementById('g-assets');a.hidden=false;a.textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>
   <script src="/handle-links.js"></script>
 </body>

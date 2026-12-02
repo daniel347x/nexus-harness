@@ -369,10 +369,10 @@
     const ibTable=await (await fetch(new URL('../../config/delivery.toml',location.href))).text();
     const ibList=(row,key)=>JSON.parse((row.match(new RegExp('^'+key+' = (\\[.*\\])$','m'))||[,'[]'])[1]);
     const ibAtOnce=ibTable.split(/^\[\[row\]\]$/m).slice(1).filter(r=>/^class = "at once"$/m.test(r)).map(r=>[ibList(r,'kinds'),ibList(r,'senders'),ibList(r,'programs')].map(l=>l.join('+')).join('/')).join(' | ');
-    check('inbox: the delivery table read now has the 15-minute window and exactly the at-once rows the Help names (a program waited on or critical: its finish, HALT, question, death or error stop, and a message the inbox holds from it; a message for Dan or an RTM halt; the allocator\'s money and runaway notices; the tripwire; hold --urgent) ('+ibAtOnce+')',
+    check('inbox: the delivery table read now has the 15-minute window and exactly the at-once rows the Help names (a program waited on or critical: its finish, HALT, question, death or error stop, and a message the inbox holds from it; a message for Dan or an RTM halt; the allocator\'s money and runaway notices; the tripwire; the engine check; hold --urgent) ('+ibAtOnce+')',
       /^window = "15m"/m.test(ibTable)&&
-      ibAtOnce==='socket.landed+seat.halted+seat.gone+seat.failed//waited on+critical | for-dan+rtm-halt// | money+runaway/Seat allocator/ | notice/Sentinel tripwire/ | hold//waited on+critical | urgent//');
-    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question, death or error stop; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire), each by its route, nothing else; unsure means hold; what it never does',
+      ibAtOnce==='socket.landed+seat.halted+seat.gone+seat.failed//waited on+critical | for-dan+rtm-halt// | money+runaway/Seat allocator/ | notice/Sentinel tripwire/ | notice/Engine check/ | hold//waited on+critical | urgent//');
+    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question, death or error stop; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check), each by its route, nothing else; unsure means hold; what it never does',
       has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/decides only what its \[\[halt bar\]\] clearly answers/,/holds everything in doubt for the primary/,/Holding is the default/)&&
       entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
       icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
@@ -380,12 +380,13 @@
       icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text "…" --recommends "…"'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text "…"'&&
       has(ient('ib-s-urgent'),/A finish, HALT, question, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
         /addressed to you \(it opens `MESSAGE FOR DAN` or `For Dan`\)/,/`RTM question · halt`/,/money warnings \(paid overage possible, a banked click needed, spend near a limit you set\)/,
-        /runaway spike/,/the tripwire/,/straight to the primary from their sender, whoever is on duty/,/goes at once by `hold` itself, `--urgent` or not/,
+        /runaway spike/,/the tripwire; the engine check\./,/straight to the primary from their sender, whoever is on duty/,/goes at once by `hold` itself, `--urgent` or not/,
+        /The engine check/,/`oc-engine-check\.timer`/,
         /Those and nothing else/,/a message no row names goes in the batch/,/`oc\.sh standing delivery`/)&&!/wall|Those three/.test(ient('ib-s-urgent'))&&
       has(inbox.glance.why[2],/Urgent things skip the wait/,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/a message for you or an RTM halt/,
-        /the allocator's money warnings and runaway spike/,/the tripwire/,/Nothing else/)&&
+        /the allocator's money warnings and runaway spike/,/the tripwire; the engine check\./,/Nothing else/)&&
       has(terms.get('urgent').text,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/`RTM question · halt`/,/money warnings and runaway spike/,
-        /the tripwire/,/`config\/delivery\.toml`/,/No other exceptions/)&&
+        /the tripwire; the engine check\./,/`config\/delivery\.toml`/,/No other exceptions/)&&
       /Its money warnings and its runaway spike go straight to the primary/.test(ient('ib-r-allocator'))&&
       has(itable('ib-how').rows.map(r=>r.join(' ')).join('\n'),/Whether a message goes at once \*\*Code\*\*: the delivery table `config\/delivery\.toml`/,/goes straight to the primary\./)&&
       /a wrong hold costs one line in a batch; a wrong settle loses a question/.test(ient('ib-s-done'))&&
@@ -713,14 +714,14 @@
       has(JSON.stringify(abSec('ab-timers').items.filter(i=>i.note)),/19:00 UTC all year: 14:00 in New York in winter, 15:00 in summer/,/The archive does not catch up/,/\[ap:MESGYS\]/,/Installing the daily archive is switching it on/,/a reading, not an instruction/)&&
       /^Persistent=false$/m.test(abTimers[6])&&abTimers.slice(0,6).every(t=>/^Persistent=true$/m.test(t))&&
       abMarks('Today','ab-timers').length===0&&abGuardConf.mode==='enforce');
-    check('archiving: file backups: the complete list, groups A to K exactly as config/backup.json has them, every source of group A named; where it goes and how long it is kept, each number the config\'s own (the ladder, at most 4 removals a run, when status turns red, the shrink alarm\'s 30 %, Git\'s 14 daily and 4 weekly); Git as standard fare with the one thing that is yours marked: files that Git ignores, repository by repository; restoring into a side folder; the status command, the weekly verify, the shrink alarm',
+    check('archiving: file backups: the complete list, groups A to L exactly as config/backup.json has them, every source of group A named; where it goes and how long it is kept, each number the config\'s own (the ladder, at most 4 removals a run, when status turns red, the shrink alarm\'s 30 %, Git\'s 14 daily and 4 weekly); Git as standard fare with the one thing that is yours marked: files that Git ignores, repository by repository; restoring into a side folder; the status command, the weekly verify, the shrink alarm',
       has(abSec('ab-files').lead.join(' '),/`oc\.sh backup`/,/a different physical disk/,/at most 15 minutes of most things/)&&abSec('ab-files').cards.map(c=>c.cat).join()==='ab-copy,ab-copy,ab-yours'&&
       /Files that Git ignores/.test(abSec('ab-files').cards[2].lines.join(' '))&&/Files that Git ignores/.test(abTab.glance.rows[2].cells[2])&&
       (()=>{const t=abTables('ab-files')[0],a=t&&t.rows[0][1];return !!t&&t.columns.join('|')==='Group|What is copied|From|How often'&&t.rows.every(r=>r.length===4&&r.every(Boolean))&&
-        t.rows.map(r=>r[0].replace(/\*/g,'')).join('')===Object.keys(abConf.groups).join('')&&Object.keys(abConf.groups).join('')==='ABCDEFGHIJK'&&
+        t.rows.map(r=>r[0].replace(/\*/g,'')).join('')===Object.keys(abConf.groups).join('')&&Object.keys(abConf.groups).join('')==='ABCDEFGHIJKL'&&
         abConf.groups.A.sources.filter(s=>!s.startsWith('.local/state/')).every(s=>a.includes(s))&&/state folders under `~\/\.local\/state`/.test(a)&&
-        ['15m','15m','15m','15m','6h','6h','1h','daily','daily','daily','daily'].join()===Object.values(abConf.groups).map(g=>g.tiers[0]).join()&&
-        [0,1,2,3].every(i=>/^Every 15 minutes/.test(t.rows[i][3]))&&[4,5].every(i=>t.rows[i][3]==='Every 6 hours')&&t.rows[6][3]==='Every hour'&&[7,8,9,10].every(i=>/^Every day/.test(t.rows[i][3]));})()&&
+        ['15m','15m','15m','15m','6h','6h','1h','daily','daily','daily','daily','daily'].join()===Object.values(abConf.groups).map(g=>g.tiers[0]).join()&&
+        [0,1,2,3].every(i=>/^Every 15 minutes/.test(t.rows[i][3]))&&[4,5].every(i=>t.rows[i][3]==='Every 6 hours')&&t.rows[6][3]==='Every hour'&&[7,8,9,10,11].every(i=>/^Every day/.test(t.rows[i][3]));})()&&
       has(JSON.stringify(abSec('ab-files').items.filter(i=>i.note&&!i.mark)),/Deliberately not copied/,/never copied as a raw file/,/`groups` in `config\/backup\.json`/)&&
       abIds('ab-files')==='ab-f-snapshots ab-f-library ab-f-git ab-f-ignored ab-f-restore ab-f-status ab-f-verify ab-f-alarm'&&
       (()=>{const L=abConf.ladder,S=abConf.stale_minutes,K=abConf.groups.K;return [L['15m'],L.hourly,L['6h'],L.daily,L.weekly,L.monthly].join()==='8,12,8,14,8,12'&&

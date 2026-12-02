@@ -1,0 +1,240 @@
+<!doctype html><meta charset="utf-8"><title>⚖️ The Desk's decisions: actual desk-history.js in a plain host and in View's actual sheet (phone 390/375, desktop), inert transport</title>
+<!-- conversation-selection.js: not loaded here (this frame mounts desk-history.js only) -->
+<style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="plain" title="A plain host: desk-history.js alone" style="width:390px;height:720px"></iframe>
+<iframe id="m-glimpse-frame" title="View as /m frames it" style="width:390px;height:720px"></iframe>
+<iframe id="desktop-view-frame" title="View as the desktop pane frames it" style="width:1100px;height:760px"></iframe>
+<pre id="results">running…</pre>
+<script>
+// desk-history.js is loaded as it is served (transcription-pane/static): alone in a plain page (an injected transport,
+// opener, clock and storage; no View, history, handle links or Markdown renderer), and inside the actual View page
+// (static/glimpse.html with its actual scripts and styles) in /m's frame and the desktop pane's frame, where View's own
+// ⋯, sheet and opener drive it. Only fetch is replaced in View (an inert transport: every /api/desk/history request is
+// recorded and held until this page answers it from fixtures/desk/history.json, cut to the window as the CLI cuts it).
+// No real CLI, child, nexus-data, Workflowy or model.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;},must=(name,ok)=>{if(!check(name,ok))throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const F=await (await fetch('fixtures/desk/history.json')).json();
+  const NOW=1800000000000,SPAN={'1h':3600e3,'6h':6*3600e3,'24h':86400e3,'7d':7*86400e3,all:Infinity};
+  const payload=(since,change={})=>({...JSON.parse(JSON.stringify(F)),since,rulings:F.rulings.filter(r=>SPAN[since]===Infinity||Date.parse(r.written.at)>=NOW-SPAN[since]),servedAt:NOW,...change});
+  const fx=window.deskFixture={asked:[],replies:[],errors:[],renders:[],position:[],reveal:[],showTurn:[]};
+  fx.reply=url=>new Promise(resolve=>{fx.asked.push(url);fx.replies.push(resolve);});
+  const answerView=async(status,data,i=fx.replies.length-1)=>{fx.replies[i]({status,data});await sleep(30);};
+  window.opcProgramPosition=h=>{fx.position.push(h);return null;};
+  window.opcRevealSession=(...a)=>{fx.reveal.push(a);return false;};
+  window.opcShowTurn=t=>{fx.showTurn.push(t);return Promise.resolve(false);};
+  window.opcViewMaximized=()=>{};window.opcViewImmersive=()=>{};
+  window.opcGlare=Object.freeze({on:()=>false});
+  const S='/transcription-pane/static/';
+  const rect=n=>n.getBoundingClientRect();
+  const part=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+': '+e.message,passed:false});}};
+
+  let pw=null;
+  await part('plain host',async()=>{
+    const frame=document.getElementById('plain');
+    await new Promise(r=>{frame.onload=r;frame.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="'+S+'desk-history.css">'+
+      '<body style="margin:0;background:#151922;color:#e4e8ef;font:16px system-ui"><div id="host" style="height:700px;padding:6px;box-sizing:border-box"></div><script src="'+S+'desk-history.js"><\/script>';});
+    pw=frame.contentWindow;const pd=pw.document,P=sel=>pd.querySelector(sel),PA=sel=>[...pd.querySelectorAll(sel)];
+    await until(()=>pw.opcDeskHistory,'desk-history.js in the plain host');
+    must('the plain host has desk-history.js alone: no View, history, handle links or Markdown renderer',!!pw.opcDeskHistory.mount&&!pw.opcGlimpseView&&!pw.opcViewHistory&&!pw.opcHandleLinks&&!pw.opcMessageMarkdown);
+    const pend=[],opened=[],closed=[],mem=new Map(),storage={getItem:k=>mem.get(k)??null,setItem:(k,v)=>mem.set(k,v)};
+    const mountIt=()=>pw.opcDeskHistory.mount(pd.getElementById('host'),{transport:body=>new Promise(resolve=>pend.push({body,resolve})),
+      open:(h,info)=>opened.push([h,info]),close:()=>closed.push(true),clock:()=>NOW,storage});
+    let desk=mountIt();
+    const answer=async(i,status,data)=>{pend[i].resolve({status,data});await sleep(20);};
+    const cards=()=>PA('.desk-card'),cardOf=id=>cards().find(c=>c.dataset.id===id),ids=()=>cards().map(c=>c.dataset.id);
+    check('mounted, nothing asked until shown',pend.length===0&&!!P('.desk .desk-filters')&&!!P('.desk .desk-scroll'));
+    desk.show().catch(e=>fx.errors.push('plain show: '+(e&&e.stack||e)));await sleep(0);
+    check('shown: one request, the day window, no refresh ['+JSON.stringify(pend[0]?.body)+']',pend.length===1&&same(pend[0].body,{since:'24h',refresh:false})&&P('.desk-snap').textContent==='Reading…');
+    await answer(0,200,payload('24h'));
+    check('the day: five rulings, newest first, every outcome and state ('+ids().join(', ')+')',same(ids(),['DR-20270115-004','DR-20270115-003','DR-20270115-002','DR-20270115-001','DR-20270114-005'])&&
+      P('.desk-count').textContent==='5 decisions'&&/^Read .+ · just now$/.test(P('.desk-snap').textContent));
+    const settled=cardOf('DR-20270115-004'),rests=settled.querySelector('.desk-rests');
+    check('a settled card at a glance: outcome, id, age, title, program, sender, question, ruling, times ['+settled.querySelector('.desk-times').textContent+']',
+      settled.querySelector('.desk-outcome').textContent==='Settled'&&settled.querySelector('.desk-id').textContent==='DR-20270115-004'&&settled.querySelector('.desk-age').textContent==='30 min ago'&&
+      settled.querySelector('.desk-card-title').textContent==='Keep the leg on Sol, no Claude implementer'&&settled.querySelector('.desk-program').textContent==='📄 [ap:ABC123]'&&
+      /from Conductor -001 of \[ap:ABC123\]/.test(settled.querySelector('.desk-card-meta').textContent)&&/^Asked: May the rebuild leg/.test(settled.querySelector('.desk-question').textContent)&&
+      /keep the rebuild on the program's implementer seat/.test(settled.querySelector('.desk-ruling').textContent)&&
+      /^asked .+ · ruled .+ · sent .+ \(delivered\) → \[ap:ABC123\]$/.test(settled.querySelector('.desk-times').textContent));
+    check('its levels: the L5 stamp, then rests on L1 Dan\'s own words ×3 and two facts, the bar met ['+rests.textContent+']',
+      rests.querySelector('.desk-stamp').textContent==='L5 · a proxy ruling · Not Dan'&&same([...rests.querySelectorAll('.desk-level')].map(n=>n.textContent),['L1 · Dan\'s own words ×3','fact ×2'])&&
+      rests.querySelector('.desk-bar').textContent==='bar L1+L2 · met ✓'&&rests.dataset.kind==='dan'&&!rests.querySelector('.desk-warn-chip'));
+    const l1=rests.querySelector('[data-level="1"]'),fact=rests.querySelector('[data-level="fact"]');
+    check('L1 stands out: its own colour and weight, unlike a fact ('+pw.getComputedStyle(l1).color+' / '+pw.getComputedStyle(fact).color+')',pw.getComputedStyle(l1).color!==pw.getComputedStyle(fact).color&&
+      Number(pw.getComputedStyle(l1).fontWeight)>Number(pw.getComputedStyle(fact).fontWeight));
+    check('its overrule command, whole, with Copy',settled.querySelector('.desk-command').textContent==='oc.sh desk overrule DR-20270115-004'&&settled.querySelector('.desk-copy').textContent==='Copy');
+    const none=cardOf('DR-20270115-001');
+    check('a ruling with no level data shows nothing level-related: no stamp, no badges, no bar',!none.querySelector('.desk-rests')&&!none.querySelector('.desk-level')&&!none.querySelector('.desk-stamp')&&
+      none.querySelector('.desk-times').textContent.endsWith('not sent'));
+    const over=cardOf('DR-20270114-005');
+    check('an overruled going-ahead: its state, its fate with the note, no overrule command; it rests on a claim only, and says none is Dan\'s own words ['+over.querySelector('.desk-rests').textContent+']',
+      over.querySelector('.desk-state').textContent==='overruled'&&/^Overruled · .+ · Dan chose otherwise\.$/.test(over.querySelector('.desk-fate').textContent)&&!over.querySelector('.desk-overrule')&&
+      same([...over.querySelectorAll('.desk-rests .desk-level')].map(n=>n.textContent),['L4 · claims ×1'])&&over.querySelector('.desk-rests .desk-warn-chip').textContent==='none of Dan\'s own words');
+    const card=cardOf('DR-20270115-002');
+    check('a card for Dan, answered: its recommendation, not sent, rests on L1 and L2',card.querySelector('.desk-outcome').textContent==='Card for Dan'&&card.querySelector('.desk-state').textContent==='answered'&&
+      /^Recommended: Wait for the fix/.test(card.querySelector('.desk-recommend').textContent)&&/not sent: a card for Dan$/.test(card.querySelector('.desk-times').textContent)&&
+      same([...card.querySelectorAll('.desk-rests .desk-level')].map(n=>n.textContent),['L1 · Dan\'s own words ×1','L2 · the Manager\'s Anchor Points ×1']));
+    // ---- the evidence fold: a badge per quotation
+    settled.querySelector('.desk-fold > summary').click();await sleep(10);
+    const notes=[...settled.querySelectorAll('.desk-note')];
+    check('the fold: waiting, the gate, then seven notes; each quotation with its L1 badge, verified and when said ('+settled.querySelector('.desk-fold-head').textContent+')',
+      settled.querySelector('.desk-fold').open&&notes.length===7&&settled.querySelector('.desk-fold-head').textContent==='Evidence and gate · 7 notes (4 quoted)'&&
+      /^Gate: hard to reverse no/.test(settled.querySelectorAll('.desk-line')[1]?.textContent||'')&&
+      notes[1].querySelector('.desk-level').textContent==='L1 · Dan\'s own words'&&notes[1].querySelector('.desk-ok').textContent==='✓ verified'&&/^said .+ ago$/.test(notes[1].querySelector('.desk-said').textContent)&&
+      notes[1].querySelector('.desk-quote').textContent==='“Claude sits only at the two ends of a relay series”'&&notes[1].querySelector('.desk-bearing')&&
+      !notes[4].querySelector('.desk-ok')&&!notes[4].querySelector('.desk-bearing')&&notes[0].querySelector('.desk-basis').textContent==='fact'&&!notes[0].querySelector('.desk-level')&&
+      notes[6].querySelector('.desk-basis').textContent==='inferred');
+    card.querySelector('.desk-fold > summary').click();await sleep(10);
+    check('a climbed quotation names both levels: L3 → L1',[...card.querySelectorAll('.desk-note .desk-level')].map(n=>n.textContent).includes('L3 → L1 · Dan\'s own words'));
+    over.querySelector('.desk-fold > summary').click();await sleep(10);
+    check('a stale claim says it is not current',over.querySelector('.desk-note .desk-warn-chip')?.textContent==='not current'&&over.querySelector('.desk-note .desk-level').textContent==='L4 · claims');
+    // ---- filters
+    const chip=o=>P('.desk-chip[data-outcome="'+o+'"]');
+    check('outcome chips with the day\'s counts; one with none is dimmed ('+PA('.desk-chip').map(c=>c.textContent).join(' ')+')',
+      same(PA('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Card for Dan1','Parked2','Returned0'])&&chip('returned').dataset.empty==='true');
+    chip('parked').click();await sleep(10);
+    check('Parked: two cards, "2 of 5", the chip pressed, nothing asked',same(ids(),['DR-20270115-003','DR-20270115-001'])&&P('.desk-count').textContent==='2 of 5 decisions'&&
+      chip('parked').getAttribute('aria-pressed')==='true'&&pend.length===1);
+    check('a filter change reuses the cards it keeps (the fold stays as it was)',cardOf('DR-20270115-003')&&cards().every(c=>c.isConnected));
+    chip('parked').click();await sleep(10);
+    check('again: every outcome; the cards are the same nodes, their folds still open',ids().length===5&&cardOf('DR-20270115-004')===settled&&settled.querySelector('.desk-fold').open);
+    P('.desk-more').click();await sleep(10);
+    const sel=n=>P('.desk-select[data-desk-filter="'+n+'"]');
+    check('More: state, program and evidence drop-downs and a words box; the program list counts each one ('+[...sel('program').options].map(o=>o.textContent).join(' | ')+')',
+      !P('.desk-extra').hidden&&same([...sel('program').options].map(o=>o.textContent),['Every program','[ap:ABC123] · 3','[ap:KAG001] · 2'])&&
+      same([...sel('evidence').options].map(o=>o.value),['any','l1','lower','none'])&&[...sel('state').options].map(o=>o.textContent).includes('Overruled · 1'));
+    sel('evidence').value='lower';sel('evidence').dispatchEvent(new pw.Event('change',{bubbles:true}));await sleep(10);
+    check('Evidence: quoted words below L1 only → the claim-based ruling alone; More says one is on',same(ids(),['DR-20270114-005'])&&P('.desk-more').textContent==='▴ More · 1 on'&&!P('.desk-link').hidden);
+    sel('evidence').value='none';sel('evidence').dispatchEvent(new pw.Event('change',{bubbles:true}));await sleep(10);
+    check('Evidence: no quoted words → the parked notice and the record with no data',same(ids(),['DR-20270115-003','DR-20270115-001']));
+    P('.desk-link').click();await sleep(10);
+    check('Clear filters: every ruling again, the window kept',ids().length===5&&sel('evidence').value==='any'&&P('.desk-seg-btn[aria-checked="true"]').dataset.since==='24h');
+    const box=P('.desk-search');box.focus();
+    for(const ch of 'cheap'){box.value+=ch;box.dispatchEvent(new pw.Event('input',{bubbles:true}));await sleep(5);}
+    check('words: typing narrows as it goes and the box keeps its focus and its words',same(ids(),['DR-20270114-005'])&&pd.activeElement===box&&box.value==='cheap'&&P('.desk-search')===box);
+    box.value='';box.dispatchEvent(new pw.Event('input',{bubbles:true}));await sleep(10);
+    // ---- windows
+    P('.desk-seg-btn[data-since="1h"]').click();await sleep(10);
+    check('Hour: shown at once from the day\'s reading, cut to the hour, and its own window asked',same(ids(),['DR-20270115-004'])&&/from the Day reading/.test(P('.desk-snap').textContent)&&
+      pend.length===2&&same(pend[1].body,{since:'1h',refresh:false}));
+    await answer(1,200,payload('1h',{readAt:NOW+1000}));
+    check('its own reading then takes over',same(ids(),['DR-20270115-004'])&&!/from the/.test(P('.desk-snap').textContent));
+    P('.desk-seg-btn[data-since="all"]').click();await sleep(10);
+    check('All: asked; nothing wider held, so Reading…',same(pend[2].body,{since:'all',refresh:false})&&/Reading…/.test(P('.desk-snap').textContent)&&!cards().length);
+    await answer(2,200,payload('all'));
+    check('All: seven, the wiped one dimmed, struck through and without its overrule command',ids().length===7&&cardOf('DR-20270101-001').dataset.state==='wiped'&&
+      Number(pw.getComputedStyle(cardOf('DR-20270101-001')).opacity)<1&&!cardOf('DR-20270101-001').querySelector('.desk-overrule')&&!cardOf('DR-20270112-001').querySelector('.desk-overrule'));
+    // ---- refresh, failure, links, copy, the filters kept
+    P('.desk-refresh').click();
+    check('↻: the window again with refresh',same(pend[3].body,{since:'all',refresh:true})&&P('.desk-refresh').dataset.busy==='true');
+    await answer(3,502,{schemaVersion:1,since:'all',ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});
+    check('a failed reading keeps the last good one and says so',/^⚠ No new reading: oc\.sh desk history --json gave no output \(exit 1\)\. Still showing the one from .+\.$/.test(P('.desk-error')?.textContent||'')&&ids().length===7);
+    cardOf('DR-20270115-004').querySelector('.desk-program').click();P('.desk-close').click();
+    check('📄 asks the host\'s opener for the program; Close asks the host to close; the component owns neither',same(opened,[['[ap:ABC123]',{from:'desk'}]])&&closed.length===1);
+    // The clipboard is stood in for (headless Chrome never answers the permission): the exact words, then the receipt.
+    const clip=[];Object.defineProperty(pw.navigator,'clipboard',{configurable:true,value:{writeText:t=>{clip.push(t);return Promise.resolve();}}});
+    cardOf('DR-20270115-004').querySelector('.desk-copy').click();await sleep(30);
+    check('Copy: the overrule command exactly, then its receipt on the button',same(clip,['oc.sh desk overrule DR-20270115-004'])&&
+      cardOf('DR-20270115-004').querySelector('.desk-copy').textContent==='✓ Copied'&&cardOf('DR-20270115-003').querySelector('.desk-copy').textContent==='Copy');
+    const doc=pd.documentElement;
+    check('nothing sideways at 390 px',doc.scrollWidth<=doc.clientWidth+1&&cards().every(c=>rect(c).right<=pw.innerWidth+0.5));
+    frame.style.width='375px';await sleep(60);
+    check('nothing sideways at 375 px; the window row fits one line',doc.scrollWidth<=doc.clientWidth+1&&PA('.desk-seg-btn').every(b=>Math.abs(rect(b).top-rect(PA('.desk-seg-btn')[0]).top)<1));
+    desk.hide();
+    desk=mountIt();
+    check('the filters are kept on this device: a new mount starts on All',P('.desk-seg-btn[aria-checked="true"]').dataset.since==='all');
+    desk.hide();
+  });
+
+  // ================================================================ View's actual page in /m's frame and the desktop's
+  let vw,vd,api,g,loadView,VD,VDA;
+  await part('View page',async()=>{
+    const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
+    check('View loads desk-history.css before glimpse.css and desk-history.js before glimpse.js, once each, after Boom\'s',(html.match(/\/desk-history\.js"/g)||[]).length===1&&
+      (html.match(/\/desk-history\.css"/g)||[]).length===1&&html.indexOf('/desk-history.css')<html.indexOf('/glimpse.css')&&html.indexOf('/desk-history.js')<html.indexOf('/glimpse.js')&&
+      html.indexOf('/boom.js')<html.indexOf('/desk-history.js'));
+    const mock=`
+      const fx=parent.deskFixture,realFetch=window.fetch.bind(window);
+      addEventListener('error',e=>fx.errors.push(String(e.message||'error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const mem=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return mem.size;},key:i=>[...mem.keys()][i]??null,
+        getItem:k=>mem.has(k)?mem.get(k):null,setItem:(k,v)=>mem.set(k,String(v)),removeItem:k=>mem.delete(k)}});
+      const json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      window.fetch=async(url,options={})=>{
+        const u=new URL(String(url),parent.location.href);
+        if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
+        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[],readAt:'2026-11-06T07:00:00Z'});
+        if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown='# Node '+JSON.stringify(body.value)+'\\n\\nA document.';
+          return json(200,{schemaVersion:1,markdown,bytes:markdown.length,renderedAt:'2026-11-06T07:00:00Z',request:body});}
+        if(u.pathname==='/api/view/roots')return json(404,{error:'not found'});
+        if(u.pathname==='/api/desk/history'){if((options.method||'GET')!=='GET')throw new Error('the Desk view only reads');const r=await fx.reply(u.pathname+u.search);return json(r.status,r.data);}
+        throw new Error('No real transport permitted: '+url);
+      };`;
+    const page=html.replace('<script>',()=>'<script>'+mock.replace(/<\/script/gi,'<\\/script')+'<\/script>\n  <script>')
+      // Keep every additive View loader on the fixture origin, including the shared question editor's dependencies.
+      .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,f)=>a+'="'+S+f+'"');
+    loadView=async frame=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;const w=frame.contentWindow;await until(()=>w.opcGlimpseView?.state,'View started');return w;};
+    vw=await loadView(document.getElementById('m-glimpse-frame'));vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);
+    VD=sel=>vd.querySelector('#g-desk '+sel);VDA=sel=>[...vd.querySelectorAll('#g-desk '+sel)];
+  });
+  await part('the Desk in View on the phone',async()=>{
+    must('View started in /m\'s frame',!!api);
+    await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await until(()=>!api.state.busy&&api.state.held,'a root rendered');
+    const before=JSON.stringify(api.history().state.entries);
+    g('menu-open').click();await sleep(10);
+    check('⋯ lists Desk decisions right after Boom and before Docks, labelled with what it is',g('menu-boom').nextElementSibling===g('menu-desk')&&g('menu-desk').nextElementSibling===g('menu-docks')&&
+      g('menu-desk').querySelector('.g-menu-label').textContent==='Desk decisions'&&/every ruling the Desk made for you/.test(g('menu-desk').querySelector('small').textContent)&&
+      g('menu-desk').getAttribute('role')==='menuitem'&&/Desk decisions/.test(g('menu-open').getAttribute('aria-label')));
+    g('menu-desk').querySelector('.g-menu-label').click();await sleep(20);
+    check('⋯ → Desk decisions: the menu closes; the full-frame sheet holds the component; one GET for the day',g('menu').hidden&&!g('desk').hidden&&!!VD('#g-desk-host > .desk')&&
+      same(fx.asked,['/api/desk/history?since=24h'])&&g('boom').hidden);
+    await answerView(200,payload('24h'));
+    const sheet=rect(g('desk'));
+    check('the sheet covers the frame, five cards, More folded on a phone, nothing sideways',VDA('.desk-card').length===5&&sheet.top<=1&&Math.abs(sheet.height-vw.innerHeight)<=1&&
+      VD('.desk-extra').hidden&&vd.documentElement.scrollWidth<=vd.documentElement.clientWidth+1&&VD('.desk').dataset.dense===undefined);
+    check('the ruling\'s text through the shared Markdown renderer, its handle a live link',!!VD('.desk-ruling')&&VD('.desk-ruling').dataset.rendering!=='text'&&/\[ap:DEC001\]/.test(VD('.desk-ruling').textContent));
+    vw.opcOpenInView('[ap:DEC001]',{node:VD('.desk-ruling')});await until(()=>fx.renders.length===2&&!api.state.busy,'the tapped handle rendered');
+    check('a handle in a ruling: the sheet closes and View roots there, "tapped in Desk decisions"; nothing else asked',g('desk').hidden&&same(fx.renders.at(-1).value,{node:'[ap:DEC001]'})&&
+      api.history().root().handle==='[ap:DEC001]'&&api.history().root().where==='Desk decisions'&&fx.showTurn.length===0&&fx.reveal.length===0&&fx.asked.length===1);
+    api.openDesk();await sleep(10);
+    check('opened again: its cards at once, the day asked again',!g('desk').hidden&&VDA('.desk-card').length===5&&fx.asked.at(-1)==='/api/desk/history?since=24h');
+    await answerView(200,payload('24h'));
+    const firstProgram=VDA('.desk-card')[0].querySelector('.desk-program');
+    must('the first card\'s program button ['+(firstProgram?.textContent)+'] renders before '+fx.renders.length,!!firstProgram);
+    firstProgram.click();await sleep(30);
+    try{await until(()=>fx.renders.length===3&&!api.state.busy,'the program rendered');}catch(e){throw new Error(e.message+' (renders '+JSON.stringify(fx.renders.map(r=>r.value))+', sheet hidden '+g('desk').hidden+')');}
+    check('📄 the program: the sheet closes, a fresh root at it (one entry), "tapped in Desk decisions"',g('desk').hidden&&api.history().root().handle==='[ap:ABC123]'&&
+      api.history().root().where==='Desk decisions'&&api.history().state.entries.length===1&&JSON.stringify(api.history().state.entries)!==before);
+    g('menu-open').click();g('menu-desk').click();await sleep(10);await answerView(200,payload('24h'));
+    vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('Escape closes it; the document under it is the same root',g('desk').hidden&&api.history().root().handle==='[ap:ABC123]');
+    const phoneFrame=document.getElementById('m-glimpse-frame');phoneFrame.style.height='360px';phoneFrame.style.width='375px';await sleep(60);
+    g('menu-open').click();await sleep(20);
+    const panel=g('menu').querySelector('.g-sheet-panel'),items=[...panel.children].filter(n=>n.getClientRects().length);
+    let overlaps=0;items.forEach((n,i)=>{if(items[i+1]&&rect(items[i+1]).top<rect(n).bottom-0.5)overlaps++;});
+    check('⋯ at 375×360 with the new item: none overlapping, the menu scrolls inside the frame',overlaps===0&&panel.scrollHeight>panel.clientHeight+1&&rect(panel).bottom<=vw.innerHeight+1);
+    api.toggleMenu(false);phoneFrame.style.height='720px';phoneFrame.style.width='390px';
+  });
+  await part('the Desk in View on the desktop',async()=>{
+    const dframe=document.getElementById('desktop-view-frame'),dw=await loadView(dframe),dd=dw.document,dapi=dw.opcGlimpseView,dg=id=>dd.getElementById('g-'+id);
+    const D=sel=>dd.querySelector('#g-desk '+sel),DA=sel=>[...dd.querySelectorAll('#g-desk '+sel)];
+    await dapi.openHandle('[ap:ROOT02]','node',{from:'outside'});await until(()=>!dapi.state.busy&&dapi.state.held,'desktop root');
+    dg('menu-open').click();dg('menu-desk').click();await sleep(10);await answerView(200,payload('24h'));
+    check('desktop: dense, More open, mouse-sized buttons (min '+dw.getComputedStyle(D('.desk-refresh')).minHeight+'), five cards ['+[dd.documentElement.dataset.viewEmbed,D('.desk')?.dataset.dense,D('.desk-extra')?.hidden,DA('.desk-card').length,fx.asked.slice(-2).join(' ')].join(' | ')+']',dd.documentElement.dataset.viewEmbed==='desktop'&&
+      D('.desk').dataset.dense==='true'&&!D('.desk-extra').hidden&&dw.getComputedStyle(D('.desk-refresh')).minHeight==='32px'&&DA('.desk-card').length===5);
+    check('desktop: the sheet as wide as its panel allows (980 px), nothing sideways',Math.round(rect(D('.desk')).width)<=980&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
+    dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('desktop Escape closes it; the same root under it',dg('desk').hidden&&dapi.history().root().handle==='[ap:ROOT02]');
+  });
+  {
+    const bad=fx.errors.filter(e=>!/resource error|^error$/.test(e));
+    check('no page error in any frame ['+bad.join('; ')+']',!bad.length);
+  }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

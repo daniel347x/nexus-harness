@@ -334,7 +334,7 @@
     check('maximized: ⋯ on the header row, just left of the restore button, a thumb\'s size',!gone('#g-menu-open')&&g('menu-open').getBoundingClientRect().height>=44&&
       g('menu-open').getBoundingClientRect().width>=44&&g('menu-open').getBoundingClientRect().right<=g('max').getBoundingClientRect().left+1);
     g('menu-open').click();await sleep(20);
-    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Boom','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find the conversation that wrote this','Find','Source','Copy MD','Refresh','Options…'];
+    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Boom','Desk decisions','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find the conversation that wrote this','Find','Source','Copy MD','Refresh','Options…'];
     check('⋯ drops its menu under the row, inside the frame: where to go, a line, then this view, in that order, every item a thumb\'s height ('+menuItems().map(label).join(', ')+')',!g('menu').hidden&&
       g('menu-open').getAttribute('aria-expanded')==='true'&&JSON.stringify(menuItems().map(label))===JSON.stringify(ORDER)&&!!api.nodeHandle()&&
       g('menu').querySelector('.g-menu-sep').previousElementSibling===g('menu-paste')&&!d.querySelector('#g-menu-controls')&&

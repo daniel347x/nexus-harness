@@ -22,7 +22,8 @@
   const env=(name,change={})=>({...JSON.parse(JSON.stringify(E[name])),...change,servedAt:NOW,cacheHit:false});
   // ---- View's /api/boom, held: each body recorded, each reply given when the test says
   const fx=window.boomFixture={asked:[],replies:[],errors:[],position:[],reveal:[],showTurn:[],max:[],immersive:[],renders:[]};
-  fx.reply=body=>new Promise(resolve=>{fx.asked.push(body);fx.replies.push(resolve);});
+  fx.reply=body=>body.mode==='questions'?Promise.resolve({status:200,data:{schemaVersion:1,status:'ok',questions:[]}}):
+    new Promise(resolve=>{fx.asked.push(body);fx.replies.push(resolve);});
   const answerView=async(status,data,i=fx.replies.length-1)=>{fx.replies[i]({status,data});await sleep(30);};
   // The page around View's frames (/m's and the desktop sidebar's role): spies showing Boom never reaches them.
   window.opcProgramPosition=h=>{fx.position.push(h);return null;};
@@ -47,7 +48,7 @@
     must('the plain host has boom.js alone: no View, history, handle links, Markdown renderer or GlimpseMd',!!pw.opcBoom.mount&&!pw.opcGlimpseView&&!pw.opcViewHistory&&
       !pw.opcHandleLinks&&!pw.opcMessageMarkdown&&!pw.GlimpseMd&&!pw.opcOpenInView);
     const pend=[],opened=[],closed=[];
-    const plain=pw.opcBoom.mount(pd.getElementById('host'),{transport:body=>new Promise(resolve=>pend.push({body,resolve})),
+    const plain=pw.opcBoom.mount(pd.getElementById('host'),{transport:body=>body.mode==='questions'?Promise.resolve({status:200,data:{schemaVersion:1,status:'ok',questions:[]}}):new Promise(resolve=>pend.push({body,resolve})),
       open:(h,info)=>opened.push([h,info]),close:()=>closed.push(true),clock:()=>NOW});
     const answer=async(i,status,data)=>{pend[i].resolve({status,data});await sleep(20);};
     const view=()=>P('.boom').dataset.boomView,shown=n=>n&&pw.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;
@@ -111,11 +112,13 @@
     check('A then B, A answering late: B stays on screen; A\'s newer answer waits in A\'s own place',P('.boom-dname').textContent.startsWith('Mutation Coherence')&&
       /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&!/Waiting for/.test(P('.boom-detail').textContent)&&plain.model.program('[ap:ABC123]').payload.asOf===1800000050000);
     P('.boom-detail .boom-refresh').click();
+    P('[data-boom-act="fetch-program"]').click();
     check('↻ on a program: refresh true',same(pend[4].body,{schemaVersion:1,mode:'program',handle:'[ap:RUN001]',refresh:true})&&P('.boom-detail .boom-refresh').dataset.busy==='true');
     await answer(4,502,{schemaVersion:1,mode:'program',status:'error',error:'oc.sh view --json gave no output (exit 2): boom',servedAt:NOW,cacheHit:false});
     check('a failed refresh keeps the last good snapshot and its clocks, and says so',/^⚠ No new snapshot: oc\.sh view --json gave no output \(exit 2\): boom\. Still showing the one from .+ \(1 min ago\)\.$/.test(P('.boom-detail .boom-error')?.textContent||'')&&
       /Dispatching unit 7\./.test(P('.boom-detail').textContent)&&/Summary skipped\./.test(P('.boom-detail').textContent));
-    P('.boom-detail .boom-refresh').click();P('.boom-detail .boom-refresh').click();
+    P('.boom-detail .boom-refresh').click();P('[data-boom-act="fetch-program"]').click();
+    P('.boom-detail .boom-refresh').click();P('[data-boom-act="fetch-program"]').click();
     await answer(6,200,env('programOther',{asOf:1800000040000}));await answer(5,200,env('programOther',{asOf:1800000020000}));
     check('two refreshes answered out of order: the newer snapshot stays (20 s old: just now), the error cleared',plain.model.program('[ap:RUN001]').payload.asOf===1800000040000&&
       /^Snapshot .+ · just now$/.test(P('.boom-detail .boom-snap').textContent)&&!P('.boom-detail .boom-error'));
@@ -167,7 +170,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     page=html.replace('<script>',()=>'<script>'+mock.replace(/<\/script/gi,'<\\/script')+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="'+S+f+'"');
+      .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,f)=>a+'="'+S+f+'"');
     loadView=async frame=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;const w=frame.contentWindow;await until(()=>w.opcGlimpseView?.state,'View started');return w;};
     phoneFrame=document.getElementById('m-glimpse-frame');vw=await loadView(phoneFrame);vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);
     vshown=n=>n&&vw.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;VB=sel=>vd.querySelector('#g-boom '+sel);VBA=sel=>[...vd.querySelectorAll('#g-boom '+sel)];
@@ -190,7 +193,8 @@
     await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await until(()=>!api.state.busy&&api.state.held,'a root rendered');
     const before=JSON.stringify(api.history().state.entries);
     g('menu-open').click();await sleep(10);
-    check('⋯ lists Boom right after Saved views and before Docks, labelled with what it is',g('menu-saved').nextElementSibling===g('menu-boom')&&g('menu-boom').nextElementSibling===g('menu-docks')&&
+    check('⋯ lists Boom right after Saved views and before Desk decisions and Docks, labelled with what it is',g('menu-saved').nextElementSibling===g('menu-boom')&&
+      g('menu-boom').nextElementSibling===g('menu-desk')&&g('menu-desk').nextElementSibling===g('menu-docks')&&
       g('menu-boom').querySelector('.g-menu-label').textContent==='Boom'&&g('menu-boom').querySelector('small').textContent==='what is running and what waits on you'&&g('menu-boom').getAttribute('role')==='menuitem');
     g('menu-boom').querySelector('small').click();await sleep(10);
     check('⋯ → Boom (its small print): the menu closes, the sheet opens on the held list at once and the list is asked again',g('menu').hidden&&!g('boom').hidden&&

@@ -722,7 +722,7 @@ const glimpseView = (() => {
   function shown() { maxed.shown = null; paintMax(); }
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
-  // away: where to go (Recent roots, Saved views, Boom, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
+  // away: where to go (Recent roots, Saved views, Boom, Desk decisions, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
   // Source, Copy MD, Refresh, Options). Source closes the menu to uncover the document; Copy MD keeps it open to show
   // its receipt. The others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
@@ -741,7 +741,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, 💥 Boom, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered (closes to uncover the document), Copy MD (keeps its receipt open), Refresh, Options and standalone ☀. Items keep their whole wrapped height and a menu taller than the frame scrolls inside itself. Outside press Escape or ⋯ close; Up/Down navigate.,
+  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, 💥 Boom, ⚖️ Desk decisions, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered (closes to uncover the document), Copy MD (keeps its receipt open), Refresh, Options and standalone ☀. Items keep their whole wrapped height and a menu taller than the frame scrolls inside itself. Outside press Escape or ⋯ close; Up/Down navigate.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
@@ -764,6 +764,7 @@ const glimpseView = (() => {
     if (act === 'roots') { close(); closePanels(); history?.openRoots(); }
     else if (act === 'saved') { close(); closePanels(); history?.openRoots('saved'); }
     else if (act === 'boom') { close(); openBoom(); }
+    else if (act === 'desk') { close(); openDesk(); }
     else if (act === 'docks' || act === 'groups') { close(); closePanels(); openSheet(act === 'docks' ? 'dock' : 'group'); }
     else if (act === 'paste') openPanel('paste');
     else if (act === 'options') openPanel('opts');
@@ -1042,14 +1043,14 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenHandle,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…, or Boom's sheet): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate), with the Boom sheet closed so the document shows; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; where 'Boom' from Boom; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
+  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…, or Boom's or the Desk decisions' sheet): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate), with the Boom and Desk decisions sheets closed so the document shows; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; where 'Boom' from Boom; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
   // ]
   function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
     if (!h) return Promise.resolve(false);
     const read = ['node', 'subtree', 'dock'].includes(how) ? how : 'node';
     if (origin?.from === 'view') return history.push(h, read);
-    closeBoom();
+    closeBoom(); closeDesk();
     return history.reroot({handle: h, how: read, origin: origin || {from: 'outside'}});
   }
   // This View shown again (the desktop's 📄 View switch or link): a history another View of this page context changed
@@ -1095,6 +1096,7 @@ const glimpseView = (() => {
   function openFromPage(handle, context = null) {
     const node = context?.node || null;
     if (node?.closest?.('#g-boom')) return fromBoom(handle);
+    if (node?.closest?.('#g-desk')) return fromDesk(handle);
     if (node?.closest?.('#g-anc')) { closeAncestors(); return history.push(handle, 'node'); }  // an ancestor, opened in View
     if (history.inPosition(node)) {
       const root = history.root(), key = opcViewHistory.handleKey;
@@ -1349,11 +1351,44 @@ const glimpseView = (() => {
     return openHandle(handle, 'node', {from: 'outside', where: 'Boom'});
   }
 
+  // ---- ⚖️ The Desk's decisions (⋯ → Desk decisions): desk-history.js's component in a sheet over the whole frame, hosted
+  // exactly as Boom is (mounted the first time it opens, kept while closed with its filters and readings; no request
+  // until it opens). Read-only: a handle it opens (a card's 📄 program, or a handle tapped in a ruling's text:
+  // openFromPage) closes the sheet and roots View there.
+  let desk = null;
+  const deskOpen = () => !$('desk').hidden;
+  const deskStorage = {
+    getItem: key => { try { return globalThis.localStorage?.getItem(key) ?? null; } catch (_) { return null; } },
+    setItem: (key, value) => { try { globalThis.localStorage?.setItem(key, value); } catch (_) { /* this page only */ } },
+  };
+  // @beacon[
+  //   id=opc-pane@glimpseOpenDesk,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens View's ⚖️ Desk decisions sheet over the whole frame (⋯ → Desk decisions): closes the menu, panels, Recent roots, the pickers, the ancestors and Boom, mounts opcDeskHistory once into #g-desk-host (transport GET /api/desk/history, open = fromDesk, close = closeDesk, its filters kept in this browser's localStorage, dense on the desktop) and shows it, which reads the selected window again; without desk-history.js it says so in the sheet. closeDesk hides it and stops its clock; fromDesk closes it and opens the handle as a fresh root (openHandle, origin outside · where Desk decisions). Read-only: never a ruling, a draft, the Send target or the conversation.,
+  // ]
+  function openDesk() {
+    toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors(); closeBoom();
+    $('desk').hidden = false;
+    if (!desk) {
+      const api = globalThis.opcDeskHistory;
+      if (!api?.mount) { $('desk-host').textContent = 'The Desk\'s decisions did not load (/desk-history.js): reload the page; the pane serves it from transcription-pane/static.'; return false; }
+      desk = api.mount($('desk-host'), {open: fromDesk, close: closeDesk, storage: deskStorage, dense: embed === 'desktop'});
+    }
+    void desk.show();
+    return true;
+  }
+  function closeDesk() { $('desk').hidden = true; desk?.hide(); }
+  function fromDesk(handle) {
+    closeDesk();
+    return openHandle(handle, 'node', {from: 'outside', where: 'Desk decisions'});
+  }
+
   // @beacon[
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: Boom's full-frame sheet (openBoom, its component mounted on first open), the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. The surrounding host's one report-return point restores the held document and reading place first; otherwise a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL renders a fresh root, or the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
+    //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: Boom's full-frame sheet (openBoom, its component mounted on first open), the Desk decisions' sheet (openDesk, the same way), the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. The surrounding host's one report-return point restores the held document and reading place first; otherwise a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL renders a fresh root, or the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1415,7 +1450,7 @@ const glimpseView = (() => {
     $('anc').querySelector('.g-seg').addEventListener('click', event => { const uuids = event.target.closest?.('[data-uuids]')?.dataset.uuids; if (uuids) void showAncestors(uuids); });
     document.addEventListener?.('keydown', event => {
       if (event.key !== 'Escape') return;
-      if (menuOpen()) toggleMenu(false, {focus: true}); else if (boomOpen()) closeBoom(); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet();
+      if (menuOpen()) toggleMenu(false, {focus: true}); else if (boomOpen()) closeBoom(); else if (deskOpen()) closeDesk(); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet();
       else if (panelOpen()) closePanels(); else if (!$('findbar').hidden && !event.defaultPrevented) openFind(false);
     });
     showFind(); showStatus(); applySplits();
@@ -1433,7 +1468,8 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, returnPoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, findWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND};
+    nodeHandle, findWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND,
+    openDesk, closeDesk, deskOpen, desk: () => desk};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

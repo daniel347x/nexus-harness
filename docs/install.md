@@ -179,6 +179,8 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     oc strands --install
     oc upgrade_watch --install
     oc base_warm install
+    oc engine install
+    sudo systemctl start oc-engine
     oc export run
     oc export timer --install
     ```
@@ -187,11 +189,18 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     use `oc history install-capture`. `oc base_warm install` enables
     `oc-base-warm.timer`, which keeps native Claude fork bases warm (one tiny
     cache-read call after 50 quiet minutes; it enrolls nothing by itself;
-    [Claude host](claude-headless-host.md)); check it with `oc base_warm status`. `oc export run` creates the nexus-data
+    [Claude host](claude-headless-host.md)); check it with `oc base_warm status`.
+    `oc engine install` writes the Engine Room's engine, the system unit
+    `oc-engine.service` (the keeper: it wakes the standing agents for their duties,
+    sends the inbox's batch, watches every program and replaces a dead standing agent;
+    [Reference](REFERENCE.md#standing-agent-seats-and-recovery)), enabled at boot
+    but not started, hence the `systemctl start`; and it starts
+    `oc-engine-check.timer`, which tells the primary Manager when the keeper
+    stops passing. Check both with `oc engine status`. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
     word. **Check:** `oc backup units`,
-    `oc history status`, `oc archive_schedule --status`, `oc export status`, and
+    `oc history status`, `oc archive_schedule --status`, `oc engine status`, `oc export status`, and
     `systemctl --user list-timers --all`. On a fresh install, a registered
     timer can be healthy before its first run; check the run result once due
     (`oc backup status` for the backup).

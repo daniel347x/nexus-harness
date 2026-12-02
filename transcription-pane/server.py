@@ -62,14 +62,17 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/dictation             🎙: whether the phone's own-microphone dictation is set up (provider, model; never the key)
   POST /api/dictation             🎙: one audio/wav recording → its words from ElevenLabs Scribe with the key in
                                   dictation.json (dictation.py; the recording kept under the state folder); same origin as /m
-  POST /api/boom                 💥 Boom (U56-Boom-v1): {schemaVersion 1, mode list, since?, all?, refresh?} or
-                                  {schemaVersion 1, mode program, handle, refresh?} → `oc.sh view --json` run as a child off
-                                  the request thread (boom_bridge.py), its envelope unchanged plus servedAt and cacheHit; a
-                                  program's payload is reused for 600 s unless refresh; same origin policy as /m
+   POST /api/boom                 💥 Boom: list/program snapshots, questions/answer history, asynchronous rebuild/ask
+                                   and operation observations through fixed oc.sh view routes off the request thread
+                                   (boom_bridge.py). Questions go on stdin; exact CLI answers are not re-derived.
+                                   Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
+  GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
+                                  outcome and state (`oc.sh desk history --json`, a child off the request thread,
+                                  desk_history.py), newest first, reused 15 s; read-only, nothing stored; same origin as /m
   GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
                                   state, read by oc.sh children off the request thread (backup_status.py), reused 45 s
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
@@ -197,6 +200,7 @@ import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
 import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
+import desk_history  # noqa: E402  (⚖️ the Desk's decisions: oc.sh desk history --json, a child off the request thread)
 import program_shape  # noqa: E402  (a pinned Running card's program shape: Meta's answer, read-only)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
@@ -353,6 +357,7 @@ _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a c
 _tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
 _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
+_desk = desk_history.DeskHistory()  # ⚖️ the Desk's decisions' one owner: oc.sh desk history readings, read-only
 
 
 # @beacon[
@@ -3361,7 +3366,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/boom behind the shared loopback/Serve origin guard, same-origin JSON only within boom_bridge.BODY_LIMIT: the bridge (server.boom in tests, else the one _boom) maps the frozen U56-Boom-v1 body to its fixed oc.sh view --json argv off the request thread and the answer goes out under the 16 MiB final-wire convention (200 ok/partial envelope plus servedAt/cacheHit; 502 a plain error envelope; 400 a bad body). A page gone while waiting gets no answer; its child still finishes.,
+    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns fixed CLI routes for snapshots, question history, exact answers and asynchronous rebuild or ask operations; dictated questions go on stdin. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
     # ]
     def _boom_route(self, query):
         """💥 Boom: the browser's body only; argv, checkout and children belong to boom_bridge."""
@@ -3436,6 +3441,34 @@ class Handler(BaseHTTPRequestHandler):
                 return None  # nobody is listening any more; the reading is kept for the next ask
             return self._glimpse_json(*reply)
         except standing_agents.StandingError as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+
+    # @beacon[
+    #   id=opc-pane@Handler._desk_history_route,
+    #   slice_labels=opc-pane,opc-memory,
+    #   kind=ast,
+    #   comment=GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1] (View's ⚖️ Desk decisions) behind the shared loopback/Serve origin guard, GET only: desk_history.DeskHistory (server.desk_history in tests, else the one _desk) reads `oc.sh desk history --json` through a child off the request thread, answered under the 16 MiB final-wire convention (200 the rulings, 502 a plain error, 400 a bad query, 405 another method). Read-only: it never writes a ruling. A page gone while waiting gets no answer.,
+    # ]
+    def _desk_history_route(self, query):
+        """⚖️ The Desk's decisions: one fixed reading per window; the command and its child belong to desk_history."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "the Desk's history is GET only")
+            try:
+                q = parse_qs(query, strict_parsing=True, max_num_fields=4) if query else {}
+            except ValueError:
+                raise ToolError(400, "invalid Desk history query") from None
+            if set(q) - {"since", "refresh"} or any(len(v) != 1 for v in q.values()) or q.get("refresh", ["1"]) != ["1"]:
+                raise ToolError(400, "the Desk's history takes only since=1h|6h|24h|7d|all and refresh=1")
+            owner = getattr(self.server, "desk_history", None) or _desk
+            reply = owner.history(q.get("since", ["24h"])[0], refresh="refresh" in q, gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; the reading is kept for the next ask
+            return self._glimpse_json(*reply)
+        except desk_history.DeskHistoryError as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
@@ -5101,6 +5134,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._standing_agents_route(parsed.path, parsed.query)
         if parsed.path == "/api/backup/status":
             return self._backup_status_route(parsed.query)
+        if parsed.path == "/api/desk/history":
+            return self._desk_history_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -5260,6 +5295,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/backup/status":
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "the backup status grants no cross-origin preflight"})
+        if path == "/api/desk/history":
+            return self._json(403, {"schemaVersion": 1, "ok": False,
+                                    "error": "the Desk's history grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

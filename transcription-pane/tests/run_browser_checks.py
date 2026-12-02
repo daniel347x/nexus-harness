@@ -89,9 +89,12 @@ SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)
 SUITES += ('running-strip',)
+# ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
+SUITES += ('desk-history',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
+SUITES += ('boom-questions',)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -131,6 +134,7 @@ CDP_SUITES += tuple(STARRED_TAGS_SCALE)
 # U23's suites all build real frames and trust real CDP events; u23-p9-phone-opencode-managers is already in via the native-dialog rule.
 CDP_SUITES += tuple(suite for suite in U23_SUITES if suite not in NATIVE_DIALOG_SUITES)
 CDP_SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
+CDP_SUITES += ('boom-questions',)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -175,7 +179,7 @@ CDP_OBSERVER_MS['view-table-widths'] = 60000
 # from ⤒ First down to its newest on both devices and waits out the phone's polls there; boom-view loads Boom alone and
 # View's actual page twice, then resizes the phone frame through four ⋯ geometries; phone-viewer keeps Programs hidden
 # behind Chat for 12 s, then waits out the frame's 15 s list cadence on its return.
-VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-manager': 150000, 'boom-view': 40000, 'tokens-view': 40000,
+VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-manager': 150000, 'boom-view': 40000, 'desk-history': 40000, 'tokens-view': 40000,
              'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
               'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
 VIRTUAL_MS['phone-first-dictated-send'] = 60000

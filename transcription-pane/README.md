@@ -4377,7 +4377,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
   up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ★ Saved views, 💥 Boom, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  ★ Saved views, 💥 Boom, ⚖️ Desk decisions, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
   Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
   part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
@@ -4494,18 +4494,31 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   line, its counts carry *?* and a Conductor whose state was not observed says *state unknown*, never idle. A Manager job's
   card opens in place (its lead session, last active).
 - **One program:** a tap on a program's card shows a header (‹ back on a phone; from 760 px of the sheet's own width the
-  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (a new snapshot of that program; its
-  summary is written again only when its context changed), then the blocks, each folding on its own line: **Summary**
+  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (the two choices below), then the blocks,
+  each folding on its own line: **Standing account**
   (*written ‹time› · N h ago*, from the summary cache or newly written, with model, effort and seconds; or *off*, *skipped*,
   *unavailable: why*), **Card** (Owed, the Result with its state and *this Result is older than the resume* when it is, the
   Purpose, each with its time and author), each **Conductor** (the previous folded, the current open: its newest messages
   with their times, *cropped* where the CLI cut a message's middle, the latest tool call, later wake-ups counted), **Busy
   sessions** (*… N more busy*) and **Records**. The snapshot's age and the summary's age are two separate lines.
+- **Refresh:** **↻ → Fetch the latest** picks up a newer account and question list without deliberately rebuilding the
+  account. **Run a new standing account** starts the CLI's `-v --refresh`; it runs in the background and is observed
+  while Boom stays open. The account on screen keeps its own written time and ticking age, never the snapshot's age.
+  A failed build is named even when an earlier account is still readable.
+- **Question booms:** the dropdown below the program's header offers **Standing account**, then every stored question
+  about this program, newest answered first, whoever asked it, with its date and first words. A choice reads the whole
+  stored answer through `--answer RUN --json`, not a new summary. **⋯ → Ask a new question** opens a separate instance of
+  the App's shared text-entry and Refine components: Wispr Flow types into it on desktop; on the phone its **🎙**, pause
+  and chunk/finish controls use the existing ElevenLabs recorder. Refine reads this program's standing account or card
+  through the context service, best effort, never the selected Manager's history. Selection, After --- and Undo work
+  as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
+  runs a tool question on this program, bypassing the Manager; the Manager's draft and target stay untouched. The
+  answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
 - **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
   program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
   without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
   with its own times and says *⚠ No new snapshot: why. Still showing the one from ‹time›*. A late answer never replaces a
-  newer one, and an answer for one program never shows over another.
+  newer one, and an answer for one program never shows over another. A question choice never replaces the standing account.
 - **Links:** 📄 and any handle in a program's text (handle links, as everywhere) close the sheet and open that node in View
   as a fresh root (*tapped in Boom*), as a pick does; drafts, the Send target, the conversation and the page around are
   never touched. List cards are whole targets, never handle links. Escape, Close, or a handle opened from outside closes
@@ -4513,18 +4526,67 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 - **How it works:** `static/boom.js` (`opcBoom.mount`, `createModel`) with `static/boom.css` is one host-neutral component:
   View's sheet (`glimpse.js` `openBoom`, `closeBoom`, `fromBoom`) hands it a transport, an opener, a close callback and the
   desktop's density, and it owns only its list, selection and payloads, never View's history. `POST /api/boom`
-  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) takes exactly `{schemaVersion 1, mode list, since?, all?,
-  refresh?}` or `{schemaVersion 1, mode program, handle, refresh?}`, runs one fixed `bash scripts/oc.sh view --json
+  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) keeps `{schemaVersion 1, mode list, since?, all?,
+  refresh?}` and `{schemaVersion 1, mode program, handle, refresh?}`, running fixed `bash scripts/oc.sh view --json
   [--since SPAN] [--all]` or `view --json -v [ap:CORE]` from this checkout as a child in its own process group on a worker
   thread (no CLI or Workflowy work in a request thread), and answers its U56-Boom-v1 envelope unchanged plus `servedAt`
   and `cacheHit`: 200 for ok or partial (exit 0 or 2), 502 with a plain error for anything unusable, never an empty list.
   Identical requests in flight share one child, different programs never wait on each other, a program's usable payload
-  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No poller, store
-  or deadline; the browser never names a flag, path or model.
+  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No server-side poller,
+  durable store or child deadline; the browser never names a flag, path or model. Additive `questions` and `answer` modes wrap the CLI's
+  `--asked --limit 0 --json` array and program-scoped `--answer RUN --json` record. `ask` and `rebuild` take a stable
+  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`.
+  The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
+  without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
+  account was ready. Company-facing builds use the CLI's own identity predicate and carry `--no-chinese`; history reads
+  carry no build flags. Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
 - **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart
   Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
   with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
   on fake envelopes; real data and the iPhone are Dan's first try.
+  Targeted checks: `node --test transcription-pane/tests/boom.test.cjs transcription-pane/tests/context-service.test.cjs`,
+  the isolated Python runner on `tests/test_boom_bridge.py`, and browser suites `boom-view` / `boom-questions`.
+  The latter uses actual View and shared editor/recorder components in desktop and phone-sized hosts with inert IO;
+  it does not claim physical iPhone, Wispr Flow, live model or live CLI acceptance.
+
+### ⚖️ Desk decisions in View: every ruling the Desk made, and what each rests on
+
+**⋯ → ⚖️ Desk decisions** (right after Boom) opens a sheet over the whole View frame, on the phone and the desktop
+alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
+Read-only: nothing in it changes a ruling.
+- **Filters:** the window (**Hour · 6 h · Day · Week · All**, by when the Desk ruled; Day at first), the outcome chips with
+  their counts (**Settled · Going ahead · Card for Dan · Parked · Returned**; none pressed is every outcome), and under
+  **More** (open on the desktop, folded on a phone) the state (active, answered, confirmed, overruled, wiped), the
+  program, the evidence (*rests on Dan's own words (L1)*, *quoted words below L1 only*, *no quoted words*) and words in
+  the question, ruling or notes; **Clear filters**. The filters are kept in this browser. A narrower window shows at
+  once from a wider reading already held, cut to its span, while its own reading is asked.
+- **A card:** the outcome and (when not active) state badges, the id and its age, the title, **📄 [ap:…]** (the program,
+  opened in View), who asked and which Desk ruled, then the level line: the stamp **L5 · a proxy ruling · Not Dan**, then
+  one badge per level the ruling rests on with its count (green **L1 · Dan's own words**, L2 the Manager's Anchor Points,
+  L3 program records, L4 claims, L6 Dan's Anchor Docks; facts apart), *none of Dan's own words* when its quotations are
+  all below L1, and the program's bar (*bar L1+L2 · met ✓*). Then the question, the ruling's text (handles live), the
+  recommendation of a card, *asked · ruled · sent (delivered) → [ap:…]* or *not sent*, its fate (overruled, answered, …
+  with its note), and `oc.sh desk overrule DR-…` with **Copy** (none on a returned, overruled or wiped ruling). The fold
+  **Evidence and gate** holds what was waiting, the gate's three answers, and every grill note with its basis, its own
+  level badge (*L3 → L1* when a source's words were found at L1), *load-bearing*, **✓ verified**, when the words were
+  said, and *not current* for stale ones. A ruling whose record carries no such data shows nothing level-related.
+- **Links:** 📄 or a handle in a ruling's text closes the sheet and opens it in View as a fresh root (*tapped in Desk
+  decisions*); drafts, the Send target and the conversation are never touched. Escape or Close closes the sheet; it
+  keeps its filters, readings and open folds.
+- **How it works:** `static/desk-history.js` (`opcDeskHistory.mount`, `createModel`, `levelSummary`, `evidence`,
+  `matches`) with `static/desk-history.css` is one host-neutral component, hosted by View's sheet as Boom is (`glimpse.js`
+  `openDesk`, `closeDesk`, `fromDesk`). `GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]` (`server.py`
+  `_desk_history_route`, `desk_history.py` `DeskHistory`) runs one fixed `bash scripts/oc.sh desk history --json --since
+  …` child off the request thread: `oc_desk.cmd_history` over `read_rulings`, the one reader and parser of
+  `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md` at HEAD (a file that does not read is listed as unreadable, never fatal).
+  The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A window's
+  reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
+  unusable. Nothing is written or stored.
+- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart the
+  sheet says it needs the pane server restarted once. `oc.sh desk history` itself works as soon as it is on `main`.
+  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `tests/test_desk_history.py` (the pane runner),
+  `--suite desk-history` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
+  `scripts/test_mem_desk.py` for the CLI.
 
 ### 📊 Tokens: where every subscription's tokens go
 

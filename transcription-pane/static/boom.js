@@ -54,24 +54,24 @@ const opcBoom = (() => {
   //   id=opc-pane@boomModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Boom's DOM-free model: one slot per list view (48h or All) and per program handle, each holding its last usable payload (ok or partial), its own error and its requests in flight. A reply never moves a slot back in time (an older asOf never replaces a newer one; equal snapshots follow request order), only a slot's newest request sets or clears its error (a failed refresh keeps the last good payload and its clocks), and a reply for one program never paints another; the server clock offset comes from servedAt. List bodies never ask for a program; a selection asks with refresh false, Refresh with true.,
+  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list and exact-answer slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest skips only pane reuse; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}} = {}) {
-    const slots = new Map(), state = {all: false, selected: null, offset: 0, slots};
+    const slots = new Map(), state = {all: false, selected: null, offset: 0, slots, choices: new Map(), operations: new Map(), choiceVersion: 0};
     let seq = 0;
     function slot(key) {
       if (!slots.has(key)) slots.set(key, {key, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
       return slots.get(key);
     }
     const listKey = () => 'list:' + (state.all ? 'all' : WINDOW);
-    async function ask(key, body) {
+    async function ask(key, body, accepts = usable) {
       const s = slot(key), mine = ++seq;
       s.latest = mine; s.pending++; if (body.refresh) s.refreshing++;
       onChange(key);
       let reply;
       try { reply = await transport(body); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
       s.pending--; if (body.refresh) s.refreshing--;
-      const data = reply?.data, good = reply?.status === 200 && usable(data);
+      const data = reply?.data, good = reply?.status === 200 && accepts(data);
       if (good) {
         const held = s.payload, a = known(data.asOf) ? data.asOf : null, b = known(held?.asOf) ? held.asOf : null;
         const newer = !held || (a !== null && b !== null ? a > b || (a === b && mine > s.applied) : mine > s.applied);
@@ -85,10 +85,21 @@ const opcBoom = (() => {
       onChange(key);
       return good;
     }
-    return {
+    const questionsKey = handle => 'questions:' + handle, answerKey = (handle, run) => 'answer:' + handle + ':' + run;
+    const questionData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && Array.isArray(data.questions);
+    const answerData = data => data?.schemaVersion === SCHEMA && data.status === 'ok' && typeof data.record?.answer === 'string';
+    const api = {
       state, slot, listKey,
       list: () => slot(listKey()),
       program: handle => slot(handle),
+      questions: handle => slot(questionsKey(handle)),
+      answer: (handle, run) => slot(answerKey(handle, run)),
+      choice: handle => state.choices.get(handle) || '',
+      loadQuestions: handle => ask(questionsKey(handle), {schemaVersion: SCHEMA, mode: 'questions', handle}, questionData),
+      chooseAnswer(handle, run) {
+        state.choices.set(handle, run || ''); state.choiceVersion++; onChange('choice');
+        return run ? ask(answerKey(handle, run), {schemaVersion: SCHEMA, mode: 'answer', handle, run}, answerData) : Promise.resolve(true);
+      },
       now: () => clock() + state.offset,
       loadList: ({refresh = false} = {}) => ask(listKey(), {schemaVersion: SCHEMA, mode: 'list', since: WINDOW, all: state.all, refresh}),
       setAll(on) { state.all = !!on; onChange('all'); return this.loadList(); },
@@ -96,7 +107,47 @@ const opcBoom = (() => {
         state.selected = handle; onChange('select');
         return ask(handle, {schemaVersion: SCHEMA, mode: 'program', handle, refresh});
       },
+      async command(handle, mode, {question, operationId} = {}) {
+        const id = operationId || globalThis.crypto.randomUUID();
+        let op = state.operations.get(id);
+        if (!op) {
+          op = {id, handle, mode, question, state: 'sending', error: null, version: state.choiceVersion, polling: false};
+          state.operations.set(id, op); onChange('operation');
+        }
+        let reply;
+        try {
+          reply = await transport({schemaVersion: SCHEMA, mode, handle, operationId: id, ...(question !== undefined ? {question} : {})});
+        } catch (error) { reply = {error: error?.message}; }
+        if (![200, 202].includes(reply?.status) || reply.data?.operationId !== id) {
+          op.state = 'unconfirmed'; op.error = errorText(reply); onChange('operation'); throw new Error(op.error);
+        }
+        op.state = 'running'; op.error = null; onChange('operation');
+        return op;
+      },
+      async pollOperation(op) {
+        if (op.polling || !['running', 'sending'].includes(op.state)) return;
+        const before = JSON.stringify([op.state, op.error]);
+        op.polling = true;
+        try {
+          const reply = await transport({schemaVersion: SCHEMA, mode: 'operation', handle: op.handle, operationId: op.id});
+          if (reply?.status !== 200) { op.error = errorText(reply); if (reply?.status === 404) op.state = 'lost'; return; }
+          if (!['running', 'done'].includes(reply.data?.state)) throw new Error('The pane server returned no operation state.');
+          op.state = reply.data.state; op.error = null;
+          if (op.state === 'done') {
+            const result = reply.data.result;
+            if (result?.code !== 200) { op.state = 'failed'; op.error = result?.data?.error || 'The boom request failed.'; return; }
+            if (op.mode === 'rebuild') await ask(op.handle, {schemaVersion: SCHEMA, mode: 'program', handle: op.handle, refresh: true});
+            if (await api.loadQuestions(op.handle) && op.mode === 'ask' && state.selected === op.handle && op.version === state.choiceVersion) {
+              const normalized = words => String(words || '').replace(/\r/g, '').replace(/\n+$/, '');
+              const match = api.questions(op.handle).payload.questions.find(row => normalized(row.question) === normalized(op.question));
+              if (match) await api.chooseAnswer(op.handle, match.runId);
+            }
+          }
+        } catch (error) { op.error = error?.message || String(error); }
+        finally { op.polling = false; if (JSON.stringify([op.state, op.error]) !== before) onChange('operation'); }
+      },
     };
+    return api;
   }
 
   // The program's own entry in a payload (a program reply lists the selected entry; the list has every row).
@@ -116,7 +167,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts Boom into any host element: options transport (default POST /api/boom), open (the host's opener for a handle; View roots it fresh), close, clock, markdown (default the shared opcMessageMarkdown, else text) and dense. Two panes, the list and one program, side by side when the component is wide, one at a time (with ‹) when narrow; show() collects the list again each time (model-free), a program row selects (its held payload at once, then the bridge's), ↻ refreshes the list or that program, All widens the list. List rows are whole targets (data-opc-no-handles); handles in a program's text stay live for the page's handle links. Ages tick while shown. Returns {show, hide, refresh, select, back, setAll, model, element}.,
+  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. Ask opens the shared program-only question composer in the outer editor when available; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -124,7 +175,7 @@ const opcBoom = (() => {
     const opener = typeof options.open === 'function' ? options.open : null;
     const closer = typeof options.close === 'function' ? options.close : null;
     const markdown = typeof options.markdown === 'function' ? options.markdown : defaultMarkdown;
-    const ui = {shown: false, view: 'list', open: new Map(), expanded: new Set(), timer: 0, painted: null};
+    const ui = {shown: false, view: 'list', open: new Map(), expanded: new Set(), timer: 0, painted: null, menu: null, questionsSignature: null};
     const model = createModel({transport: options.transport || fetchTransport(win), clock, onChange: () => paint()});
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
     const button = (cls, text, act, label) => {
@@ -143,6 +194,17 @@ const opcBoom = (() => {
     listPane.append(listHead, listScroll); detailPane.append(detailHead, detailScroll);
     grid.append(listPane, detailPane); root.append(grid);
     host.replaceChildren(root);
+    const questionRail = el('div', 'boom-questions'), questionLabel = el('label', 'boom-question-label', 'Questions');
+    const questionSelect = el('select', 'boom-question-select'); questionSelect.setAttribute('aria-label', 'Standing account or a question boom');
+    questionLabel.append(questionSelect);
+    const questionMore = button('boom-btn', '⋯', 'question-menu', 'Question booms: more');
+    questionMore.setAttribute('aria-haspopup', 'menu');
+    const questionMenu = el('div', 'boom-menu'); questionMenu.setAttribute('role', 'menu');
+    questionMenu.append(button('boom-menu-item', 'Ask a new question', 'ask-question'));
+    questionMenu.firstElementChild.setAttribute('role', 'menuitem');
+    questionRail.append(questionLabel, questionMore, questionMenu);
+    detailPane.insertBefore(questionRail, detailScroll);
+    questionSelect.addEventListener('change', () => void model.chooseAnswer(model.state.selected, questionSelect.value));
 
     // ---- the list: one header, the snapshot's own line, the qualification when a source was not observed, the rows by group
     function paintListHead() {
@@ -256,23 +318,31 @@ const opcBoom = (() => {
       const box = el('details', 'boom-block'); box.dataset.key = key;
       box.open = ui.open.has(key) ? ui.open.get(key) : open;
       const head = el('summary', 'boom-block-head');
-      head.append(el('span', 'boom-block-title', title), ...(meta ? [el('span', 'boom-block-meta', meta)] : []));
+      const caption = el('span', 'boom-block-meta');
+      if (meta?.nodeType) caption.append(meta); else if (meta) caption.textContent = meta;
+      head.append(el('span', 'boom-block-title', title), ...(meta ? [caption] : []));
       box.append(head, ...body);
       box.addEventListener('toggle', () => ui.open.set(key, box.open));
       return box;
     }
     const text = (cls, value) => { const n = el('div', 'boom-md ' + (cls || '')); markdown(n, String(value ?? '')); return n; };
-    function summaryBlock(summary) {
-      if (!summary) return block('summary', 'Summary', null, [el('div', 'boom-dim', 'No summary in this snapshot.')]);
+    function summaryBlock(summary, asOf) {
+      if (!summary) return block('summary', 'Standing account', null, [el('div', 'boom-dim', 'No standing account in this snapshot.')]);
       if (summary.status === 'ready') {
         const how = [summary.cached ? 'from the summary cache' : 'newly written', [summary.model, summary.effort].filter(Boolean).join(' · '),
           typeof summary.seconds === 'number' ? summary.seconds.toFixed(1) + ' s' : ''].filter(Boolean).join(' · ');
-        const meta = 'written ' + when(summary.at);
-        return block('summary', 'Summary', meta, [text('boom-summary', summary.text || ''), el('div', 'boom-prov', how)]);
+        const cachedAge = summary.cache?.ageSeconds;
+        const accountAt = typeof cachedAge === 'number' && Number.isFinite(cachedAge) && known(asOf) ? asOf - cachedAge * 1000 : summary.at;
+        const meta = el('span'); meta.append('written ' + clockText(summary.at, model.now()) + ' · ', age(accountAt));
+        const body = [text('boom-summary', summary.text || ''), el('div', 'boom-prov', how)];
+        if (summary.update) body.push(el('div', summary.update.state === 'failed' ? 'boom-error' : 'boom-note',
+          summary.update.state === 'failed' ? 'The latest account build failed: ' + (summary.update.error || 'no reason recorded') + '. This is the earlier account.'
+            : summary.update.state === 'ready' ? 'The account build is ready.' : 'A newer account is being built · ' + summary.update.state + '.'));
+        return block('summary', 'Standing account', meta, body);
       }
       const said = {disabled: 'Summary off for this view.', skipped: 'Summary skipped' + (summary.error ? ': ' + summary.error : '.'),
         unavailable: 'Summary unavailable' + (summary.error ? ': ' + summary.error : '.')}[summary.status] || 'Summary: ' + summary.status;
-      return block('summary', 'Summary', summary.status, [el('div', summary.status === 'unavailable' ? 'boom-warn' : 'boom-dim', said)]);
+      return block('summary', 'Standing account', summary.status, [el('div', summary.status === 'unavailable' ? 'boom-warn' : 'boom-dim', said)]);
     }
     function cardBlock(card) {
       if (!card) return block('card', 'Card', null, [el('div', 'boom-dim', '📇 No card yet.')]);
@@ -326,15 +396,44 @@ const opcBoom = (() => {
       const handle = model.state.selected, title = el('div', 'boom-dtitle');
       title.append(el('span', 'boom-glyph', GLYPH[entry?.group] || '·'), el('span', 'boom-dname', entry?.title || handle || 'Choose a program'));
       const parts = [button('boom-btn boom-back', '‹', 'back', 'Back to the list'), title];
-      if (handle) { const r = button('boom-btn boom-refresh', '↻', 'refresh-program', 'Refresh this program (a new snapshot; its summary is rewritten only if its context changed)'); if (s?.pending) r.dataset.busy = 'true'; parts.push(r); }
+      if (handle) {
+        const wrap = el('span', 'boom-menu-slot'), r = button('boom-btn boom-refresh', '↻', 'refresh-program', 'Refresh: fetch the latest or run a new standing account');
+        r.setAttribute('aria-haspopup', 'menu'); r.setAttribute('aria-expanded', String(ui.menu === 'refresh'));
+        if (s?.pending) r.dataset.busy = 'true';
+        const menu = el('div', 'boom-menu'); menu.setAttribute('role', 'menu'); menu.hidden = ui.menu !== 'refresh';
+        menu.append(button('boom-menu-item', 'Fetch the latest', 'fetch-program'), button('boom-menu-item', 'Run a new standing account', 'rebuild-program'));
+        for (const item of menu.children) item.setAttribute('role', 'menuitem');
+        wrap.append(r, menu); parts.push(wrap);
+      }
       if (closer) parts.push(button('boom-btn boom-close', 'Close', 'close', 'Close Boom'));
       detailHead.replaceChildren(...parts);
+    }
+    function paintQuestions(handle) {
+      questionRail.hidden = !handle;
+      questionMenu.hidden = ui.menu !== 'questions';
+      questionMore.setAttribute('aria-expanded', String(ui.menu === 'questions'));
+      if (!handle) return;
+      const s = model.questions(handle), rows = s.payload?.questions || [], choice = model.choice(handle);
+      const signature = JSON.stringify([handle, choice, rows.map(row => [row.runId, row.question, row.answeredAt])]);
+      if (ui.questionsSignature !== signature) {
+        const standing = el('option', null, 'Standing account'); standing.value = '';
+        const options = rows.map(row => {
+          const at = typeof row.answeredAt === 'number' ? row.answeredAt * 1000 : Date.parse(row.answeredAt);
+          const date = Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString([], {month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit'}) : 'Date unknown';
+          const words = String(row.question || '(question not recorded)').replace(/\s+/g, ' ').trim();
+          const option = el('option', null, date + ' · ' + words.slice(0, 160)); option.value = row.runId; return option;
+        });
+        if (choice && !rows.some(row => row.runId === choice)) { const held = el('option', null, 'Selected answer · ' + choice); held.value = choice; options.push(held); }
+        questionSelect.replaceChildren(standing, ...options); questionSelect.value = choice; ui.questionsSignature = signature;
+      }
+      questionSelect.title = s.error ? 'Question list: ' + s.error : s.pending ? 'Reading question booms…' : rows.length + ' question booms, newest first, whoever asked them';
     }
     function paintDetail() {
       const handle = model.state.selected;
       const s = handle ? model.program(handle) : null, payload = s?.payload || null;
       const listed = handle ? entryOf(model.list().payload, handle) : null, entry = entryOf(payload, handle) || listed;
       paintDetailHead(entry, s);
+      paintQuestions(handle);
       const top = ui.painted === handle ? detailScroll.scrollTop : 0;
       if (!handle) { detailScroll.replaceChildren(el('div', 'boom-empty', 'Choose a program to read its card, its Conductors\' latest words and its summary.')); ui.painted = null; return; }
       const parts = [];
@@ -343,6 +442,25 @@ const opcBoom = (() => {
       id.append(open);
       if (entry) id.append(el('span', 'boom-id-text', [entry.reason, leadText(entry), entry.busyCount > 0 ? entry.busyCount + ' busy' : null, entry.sealed ? 'sealed ' + entry.sealed : null].filter(Boolean).join(' · ')));
       parts.push(id);
+      const questions = model.questions(handle);
+      if (questions.error) parts.push(el('div', 'boom-error', 'Question list could not be updated: ' + questions.error));
+      for (const op of model.state.operations.values()) if (op.handle === handle) {
+        const running = ['sending', 'running'].includes(op.state), action = op.mode === 'ask' ? 'Question boom' : 'New standing account';
+        parts.push(el('div', op.error ? 'boom-error' : 'boom-note', op.error ? action + ': ' + op.error
+          : running ? action + ' is running. You can keep browsing; fetch the latest later if you leave this page.'
+          : action + ' request finished. Fetch the latest to pick up any later account or answer.'));
+      }
+      const chosen = model.choice(handle);
+      if (chosen) {
+        const answer = model.answer(handle, chosen), record = answer.payload?.record;
+        if (answer.error) parts.push(el('div', 'boom-error', 'Answer could not be read: ' + answer.error));
+        if (record) {
+          parts.push(el('h3', 'boom-answer-title', record.question || 'Question boom'),
+            el('div', 'boom-note', 'Answered ' + new Date(record.answeredAt * 1000).toLocaleString() + (record.partial ? ' · partial answer' : '')),
+            text('boom-answer', record.answer));
+        } else parts.push(el('div', 'boom-dim', answer.pending ? 'Reading the stored answer…' : 'Choose a question to read its answer.'));
+        detailScroll.replaceChildren(...parts); detailScroll.scrollTop = top; ui.painted = handle; return;
+      }
       const snap = snapshotLine(s, 'Snapshot');
       if (payload?.cacheHit) snap.append(el('span', 'boom-dim', ' · reused (↻ takes a new one)'));
       parts.push(snap, ...failure(s));
@@ -357,7 +475,7 @@ const opcBoom = (() => {
           const box = el('div', 'boom-owed'); box.append(el('div', 'boom-card-head', 'Owed'));
           const list = el('ul', 'boom-owed-list'); for (const item of owed) list.append(el('li', null, item)); box.append(list); parts.push(box);
         }
-        parts.push(summaryBlock(detail.summary), cardBlock(entry.card));
+        parts.push(summaryBlock(detail.summary, payload.asOf), cardBlock(entry.card));
         const conductors = Array.isArray(detail.conductors) ? detail.conductors : [];
         if (conductors.length) conductors.forEach((c, i) => parts.push(conductorBlock(c, i === conductors.length - 1)));
         else parts.push(block('conductors', 'Conductors', null, [el('div', 'boom-dim', 'No Conductor observed.')]));
@@ -378,12 +496,14 @@ const opcBoom = (() => {
     function tick() {
       const now = model.now();
       for (const n of root.querySelectorAll('.boom-age[data-at]')) n.textContent = ago(Number(n.dataset.at), now);
+      for (const op of model.state.operations.values()) void model.pollOperation(op);
     }
 
     function select(handle, opts = {}) {
       if (typeof handle !== 'string' || !handle) return Promise.resolve(false);
       ui.view = 'program';
-      return model.select(handle, opts);
+      ui.menu = null;
+      return Promise.all([model.select(handle, opts), model.loadQuestions(handle)]);
     }
     function back() { ui.view = 'list'; paint(); }
     function refreshList() { return model.loadList({refresh: true}); }
@@ -393,7 +513,35 @@ const opcBoom = (() => {
       if (kind === 'all') return void model.setAll(!model.state.all);
       if (kind === 'close') return void closer?.();
       if (kind === 'back') return back();
-      if (kind === 'refresh-program') return void (model.state.selected && model.select(model.state.selected, {refresh: true}));
+      if (kind === 'refresh-program' || kind === 'question-menu') {
+        const menu = kind === 'refresh-program' ? 'refresh' : 'questions'; ui.menu = ui.menu === menu ? null : menu; paint(); return;
+      }
+      if (kind === 'fetch-program') {
+        ui.menu = null;
+        const handle = model.state.selected, chosen = model.choice(handle);
+        void model.select(handle, {refresh: true}); void model.loadQuestions(handle);
+        if (chosen) void model.chooseAnswer(handle, chosen);
+        return;
+      }
+      if (kind === 'rebuild-program') {
+        ui.menu = null; const handle = model.state.selected;
+        void model.command(handle, 'rebuild').then(op => void model.pollOperation(op)).catch(() => {});
+        paint(); return;
+      }
+      if (kind === 'ask-question') {
+        ui.menu = null; paint();
+        const handle = model.state.selected, entry = entryOf(model.program(handle).payload, handle) || entryOf(model.list().payload, handle);
+        let hostWindow = win;
+        try { while (hostWindow.parent !== hostWindow) { if (hostWindow.parent.opcBoomQuestion) hostWindow = hostWindow.parent; else if (hostWindow.parent.parent !== hostWindow.parent && hostWindow.parent.parent.opcBoomQuestion) hostWindow = hostWindow.parent.parent; else break; } } catch (_) { /* standalone or another origin */ }
+        if (!hostWindow.opcBoomQuestion) { model.program(handle).error = 'The question editor did not load; reload the App.'; paint(); return; }
+        hostWindow.opcBoomQuestion.open({handle, title: entry?.title || handle,
+          sheet: doc.documentElement.dataset.viewEmbed === 'phone',
+          submit: async (question, operationId) => {
+            const op = await model.command(handle, 'ask', {question, operationId});
+            void model.pollOperation(op); return op;
+          }});
+        return;
+      }
       if (kind === 'select') return void select(target.dataset.handle);
       if (kind === 'open') return void opener?.(target.dataset.handle, {from: 'boom'});
       if (kind === 'expand') { const h = target.dataset.handle; if (ui.expanded.has(h)) ui.expanded.delete(h); else ui.expanded.add(h); paint(); }
@@ -403,13 +551,19 @@ const opcBoom = (() => {
       if (target && root.contains(target)) act(target);
     });
     root.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && ui.menu) { event.preventDefault(); event.stopPropagation(); ui.menu = null; paint(); return; }
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const target = event.target;
       if (target?.classList?.contains('boom-row')) { event.preventDefault(); act(target); }
     });
+    doc.addEventListener('pointerdown', event => {
+      if (ui.menu && !event.target.closest?.('.boom-menu-slot, .boom-questions')) { ui.menu = null; paint(); }
+    }, true);
     function show() {
       ui.shown = true; paint();
       if (!ui.timer) ui.timer = win.setInterval(tick, TICK_MS);
+      for (const op of model.state.operations.values()) void model.pollOperation(op);
+      if (model.state.selected) void model.loadQuestions(model.state.selected);
       return model.loadList();
     }
     function hide() { ui.shown = false; if (ui.timer) { win.clearInterval(ui.timer); ui.timer = 0; } }
