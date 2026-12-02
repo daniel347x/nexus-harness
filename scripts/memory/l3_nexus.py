@@ -1,0 +1,400 @@
+"""Committed program records and reports, plus cache-only Manager stream pages."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+
+import yaml
+
+from memory import labels, store
+from memory import l2_sessions as pages
+
+
+ROOTS = ("programs", "reports", "docks")
+RECORD_HEADING = re.compile(r"^(#{1,6}) (?:\[ap:([A-Z0-9]{4,8})\] (.*)|(📇 Card.*))$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+class GitRead:
+    """One pinned Git snapshot, read only; no working-tree enumeration."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.sha = self.git("rev-parse", "HEAD").strip()
+        self.read_paths = []
+
+    def git(self, *args, binary=False, input_bytes=None):
+        result = subprocess.run(
+            ["git", "-C", str(self.path), "-c", "core.quotepath=false", *args],
+            input=input_bytes, capture_output=True, timeout=600)
+        if result.returncode:
+            raise RuntimeError(f"git {args[0]}: {result.stderr.decode('utf-8', 'replace').strip()}")
+        return result.stdout if binary else result.stdout.decode("utf-8", "replace")
+
+    def changed(self, previous=None, *, full=False, since=None, roots=ROOTS):
+        if full:
+            text = self.git("ls-tree", "-r", "-z", "--name-only", self.sha, "--", *roots)
+            return sorted(set(filter(None, text.split("\0"))))
+        if previous:
+            if previous == self.sha:
+                return []
+            text = self.git("diff", "--no-renames", "--name-only", "-z", previous, self.sha, "--", *roots)
+            return sorted(set(filter(None, text.split("\0"))))
+        flags = [f"--since={since}"] if since else []
+        text = self.git("log", *flags, "--name-only", "--format=", self.sha, "--", *roots)
+        return sorted(set(filter(None, text.splitlines())))
+
+    def read(self, paths):
+        """Read exactly these paths at the pinned SHA in one cat-file process."""
+        if not paths:
+            return {}
+        self.read_paths.extend(paths)
+        raw = self.git("cat-file", "--batch", binary=True,
+                       input_bytes="".join(f"{self.sha}:{path}\n" for path in paths).encode("utf-8"))
+        stream, files = io.BytesIO(raw), {}
+        for path in paths:
+            header = stream.readline().decode("utf-8", "replace").rstrip("\n")
+            if header.endswith(" missing"):
+                files[path] = None
+                continue
+            _, kind, size = header.split()
+            size = int(size)
+            blob = stream.read(size)
+            if stream.read(1) != b"\n":
+                raise RuntimeError("git cat-file returned an incomplete object")
+            files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
+        return files
+
+    def modified(self, paths):
+        """Newest commit time per path, batched in one pinned log traversal."""
+        if not paths:
+            return {}
+        text = self.git("log", "--format=@@%ct", "--name-only", self.sha, "--", *paths)
+        result, current = {}, 0
+        for line in text.splitlines():
+            if line.startswith("@@"):
+                current = int(line[2:]) * 1000
+            elif line and line not in result:
+                result[line] = current
+        return result
+
+
+def first_since(args, cfg):
+    value = getattr(args, "since", None) or f"{cfg.get('first_fill_days', 7)}d"
+    instant = pages.date_bound(value, int(time.time() * 1000))
+    return datetime.fromtimestamp(instant / 1000, timezone.utc).isoformat()
+
+
+def frontmatter(text):
+    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    if not match:
+        return {}, text
+    # BaseLoader preserves date spellings: all the export's fields are scalars.
+    meta = yaml.load(match[1], Loader=yaml.BaseLoader) or {}
+    return meta, text[match.end():].lstrip("\r\n")
+
+
+def ap_core(value):
+    text = str(value or "")
+    match = pages.AP.search(text)
+    return match[1] if match else text or None
+
+
+def program_of(path, meta):
+    core = ap_core(meta.get("program"))
+    if not core and path.startswith("programs/"):
+        match = re.search(r"/\d{2}--([A-Z0-9]{4,8})--", path)
+        core = match[1] if match else None
+    return f"[ap:{core}]" if core else None
+
+
+def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
+    title, ap, tags = pages.identity(raw_title)
+    return {"suffix": suffix, "title": title, "raw_title": raw_title, "ap": ap,
+            "tags": tags, "text": text, "depth": depth, "parent": parent, "frontmatter": meta}
+
+
+# @beacon[
+#   id=opc-memory@l3_split_records,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Splits a nexus-data book at AP-ID or Card headings outside backtick and tilde fences; chapters remain one record and book records retain nearest shallower parents plus ROOT and CARD keys.,
+# ]
+def split_records(text, path="PROGRAM.md"):
+    """Return ordered record dictionaries; only PROGRAM.md is a book."""
+    meta, body = frontmatter(text)
+    if Path(path).name != "PROGRAM.md":
+        heading = re.search(r"(?m)^#{1,6} (.*)$", body)
+        raw_title = heading[1] if heading else meta.get("title") or Path(path).stem
+        result = record(raw_title, body, meta)
+        result["ap"] = result["ap"] or ap_core(meta.get("ap"))
+        return [result]
+    lines, boundaries, fence, offset = body.splitlines(keepends=True), [], None, 0
+    for line in lines:
+        bare = line.rstrip("\r\n")
+        marker = FENCE.match(bare)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        else:
+            match = RECORD_HEADING.match(bare)
+            if match:
+                boundaries.append((offset, match))
+        offset += len(line)
+    root_core = ap_core(meta.get("program") or meta.get("ap"))
+    result, stack = [], []
+    prefix = body[:boundaries[0][0]] if boundaries else body
+    if not boundaries or boundaries[0][1][2] != root_core:
+        root_title = meta.get("title") or (f"[ap:{root_core}] Program" if root_core else "Program")
+        root = record(root_title, prefix, meta, suffix="ROOT", depth=0)
+        root["ap"] = root_core
+        result.append(root)
+        stack.append((0, "ROOT"))
+        prefix = ""
+    for index, (start, match) in enumerate(boundaries):
+        depth, core = len(match[1]), match[2]
+        raw_title = f"[ap:{core}] {match[3]}" if core else match[4]
+        suffix = "ROOT" if core and core == root_core else "CARD" if (
+            match[4] or (match[3] or "").startswith("📇 Card")) else core
+        end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(body)
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        parent = stack[-1][1] if stack and suffix != "ROOT" else None
+        result.append(record(raw_title, prefix + body[start:end], meta, suffix=suffix,
+                             depth=depth, parent=parent))
+        prefix = ""
+        stack.append((depth, suffix))
+    return result
+
+
+class ReportText(HTMLParser):
+    """Block-aware report text; scripts, styles and SVG never become prose."""
+
+    BLOCKS = {"p", "li", "td", "th", "pre", "blockquote", "div", "section", "article",
+              "header", "footer", "tr", "table", "ul", "ol"}
+    DROP = {"script", "style", "svg"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.buf, self.suppressed = [], [], []
+        self.heading = None
+        self.heading_tag = None
+        self.mermaid = False
+        self.title = ""
+
+    def flush(self):
+        text = "".join(self.buf).strip()
+        self.buf = []
+        if text:
+            self.parts.append({"text": text, "heading": self.heading, "mermaid": self.mermaid})
+
+    def handle_starttag(self, tag, attrs):
+        if self.suppressed:
+            if tag in self.DROP:
+                self.suppressed.append(tag)
+            return
+        if tag in self.DROP:
+            self.suppressed.append(tag)
+            return
+        if re.fullmatch(r"h[1-6]", tag):
+            self.flush()
+            self.heading_tag = tag
+        elif tag in self.BLOCKS:
+            self.flush()
+            if tag == "pre":
+                self.mermaid = "mermaid" in dict(attrs).get("class", "").split()
+        elif tag == "br":
+            self.buf.append("\n")
+
+    def handle_endtag(self, tag):
+        if self.suppressed:
+            if tag == self.suppressed[-1]:
+                self.suppressed.pop()
+            return
+        if tag == self.heading_tag:
+            heading = "".join(self.buf).strip()
+            self.buf = []
+            self.heading, self.heading_tag = heading, None
+            if not self.title:
+                self.title = heading
+        elif tag in self.BLOCKS:
+            self.flush()
+            if tag == "pre":
+                self.mermaid = False
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.buf.append(data)
+
+    def markdown(self):
+        self.flush()
+        parts, previous = [], None
+        for item in self.parts:
+            if item["heading"] and item["heading"] != previous:
+                parts.append("## " + item["heading"])
+                previous = item["heading"]
+            parts.append("```mermaid\n" + item["text"] + "\n```" if item["mermaid"] else item["text"])
+        return "\n\n".join(parts)
+
+
+def document(db, path, item, modified, program_title=None):
+    meta = dict(item["frontmatter"])
+    program = program_of(path, meta)
+    key = "nx:" + path + ("#" + item["suffix"] if item["suffix"] else "")
+    created = pages.timestamp(meta.get("created")) or modified
+    kind = labels.kind_of_title(item["raw_title"], item["tags"], path)
+    if item["suffix"] == "ROOT" and kind == "other":
+        kind = "root"
+    meta.update({"tags": item["tags"], "program_created": created})
+    if Path(path).name == "PROGRAM.md":
+        meta["date_basis"] = "program-created"
+    author = "manager" if re.search(r"Manager-Session-\d{3,4}(?:-[a-z])? writes", item["title"]) or (
+        "🚜" in item["title"]) else "program-agent"
+    doc = {"key": key, "level": 3, "author": author, "kind": kind,
+           "title": item["title"], "program": program, "ap": item["ap"],
+           "path": path, "event_ts": created, "modified_ts": modified, "state": meta.get("state"),
+           "meta_json": meta}
+    context = (f"Program {program or '(none)'} {program_title or ''} · {kind} · "
+               f"{'[ap:' + item['ap'] + ']' if item['ap'] else ''} {item['title']} · "
+               f"{datetime.fromtimestamp(created / 1000, labels.NY):%Y-%m-%d}")
+    built = pages.verified_page(db, doc, item["text"], context, classify=pages.paragraph_class)
+    if item.get("parent"):
+        built[2].append({"src": key, "rel": "child_of", "dst": "nx:" + path + "#" + item["parent"],
+                         "src_level": 3, "dst_level": 3, "how": "mechanical"})
+        built = pages.finish_doc({k: v for k, v in built[0].items()
+                                  if k not in ("content_sha", "page_sha")}, built[1], built[2])
+    return built
+
+
+def delete_path(db, path, retained=(), *, level=3):
+    gone = [row[0] for row in db.execute("SELECT key FROM docs WHERE level=? AND path=?", (level, path))
+            if row[0] not in retained]
+    for key in gone:
+        store.delete_doc(db, key)
+    return len(gone)
+
+
+async def stream_roots(args, cfg, *, wf=None):
+    """Read only the configured root pages, with modified-time skips."""
+    from oc_export import Source
+    if wf is None:
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as connection:
+            return await stream_roots(args, cfg, wf=connection)
+    source = Source(wf, pages.DAEMON_SCRATCH)
+    db = args.store
+    counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0, "missing_roots": 0}
+
+    async def index_page(row, kind, *, alone=False):
+        if "#prog-root" in pages.plain(row.get("name")).split():
+            return
+        counts["stream_pages"] += 1
+        if pages.unchanged(db, row, full=getattr(args, "full", False)):
+            counts["stream_unchanged"] += 1
+            return
+        records = await source.records(row["id"])
+        if alone:
+            records = [record for record in records if record["id"] == row["id"]]
+        title, text, meta = pages.render_page(records, row["id"])
+        meta["stream_root"] = kind
+        modified = meta["modified_ts"]
+        doc = {"key": "wf:" + row["id"], "level": 3, "author": "manager", "kind": kind,
+               "title": title, "ap": meta["ap"], "event_ts": modified,
+               "modified_ts": modified, "meta_json": meta}
+        built = pages.verified_page(db, doc, text, f"{kind} · {title} · modified "
+                                    f"{datetime.fromtimestamp(modified / 1000, labels.NY):%Y-%m-%d}",
+                                    classify=pages.paragraph_class)
+        if pages.write_doc(db, built):
+            counts["stream_documents"] += 1
+        else:
+            counts["stream_unchanged"] += 1
+
+    for kind, handle in cfg.get("stream_roots", {}).items():
+        data = await pages.scry(source, handle)
+        if data is None:
+            counts["missing_roots"] += 1
+            continue
+        root = data["root"]
+        if kind in {"residue", "board"}:
+            await index_page(root, kind, alone=True)
+        elif kind == "field-notes":
+            await index_page(root, kind, alone=True)
+            for row in pages.child_rows(data):
+                await index_page(row, kind)
+        else:
+            for row in pages.child_rows(data):
+                if pages.SESSION.search(pages.plain(row.get("name"))):
+                    sub = await pages.scry(source, row["id"])
+                    if sub is None:
+                        counts["missing_roots"] += 1
+                        continue
+                    for child in pages.child_rows(sub):
+                        await index_page(child, kind)
+                else:
+                    await index_page(row, kind)
+    return counts
+
+
+# @beacon[
+#   id=opc-memory@l3_ingest,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Reads changed program Markdown and HTML reports at one pinned nexus-data Git commit, replaces vanished records and verifies relays; also indexes configured Manager stream pages from the daemon cache without a tab.,
+# ]
+def ingest(args, cfg, *, wf=None, repo=None):
+    db = args.store
+    reader = repo or GitRead(cfg["nexus_data"])
+    previous = store.get_meta(db, "l3_commit")
+    paths = reader.changed(previous, full=getattr(args, "full", False),
+                           since=first_since(args, cfg) if not previous else None)
+    paths = [path for path in paths if path.endswith(".md") or labels._HTML_REPORT.search(path)]
+    files = reader.read(paths)
+    modified = reader.modified([path for path, text in files.items() if text is not None])
+    counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
+              "commit": reader.sha}
+    parsed = {}
+    titles = {row["program"]: row["title"] for row in db.execute(
+        "SELECT program,title FROM docs WHERE level=3 AND kind='root' AND program IS NOT NULL")}
+    for path, text in files.items():
+        if text is None:
+            continue
+        if path.endswith(".html"):
+            parser = ReportText()
+            parser.feed(text)
+            parser.close()
+            body = parser.markdown()
+            ident = Path(path).parent.name
+            item = record(parser.title or ident, body, {})
+            item["ap"] = ident
+            parsed[path] = [item]
+        else:
+            parsed[path] = split_records(text, path)
+        for item in parsed[path]:
+            program = program_of(path, item["frontmatter"])
+            if program and item["ap"] == ap_core(program):
+                titles[program] = item["title"]
+    for path, text in files.items():
+        retained = []
+        for item in parsed.get(path, []):
+            program = program_of(path, item["frontmatter"])
+            built = document(db, path, item, modified.get(path, 0), titles.get(program))
+            retained.append(built[0]["key"])
+            if pages.write_doc(db, built):
+                counts["documents"] += 1
+            else:
+                counts["unchanged"] += 1
+        counts["deleted"] += delete_path(db, path, retained)
+    counts.update(asyncio.run(stream_roots(args, cfg, wf=wf)))
+    if previous != reader.sha:
+        store.set_meta(db, "l3_commit", reader.sha)
+    db.commit()
+    return counts
