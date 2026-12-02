@@ -7105,13 +7105,26 @@
       }} finally {state.posting=false;}
     }
     function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
+    // The first direct parent presence carries the target at once (E3): no discovery wait precedes it, and the
+    // action's own 13 s timer bounds the wait for its ACK. A delayed action for another conversation posts nothing.
+    function postTarget(a) {
+      if(!a.live())return;
+      a.sent=true;
+      a.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
+      const payload=a.backend==='opencode'?
+        {schemaVersion:1,type:'target',clientId,editorId:a.editorId,actionId:a.id,actionRevision:a.sequence,targetRevision:a.targetRevision,backend:'opencode',sessionId:a.target.sessionId,...(a.automatic?{automatic:true}:{})}:
+        {schemaVersion:1,type:'target',clientId,editorId:a.editorId,actionId:a.id,actionRevision:a.sequence,targetRevision:a.targetRevision,targetRef:a.target,...(a.automatic?{automatic:true}:{})};
+      parentEditor.postMessage(payload,origin);
+    }
     function targetMessage(event) {
-      const m=event.data,a=state.targetAction;if(!a || !m || m.schemaVersion!==1 || m.clientId!==clientId)return;
+      const m=event.data,a=state.targetAction;if(!a || !m || m.schemaVersion!==1)return;
       const direct=event.source===parentEditor && parentEditor && event.origin===origin;
+      const startup=direct && m.type==='presence' && m.clientId===null && m.requestId===null;
+      if(m.clientId!==clientId && !startup)return;
       if(event.source && !direct)return;
-      if(m.type==='presence' && m.requestId===a.id && typeof m.editorId==='string' && m.editorId.length<=128 && Number.isSafeInteger(m.targetRevision)) {
+      if(m.type==='presence' && (m.requestId===a.id || startup) && typeof m.editorId==='string' && m.editorId.length<=128 && Number.isSafeInteger(m.targetRevision)) {
         a.editors.add(m.editorId);
-        if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;}
+        if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;postTarget(a);}
       } else if(direct && a.sent && m.type==='ack' && m.editorId===a.editorId && m.actionId===a.id && m.actionRevision===a.sequence && typeof m.applied==='boolean') {
         if(m.pending===true && a.automatic && !m.applied){clearTimeout(a.timer);message('target-status',m.reason || 'Connecting · checking the selected Manager again');return;}
         finishTarget((m.applied?(String(m.reason).startsWith('Ready:')?'':'Ready: '):'Target not applied: ')+(m.reason||'explicit parent editor ACK')+
@@ -7122,7 +7135,7 @@
     //   id=opc-pane@useClaudeTarget,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. A validated OpenCode Manager posts its backend-qualified full-id target form with no targetRef or Claude fields; an ordinary OpenCode conversation posts nothing, and a delayed earlier action for the other backend (or another session) is suppressed before it can replace the editor's target.,
+    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. The target goes on the first direct presence (or on the editor's start-up presence, whose clientId and requestId are null) with no discovery wait, and the action's own 13 s ACK timer bounds it. A validated OpenCode Manager posts its backend-qualified full-id target form with no targetRef or Claude fields; an ordinary OpenCode conversation posts nothing, and a delayed earlier action for the other backend (or another session) is suppressed before it can replace the editor's target.,
     // ]
     function useTarget(target=selectionTarget(),automatic=false) {
       if(!automatic)state.viewOnly=null; // Use as Send / Refine target: the deliberate end of a ★ view-only open
@@ -7140,16 +7153,7 @@
         isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId===action.target.sessionId &&
           openCodeManagerTarget(state.session)?.witness===action.target.witness :
         !isOpenCode(state.session) && identityOf(state.session)===action.identity);
-      action.timer=setTimeout(()=>{
-        if(!live())return;
-        if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
-        action.sent=true;
-        action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
-        const payload=action.backend==='opencode'?
-          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,backend:'opencode',sessionId:action.target.sessionId,...(automatic?{automatic:true}:{})}:
-          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.target,...(automatic?{automatic:true}:{})};
-        parentEditor.postMessage(payload,origin);
-      },1500);
+      action.live=live;
       message('target-status',automatic?'Connecting to '+(state.session?.title || state.session?.id || state.session?.uuid)+' · checking Send target':'Waiting for this parent editor; target not yet applied');
       const hello={schemaVersion:1,type:'hello',clientId,requestId:action.id};
       parentEditor.postMessage(hello,origin);

@@ -871,6 +871,9 @@ async function initializeTargetState() {
   const start = choiceTicket(state.targetRevision);
   state.editorId = globalThis.crypto?.randomUUID?.() || ('pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
   globalThis.addEventListener?.('message',handleTargetMessage);
+  // The editor's one start-up presence answers a hello that was posted before this listener existed (E3); the
+  // frame takes it exactly as another presence and posts its target on it. Never on BroadcastChannel.
+  try { $('claude-sessions-frame')?.contentWindow?.postMessage({schemaVersion:1,type:'presence',clientId:null,requestId:null,editorId:state.editorId,targetRevision:state.targetRevision},globalThis.origin || globalThis.location?.origin); } catch (_) {}
   if (typeof BroadcastChannel === 'function') {
     try { state.targetChannel = new BroadcastChannel('pane-target-v1'); state.targetChannel.onmessage = handleTargetMessage; }
     catch (_) { /* integrated direct relay still works */ }
