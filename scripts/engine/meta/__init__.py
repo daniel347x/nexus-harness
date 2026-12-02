@@ -28,6 +28,9 @@ OpenCode coverage until the index's record (``HISTORY``) says a read reached the
 ``unread(view.coverage)`` names the backends a reader must then show as a lower bound, never none. The step fills that
 history itself (``_backfill``): the older pages a read left, or the whole list while the index is not known whole,
 drain a few a pass as history (never announced), the record's floor lowering as they go to "0" at the list's end.
+Likewise a leg's status: an open leg whose status was never taken from its socket's note (a row an earlier engine
+indexed, a leg read from a listing) is still listed, its answer's ``legs`` coverage saying it may have landed, until the
+step reads its note (``_rehydrate``, a few a pass, never announced) or a fresh read does.
 
 What it hides: the feeds and their cursors (``feeds``), the index (``index``), the ownership ladder and the other rules
 (``rules``), the fold, its renderers and the Library export (``fold``, ``render``, ``export``).
@@ -84,7 +87,10 @@ HISTORY = "opencode.history"
 BACKFILL = "opencode.backfill"
 STALE_AFTER = 300.0          # the keeper's heartbeat older than this: every answer's coverage reads stale (D0 §13.2)
 FRESH_PER_PASS = 1           # programs first seen, read from their records, per pass at most (live: ~1-3 s each)
-FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (newest first)
+FRESH_NOTES = 12             # a cold program() reads at most this many open legs' socket notes (those whose status is
+                             # still their title's first, then newest first)
+LEG_NOTES_PER_PASS = 3       # open legs whose status is still their title's, read from their socket's note per pass at
+                             # most (_rehydrate; live: two daemon calls each)
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
 LINK_DEPTH = 8               # parent links the ladder's builder follows (_owners); real chains are one to three deep
 OPEN_LEGS = ("dispatched", "running")
@@ -95,6 +101,8 @@ ROLES = ("inbox", "allocator", "primary", "watch")
 NO_SOCKET_CORE = "none named: a handle with no [ap:] core names no session by socket (rules.socket_core)"
 BATCH = 500                  # ids a batch read (sessions()) asks the index for at once (SQLite's bound on parameters)
 NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch never reads one cold)"
+# an answer's ``legs`` coverage (W6): open legs whose status was never taken from their socket's note (``noted``)
+UNNOTED = "not yet read from the socket's note"
 _AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)
 
 
@@ -131,6 +139,7 @@ class Meta:
         self.open_work = open_work
         self.library = library
         self.clock = clock
+        self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
 
     @classmethod
     def open(cls, *, seats=None, **kw) -> "Meta":
@@ -154,7 +163,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status and landing marks) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -218,6 +227,7 @@ class Meta:
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report))
+        self._rehydrate(plan, now, report)
         self._rebind(plan, now)
         plan.merge(self._conductor_ended(plan, now))
 
@@ -678,16 +688,33 @@ class Meta:
         out.programs[handle] = {**row, "records": {**records, **fresh, "read_at": now}, "updated_at": now}
         out.touched.add(handle)
 
-    def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True) -> None:
-        """A root's children by title: each ``#prog-result`` socket is a leg (its title's status, else dispatched);
-        ``announce=False`` (a program first seen) indexes them without a ``leg.changed``."""
+    def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
+                       every: bool = False) -> None:
+        """A root's children by title: each ``#prog-result`` socket is a leg (its title's status, else dispatched),
+        never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
+        seen) indexes them without a ``leg.changed``. A leg already indexed is the journal's to re-read, but a row an
+        earlier engine indexed without its node takes it from this listing (W6: its writes are matched again);
+        ``every`` (the fresh read) gives every listed leg over its index row instead: its title's status, else the
+        index's."""
         for child in self.feeds["records"].children(handle):
             name = str(child.get("name") or "")
             found = _AP.search(name)
             socket = rules.program_handle(found.group(0)) if found else None
-            if not socket or "#prog-result" not in name or index.leg(self.store, socket) is not None:
+            if not socket or "#prog-result" not in name:
                 continue
             title = rules.parse_title(name)
+            known = out.legs.get(socket) or index.leg(self.store, socket)
+            if known is not None:
+                if every:
+                    out.legs[socket] = {**known, "program": handle, "line": title["line"] or known.get("line"),
+                                        "leg": title["leg"] if title["leg"] is not None else known.get("leg"),
+                                        "title": _name(name) or known.get("title"),
+                                        "status": title["status"] if title["status"] in rules.LEG_STATES
+                                        else known.get("status") or "dispatched",
+                                        "node": child.get("id") or known.get("node")}
+                elif not known.get("node") and child.get("id"):
+                    out.legs[socket] = {**known, "node": child["id"]}
+                continue
             status = title["status"] if title["status"] in rules.LEG_STATES else "dispatched"
             row = {"socket": socket, "program": handle, "line": title["line"], "leg": title["leg"],
                    "title": _name(name), "status": status, "heading": None, "result": None,
@@ -699,33 +726,69 @@ class Meta:
                                                         "previous": None, "line": row["line"], "leg": row["leg"]}))
             out.touched.add(handle)
 
-    def _read_socket(self, socket: str, out: "_Plan", now: float) -> None:
-        """One socket re-read: its status, heading and landing marks (R7). The row moves when any of them changed (a
-        second landing on one socket moves its marker); ``leg.changed`` only when its status moved (one meaning)."""
-        leg = index.leg(self.store, socket) or {}
+    def _read_socket(self, socket: str, out: "_Plan", now: float, *, announce: bool = True) -> bool:
+        """One socket re-read (over the row this pass already holds, else the index's): its status and heading from its
+        real marker headings, its landing marks (R7), and its node as the read names it (W6: a row an earlier engine
+        indexed without one is matched by its writes again). The row moves when any of them changed, or when its status
+        was never taken from its note (``noted``); ``leg.changed`` only when its status moved (one meaning) and
+        ``announce`` (``_rehydrate``'s reads are history: never announced, and no start or landing time is invented for
+        them). → whether the records returned the socket (False: nothing learned)."""
+        leg = out.legs.get(socket) or index.leg(self.store, socket) or {}
         found = self.feeds["records"].socket(socket)
         if found is None:
-            return
+            return False
         on = index.sessions(self.store, socket=_core(socket))
         status, heading = rules.leg_status(found.get("note"), found.get("name"), started=bool(on))
         marks = rules.socket_marks(found.get("note"))
-        if (status, marks["marker"], marks["human"]) == (leg.get("status"), leg.get("marker"), leg.get("human")):
-            return
+        node = found.get("id") or leg.get("node")
+        said = (status, marks["marker"], marks["human"])
+        if said == (leg.get("status"), leg.get("marker"), leg.get("human")) and node == leg.get("node") \
+                and leg.get("noted") is not None:
+            return True
         moved = status != leg.get("status")
         landed = moved or marks["marker"] != leg.get("marker")
         row = {**leg, "socket": socket, "title": _name(found.get("name")) or leg.get("title"), "status": status,
-               "heading": heading, "marker": marks["marker"], "human": marks["human"], "read_at": now,
-               "started_at": leg.get("started_at") or (now if status != "dispatched" else None),
-               "landed_at": None if status in OPEN_LEGS else now if landed else leg.get("landed_at"),
+               "heading": heading, "marker": marks["marker"], "human": marks["human"], "node": node, "read_at": now,
+               "noted": now,
+               "started_at": leg.get("started_at") or (now if status != "dispatched" and announce else None),
+               "landed_at": None if status in OPEN_LEGS else now if landed and announce else leg.get("landed_at"),
                "worker": leg.get("worker") or (on[-1]["id"] if on else None)}
         out.legs[socket] = row
-        if moved:
+        if moved and announce:
             out.events.append(("leg.changed", now, {"program": row.get("program"), "subject": socket, "status": status,
                                                     "previous": leg.get("status"), "heading": heading,
                                                     "line": row.get("line"), "leg": row.get("leg"),
                                                     "session": row.get("worker")}))
-        if row.get("program"):
+        if row.get("program") and said != (leg.get("status"), leg.get("marker"), leg.get("human")):
             out.touched.add(row["program"])
+        return True
+
+    # @beacon[
+    #   id=engine-meta@_rehydrate,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=W6 of RZ9HAO, the supported upgrade of an earlier engine's leg rows: open legs whose status is still their title's (noted NULL: every row indexed before the noted column, node-less rows from before the listing named nodes included, and every leg read from a listing, a rebuild's first-seen programs too) are read from their socket's note through _read_socket, at most LEG_NOTES_PER_PASS a pass, newest first. Their real marker headings decide their status and landing marks and the read names their node; as history, nothing is announced and no time invented. A socket the records do not return, or whose read fails, is not asked again by this process (its program's answer keeps saying it may have landed; a restart asks once more); a read the keeper's deadline cut ends the pass's reading, read again next pass.,
+    # ]
+    def _rehydrate(self, plan: "_Plan", now: float, report: dict) -> None:
+        read = {s for s, leg in plan.legs.items() if leg.get("noted")}     # this pass's journal re-reads
+        found, landed = 0, 0
+        for leg in index.unnoted(self.store, OPEN_LEGS, LEG_NOTES_PER_PASS, skip=read | self._unanswered):
+            socket, mark = leg["socket"], pass_mark()
+            try:
+                answered = self._read_socket(socket, plan, now, announce=False)
+            except Exception as error:  # noqa: BLE001 — one socket's failure never stops the step
+                report["errors"].append(f"legs {socket}: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:120]}")
+                if missed_since(mark):   # the keeper's deadline: no answer, so it is read again next pass
+                    return
+                answered = False
+            if not answered:
+                self._unanswered.add(socket)
+                continue
+            found += 1
+            landed += (plan.legs.get(socket) or leg).get("status") not in OPEN_LEGS
+        if found:
+            report["did"].append(f"legs: {found} open leg(s) read from their socket's note, {landed} had landed")
 
     # @beacon[
     #   id=engine-meta@_conductor_ended,
@@ -898,6 +961,9 @@ class Meta:
         on = index.sessions(self.store, socket=core) if core else []
         if core is None:
             coverage = {**coverage, "sessions": NO_SOCKET_CORE}
+        if leg is not None and leg.get("status") in OPEN_LEGS and not leg.get("noted"):   # W6: never read from its note
+            coverage = {**coverage, "legs": f"this open leg is {UNNOTED}: listed on its title alone, it may have "
+                                            "landed"}
         if leg is None:
             try:
                 found, read = self.feeds["records"].socket(socket), {"workflowy": "ok: read now"}
@@ -1088,6 +1154,12 @@ class Meta:
             if leg.get("status") in OPEN_LEGS:
                 running.append(RunningLeg(line, leg.get("leg"), leg["socket"], leg.get("worker"),
                                           leg.get("started_at") or leg.get("dispatched_at")))
+        # W6: an open leg whose status was never taken from its socket's note is still listed, and the answer says so
+        unnoted = [leg["socket"] for leg in legs if leg.get("status") in OPEN_LEGS and not leg.get("noted")]
+        if unnoted:
+            coverage = {**coverage, "legs": f"{len(unnoted)} open leg(s) {UNNOTED}, listed on their titles alone and "
+                                            f"possibly landed: {', '.join(unnoted[:6])}" + (", …" if len(unnoted) > 6
+                                                                                            else "")}
         on_legs = {_core(leg["socket"]) for leg in legs}
         support = tuple(m["id"] for m in members if m["id"] != row.get("conductor") and m["id"] not in registry
                         and m.get("socket") not in on_legs)
@@ -1143,13 +1215,13 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its children's titles (the legs), and its members judged by the same ladder as the index (point 2 of XIQ2GU): the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Nothing is written.,
+    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its legs, and its members judged by the same ladder as the index (point 2 of XIQ2GU). Its legs (W6): every #prog-result child the listing gives now, an indexed one over its index row (its title's status, else the index's), and the index's legs the listing no longer has; an open leg's note decides its status, at most FRESH_NOTES read, those whose status is still their title's first, then newest first; one left unread keeps noted empty, so the view says it may have landed. Its members: the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Nothing is written.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
-        """One program from its sources now: its root and registry, its children's titles (the legs), and its members:
-        the sessions its launch stamps name on both backends, the sessions its registry binds (read by id) and the
-        index's members, each judged by the one ladder (``_owners``, with this registry) as the step judges it. Nothing
-        is written."""
+        """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
+        the index's unlisted ones, an open leg's note read up to ``FRESH_NOTES``), and its members: the sessions its
+        launch stamps name on both backends, the sessions its registry binds (read by id) and the index's members, each
+        judged by the one ladder (``_owners``, with this registry) as the step judges it. Nothing is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)
@@ -1172,7 +1244,7 @@ class Meta:
         if root is not None:
             try:
                 row = self._program_row(handle, root, plan, now, first=True)
-                self._read_children(handle, plan, now)
+                self._read_children(handle, plan, now, announce=False, every=True)   # every listed leg, indexed or not
             except Exception as error:  # noqa: BLE001 — its records half read: coverage, never an exception (§3)
                 read["workflowy"] = f"silent: {type(error).__name__}"
         rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
@@ -1202,8 +1274,13 @@ class Meta:
                               fetch=True)
         members = {sid: _own(r, owners.owner(sid)) for sid, r in rows.items()}
         members = {sid: r for sid, r in members.items() if r["program"] == handle}
-        notes = 0
-        for leg in sorted(plan.legs.values(), key=lambda leg: -(leg.get("dispatched_at") or 0)):
+        # its legs (W6): every leg the listing gave now over its index row, and the index's legs the listing no longer
+        # has (all of them while the records are silent); an open leg's note decides its status, at most FRESH_NOTES
+        # read, the ones whose status is still their title's first; one left unread is never presented as read
+        legs = {leg["socket"]: leg for leg in index.legs(self.store, handle)}
+        legs.update(plan.legs)
+        notes = 0 if not str(read.get("workflowy")).startswith("silent") else FRESH_NOTES   # silent: none is asked
+        for leg in sorted(legs.values(), key=lambda leg: (bool(leg.get("noted")), -(leg.get("dispatched_at") or 0))):
             on = [m for m in members.values() if m.get("socket") == _core(leg["socket"])]
             if on:
                 leg["worker"] = sorted(on, key=lambda m: m.get("created") or 0)[0]["id"]
@@ -1213,10 +1290,10 @@ class Meta:
                 if found is not None:
                     leg["status"], leg["heading"] = rules.leg_status(found.get("note"), found.get("name"),
                                                                      started=bool(on))
+                    leg["noted"] = now       # this answer read it (nothing is written)
         # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
-        legs = sorted(plan.legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
-        return {"row": row, "legs": legs or index.legs(self.store, handle),
-                "tenures": plan.tenures.get(handle) or index.tenures(self.store, handle),
+        legs = sorted(legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
+        return {"row": row, "legs": legs, "tenures": plan.tenures.get(handle) or index.tenures(self.store, handle),
                 "members": list(members.values()), "read": read}
 
     # ------------------------------------------------------------------ coverage

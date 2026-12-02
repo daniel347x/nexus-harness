@@ -32,6 +32,10 @@ SCHEMA = (
     ("ALTER TABLE meta_programs ADD COLUMN records TEXT",
      "ALTER TABLE meta_legs ADD COLUMN marker TEXT",
      "ALTER TABLE meta_legs ADD COLUMN human TEXT"),
+    # 3 · W6 of [ap:RZ9HAO]: when the step took a leg's status from its socket's note. NULL means never: the status is
+    # its title's (every row indexed before this step, node-less rows included, and every leg read from a listing).
+    # The step reads the open ones a few a pass (Meta._rehydrate); until then an answer listing one says so
+    ("ALTER TABLE meta_legs ADD COLUMN noted REAL",),
 )
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
@@ -40,7 +44,7 @@ SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", 
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                    "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
-               "started_at", "landed_at", "worker", "read_at", "node", "marker", "human")
+               "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted")
 _JSON = {"facts", "problems", "promoted", "registry", "records"}
 
 
@@ -182,6 +186,15 @@ def leg(store, socket: str) -> dict | None:
 def legs(store, program: str) -> list[dict]:
     return [_row(r) for r in _read(store, "SELECT * FROM meta_legs WHERE program=? ORDER BY dispatched_at, socket",
                                    (program,))]
+
+
+def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:
+    """Legs in ``statuses`` whose status was never taken from their socket's note (``noted`` NULL), newest first, at
+    most ``limit``, none named in ``skip``: the step's rehydration reads them (``Meta._rehydrate``)."""
+    skip, statuses = set(skip), tuple(statuses)
+    rows = _read(store, f"SELECT * FROM meta_legs WHERE noted IS NULL AND status IN ({','.join('?' * len(statuses))}) "
+                        "ORDER BY dispatched_at DESC, socket LIMIT ?", (*statuses, int(limit) + len(skip)))
+    return [_row(r) for r in rows if r["socket"] not in skip][:limit]
 
 
 def put_leg(tx, row: dict) -> None:
