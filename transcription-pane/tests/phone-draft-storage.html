@@ -49,7 +49,7 @@
       f.storage.set('pane_m_v1:draft',JSON.stringify({...mirror,text:'The successfully saved prefix.'}));
       const bytes=()=>[...f.storage].reduce((n,[k,v])=>n+2*(k.length+v.length),0);
       for(let i=0;bytes()<4.9*1024*1024;i++){
-        const uuid='77777777-7777-4777-8777-'+String(i).padStart(12,'0'),message='Finished historical message. '.repeat(250);
+        const uuid='77777777-7777-4777-8777-'+String(i).padStart(12,'0'),message='Finished historical message. '.repeat(250).trim();
         f.storage.set('pane_m_v1:send:'+uuid,JSON.stringify({...template,messageUuid:uuid,original:message,submitted:message,
           createdAt:Date.now()-10000-i,witness:{...template.witness,draftWitness:null}}));
       }
@@ -58,7 +58,12 @@
       check('Leg 7: full-origin reload frees superseded own history without losing the longest original',
         bytes()<1024*1024&&JSON.parse(f.storage.get('pane_m_v1:original')).some(entry=>entry.text===longest)&&!!f.api.drafts());
       check('Leg 7: the current one-level Last original display remains complete',node('original').value===longest);
-      const id=f.api.drafts().activeId(),raw=node('draft').value;
+      const oldId=f.api.drafts().activeId();
+      node('drafts').querySelector('[data-id="'+oldId+'"] .dr-delete').click();
+      check('Leg 7: X closes a recovered old pill after the full-origin reload',!f.api.drafts().get(oldId));
+      frame.contentWindow.document.querySelector('.dr-restore').click();
+      check('Leg 7: Restore deleted draft retains its complete alternate',f.api.drafts().active().alt.text===longest);
+      const id=f.api.drafts().activeId();
       type('A complete new message after storage recovery.');
       await f.api.refine();
       check('Leg 7: Refine applies after the full-origin reload',f.api.drafts().get(id).mark==='refined');
@@ -66,13 +71,20 @@
       check('Leg 7: one-level Undo Refine still restores the complete original',node('draft').value==='A complete new message after storage recovery.');
       f.api.drafts().swapAlt(id);f.api.switchDraft(id);
       check('Leg 7: Use Refine result restores the clean text',node('draft').value===clean);
-      const before=f.sends.length;await f.api.send();
-      check('Leg 7: a recovered full origin sends once through the ordinary journal',f.sends.length===before+1&&!f.api.state.sending&&node('draft').value==='');
+      const kept=node('draft').value;await reload();
+      check('Leg 7: all newly saved words survive the next reload',node('draft').value===kept);
+      const before=f.sends.length;
+      node('mic').click();await until(()=>node('mic').dataset.state==='recording','recovered recording');
+      const audio=new frame.contentWindow.Int16Array(16000);audio.fill(7);frame.contentWindow.testAudio.port.onmessage({data:audio});
+      node('mic').click();await until(()=>node('mic').dataset.state==='paused','recovered pause');node('mic-pause').click();
+      await until(()=>f.sends.length===before+1&&!f.api.state.sending&&node('draft').value==='','recovered Finish and send');
+      check('Leg 7: a recovered full origin finishes and sends once through the ordinary journal',f.sends.length===before+1&&f.sends.at(-1).submitted.includes('A complete dictated message for this Manager.'));
       f.afterMigration={bytes:bytes(),keys:f.storage.size};
     }
     check('Leg 7: the storage fixture has no uncaught browser errors',f.errors.length===0);
     document.body.dataset.testPassed=String(checks.every(row=>row.passed));
-    document.getElementById('results').textContent=JSON.stringify({checks,migration:{before:f.beforeMigration,after:f.afterMigration},errors:f.errors},null,2);
+    document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(row=>row.passed).length,failed:checks.filter(row=>!row.passed).length,
+      checks,migration:{before:f.beforeMigration,after:f.afterMigration},errors:f.errors},null,2);
   };
   let html=await (await fetch('phone-first-dictated-send.html')).text();
   html=html.replace('setItem:(key,value)=>store.set(key,String(value))',`setItem:(key,value)=>{

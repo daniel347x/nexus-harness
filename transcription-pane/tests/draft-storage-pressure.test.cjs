@@ -85,3 +85,17 @@ test('Leg 7: current Undo survives, and a journal-held old tuple is not retired 
   assert.equal(store.get(draft.id).text, 'Second clean words.');
   assert.equal(store.get(draft.id).alt.text, 'Second raw words.');
 });
+
+test('Leg 7: legacy own history transfers its longest original before retiring superseded versions', () => {
+  const f = fixture(), store = f.create(), draft = store.load('Saved current words.');
+  const witness = store.witnessOf(draft.id), original = JSON.parse(witness.value), prefix = witness.key.slice(0, witness.key.lastIndexOf('~') + 1);
+  f.map.delete(witness.key);
+  for (let rev = 1; rev <= 10; rev++) f.map.set(prefix + rev, JSON.stringify({
+    ...original, rev, original: 'The longest historical original. '.repeat(rev), meta: { ...original.meta, latestTuple: false },
+  }));
+  const transferred = [];
+  const reload = f.create({ recoverOriginals: words => { transferred.push(...words); return true; } });
+  reload.load('');
+  assert.deepEqual(transferred, ['The longest historical original. '.repeat(10)]);
+  assert.equal([...f.map.keys()].filter(key => key.includes('~')).length, 1);
+});
