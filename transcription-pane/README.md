@@ -2345,11 +2345,14 @@ the old rule (a target change cancels its read-only Refine). Checks: `tests/back
 `app.js` and `m.js`: the worked case 305 → 305-a → ＋, plain Refine, two Managers finishing out of order, RA&S waiting for a
 Send in flight, the session-start box) and `reply-send-activity`'s `retarget` case.
 
-Storage is per browser profile and origin, as the one draft was (no sync between devices yet). Each draft's current
-text, the words from before its last Refine, and a parked result are one verified version under the existing prefix
+Storage is per browser profile and origin, as the one draft was (no sync between devices yet). Each main draft's current
+text and its one Undo Refine or parked alternate are one verified version under the existing prefix
 (`pane_drafts_v1:<id>~<owner>~<rev>`, phone `pane_m_v1:drafts:<id>~<owner>~<rev>`). The index only orders and names;
 colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
-adds a key the index misses. This page's own older revision stays stored and is not a second chip. An old single-key
+adds a key the index misses. After a successor is durably written and read back, its own superseded revisions retire;
+foreign versions and exact snapshots still named by Send journals stay. Older phone drafts with accumulated originals
+first hand their longest original to the existing Last originals holder, then recover space on reload. A failed
+hand-off keeps those stored words. Notes and Reply keep their existing retention. An old single-key
 draft is read before the first new write. A reload claims the stored version without a new key, so the first edit still
 saves and a receipt observed after the reload still clears those words. A Send receipt settles the acknowledged
 version, whichever tab wrote or captured it, only after the words from before Refine, including ones held only by an

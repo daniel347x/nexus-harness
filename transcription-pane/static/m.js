@@ -121,7 +121,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     present:phonePresent,targetOwner:{choose:phoneChoose}});
   // Several drafts (drafts.js): the box shows the active one, each Refine and Send keeps the draft it started on. null on
   // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
-  let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page}) : null;
+  let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page,
+    recoverOriginals:handOriginals,onStorageError:error=>notice('Draft recovery: '+error.message,true)}) : null;
   let shownDraft=null, legacyOriginal='';
   // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
   const replySends=new Set(), replySendWaiters=new Set();
@@ -472,7 +473,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const encoded = JSON.stringify(next);
       if (encoded.length * 2 > 2 * 1024 * 1024) return false;
       write(KEYS.original, encoded);
-      return read(KEYS.original) === encoded;
+      const kept=read(KEYS.original) === encoded;
+      if (kept) legacyOriginal=newestOriginal(encoded);
+      return kept;
     } catch (_) { return false; }
   }
   function retainOriginal(text) {
