@@ -1,60 +1,60 @@
 {
-  "recorded": "deliberate re-record for NOTE_WRITER_SYSTEM_PROMPT's OPENING SUMMARY section (note-super-summary, from main d32e6ecb: +862 bytes each; its one-block exception narrowed to a single short block, from main 1157951b: +44 more): every case's system hash moved with that prompt; reply cases still that prompt plus REPLY_WRITER_SYSTEM_ADDITION, unchanged; user hashes unchanged. Earlier records: the EXISTING NOTE TEXT section rewrite (from main c92920f1); main 8a8267d before short mode, reply system re-recorded once for the many-to-many drafts paragraph",
+  "recorded": "deliberate re-record for the writer's three fixed label lines (THE LABELS: **Dan's words:**, **Topic summary:**, **Opening overview:**; every block begins with one, a heading comes after Topic summary, and the memory ingest splits a generated note on exactly these), the task's label shape, the reworded existing-text rule, the conditional shared short addition (a note keeps its labels; a reply keeps its heading and draft marker) and the conditional call reminder, and the reply addition's one clarifying sentence (a reply's blocks carry no labels): every case's system hash moved, and the user hash of every case whose task carries existing text moved with it (reply and note alike). Earlier records: NOTE_WRITER_SYSTEM_PROMPT's OPENING SUMMARY section (note-super-summary, from main d32e6ecb; its one-block exception narrowed, from main 1157951b); the EXISTING NOTE TEXT section rewrite (from main c92920f1); main 8a8267d before short mode, reply system re-recorded once for the many-to-many drafts paragraph",
   "cases": {
     "note-item-empty": {
       "system": {
-        "sha256": "718ce78b20bee665addd28a6de5109bca1cb445a9e9e536f997f89a96799e74f",
-        "bytes": 8373
+        "sha256": "24f574ff07da561e670c127a5c8f0c4479f857f2ed54d68ba29cbbb618cf83aa",
+        "bytes": 10481
       },
       "user": {
-        "sha256": "ef7add937c85a0ca6f96b840c56631374e4e3b9a0f9301807d46788e6cf0cac2",
-        "bytes": 1538
+        "sha256": "991c985c449ad7b5f38251275f1887184f0a00d59320032680646c1c74422a4a",
+        "bytes": 2019
       }
     },
     "note-item-hint": {
       "system": {
-        "sha256": "718ce78b20bee665addd28a6de5109bca1cb445a9e9e536f997f89a96799e74f",
-        "bytes": 8373
+        "sha256": "24f574ff07da561e670c127a5c8f0c4479f857f2ed54d68ba29cbbb618cf83aa",
+        "bytes": 10481
       },
       "user": {
-        "sha256": "a6348f5408ade7265a176a16b24830a94c8c77204d4a10c9dc097cc14ed64c9a",
-        "bytes": 1938
+        "sha256": "97dca0d405018e2ebfa7e7f16f170b27fc00bf41d5ead13abcbd8a8ed19c9dd0",
+        "bytes": 2578
       }
     },
     "note-item-alone-brain-dump": {
       "system": {
-        "sha256": "718ce78b20bee665addd28a6de5109bca1cb445a9e9e536f997f89a96799e74f",
-        "bytes": 8373
+        "sha256": "24f574ff07da561e670c127a5c8f0c4479f857f2ed54d68ba29cbbb618cf83aa",
+        "bytes": 10481
       },
       "user": {
-        "sha256": "c73b218e7afa0415ed954bbe4a0127e47c3fcbe8969a02b95de61611fa33d839",
-        "bytes": 1369
+        "sha256": "0573ca6095b33e8308db6a73c6c80dba85efc7fbb45f7757182c1a3c3b2a3e46",
+        "bytes": 2009
       }
     },
     "note-session-titled": {
       "system": {
-        "sha256": "718ce78b20bee665addd28a6de5109bca1cb445a9e9e536f997f89a96799e74f",
-        "bytes": 8373
+        "sha256": "24f574ff07da561e670c127a5c8f0c4479f857f2ed54d68ba29cbbb618cf83aa",
+        "bytes": 10481
       },
       "user": {
-        "sha256": "a5c94d73e3b878e9105f472527da3aada952ab178b6282b7c2311dabddbf48e7",
-        "bytes": 830
+        "sha256": "9a0bec520167571344a3e297fc7c00e5505dd72b6a08ab0f2c99acfe921ce93b",
+        "bytes": 1311
       }
     },
     "note-session-untitled-instruction": {
       "system": {
-        "sha256": "718ce78b20bee665addd28a6de5109bca1cb445a9e9e536f997f89a96799e74f",
-        "bytes": 8373
+        "sha256": "24f574ff07da561e670c127a5c8f0c4479f857f2ed54d68ba29cbbb618cf83aa",
+        "bytes": 10481
       },
       "user": {
-        "sha256": "4da253d49600aded0c0fa087e3a0d5fa5c43d13f96b4ca4fdaa975ff15d2125c",
-        "bytes": 1228
+        "sha256": "ab7037cbfa4039d9cccb27b98c970e5423353cb552f2b07128618e9c843462de",
+        "bytes": 1868
       }
     },
     "reply-blank": {
       "system": {
-        "sha256": "062f02de901746487955e10a989e18b11cc3fcc100af567e401c0c6d6ea64c6f",
-        "bytes": 14109
+        "sha256": "7b08b81b5ea64cc88e6582258a85f23c267d7ba7fb78ad035fc81e0b04e0690a",
+        "bytes": 16323
       },
       "user": {
         "sha256": "b13b72d2f29150b2365f4784b6a3d16a5b219bc4234c47aad9fc0bb4bc9238c4",
@@ -63,12 +63,12 @@
     },
     "reply-instruction": {
       "system": {
-        "sha256": "062f02de901746487955e10a989e18b11cc3fcc100af567e401c0c6d6ea64c6f",
-        "bytes": 14109
+        "sha256": "7b08b81b5ea64cc88e6582258a85f23c267d7ba7fb78ad035fc81e0b04e0690a",
+        "bytes": 16323
       },
       "user": {
-        "sha256": "52c8a961ba55651318103d2e79112beeab89a9d7f5c73868991e765fde0ccc7c",
-        "bytes": 1483
+        "sha256": "4937b986d933a9b968b26a695d6695e4d382831f32de1dd799c929f48c6b1f95",
+        "bytes": 1618
       }
     }
   }

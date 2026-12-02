@@ -93,8 +93,9 @@
     check('a stale claim says it is not current',over.querySelector('.desk-note .desk-warn-chip')?.textContent==='not current'&&over.querySelector('.desk-note .desk-level').textContent==='L4 · claims');
     // ---- filters
     const chip=o=>P('.desk-chip[data-outcome="'+o+'"]');
-    check('outcome chips with the day\'s counts; one with none is dimmed ('+PA('.desk-chip').map(c=>c.textContent).join(' ')+')',
-      same(PA('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Card for Dan1','Parked2','Returned0'])&&chip('returned').dataset.empty==='true');
+    check('outcome chips with the day\'s counts, the two new outcomes among them; one with none is dimmed ('+PA('.desk-chip').map(c=>c.textContent).join(' ')+')',
+      same(PA('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Decided0','Card for Dan1','To the Manager0','Parked2','Returned0'])&&chip('returned').dataset.empty==='true'&&
+      chip('decided').dataset.empty==='true'&&chip('to-manager').dataset.empty==='true');
     chip('parked').click();await sleep(10);
     check('Parked: two cards, "2 of 5", the chip pressed, nothing asked',same(ids(),['DR-20270115-003','DR-20270115-001'])&&P('.desk-count').textContent==='2 of 5 decisions'&&
       chip('parked').getAttribute('aria-pressed')==='true'&&pend.length===1);
@@ -147,6 +148,40 @@
     desk=mountIt();
     check('the filters are kept on this device: a new mount starts on All',P('.desk-seg-btn[aria-checked="true"]').dataset.since==='all');
     desk.hide();
+    // ---- the Desk's own call (decided) and a pass-up (to-manager): the two outcomes it gained as the Manager
+    const host2=pd.createElement('div');host2.style.height='640px';pd.body.append(host2);
+    const mk=(from,changes)=>{const r=JSON.parse(JSON.stringify(from));return Object.assign(r,changes);};
+    const decided=mk(F.rulings.find(r=>r.id==='DR-20270115-003'),{id:'DR-20270116-001',outcome:'decided',title:'Merge the two checks',
+      question:'May the Desk merge the two checks?',ruling:'Merge them and restart after the session-id check.',rests_on:[],notes:[]});
+    decided.written.at='2027-01-15T07:40:00Z';
+    const passed=mk(F.rulings.find(r=>r.id==='DR-20270115-002'),{id:'DR-20270116-002',outcome:'to-manager',title:'Show Dan the pricing call',
+      recommend:'Act on Dan\'s behalf: wait for the vendor quote.'});
+    passed.written.at='2027-01-15T07:45:00Z';
+    const pend2=[],desk2=pw.opcDeskHistory.mount(host2,{transport:body=>new Promise(resolve=>pend2.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW});
+    desk2.show().catch(e=>fx.errors.push('the two new outcomes: '+(e&&e.stack||e)));await sleep(0);
+    pend2[0].resolve({status:200,data:{...JSON.parse(JSON.stringify(F)),since:'24h',servedAt:NOW,
+      rulings:[passed,decided,...F.rulings.filter(r=>Date.parse(r.written.at)>=NOW-SPAN['24h']).map(r=>JSON.parse(JSON.stringify(r)))]}});await sleep(20);
+    const D2=sel=>host2.querySelector(sel),DA2=sel=>[...host2.querySelectorAll(sel)],chip2=o=>D2('.desk-chip[data-outcome="'+o+'"]');
+    check('the Desk\'s own call and a pass-up are chips and cards like the rest, in their order ('+DA2('.desk-chip').map(c=>c.textContent).join(' ')+')',
+      same(DA2('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Decided1','Card for Dan1','To the Manager1','Parked2','Returned0'])&&DA2('.desk-card').length===7);
+    const decidedCard=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270116-001'),passedCard=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270116-002'),
+      settledCard2=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270115-004'),colour=o=>pw.getComputedStyle(D2('.desk-outcome[data-outcome="'+o+'"]')).color;
+    check('Decided and To the Manager: natural labels, each its own colour on its card ['+[colour('decided'),colour('to-manager'),colour('settled')].join(' | ')+']',
+      decidedCard?.querySelector('.desk-outcome').textContent==='Decided'&&passedCard?.querySelector('.desk-outcome').textContent==='To the Manager'&&
+      /the Desk's own call as the Manager/.test(decidedCard.querySelector('.desk-outcome').title)&&/passed up to the Manager/.test(passedCard.querySelector('.desk-outcome').title)&&
+      colour('decided')!==colour('to-manager')&&colour('decided')!==colour('settled')&&colour('to-manager')!==colour('settled')&&
+      pw.getComputedStyle(decidedCard).boxShadow!==pw.getComputedStyle(settledCard2).boxShadow);
+    check('a decided ruling says what it is: the L5 stamp, not sent, and claims no words of Dan\'s',
+      /L5 · a proxy ruling · Not Dan/.test(decidedCard.querySelector('.desk-rests')?.textContent||'')&&!decidedCard.querySelector('.desk-level')&&
+      decidedCard.querySelector('.desk-times').textContent.endsWith('not sent'));
+    chip2('decided').click();await sleep(10);
+    check('the Decided chip filters to the Desk\'s own call alone',DA2('.desk-card').length===1&&DA2('.desk-card')[0].dataset.id==='DR-20270116-001'&&chip2('decided').getAttribute('aria-pressed')==='true');
+    chip2('decided').click();chip2('to-manager').click();await sleep(10);
+    check('the To the Manager chip filters to the pass-up alone, with its recommendation',DA2('.desk-card').length===1&&DA2('.desk-card')[0].dataset.id==='DR-20270116-002'&&
+      /^Recommended: Act on Dan's behalf/.test(DA2('.desk-card')[0].querySelector('.desk-recommend').textContent));
+    chip2('to-manager').click();await sleep(10);
+    check('both off again: every ruling back',DA2('.desk-card').length===7);
+    desk2.hide();
   });
 
   // ================================================================ View's actual page in /m's frame and the desktop's

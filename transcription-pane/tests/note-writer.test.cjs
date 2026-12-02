@@ -1,13 +1,14 @@
 // The two writers' requests in plain Node, no page: note-editor.js writerRequest as the Edit Note window's ✍️ Short and
-// ✍️ Full send it, and reply.js blocksRequest as the reply view's blocks send it. Full mode is the request as it was before
-// short mode existed, byte for byte: fixtures/note-writer-golden.json was recorded from main (8a8267d) from the inputs in
-// fixtures/note-writer-cases.json (the two reply cases' system prompt re-recorded once, deliberately, when REPLY_WRITER_SYSTEM_ADDITION
-// gained its many-to-many drafts paragraph; its "recorded" says so). Short mode is exactly that request plus NOTE_WRITER_SHORT_ADDITION at the end of the
+// ✍️ Full send it, and reply.js blocksRequest as the reply view's blocks send it. Full mode is the request without the
+// short texts, byte for byte: fixtures/note-writer-golden.json pins it from the inputs in fixtures/note-writer-cases.json
+// (re-recorded only on a deliberate change of the full prompt; its "recorded" says why each time). Short mode is exactly that request plus NOTE_WRITER_SHORT_ADDITION at the end of the
 // system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task, and nothing else.
 // The subject's kind (subjectKind, as writeNote and writeBlocks now read it from the context): an assistant's message is still that
 // golden, byte for byte; Dan's own message is the same request plus its one section; a tool call has its input and its output in the
 // places of the conversation before and after it, around the call, no conversation, and asks for exactly one block.
-// Only an intentional change of the full prompts rewrites the golden: GOLDEN=write node --test transcription-pane/tests/note-writer.test.cjs
+// The note's parts' fixed labels (NOTE_WRITER_LABELS) stay in the prompt, and the shared short and call texts are conditional:
+// a note keeps its labels, a reply its own heading and draft marker. Only an intentional change of the full prompts rewrites the golden:
+// GOLDEN=write node --test transcription-pane/tests/note-writer.test.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -44,7 +45,7 @@ test('every case has its golden, and the golden no case', () => {
   assert.ok(Object.keys(CASES).length >= 7);
 });
 
-test('full mode is the request both writers sent before short mode, byte for byte (the golden from main)', () => {
+test('full mode is the base request byte for byte against its deliberately maintained golden', () => {
   for (const [name, c] of Object.entries(CASES)) {
     for (const mode of ['full', undefined]) {
       const r = request(c, mode);
@@ -74,6 +75,19 @@ test('a reply\'s short request keeps its own rules: the note prompt, the reply a
   assert.ok(at('THIS TIME THE BLOCKS ARE FOR A REPLY') > 0 && at('THIS TIME THE BLOCKS ARE FOR A REPLY') < at('THIS TIME: SHORT SUMMARIES'));
   assert.ok(short.system.endsWith(T.addition) && short.system.includes('EVERY block opens with its own heading') && short.system.includes(T.draft));
   assert.ok(short.user.includes(T.mark + '\n### A few words naming the first topic') && short.user.endsWith(T.reminder));
+  // The shared short text is conditional: a note keeps its labels, a reply its heading and draft marker instead.
+  const words = short.system.replace(/\s+/g, ' ');
+  assert.ok(words.includes('A NOTE keeps its three fixed label lines exactly as given') &&
+    words.includes('A REPLY keeps its own shape instead: its one ### heading as the block\'s first line and its draft line') &&
+    words.includes('no note label lines at all') && words.includes('A reply\'s blocks are not notes: they carry no label lines'));
+});
+
+test('a reply\'s call reminder names its own first line, never a note\'s label', () => {
+  const data = { kind: 'call', item: 'A tool call: Bash\n\nOutput:\n12 passed', history: '', after: '' }, reminder = T.callReminder.replaceAll('{{block_mark}}', T.mark);
+  const replyCall = R.blocksRequest(REPLY_KEY, data, 'does it hurt us?', 'short', 'call'), noteCall = sent({ open: NOTE_OPEN, data, existing: '' }, 'short', 'call');
+  for (const r of [replyCall, noteCall]) assert.ok(r.user.includes(reminder) && r.user.indexOf(reminder) > r.user.indexOf('===== YOUR TASK'), 'the same shared reminder, after the task');
+  assert.ok(reminder.includes('a note\'s label line, or a reply\'s ### heading') && !reminder.includes('beginning with its label line'), reminder);
+  assert.ok(replyCall.system.includes('A reply\'s blocks are not notes: they carry no label lines'));
 });
 
 test('the short addition is one short addition asking what Dan asked, never a copy of the prompt', () => {
@@ -82,7 +96,7 @@ test('the short addition is one short addition asking what Dan asked, never a co
   for (const line of T.system.split('\n').filter(l => l.length > 40)) assert.ok(!T.addition.includes(line), 'copied: ' + line);
   for (const asked of ['ONE QUARTER', 'loose guide with wide variance', 'nearly verbatim', 'at a tenth', 'no right or wrong', 'one click away',
     'place it at a glance among many', 'the one fact that places it', 'not every figure', 'how you split the subject into blocks', 'the block marker',
-    'a draft is his, never shortened', 'full summary']) assert.ok(words.includes(asked), asked);
+    'A NOTE keeps its three fixed label lines exactly as given', 'never shortened', 'full summary']) assert.ok(words.includes(asked), asked);
 });
 
 // ---- The subject's kind: an assistant's message, Dan's own message, a tool call.

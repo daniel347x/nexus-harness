@@ -32,7 +32,12 @@
  * as it always was). Dan's own message adds one section (NOTE_WRITER_USER_ADDITION); a tool call sends its input and output in the
  * places of the conversation before and after it and comes back as exactly one block (NOTE_WRITER_CALL_*). The window stays open, and
  * the blocks come back on a picker, one checkbox each: OK replaces the note
- * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing. RA&S's menu also
+ * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing. Every block begins
+ * with one of the three fixed label lines (refine-defaults.js NOTE_WRITER_LABELS: **Opening overview:**, **Dan's words:**,
+ * **Topic summary:**), and a note whose blocks are all strictly labelled is saved with one non-visible checksum envelope header
+ * (writerNoteText: <!-- app-note-parts:v1 sha256=HEX -->, the hash of the exact body after it), so the memory ingest can split a
+ * freshly generated note and still detect a later manual edit; a legacy or unlabelled reply is saved exactly as before, with no
+ * envelope and no warning. RA&S's menu also
  * offers ✍️ Full (or Short), then Save (writeAndSave): the window closes at once and every block is saved as the note in the
  * background, RA&S's own background run carrying Claude's text instead of Refine's. A View note's subject is the renders of its
  * outer history (viewRenders); its Refine reads nothing, as before.
@@ -811,7 +816,7 @@
   //   id=opc-pane@noteEditorWriterRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one request composer for notes and Reply blocks: fixed system prompt plus caller additions and user parts in reading order. The subject kind supplies its own wording. A call keeps the input and output around the subject and its one-block rule; only a handoff Reply also includes conversation before and after the call. Session notes and View notes have their existing wrappers. Short adds NOTE_WRITER_SHORT_ADDITION and NOTE_WRITER_SHORT_REMINDER; ordinary Full keeps its golden.,
+  //   comment=Composes notes and Reply requests from the shared base and subject-specific additions; note parts retain fixed authorship labels while Reply keeps its heading and draft marker and Short changes only summary length.,
   // ]
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
@@ -857,11 +862,77 @@
     blocks.push(lines.join('\n'));
     return blocks.map(b => b.replace(/^\s*\n/, '').replace(/\s+$/, '')).filter(b => b.trim());
   }
+  // ---- The parts' fixed labels, and the note's checksum envelope
+  // A note's parts begin with one of the three exact label lines (NOTE_WRITER_LABEL_LINES: **Opening overview:**,
+  // **Dan's words:**, **Topic summary:**; the memory ingest splits a generated note on exactly these, skips the label
+  // lines and the --- separators, and requires no non-whitespace before the first label). The saved note is the checked
+  // blocks joined as OK joins them: a note's with --- lines between, a tool call's with blank lines. A body that is
+  // strictly labelled - at least one block, every block's first line one of the three, so a heading or stray line above
+  // a label is not - is sealed with one non-visible header line, <!-- app-note-parts:v1 sha256=HEX -->, where HEX is the
+  // SHA-256 of the UTF-8 bytes of the whole body after it: the memory ingest can script-split a freshly generated note,
+  // and any later manual edit no longer matches the hash, so it can tell the two apart. A legacy or unlabelled writer
+  // reply is accepted as before, with no envelope and no warning (the memory source classifies it).
+  const NOTE_PARTS_PREFIX = '<!-- app-note-parts:v1 sha256=', NOTE_PARTS_SUFFIX = ' -->';
+  const NOTE_PARTS_SEPARATOR = /^\s*---\s*$/;
+  const NOTE_PARTS_HEADER = /^<!-- app-note-parts:v1 sha256=([0-9a-f]{64}) -->$/;
+  const notePartLabel = line => NOTE_WRITER_LABEL_LINES.includes(String(line ?? '')) ? String(line) : '';
+  // The body's blocks as the page joins them, each with its blank lines around it trimmed; a --- line separates blocks.
+  function notePartBlocks(body) {
+    const blocks = [], lines = String(body ?? '').replace(/\r\n?/g, '\n').split('\n');
+    let block = [];
+    for (const line of lines) {
+      if (NOTE_PARTS_SEPARATOR.test(line)) { blocks.push(block); block = []; } else block.push(line);
+    }
+    blocks.push(block);
+    return blocks.map(part => {
+      let first = 0, last = part.length;
+      while (first < last && !part[first].trim()) first++;
+      while (last > first && !part[last - 1].trim()) last--;
+      return part.slice(first, last);
+    }).filter(part => part.length);
+  }
+  // Strictly labelled: at least one block and every block begins with one of the three exact label lines. Purely
+  // structural: the same answer in a test as in the page. A note that fails is saved unsealed, exactly as before.
+  function strictNoteParts(body) {
+    const blocks = notePartBlocks(body);
+    return blocks.length > 0 && blocks.every(part => !!notePartLabel(part[0]));
+  }
+  function notePartsHeader(hex) { return NOTE_PARTS_PREFIX + String(hex) + NOTE_PARTS_SUFFIX; }
+  // A saved note's envelope, when it has one: {hex, body} (the header line and the exact body after it), else null.
+  function notePartsEnvelope(text) {
+    const [first, ...rest] = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    const match = first.match(NOTE_PARTS_HEADER);
+    return match ? {hex: match[1], body: rest.join('\n')} : null;
+  }
+  // SHA-256 hex of the string's UTF-8 bytes (WebCrypto). Null when this origin cannot hash: the note saves unsealed,
+  // never blocked.
+  async function notePartsDigest(text) {
+    try {
+      const subtle = globalThis.crypto?.subtle;
+      if (!subtle) return null;
+      const bytes = new TextEncoder().encode(String(text));
+      const digest = await subtle.digest('SHA-256', bytes);
+      return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+    } catch (_) { return null; }
+  }
+  // The text a writer's blocks are saved as: joined as OK joins them, and sealed when the whole note is strictly
+  // labelled. The ordinary picker (useBlocks) and ✍️ then Save (writtenNote) both publish through sealNoteBody, so both
+  // paths save the same note for the same blocks.
+  async function sealNoteBody(body) {
+    const text = String(body ?? '');
+    if (!strictNoteParts(text)) return text;
+    const hex = await notePartsDigest(text);
+    return hex ? notePartsHeader(hex) + '\n' + text : text;
+  }
+  async function writerNoteText(blocks, kind) {
+    return sealNoteBody(blocks.join(kind === 'call' ? '\n\n' : '\n\n---\n\n'));
+  }
   function utf8Size(text) { try { return new TextEncoder().encode(text).length; } catch (_) { return String(text).length; } }
   function sizeSaid(bytes) { return bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB'; }
 
   // ✍️ → Save's text, away from any window: the same context read, request and sealed call as ✍️ (writeNote), and every block that
-  // comes back kept, joined as OK joins checked blocks (--- lines between; a tool call's into its one block). Rejects with why.
+  // comes back kept, joined and sealed exactly as OK joins checked blocks (writerNoteText: --- lines between, a tool call's into its
+  // one block, the checksum envelope on a strictly labelled note). Rejects with why.
   async function writtenNote(open, mode, existing, signal) {
     let data = null, why = '';
     try { data = await noteConversation(open, refineSettings(), signal); }
@@ -885,7 +956,7 @@
     }
     const blocks = parseBlocks(reply.text);
     if (!blocks.length) throw new Error('Claude answered with no text');
-    const next = blocks.join(kind === 'call' ? '\n\n' : '\n\n---\n\n');
+    const next = await writerNoteText(blocks, kind);
     return { cleaned: next, next, said: '' };
   }
   // @beacon[
@@ -909,7 +980,7 @@
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item, context.session or a View note's context.view; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude. It captures the full pre-writer original through the shared edit owner, then reads this note's own context (a View note: its outer history's renders) and shows the blocks on the existing picker. Accepted blocks publish atomically with that original through applyResult; a valid result based on older words parks beside later input. A failure says why and leaves the note unchanged. Read-only state, cancellation, screen hold, settings and subject-kind composition remain unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item, context.session or a View note's context.view; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude. It captures the full pre-writer original through the shared edit owner, then reads this note's own context (a View note: its outer history's renders) and shows the blocks on the existing picker. Accepted blocks publish atomically with that original through applyResult, joined and sealed by writerNoteText (the fixed labels kept; a strictly labelled note carries its checksum envelope); a valid result based on older words parks beside later input. A failure says why and leaves the note unchanged. Read-only state, cancellation, screen hold, settings and subject-kind composition remain unchanged.,
   // ]
   async function writeNote(open, mode = 'short') {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
@@ -999,7 +1070,10 @@
     cancel.addEventListener('click', () => { closePicker(open); say(open, 'Claude’s blocks were closed; your note is unchanged.'); });
     ok.addEventListener('click', () => {
       const chosen = blocks.filter((_, i) => ticks[i].checked);
-      closePicker(open); useBlocks(open, chosen, blocks.length, mode, before);
+      // The picker stays up, exactly as it is, until the chosen text is ready (a strictly labelled note is hashed
+      // first), so Save cannot take the old note in the gap; useBlocks closes it and publishes atomically, and abandons
+      // the late result if this picker was cancelled or replaced meanwhile.
+      useBlocks(open, chosen, blocks.length, mode, before, sheet);
     });
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
     paint();
@@ -1009,15 +1083,26 @@
     if (!open.picker) return;
     open.picker.remove(); open.picker = null; paintButtons(open);
   }
-  // OK: the checked blocks become the note's text (--- between them); one Undo puts back what was there.
-  function useBlocks(open, chosen, total, mode, before = open.box.value) {
-    const next = chosen.join('\n\n---\n\n'), kind = mode + ' block' + (total === 1 ? '' : 's');
-    const applied = applyResult(open, before, next, 'writer'); open.selection = null;
-    try { open.box.setSelectionRange(next.length, next.length); } catch (_) { /* not focusable */ }
-    paintButtons(open);
-    if (!applied) { say(open, 'Claude’s result is parked beside your later words; Use result brings it back. Nothing is saved until Save.'); return; }
-    say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s ' + kind : 'all ' + total + ' of Claude’s ' + kind) : chosen.length + ' of Claude’s ' + total + ' ' + kind)
-      : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
+  // OK: the checked blocks become the note's text (--- between them), sealed by writerNoteText when every block is
+  // strictly labelled; one Undo puts back what was there. A body that is not strictly labelled (a legacy reply, the
+  // common case) is published at once, exactly as before. A strictly labelled one is hashed first: the picker stays up
+  // (Save disabled) until that text is ready and only this call closes it, atomically with the publish, so Save never
+  // takes the old note in the gap; a picker cancelled or replaced meanwhile is not the one this result belongs to, and
+  // the late result is abandoned.
+  function useBlocks(open, chosen, total, mode, before = open.box.value, picker = open.picker) {
+    const joined = chosen.join('\n\n---\n\n'), kind = mode + ' block' + (total === 1 ? '' : 's');
+    const publish = next => {
+      if (!picker || open.picker !== picker || current !== open) return;
+      closePicker(open);
+      const applied = applyResult(open, before, next, 'writer'); open.selection = null;
+      try { open.box.setSelectionRange(next.length, next.length); } catch (_) { /* not focusable */ }
+      paintButtons(open);
+      if (!applied) { say(open, 'Claude’s result is parked beside your later words; Use result brings it back. Nothing is saved until Save.'); return; }
+      say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s ' + kind : 'all ' + total + ' of Claude’s ' + kind) : chosen.length + ' of Claude’s ' + total + ' ' + kind)
+        : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
+    };
+    if (!strictNoteParts(joined)) { publish(joined); return; }
+    sealNoteBody(joined).then(publish);
   }
 
   // @beacon[
@@ -1687,9 +1772,11 @@
     // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
     // prompts, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
     // call's parts and words, a block's drawing, the note over the page, the message in view, the phone's tap rule, a window's Refine key
-    // and what a Refine cost (onto the grand total).
+    // and what a Refine cost (onto the grand total). writerNoteText and the noteParts helpers are the saved note's fixed
+    // label check and checksum envelope, for checks.
     engine: Object.freeze({ refineSettings, refineParts, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent }),
+      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent,
+      writerNoteText, sealNoteBody, strictNoteParts, notePartBlocks, notePartLabel, notePartsHeader, notePartsEnvelope, notePartsDigest }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,
@@ -1697,5 +1784,8 @@
     // For checks: Claude writes the note's last request (system, user) and the reply parser.
     writeRequest: () => current?.lastWrite ?? null,
     blocks: parseBlocks,
+    // For checks: the three fixed label lines and the saved note's envelope (strict is the pure structural check).
+    noteParts: Object.freeze({ labels: NOTE_WRITER_LABEL_LINES, strict: strictNoteParts, blocks: notePartBlocks, header: notePartsHeader,
+      envelope: notePartsEnvelope, digest: notePartsDigest, seal: sealNoteBody, join: writerNoteText }),
   });
 })();

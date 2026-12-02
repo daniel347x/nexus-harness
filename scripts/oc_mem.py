@@ -160,8 +160,14 @@ def dispatch(module, name, args, cfg):
     return result or 0
 
 
+# @beacon[
+#   id=opc-memory@cmd_ingest,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Runs source readers and covered App note admission under one ingest lock and embeds every level their changed companion documents need; records source counts flags and embedding receipts.,
+# ]
 def cmd_ingest(args, cfg):
-    """One non-blocking local run lock, one append-only JSON receipt per run."""
+    """One local run lock and receipt, including independently covered App notes."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -209,6 +215,11 @@ def cmd_ingest(args, cfg):
                     result = {**(result or {}), "history": history_result}
                 record["levels"][str(level)] = result or {}
                 print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False))
+            if 1 in levels or 3 in levels:
+                fn = lazy("app_notes", "ingest")
+                if fn is not None:
+                    record["app_notes"] = fn(args, cfg)
+                    print("ingest App notes: " + json.dumps(record["app_notes"], ensure_ascii=False))
             if not args.no_embed:
                 fn = lazy("embed", "embed_pending")
                 if fn is None:
@@ -216,8 +227,11 @@ def cmd_ingest(args, cfg):
                 else:
                     embed_args = argparse.Namespace(**vars(args))
                     embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
-                    if args.levels and record["levels"].get("1", {}).get("companions_changed"):
-                        embed_args.levels = sorted(set(args.levels + [3]))
+                    added_levels = record.get("app_notes", {}).get("levels_changed", [])
+                    if record["levels"].get("1", {}).get("companions_changed"):
+                        added_levels = added_levels + [3]
+                    if args.levels and added_levels:
+                        embed_args.levels = sorted(set(args.levels + added_levels))
                     embedded = fn(embed_args, cfg)
                     record["embed"] = embedded
                     if isinstance(embedded, dict):

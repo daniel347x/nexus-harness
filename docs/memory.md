@@ -81,6 +81,42 @@ Only levels 4 and 5 live under `memory/`; the other four levels are indexed in
 place. Its README describes the levels and who writes each file. Agent-written
 claims and rulings are not Dan's words; their quotations are checked against his turns.
 
+## Notes from the App
+
+The normal ingest also reads the App's item notes (starred and retained after
+unstar), saved-view notes, Recent-root notes and session notes. Their paths come
+from `oc_history_settings`; their stores remain read-only. Coverage is by each
+note's content hash, independently of History capture, so a new or changed note
+enters at the next ingest without a manual run.
+
+`memory.note_parts` classifies older or edited notes with one sealed Claude
+Code call on Max, Opus 5.5 high, using the App note writer's route with no session
+kept. The pass returns exact spans typed as Dan's words, summary or overview.
+The script checks exact substrings and complete coverage before admitting any
+own words. A failed partition is retried once; a second failure keeps the whole
+note at L3 and names it in the ingest report. No words are guessed into L1.
+The report includes notes classified, own spans admitted, agent parts and flags.
+
+Dan's spans use the existing L1 paragraph classes and quotation check, kind
+`note`, author `dan`. Summaries and overviews are L3 `note-summary`, author
+`program-agent`, visibly agent-written, not Dan. Both use the note's `noted`
+date; a legacy note without it stays undated, never dated by its star.
+Refs are `app-note:<item key>#dan` and `#summary`, with `view:<root key>` or
+`session:<key>` for the other stores. Recent-root copies retain a `view:recent:`
+identity because they and saved-view notes can change independently.
+Both copies retain their store path and original root key in metadata, with
+separate documents and annotation edges even when their words are identical.
+`annotates` links his words to the source message, View root or session;
+`note_summary` links his words to the agent part; `summarizes` links that part
+back to the source.
+
+New notes from the App's writer retain the visible labels **Dan's words:**,
+**Topic summary:** and **Opening overview:**. A hidden checksum covers the
+selected note, so an unchanged labelled note splits by script without a model
+call; a later edit or unlabelled note goes through the pass. Reloading the
+desktop App and `/m` activates the writer labels and the Desk's `decided` and
+`to-manager` outcome filters. No pane-server restart is needed.
+
 ## The two timers
 
 Two system unit pairs call the installing checkout's `scripts/oc.sh` as the
