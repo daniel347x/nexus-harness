@@ -801,6 +801,197 @@ test('U41 P1 · a Claude Send reconnect rebind begun before a choice stays disca
   assert.deepEqual(sendsToA, []);
 });
 
+// T45 drives launch clicks and startup through their real owners; only route answers are actors.
+const u45AnswerOnce = (f, predicate, answer) => {
+  const held = f.hold(predicate);
+  held.entered.then(request => held.release(U41.response(
+    typeof answer === 'function' ? answer(request) : answer)));
+  return held;
+};
+async function u45OpeningLaunchFixture(t, backend = 'claude') {
+  const B = U41.manager('B', 411);
+  let L = backend === 'opencode' ? {backend:'opencode',
+    sessionId:'ses_' + 'a'.repeat(12) + 'X'.repeat(14),
+    witness:'a'.repeat(64), title:'Manager-Session-410'} : null;
+  const f = U41.editor(t, {records:L ? [L, B] : [B]});
+  f.storage.set(f.api.K.backend, 'claude');
+  await f.api.initializeTargetState();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/manager-order.js'), 'utf8'), f.ctx);
+  f.box.value = '  The main draft stays with the newer Manager 雪.  ';
+  f.el('manager-new-runtime').value = backend;
+  f.el('claude-new-name').value = 'Manager-Session-410';
+  f.el('claude-new-opening').checked = true;
+  f.el('opencode-new-model').value = 'openai/fixture-model';
+  f.el('opencode-new-agent').value = 'manager';
+  const openingRead = f.hold(request => request.path === '/api/claude/first-messages');
+  if (backend === 'claude') {
+    u45AnswerOnce(f, request => request.path === '/api/claude/launch-manager', request => {
+      const uuid = request.body.nativeUuid;
+      L = f.register({...U41.manager('L', 410), uuid, executionId:'cc-' + uuid});
+      // The dynamically registered row follows B in the fixture map: answer its exact session read,
+      // rather than the generic actor's undefined-id fallback selecting B first.
+      u45AnswerOnce(f, request => request.path === '/api/claude/target' &&
+        request.query.sessionRef === L.sessionRef, () => U41.authority(L));
+      return {...L, hostStarted:false};
+    });
+  } else {
+    let intent;
+    u45AnswerOnce(f, request => request.path === '/api/opencode/intent' &&
+      request.body.kind === 'launch', request => {
+      intent = U41.copy(request.body);
+      return {schemaVersion:1, backend:'opencode', operationId:intent.operationId,
+        kind:'launch', nativeId:L.sessionId, intent, state:'prepared', acknowledged:false};
+    });
+    u45AnswerOnce(f, request => request.path === '/api/opencode/launch-manager', request => ({
+      schemaVersion:1, backend:'opencode', operationId:request.body.operationId,
+      kind:'launch', nativeId:L.sessionId, intent, state:'created', acknowledged:true,
+    }));
+  }
+  const launching = f.api.launchNewManager();
+  await openingRead.entered;
+  return {f, B, openingRead, launching, launched:() => L};
+}
+async function u45ReleaseOpening(world) {
+  world.openingRead.release(U41.response({schemaVersion:1, backend:'claude', manager:'', subSession:''}));
+  await world.launching;
+  await U41.drain();
+  await world.f.api.pollClaudeManager();
+  await U41.drain();
+}
+function u45SavedClaudeLaunchFixture(t) {
+  const L = U41.manager('L', 410), B = U41.manager('B', 411), C = U41.manager('C', 412);
+  const f = U41.editor(t, {records:[L, B, C]});
+  f.storage.set(f.api.K.backend, 'claude');
+  f.storage.set(f.api.K.claudeTarget, JSON.stringify(C));
+  f.storage.set(f.api.K.claudeLaunch, JSON.stringify({
+    uuid:L.uuid, name:L.title, phase:'waiting', started:Date.now(),
+  }));
+  f.box.value = '  Keep the startup draft and the newer choice 雪.  ';
+  const savedTarget = f.hold(request => u41TargetRead(request, C));
+  const initializing = f.api.initializeTargetState();
+  return {L, B, C, f, savedTarget, initializing};
+}
+
+test('U41 P1 · a Claude launch begun before a choice stays unselected after its opening read', async t => {
+  for (const settlement of ['published', 'withdrawn']) {
+    await t.test('U41 P1 · Claude opening read with B ' + settlement, async child => {
+      const world = await u45OpeningLaunchFixture(child), {f, B} = world;
+      assert.equal(f.intent(B, 2), true);
+      if (settlement === 'published') await f.receive(f.targetMessage(B));
+      else assert.equal(f.intent(null, 2), true);
+      const before = u41PublishedState(f);
+      assert.deepEqual(before.authority, settlement === 'published' ? U41.intentOf(B) : null);
+      await u45ReleaseOpening(world);
+      const L = world.launched(), after = u41PublishedState(f);
+      const browses = f.messages.map(message => message.data)
+        .filter(message => message.type === 'browse-session' && message.uuid === L.uuid);
+      child.diagnostic(JSON.stringify({settlement, before, after, browses}));
+      assert.deepEqual(after, before);
+      assert.deepEqual(browses, []);
+    });
+  }
+});
+
+test('U41 P1 · startup restores a saved Claude launch from before any choice', async t => {
+  for (const settlement of ['withdrawn', 'published']) {
+    await t.test('U41 P1 · saved Claude launch after B ' + settlement, async child => {
+      const {L, B, C, f, savedTarget, initializing} = u45SavedClaudeLaunchFixture(child);
+      await savedTarget.entered;
+      assert.equal(f.intent(B, 2), true);
+      if (settlement === 'withdrawn') assert.equal(f.intent(null, 2), true);
+      else await f.receive(f.targetMessage(B));
+      const before = u41PublishedState(f);
+      assert.deepEqual(before.authority, settlement === 'withdrawn' ? null : U41.intentOf(B));
+      savedTarget.release();
+      await initializing;
+      const afterInitialization = u41PublishedState(f);
+      await f.api.pollClaudeManager();
+      const afterAdoption = u41PublishedState(f);
+      const browses = f.messages.map(message => message.data).filter(message =>
+        message.type === 'browse-session' && [C.uuid, L.uuid].includes(message.uuid));
+      child.diagnostic(JSON.stringify({settlement, before, afterInitialization, afterAdoption,
+        browses, launchCleared:f.api.state.claudeLaunch === null,
+        savedLaunchCleared:!f.storage.has(f.api.K.claudeLaunch)}));
+      assert.deepEqual(afterInitialization, before, 'The old saved target cannot publish after B');
+      assert.deepEqual(afterAdoption, before, 'Deferred launch restoration must retain its startup origin');
+      assert.deepEqual(browses, []);
+      assert.equal(f.api.state.claudeLaunch, null);
+      assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+    });
+  }
+});
+
+test('U41 P1 · a restored Claude launch is still adopted after a startup choice of its own Manager', async t => {
+  const {L, f, savedTarget, initializing} = u45SavedClaudeLaunchFixture(t);
+  const before = u41PublishedState(f);
+  await savedTarget.entered;
+  assert.equal(f.intent(L, 2), true);
+  savedTarget.release();
+  await initializing;
+  await f.api.pollClaudeManager();
+  const after = u41PublishedState(f);
+  assert.deepEqual(after.authority, U41.intentOf(L));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(f.api.state.claudeLaunch, null);
+  assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+  assert.equal(f.messages.filter(message => message.data.type === 'browse-session' &&
+    message.data.uuid === L.uuid).length, 1);
+});
+
+test('U41 P1 · an uninterrupted startup still adopts a restored Claude launch', async t => {
+  const {L, f, savedTarget, initializing} = u45SavedClaudeLaunchFixture(t);
+  const before = u41PublishedState(f);
+  await savedTarget.entered;
+  savedTarget.release();
+  await initializing;
+  await f.api.pollClaudeManager();
+  const after = u41PublishedState(f);
+  assert.deepEqual(after.authority, U41.intentOf(L));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(f.api.state.claudeLaunch, null);
+  assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+  assert.equal(f.messages.filter(message => message.data.type === 'browse-session' &&
+    message.data.uuid === L.uuid).length, 1);
+});
+
+test('U41 P2 · a failed target-message choice cannot revive a launch begun before it', async t => {
+  for (const backend of ['claude', 'opencode']) {
+    await t.test('U41 P2 · ' + (backend === 'claude' ? 'Claude' : 'OpenCode') +
+      ' launch after a failed target-message choice', async child => {
+      const world = await u45OpeningLaunchFixture(child, backend), {f, B} = world;
+      const validation = f.hold(request => u41TargetRead(request, B));
+      const choosing = f.receive(f.targetMessage(B));
+      await validation.entered;
+      validation.reject(Error('The target-message Manager is not ready'));
+      await choosing;
+      const before = u41PublishedState(f);
+      assert.equal(before.authority, null);
+      await u45ReleaseOpening(world);
+      const L = world.launched(), after = u41PublishedState(f);
+      const browses = f.messages.map(message => message.data).filter(message =>
+        message.type === 'browse-session' && message.uuid === L.uuid ||
+        message.type === 'browse-opencode' && message.sessionId === L.sessionId);
+      const settled = backend === 'opencode' ? f.api.openCodeManagerApi().entries('launch')[0] : null;
+      child.diagnostic(JSON.stringify({backend, before, after, browses,
+        launchCleared:f.api.state.claudeLaunch === null,
+        savedLaunchCleared:!f.storage.has(f.api.K.claudeLaunch),
+        openCodeLaunch:settled ? U41.copy(settled) : null}));
+      assert.deepEqual(after, before, 'A failed target-message choice must still supersede the earlier launch');
+      assert.deepEqual(browses, []);
+      if (backend === 'claude') {
+        assert.equal(f.api.state.claudeLaunch, null);
+        assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+      } else {
+        assert.equal(settled.adopted, true);
+        assert.equal(typeof settled.notSelected, 'string');
+        assert.ok(settled.notSelected.trim());
+      }
+    });
+  }
+});
+
 test('U41 P2 · a target from an older choice after a newer press is refused as superseded', async t => {
   const A = U41.manager('A', 410), B = U41.manager('B', 411);
   const f = U41.editor(t, {records:[A, B]});

@@ -921,6 +921,155 @@ test('U41 P1 · a choice of the launched Manager itself does not stop its OpenCo
   assert.ok(f.messages.some(message => message.data.type === 'browse-opencode' && message.data.sessionId === A.sessionId));
 });
 
+// T45 keeps the opening read and restored journal in the existing editor fixture.
+const u45AnswerOnce = (f, predicate, answer) => {
+  const held = f.hold(predicate);
+  held.entered.then(request => held.release(U41.response(
+    typeof answer === 'function' ? answer(request) : answer)));
+  return held;
+};
+async function u45OpenCodeOpeningFixture(t) {
+  const L = {...u41OpenCodeTarget(), sessionId:'ses_' + 'a'.repeat(12) + 'X'.repeat(14)};
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[L, B]});
+  f.storage.set(f.api.K.backend, 'claude');
+  await f.api.initializeTargetState();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/manager-order.js'), 'utf8'), f.ctx);
+  f.box.value = '  The main draft stays with the newer Manager 雪.  ';
+  f.el('manager-new-runtime').value = 'opencode';
+  f.el('claude-new-name').value = L.title;
+  f.el('claude-new-opening').checked = true;
+  f.el('opencode-new-model').value = 'openai/fixture-model';
+  f.el('opencode-new-agent').value = 'manager';
+  const openingRead = f.hold(request => request.path === '/api/claude/first-messages');
+  let intent;
+  u45AnswerOnce(f, request => request.path === '/api/opencode/intent' &&
+    request.body.kind === 'launch', request => {
+    intent = U41.copy(request.body);
+    return {schemaVersion:1, backend:'opencode', operationId:intent.operationId,
+      kind:'launch', nativeId:L.sessionId, intent, state:'prepared', acknowledged:false};
+  });
+  u45AnswerOnce(f, request => request.path === '/api/opencode/launch-manager', request => ({
+    schemaVersion:1, backend:'opencode', operationId:request.body.operationId,
+    kind:'launch', nativeId:L.sessionId, intent, state:'created', acknowledged:true,
+  }));
+  const launching = f.api.launchNewManager();
+  await openingRead.entered;
+  return {L, B, f, openingRead, launching};
+}
+function u45RestoredOpenCodeFixture(t) {
+  const L = {backend:'opencode', sessionId:'ses_' + 'b'.repeat(12) + 'Q'.repeat(14),
+    witness:'b'.repeat(64), title:'Manager-Session-409'};
+  const B = U41.manager('B', 411), C = U41.manager('C', 412);
+  const f = U41.editor(t, {records:[L, B, C]});
+  const earlierSelection = JSON.stringify({backend:'claude', target:C, selection:'an-earlier-page'});
+  f.storage.set(f.api.K.backend, 'claude');
+  f.storage.set(f.api.K.claudeTarget, JSON.stringify(C));
+  f.storage.set(f.api.K.managerTarget, earlierSelection);
+  const api = f.api.openCodeManagerApi(), operationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  api.save({
+    operationId, kind:'launch', nativeId:L.sessionId, phase:'observed', createdAt:Date.now(),
+    launchSelection:earlierSelection, launchRevision:0, launchPage:'an-earlier-page',
+    intent:{schemaVersion:1, backend:'opencode', operationId, kind:'launch',
+      name:L.title, agent:'manager', model:{providerID:'openai', id:'fixture-model'}},
+    receipt:{schemaVersion:1, backend:'opencode', operationId, kind:'launch',
+      nativeId:L.sessionId, intentRef:operationId, state:'created', acknowledged:true},
+  });
+  f.box.value = '  These words stay with the Manager Dan chose 雪.  ';
+  const savedTarget = f.hold(request => request.path === '/api/claude/target' &&
+    request.query.targetRef === C.targetRef);
+  const initializing = f.api.initializeTargetState();
+  return {L, B, C, f, api, savedTarget, initializing};
+}
+
+test('U41 P1 · an OpenCode launch begun before a choice stays unselected after its opening read', async t => {
+  for (const settlement of ['published', 'withdrawn']) {
+    await t.test('U41 P1 · OpenCode opening read with B ' + settlement, async child => {
+      const {L, B, f, openingRead, launching} = await u45OpenCodeOpeningFixture(child);
+      assert.equal(f.intent(B, 2), true);
+      if (settlement === 'published') await f.receive(f.targetMessage(B));
+      else assert.equal(f.intent(null, 2), true);
+      const before = u41PublishedState(f);
+      assert.deepEqual(before.authority, settlement === 'published' ? U41.intentOf(B) : null);
+      openingRead.release(U41.response({schemaVersion:1, backend:'claude', manager:'', subSession:''}));
+      await launching;
+      await U41.drain();
+      await f.api.adoptOpenCodeLaunch();
+      const after = u41PublishedState(f), settled = f.api.openCodeManagerApi().entries('launch')[0];
+      const browses = f.messages.map(message => message.data)
+        .filter(message => message.type === 'browse-opencode' && message.sessionId === L.sessionId);
+      child.diagnostic(JSON.stringify({settlement, before, after, browses, launch:U41.copy(settled)}));
+      assert.deepEqual(after, before, 'The launch cannot renew its ownership after the opening read');
+      assert.deepEqual(browses, []);
+      assert.equal(settled.adopted, true);
+      assert.equal(typeof settled.notSelected, 'string');
+      assert.ok(settled.notSelected.trim());
+    });
+  }
+});
+
+test('U41 P1 · startup fences a restored OpenCode launch record from before any choice', async t => {
+  for (const settlement of ['withdrawn', 'published']) {
+    await t.test('U41 P1 · restored OpenCode record after B ' + settlement, async child => {
+      const {L, B, C, f, api, savedTarget, initializing} = u45RestoredOpenCodeFixture(child);
+      await savedTarget.entered;
+      assert.equal(f.intent(B, 2), true);
+      if (settlement === 'withdrawn') assert.equal(f.intent(null, 2), true);
+      else await f.receive(f.targetMessage(B));
+      const before = u41PublishedState(f);
+      assert.deepEqual(before.authority, settlement === 'withdrawn' ? null : U41.intentOf(B));
+      savedTarget.release();
+      await initializing;
+      const afterInitialization = u41PublishedState(f);
+      await f.api.adoptOpenCodeLaunch();
+      const afterAdoption = u41PublishedState(f), settled = api.entries('launch')[0];
+      const browses = f.messages.map(message => message.data).filter(message =>
+        message.type === 'browse-opencode' && message.sessionId === L.sessionId ||
+        message.type === 'browse-session' && message.uuid === C.uuid);
+      child.diagnostic(JSON.stringify({settlement, before, afterInitialization,
+        afterAdoption, browses, launch:U41.copy(settled)}));
+      assert.deepEqual(afterInitialization, before);
+      assert.deepEqual(afterAdoption, before, 'The restored record cannot gain a new origin after startup awaits');
+      assert.deepEqual(browses, []);
+      assert.equal(settled.adopted, true);
+      assert.equal(typeof settled.notSelected, 'string');
+      assert.ok(settled.notSelected.trim());
+    });
+  }
+});
+
+test('U41 P1 · a restored OpenCode launch is still adopted after a startup choice of its own Manager', async t => {
+  const {L, f, api, savedTarget, initializing} = u45RestoredOpenCodeFixture(t);
+  const before = u41PublishedState(f);
+  await savedTarget.entered;
+  assert.equal(f.intent(L, 2), true);
+  savedTarget.release();
+  await initializing;
+  await f.api.adoptOpenCodeLaunch();
+  const after = u41PublishedState(f), settled = api.entries('launch')[0];
+  assert.deepEqual(after.authority, U41.intentOf(L));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(settled.adopted, true);
+  assert.equal(f.messages.filter(message => message.data.type === 'browse-opencode' &&
+    message.data.sessionId === L.sessionId).length, 1);
+});
+
+test('U41 P1 · an uninterrupted startup still adopts a restored OpenCode launch', async t => {
+  const {L, f, api, savedTarget, initializing} = u45RestoredOpenCodeFixture(t);
+  const before = u41PublishedState(f);
+  await savedTarget.entered;
+  savedTarget.release();
+  await initializing;
+  await f.api.adoptOpenCodeLaunch();
+  const after = u41PublishedState(f), settled = api.entries('launch')[0];
+  assert.deepEqual(after.authority, U41.intentOf(L));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(settled.adopted, true);
+  assert.equal(f.messages.filter(message => message.data.type === 'browse-opencode' &&
+    message.data.sessionId === L.sessionId).length, 1);
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
