@@ -37,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. A verified successor retires only its own superseded revisions; exact journal snapshots and foreign lines stay. Legacy piled-up originals first transfer their longest words to the existing recovery holder. Load claims exact own versions without republishing and keeps the strip usable when only its index cannot save. Foreign adoption source identities exact receipt settlement recording holds colours one deleted entry and independent background jobs retain their existing owners.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. A verified successor retires only its own superseded revisions; exact journal snapshots and foreign lines stay. Legacy piled-up originals first transfer their longest words to the existing recovery holder. Load claims exact own versions without republishing and keeps the strip usable when only its index cannot save. sent keeps its boolean contract and can name on a probe which failure kept acknowledged words (changed/witness vs hand-off/read/removal/retained cleanup failures). Foreign adoption source identities exact receipt settlement recording holds colours one deleted entry and independent background jobs retain their existing owners.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
@@ -660,18 +660,22 @@
       // A newer own version whose words differ means the draft changed: only the acknowledged version goes, and
       // the chip stays. Independently written words are not in the line. If the hand-off fails, a read is unknown, or
       // a version holding the acknowledged words remains, nothing is described as cleared. The chip shows ✓ briefly
-      // when the line does clear; the box, if it showed that draft, moves to the empty draft.
-      sent(id, rev, text, witness) {
+      // when the line does clear; the box, if it showed that draft, moves to the empty draft. The optional probe
+      // (Leg 9) names which failure kept the words — 'changed'/'witness' (a changed or foreign draft) or
+      // 'hand-off'/'read'/'removal'/'retained' (a cleanup failure on unchanged delivered words) — without changing
+      // the boolean contract for callers that pass none (app.js).
+      sent(id, rev, text, witness, probe) {
+        const failed = kind => { if (probe) probe.failure = kind; return false; };
         const d = drafts.get(id);
         if (!d) return false;
         const ack = witness && typeof witness.key === 'string' && typeof witness.value === 'string' ? witness : null;
         if (ack) {
           let parsed;
-          try { parsed = JSON.parse(ack.value); } catch (_) { return false; }
-          if (!parsed || parsed.text !== text) return false;
+          try { parsed = JSON.parse(ack.value); } catch (_) { return failed('witness'); }
+          if (!parsed || parsed.text !== text) return failed('witness');
           const namesDraft = parsed.key === id || parsed.id === d.recordId ||
             (d.adoptedFrom && parsed.id === d.adoptedFrom.id) || (d.witness && ack.key === d.witness.key);
-          if (!namesDraft) return false;
+          if (!namesDraft) return failed('witness');
           const ackWitness = { key: ack.key, value: ack.value };
           const changed = () => d.text !== text;
           const refuseIfStillThere = () => {
@@ -681,6 +685,7 @@
           // The draft no longer stands on the acknowledged words. Remove only that version, after its own hand-off,
           // and leave the chip. A failed hand-off removes nothing.
           if (changed()) {
+            if (probe) probe.failure = 'changed';
             if (!handOff(protectedWords(parsed), ack.release)) return false;
             if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
             return false;
@@ -690,6 +695,7 @@
           // A stored own version newer than the acknowledged one, with different words, is a change: keep those words.
           if (own && line.some(entry => entry.witness && entry.witness.key !== ack.key && entry.record.text !== text &&
               ((entry.record.id === parsed.id && entry.record.rev > parsed.rev) || entry.record.at > parsed.at))) {
+            if (probe) probe.failure = 'changed';
             if (!handOff(protectedWords(parsed), ack.release)) return false;
             if (changed()) return false;
             if (!clearVersion(parsed.id, parsed.owner, ackWitness) && refuseIfStillThere()) return false;
@@ -704,39 +710,41 @@
             settlement.push(entry);
           }
           const words = [...settlement.flatMap(entry => protectedWords(entry.record)), ...protectedWords(parsed)];
-          if (!handOff(words, ack.release)) return false;
-          if (changed() || unreadableVersion()) return false;
+          if (!handOff(words, ack.release)) return failed('hand-off');
+          if (changed()) return false;
+          if (unreadableVersion()) return failed('read');
           for (const entry of settlement) {
             if (changed()) break;
             const cleared = clearVersion(entry.record.id, entry.record.owner, entry.witness);
-            if (!cleared && !positivelyGone(entry.witness.key, entry.witness.value)) return false;
+            if (!cleared && !positivelyGone(entry.witness.key, entry.witness.value)) return failed('removal');
           }
           if (!changed()) {
             const seen = readKnown(ack.key);
-            if (!seen.ok) return false;
-            if (seen.value === ack.value && !clearVersion(parsed.id, parsed.owner, ackWitness)) return false;
+            if (!seen.ok) return failed('read');
+            if (seen.value === ack.value && !clearVersion(parsed.id, parsed.owner, ackWitness)) return failed('removal');
           }
           // An edit that landed during the read is kept. So is any version that still holds the acknowledged words.
-          if (changed() || holdingAcknowledged(id, text)) return false;
+          if (changed()) return false;
+          if (holdingAcknowledged(id, text)) return failed('retained');
           if (!own && acknowledgedPast(id, parsed).some(entry => entry.record.text === text &&
-              !positivelyGone(entry.witness.key, entry.witness.value))) return false;
-          if (sourceVersions(rememberedLines(d, parsed)).some(entry => !positivelyGone(entry.witness.key, entry.witness.value))) return false;
+              !positivelyGone(entry.witness.key, entry.witness.value))) return failed('retained');
+          if (sourceVersions(rememberedLines(d, parsed)).some(entry => !positivelyGone(entry.witness.key, entry.witness.value))) return failed('retained');
         } else {
-          if (d.rev !== rev || d.text !== text) return false;
+          if (d.rev !== rev || d.text !== text) return failed('changed');
           const words = d.alt && typeof d.alt.text === 'string' && d.alt.text ? [d.alt.text] : [];
-          if (words.length && witness && typeof witness.release === 'function' && witness.release(words) !== true) return false;
+          if (words.length && witness && typeof witness.release === 'function' && witness.release(words) !== true) return failed('hand-off');
           if (words.length && witness && typeof witness.release === 'function') { /* handed off */ }
-          else if (words.length && witness && Object.hasOwn(witness, 'release')) return false;
+          else if (words.length && witness && Object.hasOwn(witness, 'release')) return failed('witness');
           if (d.witness && d.owner === ownerId() && d.recordId) {
-            if (!edits().clear(d.recordId, d.witness, { released: true }) && !removeExact(d.witness)) return false;
+            if (!edits().clear(d.recordId, d.witness, { released: true }) && !removeExact(d.witness)) return failed('removal');
           } else if (!d.witness) {
             const key = ITEM + id, raw = read(key);
             if (!raw) return false;
-            let parsed; try { parsed = JSON.parse(raw); } catch (_) { return false; }
-            if (!parsed || parsed.text !== text || parsed.rev !== rev) return false;
-            try { storage.removeItem(key); } catch (_) { return false; }
-            if (storage.getItem(key) !== null) return false;
-          } else return false;
+            let parsed; try { parsed = JSON.parse(raw); } catch (_) { return failed('read'); }
+            if (!parsed || parsed.text !== text || parsed.rev !== rev) return failed('changed');
+            try { storage.removeItem(key); } catch (_) { return failed('removal'); }
+            if (storage.getItem(key) !== null) return failed('removal');
+          } else return failed('witness');
         }
         live.set(id, { mark: 'sent', note: '' });
         if (active === id) { const blank = api.list().find(x => x.id !== id && empty(x)) || make(''); active = blank.id; }

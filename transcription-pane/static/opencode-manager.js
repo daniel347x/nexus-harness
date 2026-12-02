@@ -20,7 +20,7 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Finished history is bounded by bytes and count and may free space before one quota-write retry; unhandled ACKs and unresolved intents never collect. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
+  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Finished history is bounded by bytes and count and may free space before one quota-write retry; unhandled ACKs, unresolved intents and uncleared delivered sends (the re-send question's evidence) never collect. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
   // ]
   function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root),reclaim=null}={}) {
     const base=prefix+':opencode:', req=(path,body,signal,onTransport)=>request(path,body,signal,fetcher,onTransport);
@@ -38,7 +38,9 @@
             record.kind!=='launch' && !valid(record.intent.target) ||
             key(record)!==name || !Number.isFinite(record.createdAt)) continue;
         if(record.kind==='send' && acknowledged(record) && !record.handledAck) continue;
-        const done=record.kind==='send' ? record.notSent || record.releasedAt || record.receipt?.state==='failed' || record.receipt?.state==='delivered' && acknowledged(record) && record.handledAck :
+        // An uncleared delivered send (m.js Leg 9) is the re-send question's evidence while its draft still holds the
+        // exact acknowledged words: it is not finished history and never collects here.
+        const done=record.kind==='send' ? record.notSent || record.releasedAt || record.receipt?.state==='failed' || record.receipt?.state==='delivered' && acknowledged(record) && record.handledAck && !record.uncleared :
           record.kind==='launch' ? record.handledLaunch && (record.adopted || record.receiptMissingAt || ['failed','conflict'].includes(record.receipt?.state)) :
           ['applied','failed'].includes(record.receipt?.state);
         if(done) finished.push({key:name,raw,at:record.createdAt});

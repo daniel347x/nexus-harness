@@ -222,6 +222,36 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const words=node.querySelector('.m-problem-text') || node;
     words.textContent=problem?.message || ''; node.hidden=!problem;
   }
+  // Nothing already sent goes anywhere twice unless Dan plainly asks for it. One plain question by the composer line
+  // when an ordinary Send would re-send exactly delivered words this phone could not clear: Yes sends them again as a
+  // new message, No — or dismissing the question — sends nothing. Nothing is remembered: every tap of Send on those
+  // words asks again. It never widens to another draft, changed words, or a later new message (m.js clearSent/drafts.sent
+  // keep the exact-match rule; the settled acknowledged journal record is the only evidence, no second store).
+  let composerAsk=null;
+  function askResend(info) {
+    if (composerAsk) { if (composerAsk.draftId === info.draftId) return composerAsk.promise; dismissResendQuestion(); }
+    let answer; const promise=new Promise(resolve=>{answer=resolve;});
+    const row=$('composer-question');
+    const ask={draftId:info.draftId,words:info.words ?? null,promise,
+      settle(choice){ if (composerAsk!==ask) return; composerAsk=null;
+        document.removeEventListener('pointerdown',outside,true);
+        controls?.abort();
+        if (row) row.hidden=true; answer(choice); }};
+    const outside=event=>{ if (composerAsk===ask && !row?.contains?.(event.target)) ask.settle('no'); };
+    let controls=null;
+    if (row) {
+      const text=row.querySelector('.m-question-text');
+      if (text) text.textContent=info.message;
+      row.hidden=false;
+      controls=new AbortController();
+      $('question-yes')?.addEventListener('click',()=>ask.settle('yes'),{signal:controls.signal});
+      $('question-no')?.addEventListener('click',()=>ask.settle('no'),{signal:controls.signal});
+      document.addEventListener('pointerdown',outside,true);
+    }
+    composerAsk=ask;
+    return promise;
+  }
+  function dismissResendQuestion(){ composerAsk?.settle('no'); }
   function rememberStorageFailure(failure) {
     state.lastStorageFailure={...failure,at:new Date().toISOString()};
     state.storageFailures=[...(state.storageFailures || []).slice(-7),state.lastStorageFailure];
@@ -244,9 +274,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneChangedDraft,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Apply the existing input revision then independently attempt the draft version and verified mirror. A version failure no longer skips the mirror or its quota recovery. Failed persistence stays visible inline and in Status without blocking editing.,
+  //   comment=Apply the existing input revision then independently attempt the draft version and verified mirror. A version failure no longer skips the mirror or its quota recovery. Failed persistence stays visible inline and in Status without blocking editing. A clean save retries a delivered Send's failed local cleanup; an edit ends the re-send question once the words change.,
   // ]
   function changedDraft() {
+    // A delivered draft whose cleanup failed is protected only while its words are still the delivered words: an
+    // edit ends the question, exactly as it ends a Send's exact-clear eligibility (Leg 9).
+    if (composerAsk && composerAsk.draftId === (drafts ? drafts.activeId() : null) &&
+        draftText(composerAsk.draftId) !== composerAsk.words) dismissResendQuestion();
     state.draftRevision++;
     const errors=[];
     try { drafts?.setText(drafts.activeId(),$('draft').value); } catch (e) { errors.push(e.message); }
@@ -254,7 +288,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (errors.length) {
       const problem='Draft is visible but not fully saved. Copy it before reloading. '+[...new Set(errors)].join(' ');
       composerProblem(problem,undefined,'storage'); notice(problem,true);
-    } else { composerProblem(null,undefined,'storage'); composerProblem(null,null,'storage'); }
+    } else {
+      composerProblem(null,undefined,'storage'); composerProblem(null,null,'storage');
+      // A clean save is storage allowing again: retry a delivered Send's failed local cleanup (Leg 9).
+      retryUnclearedSends();
+    }
     fitDraft(); renderOlder();
   }
   // @beacon[
@@ -412,12 +450,73 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // A Send's exact receipt clears the draft it sent, by id, even after another draft took the box; only that draft
   // unchanged since the Send (its own revision and text). If the box showed it, the box moves to the empty draft.
-  function clearSent(id, rev, text, witness) {
-    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text)) return false;
+  // The optional probe (Leg 9) tells a caller why a clear did not happen: drafts.sent fills failure with 'changed',
+  // 'witness', 'hand-off', 'read', 'removal' or 'retained'. The last four are cleanup failures on unchanged
+  // delivered words; the boolean contract is unchanged for every caller that passes no probe (app.js).
+  function clearSent(id, rev, text, witness, probe) {
+    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text)) { if (probe) probe.failure='changed'; return false; }
     const release = words => handOriginals(words);
     const ack = witness && witness.key ? { ...witness, release } : { release };
-    if (!drafts.sent(id,rev,text,ack)) return false;
+    if (!drafts.sent(id,rev,text,ack,probe)) return false;
     showActiveDraft(); return true;
+  }
+  // A delivered Send's local cleanup can fail for storage while its words are still the delivered words. Those are
+  // delivered-but-uncleared: never "text retained", never sendable without the one plain question, retried when
+  // storage allows. 'changed'/'witness' keep today's text-retained reading.
+  const CLEAR_FAILURES=new Set(['hand-off','read','removal','retained']);
+  const CLEAR_REASONS={'hand-off':'the Last-originals hand-off did not complete','read':'a draft version could not be read',
+    'removal':'a draft version could not be removed','retained':'a version still holds the acknowledged words'};
+  function clearFailureReason(probe,before=0) {
+    let reason=(probe.failure && CLEAR_REASONS[probe.failure]) || 'the draft could not be cleared';
+    const recent=(state.storageFailures || []).slice(before).at(-1);
+    if (recent?.key) reason+=' ('+recent.key+')';
+    return reason;
+  }
+  // Delivered-but-uncleared evidence, by the settled acknowledged journal record's own draft id and exact words: the
+  // record carries the marker; there is no second store. An ordinary Send of exactly those words on that same draft
+  // finds it here and asks; another draft, changed words or a later new message never do.
+  function deliveredUnclearedSend(id,words) {
+    if (!drafts || !id || typeof words !== 'string' || !words.trim()) return null;
+    const op=[...state.journals.values()].find(op=>op.uncleared && op.state === 'settled' && op.receipt?.acknowledged === true &&
+      op.witness?.draftId === id && op.original === words);
+    if (op) return {manager:op.target.title,at:op.createdAt,reason:op.uncleared.reason};
+    const rec=ocApi && ocEntries('send').find(rec=>rec.uncleared && !rec.notSent && !rec.releasedAt &&
+      ocApi.acknowledged(rec) && rec.draftId === id && rec.intent?.original === words);
+    return rec ? {manager:rec.intent?.target?.title || 'its Manager',at:rec.createdAt,reason:rec.uncleared.reason} : null;
+  }
+  // The one plain question before re-sending delivered-but-uncleared words. True: the Send may go on (an explicit
+  // Yes); false: it must stop (No, or dismissed). Nothing is remembered between taps.
+  async function resendAsked(id,original) {
+    const delivered=deliveredUnclearedSend(id,original);
+    if (!delivered) return true;
+    const choice=await askResend({draftId:id,words:original,
+      message:'These exact words were already delivered to '+delivered.manager+' ('+new Date(delivered.at).toLocaleTimeString()+
+        '); this phone could not clear them: '+delivered.reason+'. Send them again as a new message?'});
+    if (choice === 'yes') return true;
+    notice(draftWho(id)+'Not sent again: this message was already delivered to '+delivered.manager+'.',false,'status',true);
+    return false;
+  }
+  // The cleanup retry (Leg 9): the next successful draft save (changedDraft) or the next reload (phoneStart), by the
+  // Send's own exact-match rule. Words that changed, or belong to another draft or tab, are never touched — the
+  // marker's protection ends with them. A success clears the draft as after any delivered Send and drops the marker,
+  // so the record becomes ordinary finished history again.
+  function retryUnclearedSends() {
+    if (!drafts) return;
+    for (const op of [...state.journals.values()]) {
+      if (!op.uncleared || op.state !== 'settled' || op.receipt?.acknowledged !== true || !op.witness?.draftId) continue;
+      const id=op.witness.draftId;
+      if (drafts.get(id) && draftText(id) === op.original && !clearSent(id,op.witness.draftRev,op.original,op.witness.draftWitness)) continue;
+      delete op.uncleared; try { saveJournal(op); } catch (_) { /* retried at the next save or reload */ }
+      composerProblem(null,id,'delivery');
+    }
+    if (!ocApi) return;
+    for (const rec of ocEntries('send')) {
+      if (!rec.uncleared || rec.notSent || rec.releasedAt || !ocApi.acknowledged(rec) || !rec.draftId) continue;
+      const id=rec.draftId;
+      if (drafts.get(id) && draftText(id) === rec.intent?.original && !clearSent(id,rec.draftRev,rec.intent.original,rec.draftWitness)) continue;
+      try { ocApi.save({...rec,uncleared:undefined}); } catch (_) { /* retried at the next save or reload */ }
+      composerProblem(null,id,'delivery');
+    }
   }
   // The active draft into the box (after a switch, ＋, a delete, a sent draft, an Undo Refine or another tab's change).
   function showActiveDraft() {
@@ -3047,7 +3146,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const raw=read(key); let op;
       try { op=JSON.parse(raw); } catch (_) { continue; }
       if (journalValid(op,key) && ['settled','refused','released'].includes(op.state) &&
-          !(op.receipt?.acknowledged && !op.handledAck)) finished.push({key,raw,op,at:op.createdAt});
+          !(op.receipt?.acknowledged && !op.handledAck) && !op.uncleared) finished.push({key,raw,op,at:op.createdAt});
     }
     finished.sort((a,b)=>b.op.createdAt-a.op.createdAt || a.key.localeCompare(b.key));
     const held=finished.find(entry=>entry.key===keep);
@@ -3069,7 +3168,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // retains the checked disposition recorded by another same-origin tab for this UUID.
     if (prior?.state === 'released') Object.assign(op,{state:'released',releasedAt:prior.releasedAt});
     if (prior?.handledAck) op.handledAck=true;
-    write(key,JSON.stringify(op)); state.journals.set(op.messageUuid,op);
+    // The in-memory record leads the durable one: a local save failure after a real ACK (Leg 9) leaves the settled
+    // evidence, its receipt, in memory so the delivery is never reclassified as an uncertain reply.
+    state.journals.set(op.messageUuid,op);
+    write(key,JSON.stringify(op));
     prunePhoneJournals({keep:key});
   }
   function restoreJournals() {
@@ -3148,7 +3250,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (r?.state === 'conflict') return 'OpenCode admitted this operation with different target/body evidence; not acknowledged. Check the conversation; original retained.';
     if (r?.state === 'failed') return 'OpenCode refused this operation'+(r.detail ? ': '+r.detail : '')+'; original retained.';
     if (r?.state === 'prepared') return 'The pane holds this intent; no native Send evidence yet. Checking this operation only; never resending.';
-    if (ack) return status === 'pending' ? 'Durably pending in the Manager’s inbox; it is taken at its next step boundary.' : 'Delivered (exact native receipt).';
+    if (ack) return record.uncleared ? 'Delivered (exact native receipt); this phone could not clear the draft: '+record.uncleared.reason+' · Send asks before sending these words again.' :
+      status === 'pending' ? 'Durably pending in the Manager’s inbox; it is taken at its next step boundary.' : 'Delivered (exact native receipt).';
     if (r?.state === 'uncertain') return (r.detail || 'Receipt uncertain')+' · checking this operation only, never resending.';
     return 'Accepted by the pane; waiting for exact native evidence (this operation only).';
   }
@@ -3196,7 +3299,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A draft whose words changed after Send stays on its chip and is not described as cleared; that rule is drafts.sent's, shared with the Claude receipt. A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
+  //   comment=Exact OpenCode evidence clears only its unchanged same-target draft (an origin-bound Send's draft by id, whatever is selected) or exact restored phone draft. A draft whose words changed after Send stays on its chip and is not described as cleared; that rule is drafts.sent's, shared with the Claude receipt. A clear that fails for storage marks the record delivered-but-uncleared (delivered with its clear failure, never text retained; a later Send of those exact words asks, and the next save or reload retries). A checked release retires this operation's UI progress too: a late poll keeps its stored receipt without clearing words or replacing newer Send status. Normal waiting/pending/delivered-with-clear stays quiet; current failures and sent-but-kept outcomes remain visible.,
   // ]
   function phoneApplyOcReceipt(record,{quiet=false}={}) {
     if (record.releasedAt) { renderJournals(); return record; } // Shared poll/execute already retained its exact evidence.
@@ -3213,8 +3316,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
         // An origin-bound Send's draft clears by its own identity, whatever is selected now.
         const same=record.origin || (state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness);
-        if (same && clearSent(record.draftId,record.draftRev,record.intent.original,record.draftWitness)) text+=' Unchanged draft cleared; original retained in the journal.';
+        const storageFailuresBefore=(state.storageFailures || []).length, probe={failure:null};
+        let uncleared=null;
+        if (same && clearSent(record.draftId,record.draftRev,record.intent.original,record.draftWitness,probe)) text+=' Unchanged draft cleared; original retained in the journal.';
+        else if (probe.failure && CLEAR_FAILURES.has(probe.failure)) {
+          // Delivered, and this phone could not clear the draft (Leg 9, the OpenCode sibling): never "text retained";
+          // a later Send of exactly those words asks first, and the next successful save or reload retries the clear.
+          const reason=clearFailureReason(probe,storageFailuresBefore);
+          uncleared={reason,at:Date.now()};
+          text+=' Delivered to '+(target.title || 'its Manager')+'; this phone could not clear the draft: '+reason+
+            '. Send asks before sending these words again; the next successful save or reload clears them.';
+          drafts.mark(record.draftId,'sent');
+          composerProblem('Delivered to '+(target.title || 'its Manager')+' · this phone could not clear the draft: '+reason+
+            ' · Send asks before sending these words again.',record.draftId,'delivery');
+          routine=false;
+        }
         else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); routine=false; }
+        if (uncleared) record={...record,uncleared};
       } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
           selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
           selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
@@ -3504,13 +3622,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches durable host identity UUID original and submitted evidence with the current stored disposition. Exact ACK and safe queued steer keep their existing draft-clear rules; edits and released late evidence stay. A successfully recorded ACK also clears its draft's inline problem. Withheld or uncertain replies retain the existing hold and never resend.,
+  //   comment=Matches durable host identity UUID original and submitted evidence with the current stored disposition. Exact ACK and safe queued steer keep their existing draft-clear rules; edits and released late evidence stay. An exact ACK whose local cleanup fails for storage marks the record delivered-but-uncleared: delivered with its clear failure and inline problem, never text retained, retried at the next save or reload, and a later Send of those exact words asks before any second POST. Withheld or uncertain replies retain the existing hold and never resend.,
   // ]
   function phoneApplyReceipt(op, data) {
-    // A deliberate release may have landed while this read was in flight.
-    op=state.journals.get(op.messageUuid) || op;
-    const key=KEYS.send+op.messageUuid, raw=read(key);
-    if (raw) { const saved=JSON.parse(raw); if (journalValid(saved,key)) op=saved; }
+    // A deliberate release may have landed while this read was in flight. An uncleared marker set in memory (a
+    // local save that failed after the delivery, Leg 9) survives the storage readback, like any checked disposition.
+    const prior=state.journals.get(op.messageUuid) || op;
+    const key=KEYS.send+prior.messageUuid, raw=read(key);
+    if (raw) { const saved=JSON.parse(raw); if (journalValid(saved,key)) op={...saved,...(prior.uncleared && !saved.uncleared ? {uncleared:prior.uncleared} : {})}; }
+    else op=prior;
     envelope(data,op.target);
     const r=data.receipt;
     if (!r) { op.note='Receipt not found yet; querying this UUID only, never resending.'; saveJournal(op); return; }
@@ -3542,8 +3662,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (drafts && op.witness.draftId) {
         // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
         // An origin-bound Send's draft clears by its own identity, whatever is selected now.
-        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original,op.witness.draftWitness))
+        const storageFailuresBefore=(state.storageFailures || []).length, probe={failure:null};
+        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original,op.witness.draftWitness,probe))
           op.note+=' Unchanged draft cleared; original retained in the journal.';
+        else if (probe.failure && CLEAR_FAILURES.has(probe.failure)) {
+          // Delivered, and this phone could not clear the draft (Leg 9). Never "text retained": the message went, the
+          // words still stand, and a later Send of exactly them asks first. The next successful save or reload retries.
+          const reason=clearFailureReason(probe,storageFailuresBefore);
+          op.uncleared={reason,at:Date.now()};
+          op.note+=' Delivered to '+op.target.title+'; this phone could not clear the draft: '+reason+
+            '. Send asks before sending these words again; the next successful save or reload clears them.';
+          drafts.mark(op.witness.draftId,'sent');
+          composerProblem('Delivered to '+op.target.title+' · this phone could not clear the draft: '+reason+
+            ' · Send asks before sending these words again.',op.witness.draftId,'delivery');
+          routine=false;
+        }
         else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); routine=false; }
       } else if (same) {
         // Do not clobber changed persisted text from another phone tab either.
@@ -3554,7 +3687,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         } else { op.note+=' Stored draft differs; text retained.'; routine=false; }
       } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
       op.handledAck=true; saveJournal(op);
-      composerProblem(null,op.witness?.draftId ?? null,null);
+      // The inline problem stays while the delivered draft remains uncleared (Leg 9); only a successful clear, retry
+      // or changed words end it.
+      if (!op.uncleared) composerProblem(null,op.witness?.draftId ?? null,null);
     }
     if (op.target.executionId === state.selected) notice(op.note,!!undelivered,'status',routine);
     renderJournals();
@@ -3626,7 +3761,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Ordinary phone Send keeps its existing waits authority checks and one journaled POST. Both wait and native journal witnesses name this Send destination even while another Manager is selected. OpenCode retains its adapter and receipts release and draft clearing retain their existing owners. Existing stops also paint the inline composer problem; no dispatch rule changes.,
+  //   comment=Ordinary phone Send keeps its existing waits authority checks and one journaled POST. Both wait and native journal witnesses name this Send destination even while another Manager is selected. A Send of exactly delivered-but-uncleared words asks once before any second POST (Yes is the only re-send). An exact ACK followed by a failed local receipt save stays delivered with its save failure and keeps querying the same UUID never uncertain. OpenCode retains its adapter and receipts release and draft clearing retain their existing owners. Existing stops also paint the inline composer problem; no dispatch rule changes.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false, origin=null, replyCurrent=null) {
     // An origin (RA&S's Refine, Reply's chain at → Send) binds this Send to the Manager its job began on: a later selection
@@ -3676,6 +3811,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (prior) { const reason='Earlier Send '+prior.messageUuid.slice(0,8)+' was unresolved; check its receipt before sending again.';
       composerProblem(reason,id);
       notice(draftWho(id)+reason,true); if (chained) drafts?.mark(id,'failed',reason); await pollReceipts(); return { reason }; }
+    // Dan's rule (Leg 9): nothing already sent goes anywhere twice unless he plainly asks. An ordinary Send of exactly
+    // the delivered words of this same draft — a delivery this phone could not clear — asks once, on screen; Yes sends
+    // a new message with a new UUID, No or dismissing sends nothing. Nothing is remembered: every tap asks again.
+    if (!await resendAsked(id,original)) return { reason:'already delivered; ask again to re-send', alreadyDelivered:true };
     const witness=frozenIntent(id,bound,mid(t)); let op, posted=false;
     state.sending=true; renderState();
     try {
@@ -3704,8 +3843,28 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         return { reason: 'the host did not confirm delivery of message '+messageUuid.slice(0,8), uncertain: true };
     } catch (e) {
       if (op) {
-        op=state.journals.get(op.messageUuid) || op;
-        try { const key=KEYS.send+op.messageUuid,saved=JSON.parse(read(key) || 'null'); if (journalValid(saved,key)) op=saved; } catch (_) { /* Keep the local record if recovery cannot be read. */ }
+        // The settled in-memory record with its exact ACK (the receipt-apply write failed after the delivery, Leg 9)
+        // is the evidence: the delivery is never reclassified as an uncertain reply, and the same UUID keeps being
+        // queried while its journal save is retried at each poll.
+        const live=state.journals.get(op.messageUuid) || op;
+        const delivered=!!posted && live?.receipt?.acknowledged === true && live.state === 'settled' && !live.releasedAt;
+        op=live;
+        try { const key=KEYS.send+op.messageUuid,saved=JSON.parse(read(key) || 'null'); if (journalValid(saved,key) && !delivered) op=saved; } catch (_) { /* Keep the local record if recovery cannot be read. */ }
+        if (delivered) {
+          op.notSent=false;
+          op.note='Delivered (exact replay ACK) to '+op.target.title+'; this phone could not save the receipt: '+e.message+
+            ' · querying this UUID only, never resending';
+          if (drafts && op.witness?.draftId && draftText(op.witness.draftId) === op.original) {
+            // The delivered words are still standing: the re-send question protects them until the save and clear land.
+            op.uncleared={reason:'the receipt could not be saved locally: '+e.message,at:Date.now()};
+            drafts.mark(op.witness.draftId,'sent');
+            composerProblem(op.note,op.witness.draftId,'delivery');
+          }
+          try { saveJournal(op); } catch (_) { /* The evidence stays in memory; the next poll retries the save. */ }
+          renderJournals();
+          notice(draftWho(id)+op.note,true);
+          return { reason:'delivered; the receipt could not be saved locally: '+e.message, delivered:true };
+        }
         op.notSent=!posted;
         if (op.state !== 'released') {
           op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
@@ -3727,7 +3886,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenCodeSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. Existing catch reasons also paint the inline problem; checked release receipts draft clearing and dispatch remain unchanged.,
+  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. A Send of exactly delivered-but-uncleared words asks once before any second POST. An execute acknowledged before a failed local receipt save stays delivered with its save failure and keeps checking the same operation never uncertain. Existing catch reasons also paint the inline problem; checked release receipts draft clearing and dispatch remain unchanged.,
   // ]
   async function openCodeSend(id=drafts ? drafts.activeId() : null, origin=null, replyCurrent=null) {
     const original=draftText(id) ?? '', submitted=original.trim();
@@ -3741,6 +3900,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const prior=ocPending(t);
     if (prior) { const reason='The earlier OpenCode Send was unresolved; check its receipt before sending again.';
       notice(draftWho(id)+reason,true); await pollOpenCodeReceipts(); return { reason }; }
+    // Dan's rule (Leg 9), the OpenCode sibling: an ordinary Send of exactly the delivered words of this same draft —
+    // a delivery this phone could not clear — asks once, on screen; Yes sends a new operation, No or dismissing
+    // sends nothing. Nothing is remembered: every tap asks again.
+    if (!await resendAsked(id,original)) return { reason:'already delivered; ask again to re-send', alreadyDelivered:true };
     const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision, rev=draftRev(id),
       selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=t?.witness;
     let savedDraftToken=null;
@@ -3779,17 +3942,33 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       drafts?.mark(id,'sending'); renderJournals(); posted=true; // execute owns the actual transport witness
       const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
+      record=result; // the catch reads execute's own receipt as its delivery evidence (Leg 9)
       if (result.releasedAt) return; // The journal retained late evidence; no old page/draft progress owns the UI now.
-      phoneApplyOcReceipt(result);
-      if (ocApi.acknowledged(result)) composerProblem(null,id,null);
+      const applied=phoneApplyOcReceipt(result);
+      if (ocApi.acknowledged(result) && !applied?.uncleared) composerProblem(null,id,null);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
       if (result.notSent) return { reason: result.notSent.reason };
       if (['failed','conflict','uncertain'].includes(result.receipt?.state) || !result.receipt && result.phase === 'uncertain')
         return { reason: result.error || result.receipt?.detail || 'OpenCode did not confirm delivery', uncertain: true };
     } catch (e) {
-      const note=(posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
-      if (record) { try { record=!posted ? ocApi.notSent(record,e.message) : ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
+      // The OpenCode sibling of phoneSend's catch (Leg 9): an execute whose native receipt already acknowledged the
+      // delivery is never reclassified as an uncertain reply when the local journal write fails after it. The same
+      // operation keeps being checked; nothing is re-POSTed.
+      const delivered=!!posted && !!record && !record.releasedAt && ocApi.acknowledged(record);
+      const held=delivered && drafts && record.draftId && draftText(record.draftId) === record.intent?.original;
+      const note=delivered ? 'Delivered (exact native receipt) to '+(t.title || 'its Manager')+'; this phone could not save the receipt: '+e.message+' · checking this operation only, never resending'
+        : (posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
+      if (record) { try {
+        record=!posted ? ocApi.notSent(record,e.message)
+          : delivered ? ocApi.save({...record,note,...(held ? {uncleared:{reason:'the receipt could not be saved locally: '+e.message,at:Date.now()}} : {})})
+          : ocApi.save({...record,note,error:e.message,phase:'uncertain'});
+      } catch (_) { if (delivered && held) record.uncleared={reason:'the receipt could not be saved locally: '+e.message,at:Date.now()}; } }
       if (record?.releasedAt || state.sending !== flight) return;
+      if (delivered) {
+        if (held) { drafts.mark(record.draftId,'sent'); composerProblem(note,record.draftId,'delivery'); }
+        notice(draftWho(id)+note,true);
+        return { reason: e.message, delivered: true };
+      }
       if (!posted) drafts?.mark(id,'failed',note);
       notice(draftWho(id)+note+' · draft kept',true);
       composerProblem(note+' · draft kept',id);
@@ -6793,7 +6972,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         syncRefine();
       } catch (e) { drafts=null; $('drafts').hidden=true; notice('Drafts unavailable ('+e.message+'); the box keeps one draft as before.',true); }
     } else if ($('drafts')) $('drafts').hidden=true;
-    restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); restoreNativeLaunch(); showSetup(); fitDraft(); setMaximized(null);
+    restoreJournals(); retryUnclearedSends(); restoreControls(); restoreOpenCodeLaunch(); restoreNativeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     wirePasteSelection();

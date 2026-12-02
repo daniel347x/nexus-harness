@@ -1064,3 +1064,15 @@ body.m-tune-open { overflow: hidden; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* Leg 9: the re-send question, beside the composer problem line. A question, not an error: amber, with the two
+   thumb-sized answers. */
+#m-composer-question {
+  color: #ffd9a0;
+  border-left: 3px solid #ffb84d;
+  padding: 4px 7px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#m-composer-question[hidden] { display: none; }
+#m-composer-question .m-question-buttons { display: flex; gap: 8px; margin-top: 6px; }
+#m-composer-question .m-question-buttons button { min-height: 44px; padding: 4px 14px; font-size: 16px; }
