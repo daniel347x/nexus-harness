@@ -1,0 +1,489 @@
+"""One labelled search pipeline for humans, the Desk, and the claim writer.
+
+search(index, Query(...), cfg=None) returns Answer. Query can also be a dict.
+Answer is a dict with query, levels (string keys), bar and footer. The vector
+source contract is in vectors.py; no caller has to change this file for piece B.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+import json
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from memory import labels, vectors
+from memory.store import JOINED, chunk_by_ref, get_meta, row_dict
+
+NY = ZoneInfo("America/New_York")
+STOPWORDS = set("""a about above after again against all am an and any are aren't as at be because
+been before being below between both but by can cannot could couldn't did didn't do does doesn't
+doing don't down during each few for from further had hadn't has hasn't have haven't having he
+he'd he'll he's her here here's hers herself him himself his how how's i i'd i'll i'm i've if in
+into is isn't it it's its itself just let's me more most must mustn't my myself no nor not of off
+on once only or other ought our ours ourselves out over own same shall shan't she she'd she'll
+she's should shouldn't so some such than that that's the their theirs them themselves then there
+there's these they they'd they'll they're they've this those through to too under until up very
+was wasn't we we'd we'll we're we've were weren't what what's when when's where where's which
+while who who's whom why why's with won't would wouldn't you you'd you'll you're you've your yours
+yourself yourselves get got also now please need want like may might make way thing things
+""".split())
+IDENTIFIER = re.compile(r"\[ap:[A-Z0-9]{4,8}\]|(?:CLM|DR)-\d{8}-\d{3}|"
+                         r"Manager-Session-\d{3,4}(?:-[a-z])?|cc-[0-9a-f-]{8,}|ses_\w+", re.I)
+QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”')
+
+
+@dataclass
+class Query:
+    question: str
+    also: list[str] = field(default_factory=list)
+    exact: list[str] = field(default_factory=list)
+    levels: list[int] | None = None
+    for_: str = "any"
+    bar: list[int] | None = None
+    program: str | None = None
+    session: str | None = None
+    since: str | int | None = None
+    until: str | int | None = None
+    history: bool = False
+    top: int | None = None
+    no_vectors: bool = False
+    live: bool | None = None
+    now_ms: int | None = None
+
+
+class Answer(dict):
+    """The locked JSON envelope, also available by attribute for in-process callers."""
+
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(key) from None
+
+
+def phrase(text: str) -> str:
+    # Phrase tokens mirror unicode61: punctuation, hyphens and underscores split.
+    tokens = re.findall(r"[^\W_]+", text.casefold(), re.UNICODE)
+    return '"' + " ".join(tokens) + '"' if tokens else ""
+
+
+def keyword_query(text: str, exact=()) -> str:
+    """FTS syntax is data: identifiers/quoted spans are phrases, words are quoted."""
+    terms = []
+    def take_identifier(match):
+        terms.append(phrase(match.group()))
+        return " "
+    remaining = IDENTIFIER.sub(take_identifier, text)
+    def take_quote(match):
+        terms.append(phrase(match.group(1) or match.group(2)))
+        return " "
+    remaining = QUOTED.sub(take_quote, remaining)
+    for word in re.findall(r"[\w']+", remaining.casefold()):
+        if len(word) >= 2 and word not in STOPWORDS:
+            terms.append('"' + word.replace('"', '""') + '"')
+    terms = list(dict.fromkeys(t for t in terms if t))
+    base = "(" + " OR ".join(terms) + ")" if terms else ""
+    exacts = [phrase(s) for s in exact if phrase(s)]
+    return " AND ".join(([base] if base else []) + exacts)
+
+
+def live_keyword_score(text: str, phrasings: list[str], exact=()) -> float:
+    """The same phrase/word grammar on transient turns, without touching SQLite."""
+    def tokens(value):
+        folded = "".join(c for c in unicodedata.normalize("NFKD", value.casefold())
+                         if not unicodedata.combining(c))
+        return re.findall(r"[^\W_]+", folded)
+    body = tokens(text)
+    def contains(value):
+        wanted = tokens(value)
+        return bool(wanted) and any(body[i:i + len(wanted)] == wanted for i in range(
+            len(body) - len(wanted) + 1))
+    if any(not contains(value) for value in exact):
+        return 0
+    best = 0.0
+    for phrasing in phrasings:
+        terms = re.findall(r'"([^"]+)"', keyword_query(phrasing))
+        if terms:
+            best = max(best, sum(contains(term) for term in terms) / len(terms))
+    return best
+
+
+def date_bound(value, now_ms: int, *, end=False) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    relative = re.fullmatch(r"(\d+(?:\.\d+)?)([dhw])", value)
+    if relative:
+        return now_ms - int(float(relative[1]) * {"d": 86400000, "h": 3600000, "w": 604800000}[relative[2]])
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=NY)
+    if end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        parsed += timedelta(days=1)
+    return int(parsed.timestamp() * 1000)
+
+
+def program_bar(cfg, program) -> list[int]:
+    """S is optional at load time. Missing desk-modes.yaml means the default bar."""
+    try:
+        from memory.formats import read_modes
+        modes = read_modes(Path(cfg["nexus_data"]) / "memory/desk-modes.yaml")
+        selected = (modes.get("programs") or {}).get(program, modes.get("default") or {})
+        return selected.get("bar", [1, 2])
+    except (ImportError, AttributeError, OSError, ValueError, TypeError):
+        return [1, 2]
+
+
+def query_levels(query: Query, cfg) -> tuple[list[int], list[int] | None]:
+    bar = query.bar if query.bar is not None else program_bar(cfg, query.program) if query.for_ == "decide" else None
+    levels = query.levels
+    if levels is None:
+        levels = (sorted(set((bar or [1, 2]) + [4])) if query.for_ == "decide" else
+                  [1, 2, 3, 4, 6] if query.for_ == "card" else [5] if query.for_ == "precedent" else
+                  list(range(1, 7)))
+    return sorted(set(levels)), bar
+
+
+def is_stale(hit: dict, now_ms: int) -> bool:
+    holds = hit.get("meta", {}).get("holds_until")
+    return bool(holds and date_bound(holds, now_ms) < now_ms)
+
+
+def passes(hit: dict, query: Query, cfg, now_ms: int) -> bool:
+    level, ts = hit["level"], hit["event_ts"]
+    since, until = date_bound(query.since, now_ms), date_bound(query.until, now_ms, end=True)
+    if since is not None and ts < since or until is not None and ts >= until:
+        return False
+    if query.program and level in (3, 5) and hit.get("program") != query.program:
+        return False
+    if query.session and level in (1, 2):
+        wanted = query.session if query.session.startswith("Manager-Session-") else "Manager-Session-" + query.session
+        if hit.get("session") != wanted:
+            return False
+    if level == 4 and not query.history and hit.get("state") in ("superseded", "revoked"):
+        return False
+    if level == 5:
+        if hit.get("state") == "wiped":
+            return False
+        if not (query.history or query.for_ == "precedent") and (
+                now_ms - ts) / 86400000 > cfg.get("ruling_everyday_days", 30):
+            return False
+    return bool(hit.get("retrievable", 1))
+
+
+def time_weight(level, age_days, cfg, history=False):
+    half = cfg.get("half_life_days", {}).get(str(level))
+    if history or not half:
+        return 1.0
+    return max(cfg.get("time_floor", 0.35), 0.5 ** (max(0, age_days) / half))
+
+
+def linked_rows(db, refs: list[str], *, incoming=False, rels=("quotes", "relays", "rests_on")):
+    result = []
+    for ref in dict.fromkeys(refs):
+        sql = "SELECT * FROM edges WHERE " + ("dst" if incoming else "src") + "=? AND rel IN (" + ",".join(
+            "?" for _ in rels) + ")"
+        result.extend(dict(r) for r in db.execute(sql, [ref, *rels]))
+    return result
+
+
+def edge_scope(db, ref: str, *, whole_doc=False) -> list[str]:
+    row = chunk_by_ref(db, ref)
+    if row is None:
+        return [ref]
+    refs = [row["ref"], row["doc_key"]]
+    if whole_doc or "¶" not in ref or row["level"] == 4:
+        refs.extend(f"{row['doc_key']}¶{r[0]}" for r in db.execute(
+            "SELECT seq FROM chunks WHERE doc_id=?", (row["doc_id"],)))
+    return list(dict.fromkeys(refs))
+
+
+def climb(db, hit: dict) -> list[dict]:
+    refs, found, seen = edge_scope(db, hit["ref"]), {}, set()
+    for _ in range(2):
+        next_refs = []
+        for edge in linked_rows(db, refs):
+            target = edge["dst"]
+            if target in seen:
+                continue
+            seen.add(target)
+            row = chunk_by_ref(db, target)
+            if row is None:
+                continue
+            if row["level"] == 1:
+                found[row["ref"]] = {"ref": row["ref"], "level": 1, "text": row["text"],
+                    "date": labels.hit_json(row)["date"], "via": edge["rel"],
+                    "event_ts": row["event_ts"], "session": row.get("session"),
+                    "verified": edge["how"] == "verified", "class": row["class"]}
+            else:
+                next_refs.extend(edge_scope(db, target))
+        refs = next_refs
+    return sorted(found.values(), key=lambda r: r["event_ts"], reverse=True)[:3]
+
+
+def carried_into(db, hit):
+    found = {}
+    for edge in linked_rows(db, [hit["ref"], hit["doc_key"]], incoming=True):
+        target = chunk_by_ref(db, edge["src"])
+        if target:
+            found[target["ref"]] = {"ref": target["ref"], "level": target["level"],
+                                    "state": target.get("state"), "via": edge["rel"]}
+    return list(found.values())
+
+
+def attach_context(db, hit, now_ms):
+    if hit["level"] == 1:
+        row = db.execute("SELECT text FROM chunks WHERE doc_id=? AND seq=1 AND class='context'",
+                         (hit["doc_id"],)).fetchone() if hit.get("doc_id") else None
+        hit["answering"] = row[0] if row else hit.get("answering")
+        hit["carried_into"] = carried_into(db, hit)
+        targets = [r[0] for r in db.execute("SELECT dst FROM edges WHERE src=? AND rel='mentions'", (hit["ref"],))]
+        # Claims are few, and their declared topic/program links plus quoted sessions
+        # make this a deterministic freshness signpost, never semantic inference.
+        newer = []
+        for claim in db.execute("SELECT key,event_ts,meta_json FROM docs WHERE level=4"):
+            about = {r[0] for r in db.execute("SELECT dst FROM edges WHERE src=? AND rel='about'", (claim["key"],))}
+            quoted = linked_rows(db, [claim["key"], claim["key"] + "¶0", claim["key"] + "¶1"], rels=("quotes",))
+            same_session = any((chunk_by_ref(db, e["dst"]) or {}).get("session") == hit.get("session")
+                               for e in quoted) if hit.get("session") else False
+            if about.intersection(targets) or same_session:
+                newer.append((claim["event_ts"], claim["key"].removeprefix("claim:")))
+        if newer and hit["event_ts"] > max(newer)[0]:
+            hit["newer_than"] = max(newer)[1]
+        if hit["class"] == "relayed":
+            from memory.quote import find
+            original = find(db, hit["text"], classes=("said",))
+            hit["verified"] = original.found
+            hit["effective_level"] = 1 if original.found else 3
+    else:
+        hit["climbs_to"] = climb(db, hit)
+        if hit["level"] != 5 and any(c["verified"] and c["class"] == "said" for c in hit["climbs_to"]) and not (
+                hit["level"] == 4 and (hit.get("state") != "active" or hit["stale"]
+                                      or hit.get("meta", {}).get("unverified"))):
+            hit["effective_level"] = 1
+            hit["verified"] = True
+        if hit["level"] == 5:
+            hit["carried_into"] = []
+            for edge in linked_rows(db, [hit["doc_key"]], rels=("appears_in",)):
+                target = chunk_by_ref(db, edge["dst"])
+                hit["carried_into"].append({"ref": edge["dst"], "level": target["level"] if target else edge["dst_level"],
+                    "state": target.get("state") if target else None, "via": "appears_in",
+                    "ap": target.get("ap") if target else None, "program": target.get("program") if target else None})
+    return hit
+
+
+# @beacon[
+#   id=opc-memory@search,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Searches each requested authority level by quoted FTS terms and optional meaning lists, fuses with protected winners, collapses copies, applies recency and follows evidence edges; live Manager turns remain transient and every result is labelled.,
+# ]
+def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
+    """Keyword search works even when piece B, its provider, or the live host is absent."""
+    started = time.monotonic()
+    if isinstance(query, dict):
+        query = Query(**query)
+    if cfg is None:
+        cfg = getattr(db, "config", None) or {}
+    now_ms = query.now_ms or int(time.time() * 1000)
+    levels, bar = query_levels(query, cfg)
+    phrasings = [query.question, *query.also]
+    depth, top, k = cfg.get("list_depth", 50), query.top or cfg.get("top", 8), cfg.get("rrf_k", 60)
+    rows, scores, ranks, protected = {}, {}, {}, set()
+    meaning = None
+    meaning_failure = None
+    if not query.no_vectors:
+        try:
+            meaning = vectors.source(db, phrasings, levels, cfg=cfg)
+        except Exception as error:
+            # Provider details can contain credentials; expose only the failure type.
+            meaning_failure = f"query embedding failed: {type(error).__name__}"
+    meaning_lists = (meaning or {}).get("lists") or {}
+    for level in levels:
+        for p, text in enumerate(phrasings):
+            expression = keyword_query(text, query.exact)
+            keyword = []
+            if expression:
+                ids = db.execute(f"""SELECT rowid FROM fts_l{level} WHERE fts_l{level} MATCH ?
+                    ORDER BY bm25(fts_l{level},1.0,0.5,0.5) LIMIT 200""", (expression,)).fetchall()
+                keyword = [r[0] for r in ids]
+            supplied = meaning_lists.get(level, meaning_lists.get(str(level), []))
+            semantic = supplied[p] if p < len(supplied) else []
+            for kind, candidates in (("keyword", keyword), ("meaning", semantic)):
+                rank = 0
+                for candidate in candidates:
+                    cid = candidate[0] if isinstance(candidate, (tuple, list)) else candidate
+                    hit = rows.get(cid)
+                    if hit is None:
+                        hit = row_dict(db.execute(JOINED + " WHERE c.chunk_id=?", (cid,)).fetchone())
+                    if hit is None or not passes(hit, query, cfg, now_ms):
+                        continue
+                    rank += 1
+                    rows[cid] = hit
+                    weight = 2 if p == 0 else 1
+                    if kind == "keyword" and (IDENTIFIER.search(text) or QUOTED.search(text)):
+                        weight *= 2
+                    scores[cid] = scores.get(cid, 0.0) + weight / (k + rank)
+                    ranks.setdefault(cid, {"keyword": None, "meaning": None, "live": False})
+                    old = ranks[cid][kind]
+                    ranks[cid][kind] = min(old, rank) if old else rank
+                    if rank == 1:
+                        protected.add(cid)
+                    if rank >= depth:
+                        break
+    collapsed = {}
+    for cid, hit in rows.items():
+        canonical = hit.get("canonical_ref") or hit["ref"]
+        primary = chunk_by_ref(db, canonical) if canonical != hit["ref"] else hit
+        if primary is None or primary["level"] not in levels or not passes(primary, query, cfg, now_ms):
+            primary, canonical = hit, hit["ref"]
+        entry = collapsed.setdefault(canonical, {**primary, "score": 0, "ranks": {
+            "keyword": None, "meaning": None, "live": False}, "protected": False})
+        entry["score"] = max(entry["score"], scores[cid])
+        entry["protected"] |= cid in protected
+        for kind in ("keyword", "meaning"):
+            rank, old = ranks[cid][kind], entry["ranks"][kind]
+            if rank is not None:
+                entry["ranks"][kind] = min(rank, old) if old else rank
+    for hit in collapsed.values():
+        hit["copies"] = db.execute("SELECT count(*) FROM chunks WHERE norm_sha=? AND retrievable=1",
+                                   (hit["norm_sha"],)).fetchone()[0]
+        if hit["copies"] > 1:
+            hit["score"] *= 1 + 0.1 * min(hit["copies"], 5)
+        age = max(0, (now_ms - hit["event_ts"]) / 86400000)
+        hit["time_weight"] = time_weight(hit["level"], age, cfg, query.history)
+        hit["score"] *= hit["time_weight"]
+        if query.program and hit["level"] in (1, 2) and db.execute(
+                "SELECT 1 FROM edges WHERE src=? AND rel='mentions' AND dst=?",
+                (hit["ref"], "program:" + query.program)).fetchone():
+            hit["score"] *= 1.5
+        hit["stale"] = is_stale(hit, now_ms)
+        hit["effective_level"] = hit["level"]
+    live_info = {"on": False, "reason": "not requested"}
+    if query.live is True or query.live is None and query.for_ == "decide":
+        from memory.l1_history import live_turns
+        transient = live_turns(db, hours=cfg.get("live_read_hours", 6))
+        live_info = db.live_info
+        if 1 in levels:
+            for doc in transient:
+                for chunk in doc["chunks"]:
+                    if not chunk.get("retrievable", 1):
+                        continue
+                    matched = live_keyword_score(chunk["text"], phrasings, query.exact)
+                    if not matched:
+                        continue
+                    hit = {**doc, **chunk, "doc_key": doc["key"], "ref": f"{doc['key']}¶{chunk['seq']}",
+                           "meta": doc["meta_json"], "ranks": {"keyword": None, "meaning": None, "live": True},
+                           "score": matched * 2 / (k + 1),
+                           "time_weight": 1, "copies": 1, "stale": False, "effective_level": 1,
+                           "answering": doc["chunks"][1]["text"], "protected": False}
+                    if passes(hit, query, cfg, now_ms):
+                        collapsed[hit["ref"]] = hit
+    blocks, headers, details = {}, {}, {}
+    for level in levels:
+        candidates = [h for h in collapsed.values() if h["level"] == level]
+        def ordering(hit):
+            state = (0 if hit.get("state") in (None, "active") and not hit["stale"] else
+                     1 if hit["stale"] else 2) if level == 4 else 0
+            return state, -hit["score"], -hit["event_ts"], hit["ref"]
+        candidates.sort(key=ordering)
+        selected = candidates[:top]
+        for winner in (h for h in candidates if h["protected"] and h not in selected):
+            for pos in range(len(selected) - 1, -1, -1):
+                if not selected[pos]["protected"]:
+                    selected[pos] = winner
+                    break
+            else:
+                selected.append(winner)
+        selected.sort(key=ordering)
+        blocks[str(level)] = []
+        for h in selected:
+            enriched = attach_context(db, h, now_ms)
+            rendered = labels.hit_json(enriched, now_ms=now_ms)
+            headers[rendered["ref"]] = labels.hit_header(enriched, now_ms=now_ms)
+            details[rendered["ref"]] = enriched
+            if enriched.get("newer_than"):
+                rendered["newer_than"] = enriched["newer_than"]
+            blocks[str(level)].append(rendered)
+    bar_result = None
+    if bar is not None:
+        all_hits = [h for block in blocks.values() for h in block]
+        at_bar = [h for h in all_hits if h.get("effective_level", h["level"]) in bar and not h.get("stale")
+                  and not (h["level"] == 1 and h["class"] not in ("said", "relayed"))]
+        joined = ", ".join(str(n) for n in bar)
+        newest = max((h["date"][:10] for h in at_bar), default=None)
+        claim_count = sum(h["level"] == 4 and h.get("state") == "active" for h in at_bar)
+        if at_bar:
+            line = f"AT THE BAR (levels {joined}): {len(at_bar)} hits, newest {newest} · {claim_count} claim active"
+        else:
+            leads = ", ".join(f"L{n} ×{len(block)}" for n, block in blocks.items() if block) or "none"
+            line = f"NOTHING AT THE BAR (levels {joined}) · leads below it: {leads}"
+        bar_result = {"levels": bar, "met": bool(at_bar), "line": line}
+    reason = "disabled by --no-vectors" if query.no_vectors else (
+        meaning_failure or (meaning or {}).get("reason") or "not built yet (piece B)")
+    footer = {"searched": levels, "keyword": True, "meaning": bool(meaning_lists),
+              "meaning_model": (meaning or {}).get("model"), "meaning_reason": reason,
+              "embed_mode": (meaning or {}).get("mode") or get_meta(db, "embed_mode", "not built yet"),
+              "live": live_info, "index": {key: get_meta(db, key) for key in (
+                  "l1_archived_at", "l2_scan_at", "l3_commit", "l45_commit")},
+              "elapsed_s": round(time.monotonic() - started, 3)}
+    answer = Answer(query={**asdict(query), "levels": levels}, levels=blocks, bar=bar_result, footer=footer)
+    answer._headers = headers
+    answer._details = details
+    return answer
+
+
+def render_json(answer: Answer) -> str:
+    return json.dumps(answer, ensure_ascii=False, indent=2)
+
+
+def render_text(answer: Answer) -> str:
+    lines = []
+    now_ms = answer["query"].get("now_ms")
+    for level, hits in answer["levels"].items():
+        name = labels.LEVELS[int(level)]
+        lines.append(f"── LEVEL {level} · {name} · {str(len(hits)) + ' hits' if hits else 'nothing'} ──")
+        for hit in hits:
+            lines.append(getattr(answer, "_headers", {}).get(hit["ref"]) or labels.hit_header(hit, now_ms=now_ms))
+            detail = getattr(answer, "_details", {}).get(hit["ref"], hit)
+            lines.extend("   " + line for line in hit["text"].splitlines())
+            extras = []
+            if hit.get("answering"):
+                extras.append("answering the Manager: " + json.dumps(hit["answering"][:300], ensure_ascii=False))
+            for item in detail.get("climbs_to", []):
+                extras.append(f"rests on L1 {item['date']} {item.get('session') or ''}: "
+                              + json.dumps(item["text"][:160], ensure_ascii=False))
+            carried = detail.get("carried_into") or []
+            if carried:
+                extras.append(("sent to " if hit["level"] == 5 else "carried into: ")
+                              + " · ".join((f"{c.get('program') or ''} 📨 Steer {c.get('ap') or c['ref']}"
+                              if hit["level"] == 5 else f"L{c['level']} {c['ref']}")
+                              + (f" ({c['state']})" if c.get("state") else "") for c in carried[:3])
+                              + (f" · {len(carried) - 3} more places" if len(carried) > 3 else ""))
+            lines.extend("   ↳ " + line for line in extras[:3])
+            lines.append("   ref " + hit["ref"])
+    if answer["bar"]:
+        lines.append(answer["bar"]["line"])
+    f = answer["footer"]
+    searched = "–".join(("L" + str(f["searched"][0]), "L" + str(f["searched"][-1]))) if len(
+        f["searched"]) == 6 else ",".join("L" + str(n) for n in f["searched"])
+    meaning = f"meaning ✓ {f['meaning_model']}" if f["meaning"] else f"meaning ✗ keyword only ({f['meaning_reason']})"
+    live = f["live"]
+    live_text = (f"live: {live.get('turns', 0)} turns read from "
+                 f"{', '.join(live.get('sessions') or []) or 'recent Managers'} "
+                 f"({live.get('age_seconds', 0)} s old)" if live["on"] else
+                 "live: off" + (f" ({live['reason']})" if live.get("reason") else ""))
+    watermark = f["index"].get("l1_archived_at")
+    l1 = datetime.fromtimestamp(int(watermark) / 1000, NY).strftime("%Y-%m-%d %H:%M") if watermark else "not filled"
+    lines.append(f"searched {searched} · keyword ✓ · {meaning} · {live_text} · "
+                 f"index: L1 through {l1}, L3 through nexus-data {f['index'].get('l3_commit') or 'not filled'} · "
+                 f"{f['elapsed_s']:.3f} s")
+    return "\n".join(lines)

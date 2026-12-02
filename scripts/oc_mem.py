@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Dan's six-level memory CLI, behind `bash scripts/oc.sh mem`.
+
+Extension contract (spec §14): every lazy-dispatched function is fn(args, cfg).
+args is argparse.Namespace, cfg is memory.config.Config (mapping and attributes).
+args.store is the open memory.store.Index for every command; args.levels is a
+list of integers or None; args.kinds is a list of strings or None. Return an
+integer exit code, None for success, or a dictionary (ingest/embed counts).
+Command handlers own their normal output; ingest dictionaries are printed by
+this driver and logged. Missing modules/names print not built yet (piece X).
+Only import/name lookup is caught as a missing piece, never a handler's failure.
+
+Lazy names: l2_sessions.ingest; l3_nexus.ingest; l45_files.ingest_claims /
+ingest_rulings; embed.embed_pending / probe; claims.cmd_claim_add / revoke /
+confirm and cmd_claims_run / list / horizon / finish; units.install / status /
+on / off. L6 calls l2_sessions.ingest with args.levels=[6] and args.l6_dock.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import asdict
+from datetime import datetime
+import fcntl
+import importlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from memory import config, labels, quote, search, store
+
+PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l45_files": "A2", "embed": "B",
+          "claims": "C", "units": "E"}
+
+
+def numbers(value):
+    try:
+        levels = [int(n) for n in value.split(",")]
+        if not levels or any(n not in range(1, 7) for n in levels):
+            raise ValueError
+        return list(dict.fromkeys(levels))
+    except ValueError:
+        raise argparse.ArgumentTypeError("levels must be a comma-separated list from 1 to 6") from None
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("search", help="search evidence in labelled level blocks")
+    p.add_argument("question")
+    p.add_argument("--also", action="append", default=[])
+    p.add_argument("--exact", action="append", default=[])
+    p.add_argument("--levels", type=numbers)
+    p.add_argument("--for", dest="for_", choices=("decide", "card", "precedent", "any"), default="any")
+    p.add_argument("--bar", type=numbers)
+    for name in ("program", "session", "since", "until"):
+        p.add_argument("--" + name)
+    p.add_argument("--history", action="store_true")
+    p.add_argument("--top", type=int)
+    p.add_argument("--no-vectors", action="store_true")
+    live = p.add_mutually_exclusive_group()
+    live.add_argument("--live", action="store_true", default=None)
+    live.add_argument("--no-live", dest="live", action="store_false")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("show", help="read a hit and its surrounding paragraphs")
+    p.add_argument("ref")
+    p.add_argument("--around", type=int, default=2)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("walk", help="follow evidence edges")
+    p.add_argument("ref")
+    p.add_argument("--rel", type=lambda s: s.split(","))
+    p.add_argument("--in", dest="incoming", action="store_true")
+    p.add_argument("--to-level", type=int, choices=range(1, 7))
+    p.add_argument("--depth", type=int, default=2)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("verify", help="verify an exact quotation against a whole L1 turn")
+    p.add_argument("quotation")
+    p.add_argument("--source")
+    p.add_argument("--session")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("ingest")
+    p.add_argument("--levels", type=numbers)
+    p.add_argument("--since")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--archives", action="store_true")
+    p.add_argument("--l6-dock", action="append", default=[])
+    p.add_argument("--no-embed", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("embed")
+    p.add_argument("--levels", type=numbers)
+    p.add_argument("--kinds", type=lambda s: s.split(","))
+    p.add_argument("--provider", choices=("openrouter", "local"))
+    p.add_argument("--limit", type=int)
+    p.add_argument("--probe", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("selftest")
+    p.add_argument("--l1-day")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("claims")
+    commands = p.add_subparsers(dest="claims_command", required=True)
+    q = commands.add_parser("run")
+    q.add_argument("--since")
+    q.add_argument("--no-wait", action="store_true")
+    q = commands.add_parser("list")
+    q.add_argument("--state", choices=("active", "stale", "all"), default="active")
+    q.add_argument("--topic")
+    for name in ("horizon", "finish"):
+        q = commands.add_parser(name)
+        q.add_argument("--run", required=name == "finish")
+    for q in commands.choices.values():
+        q.add_argument("--json", action="store_true")
+    p = sub.add_parser("claim")
+    commands = p.add_subparsers(dest="claim_command", required=True)
+    q = commands.add_parser("add")
+    q.add_argument("--run")
+    q.add_argument("--file", required=True)
+    q.add_argument("--dry-run", action="store_true")
+    q = commands.add_parser("revoke")
+    q.add_argument("id")
+    q.add_argument("--reason", required=True)
+    q.add_argument("--by-turn")
+    q = commands.add_parser("confirm")
+    q.add_argument("id")
+    q.add_argument("--by-turn", required=True)
+    for q in commands.choices.values():
+        q.add_argument("--json", action="store_true")
+    p = sub.add_parser("timers")
+    actions = p.add_mutually_exclusive_group()
+    for name in ("install", "on", "off", "status"):
+        actions.add_argument("--" + name, action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    return ap
+
+
+def lazy(module: str, name: str):
+    try:
+        return getattr(importlib.import_module("memory." + module), name)
+    except (ImportError, AttributeError):
+        return None
+
+
+def dispatch(module, name, args, cfg):
+    fn = lazy(module, name)
+    if fn is None:
+        print(f"not built yet (piece {PIECES[module]})")
+        return 1
+    result = fn(args, cfg)
+    if isinstance(result, dict):
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    return result or 0
+
+
+def cmd_ingest(args, cfg):
+    """One non-blocking local run lock, one append-only JSON receipt per run."""
+    from memory import l1_history
+    state = Path(cfg["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    record = {"at": int(time.time() * 1000), "command": "ingest", "levels": {}, "tokens": 0, "dollars": 0}
+    with (state / "ingest.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("ingest: another run is already going; skipped")
+            record.update(skipped=True, seconds=round(time.monotonic() - started, 3))
+            append_log(state, record)
+            return 0
+        try:
+            explicit = args.levels is not None
+            levels = args.levels or list(range(1, 7))
+            failed, missing = False, []
+            for level in levels:
+                if level == 6 and not (args.l6_dock or cfg.get("l6_docks")):
+                    record["levels"]["6"] = {"documents": 0, "why": "no Docks named"}
+                    continue
+                if level == 1:
+                    fn = l1_history.ingest
+                else:
+                    module, name = {2: ("l2_sessions", "ingest"), 3: ("l3_nexus", "ingest"),
+                                    4: ("l45_files", "ingest_claims"), 5: ("l45_files", "ingest_rulings"),
+                                    6: ("l2_sessions", "ingest")}[level]
+                    fn = lazy(module, name)
+                if fn is None:
+                    print(f"ingest L{level}: not built yet (piece A2)")
+                    missing.append(level)
+                    continue
+                part = argparse.Namespace(**vars(args))
+                part.levels = [level]
+                result = fn(part, cfg)
+                if isinstance(result, int):
+                    failed |= result != 0
+                    result = {"exit_code": result}
+                record["levels"][str(level)] = result or {}
+                print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False))
+            if not args.no_embed:
+                fn = lazy("embed", "embed_pending")
+                if fn is None:
+                    print("embed: not built yet (piece B) · keyword only")
+                else:
+                    embed_args = argparse.Namespace(**vars(args))
+                    embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
+                    embedded = fn(embed_args, cfg)
+                    record["embed"] = embedded
+                    if isinstance(embedded, dict):
+                        record["tokens"] = embedded.get("tokens", 0)
+                        record["dollars"] = embedded.get("dollars", 0)
+            record["missing_levels"] = missing
+            record["exit_code"] = int(failed or explicit and bool(missing))
+        except Exception as error:
+            record["error"] = f"{type(error).__name__}: {error}"
+            record["exit_code"] = 1
+            print("ingest failed: " + record["error"], file=sys.stderr)
+        finally:
+            record["seconds"] = round(time.monotonic() - started, 3)
+            store.set_meta(args.store, "last_ingest", json.dumps(record))
+            args.store.commit()
+            append_log(state, record)
+        print(f"ingest finished in {record['seconds']:.3f} s")
+        return record["exit_code"]
+
+
+def append_log(state, record):
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "ingest.log").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+
+
+def cmd_verify(args, cfg):
+    session = args.session
+    if session and not session.startswith("Manager-Session-"):
+        session = "Manager-Session-" + session
+    result = quote.find(args.store, args.quotation, source_ref=args.source, session=session)
+    data = result.to_dict()
+    if result.found:
+        hit = args.store.chunk_by_ref(result.ref)
+        data["date"] = labels.hit_json(hit)["date"]
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    elif result.found:
+        print(f"PASS · [L1·{result.class_}] {data['date']} · {result.session} · ref {result.ref}")
+    else:
+        print("FAIL · quotation did not verify" + (f" · nearest lead: {result.lead}" if result.lead else ""))
+    return 0 if result.found else 1
+
+
+def status_data(db, cfg):
+    levels = {}
+    for level in range(1, 7):
+        docs = db.execute("SELECT count(*),max(event_ts) FROM docs WHERE level=?", (level,)).fetchone()
+        chunks = db.execute("""SELECT count(*),sum(c.retrievable),count(v.chunk_id)
+            FROM chunks c LEFT JOIN vec v USING(chunk_id) WHERE c.level=?""", (level,)).fetchone()
+        levels[str(level)] = {"documents": docs[0], "chunks": chunks[0], "retrievable": chunks[1] or 0,
+                              "vectors": chunks[2], "newest_event_ts": docs[1]}
+    state = Path(cfg["state_dir"])
+    log = state / "ingest.log"
+    # Small state only: keep the most recent ingest and embed lines.
+    last = []
+    if log.is_file():
+        for line in log.read_text(encoding="utf-8").splitlines()[-10:]:
+            try:
+                last.append(json.loads(line))
+            except ValueError:
+                pass
+    intent = state / "git-intent.json"
+    timers = {"state": "not built yet (piece E)"}
+    fn = lazy("units", "status")
+    if fn:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = fn(argparse.Namespace(store=db, json=True, status=True), cfg)
+        try:
+            timers = result if isinstance(result, dict) else json.loads(buffer.getvalue())
+        except ValueError:
+            timers = {"text": buffer.getvalue().strip(), "exit_code": result}
+    return {"levels": levels, "watermarks": dict(db.execute("SELECT key,value FROM meta")),
+            "last_runs": last, "pending_intent": json.loads(intent.read_text()) if intent.is_file() else None,
+            "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet")}
+
+
+def cmd_status(args, cfg):
+    data = status_data(args.store, cfg)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        for level, row in data["levels"].items():
+            newest = (datetime.fromtimestamp(row["newest_event_ts"] / 1000, search.NY).strftime(
+                "%Y-%m-%d %H:%M %Z") if row["newest_event_ts"] is not None else "not filled")
+            print(f"L{level} · {labels.LEVELS[int(level)]} · {row['documents']} documents · "
+                  f"{row['chunks']} chunks · {row['vectors']} vectors · newest {newest}")
+        print("watermarks: " + json.dumps(data["watermarks"], ensure_ascii=False))
+        print("last runs: " + json.dumps(data["last_runs"], ensure_ascii=False))
+        print("pending intent: " + json.dumps(data["pending_intent"], ensure_ascii=False))
+        print("timers: " + json.dumps(data["timers"], ensure_ascii=False))
+        print("embed mode: " + data["embed_mode"])
+    return 0
+
+
+def cmd_show(args, cfg):
+    hit = args.store.chunk_by_ref(args.ref)
+    if hit is None:
+        print("ref not found: " + args.ref)
+        return 1
+    rows = args.store.execute(store.JOINED + " WHERE c.doc_id=? AND c.seq BETWEEN ? AND ? ORDER BY c.seq",
+        (hit["doc_id"], max(0, hit["seq"] - args.around), hit["seq"] + args.around))
+    chunks = [labels.hit_json(store.row_dict(r)) for r in rows]
+    linked = [dict(e) for e in args.store.execute(
+        "SELECT * FROM edges WHERE src IN (?,?) OR dst IN (?,?)",
+        (hit["ref"], hit["doc_key"], hit["ref"], hit["doc_key"]))]
+    answering = None
+    if hit["level"] == 1:
+        target = next((e["dst"] for e in linked if e["rel"] == "replies_to"), None)
+        if target:
+            from memory.l1_history import history_rows, decode_turns
+            key, _, ident = target.removeprefix("h:").rpartition("#")
+            for session in history_rows():
+                if session["key"] == key:
+                    answering = next((t["text"][:6000] for t in decode_turns(session)
+                                      if (t.get("id") or "s" + str(t["seq"])) == ident), None)
+                    break
+    data = {"hit": labels.hit_json(hit), "chunks": chunks, "answering": answering,
+            "answering_author": "the Manager, not Dan", "edges": linked}
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(labels.hit_header(hit))
+        for chunk in chunks:
+            print(f"¶{chunk['seq']}" + (" (context)" if chunk["class"] == "context" else "") + " · " + chunk["text"])
+        if answering:
+            print("the Manager, not Dan:\n" + answering)
+        for edge in linked:
+            print(f"{edge['src']} -- {edge['rel']} ({edge['how']}) → {edge['dst']}")
+        print("ref " + hit["ref"])
+    return 0
+
+
+def walk_data(db, ref, *, rels=None, incoming=False, to_level=None, depth=2):
+    frontier, seen, result = [ref], {ref}, []
+    for n in range(depth):
+        next_refs = []
+        for source in frontier:
+            seeds = search.edge_scope(db, source)
+            for seed in dict.fromkeys(seeds):
+                sql = "SELECT * FROM edges WHERE " + ("dst" if incoming else "src") + "=?"
+                params = [seed]
+                if rels:
+                    sql += " AND rel IN (" + ",".join("?" for _ in rels) + ")"
+                    params.extend(rels)
+                for edge in db.execute(sql, params):
+                    target = edge["src" if incoming else "dst"]
+                    if target in seen:
+                        continue
+                    seen.add(target)
+                    hit = db.chunk_by_ref(target)
+                    result.append({"depth": n + 1, "ref": target, "rel": edge["rel"], "how": edge["how"],
+                                   "hit": labels.hit_json(hit) if hit else None})
+                    if not hit or hit["level"] != to_level:
+                        next_refs.append(target)
+        frontier = next_refs
+    return result
+
+
+def cmd_walk(args, cfg):
+    rows = walk_data(args.store, args.ref, rels=args.rel, incoming=args.incoming,
+                     to_level=args.to_level, depth=args.depth)
+    if args.json:
+        print(json.dumps({"ref": args.ref, "nodes": rows}, ensure_ascii=False, indent=2))
+    else:
+        for row in rows:
+            header = labels.hit_header(row["hit"]) if row["hit"] else row["ref"]
+            print(f"{row['depth']} · {row['rel']} ({row['how']}) · {header} · ref {row['ref']}")
+    return 0
+
+
+def cmd_selftest(args, cfg):
+    if args.json and not args.l1_day:
+        text_args = argparse.Namespace(**{**vars(args), "json": False})
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cmd_selftest(text_args, cfg)
+        print(json.dumps({"passed": code == 0, "checks": buffer.getvalue().splitlines()},
+                         ensure_ascii=False, indent=2))
+        return code
+    from memory import l1_history
+    days = [args.l1_day] if args.l1_day else ["2026-12-01", "2026-12-02"]
+    results = [l1_history.day_check(day) for day in days]
+    if args.json:
+        print(json.dumps({"days": results, "passed": all(r["passed"] for r in results)}, ensure_ascii=False, indent=2))
+    else:
+        for result in results:
+            for head in result["heads"]:
+                print(head)
+            print(f"{'PASS' if result['passed'] else 'FAIL'} · L1 day {result['day']} · "
+                  f"{result['user_turns']} user turns · {result['kept']} kept · dropped "
+                  + json.dumps(result["dropped"], ensure_ascii=False))
+            for failure in result["failures"]:
+                print("FAIL · said contamination · " + failure)
+    passed = all(r["passed"] for r in results)
+    if not args.l1_day:
+        for text in ("No shadow. Just bring it live.",
+                     "if the fix is only one reordered line, why didn't it just go and make the fix?",
+                     "My entire day, all day, every day, is just answering stupid little questions"):
+            verified = quote.find(args.store, text)
+            answer = search.search(args.store, search.Query(text, levels=[1], no_vectors=True), cfg)
+            hits = answer["levels"]["1"]
+            ok = verified.found and bool(hits) and hits[0]["doc"] == verified.doc
+            print(f"{'PASS' if ok else 'FAIL'} · quotation and first L1 hit · {text} · ref {verified.ref}")
+            passed &= ok
+        l2 = search.search(args.store, search.Query("merge notes Fable Neon claim writing", levels=[2],
+                                                   no_vectors=True), cfg)["levels"]["2"]
+        ok = any(h.get("ap") in ("MPDSOD", "[ap:MPDSOD]") and h.get("climbs_to") for h in l2)
+        print(f"{'PASS' if ok else 'FAIL'} · Manager merge notes verified to L1")
+        passed &= ok
+        answer = search.search(args.store, search.Query("shadow", no_vectors=True), cfg)
+        ok = not answer["footer"]["meaning"] and all(h["label"].startswith("L") and h["ref"] and h["date"]
+            for block in answer["levels"].values() for h in block)
+        print(f"{'PASS' if ok else 'FAIL'} · keyword-only footer and labelled hits")
+        passed &= ok
+        claim_answer = search.search(args.store, search.Query("shadow", levels=[4], no_vectors=True), cfg)
+        ok = all(h["level"] == 4 and h["label"].startswith("L4·claim") for h in claim_answer["levels"]["4"])
+        print(f"{'PASS' if ok else 'FAIL'} · level 4 returns only claims")
+        passed &= ok
+        fn = lazy("claims", "cmd_claim_add")
+        candidate = args.store.execute(store.JOINED + " WHERE c.level=1 AND c.class='said' AND c.retrievable=1"
+                                      " ORDER BY d.event_ts DESC LIMIT 1").fetchone()
+        ok = False
+        detail = "not built yet (piece C)" if fn is None else "no said quotation in the index"
+        if fn is not None and candidate is not None:
+            candidate = store.row_dict(candidate)
+            changed = "A deliberately changed quotation: " + candidate["text"]
+            scratch = Path(cfg["cache_dir"]) / "scratch"
+            scratch.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="selftest-", dir=scratch) as folder:
+                draft = Path(folder) / "bad-quote.yaml"
+                draft.write_text(json.dumps({"claims": [{"topic": "memory-selftest", "topic_title": "Memory selftest",
+                    "topic_header": "A dry-run check, never written.", "heading": "A deliberately wrong quotation",
+                    "kind": "rule", "scope": "standing", "holds_until": None, "programs": [],
+                    "quotes": [{"ref": candidate["ref"], "text": changed}], "supersedes": []}]}), encoding="utf-8")
+                claim_args = argparse.Namespace(store=args.store, file=str(draft), run=None, dry_run=True, json=True)
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                    code = fn(claim_args, cfg)
+                detail = buffer.getvalue().strip()
+                ok = code == 1 and any(word in detail.lower() for word in ("quot", "verify", "verif"))
+        print(f"{'PASS' if ok else 'FAIL'} · changed quotation claim dry-run refused · {detail}")
+        passed &= ok
+        contaminated = []
+        for row in args.store.execute("SELECT key,meta_json FROM docs WHERE level=1"):
+            meta = json.loads(row["meta_json"])
+            if (meta.get("labels") or {}).get("kind") in ("desk", "proxy", "claim-writer"):
+                contaminated.append(row["key"])
+        ok = not contaminated
+        print(f"{'PASS' if ok else 'FAIL'} · no Desk, proxy or claim-writer documents at L1")
+        passed &= ok
+        rulings = list(args.store.execute("SELECT key,meta_json FROM docs WHERE level=5 AND state!='wiped'"))
+        ok = any((json.loads(r["meta_json"]).get("sent") or {}).get("state") == "delivered" and
+                 args.store.execute("SELECT 1 FROM edges WHERE src=? AND rel='appears_in'", (r["key"],)).fetchone()
+                 for r in rulings)
+        print(f"{'PASS' if ok else 'FAIL'} · delivered Desk ruling and stamped appears_in edge")
+        passed &= ok
+    return 0 if passed else 1
+
+
+# @beacon[
+#   id=opc-memory@main,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Parses every oc.sh mem read and write subcommand, runs the local index and L1 ingest, and lazily dispatches later pieces through the documented args and cfg convention without requiring them for keyword search.,
+# ]
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.command == "search" and args.top is not None and args.top < 1:
+        ap.error("--top must be positive")
+    cfg = config.load()
+    try:
+        db = store.open_index(cfg=cfg)
+    except (OSError, sqlite3.Error) as error:
+        print(f"index cannot be opened: {error}", file=sys.stderr)
+        return 1
+    args.store = db
+    try:
+        if args.command == "search":
+            fields = {name: getattr(args, name) for name in search.Query.__dataclass_fields__ if hasattr(args, name)}
+            answer = search.search(db, search.Query(**fields), cfg)
+            print(search.render_json(answer) if args.json else search.render_text(answer))
+            return 0
+        if args.command == "embed":
+            started = time.monotonic()
+            result = dispatch("embed", "probe" if args.probe else "embed_pending", args, cfg)
+            append_log(Path(cfg["state_dir"]), {"at": int(time.time() * 1000), "command": "embed",
+                "seconds": round(time.monotonic() - started, 3), "exit_code": result, "tokens": 0, "dollars": 0})
+            return result
+        if args.command in ("claim", "claims"):
+            action = getattr(args, args.command + "_command")
+            # Both spellings are convenient for later handlers; the positional is id.
+            if hasattr(args, "id"):
+                args.claim_id = args.id
+            return dispatch("claims", "cmd_" + args.command + "_" + action, args, cfg)
+        if args.command == "timers":
+            action = next((name for name in ("install", "on", "off") if getattr(args, name)), "status")
+            return dispatch("units", action, args, cfg)
+        return globals()["cmd_" + args.command](args, cfg)
+    except ValueError as error:
+        print(f"bad input: {error}", file=sys.stderr)
+        return 2
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

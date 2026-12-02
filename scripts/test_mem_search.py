@@ -1,0 +1,205 @@
+from datetime import datetime
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import oc_mem
+from memory import chunking, edges, labels, search, store
+
+NOW = 1796209200000
+CFG = {"rrf_k": 60, "list_depth": 50, "top": 8, "time_floor": 0.35,
+       "half_life_days": {"1": 21, "2": 21, "3": 30, "5": 14}, "ruling_everyday_days": 30}
+
+
+@pytest.fixture()
+def db(tmp_path):
+    index = store.open_index(tmp_path / "index.sqlite3", cfg=CFG)
+    yield index
+    index.close()
+
+
+def add(db, key, text, *, level=1, age=0, cls=None, state=None, meta=None, **extra):
+    cls = cls or {1: "said", 2: "manager", 3: "program", 4: "claim", 5: "ruling", 6: "curated"}[level]
+    doc = {"key": key, "level": level, "author": {1: "dan", 2: "manager", 3: "program-agent",
+           4: "claim-writer", 5: "desk", 6: "human-curated"}[level],
+           "kind": {1: "turn", 2: "anchor-point", 3: "result", 4: "claim", 5: "ruling", 6: "dock-page"}[level],
+           "event_ts": NOW - int(age * 86400000), "state": state, "meta_json": meta or {}, **extra}
+    db.upsert_doc(doc, [{"text": text, "class": cls}])
+    return db.chunk_by_ref(key + "¶0")
+
+
+def test_identifiers_are_phrases_and_syntax_is_quoted(db):
+    expression = search.keyword_query("[ap:31RYU5] DR-20261202-014 Manager-Session-351 OR NEAR(foo)")
+    assert '"ap 31ryu5"' in expression
+    assert '"dr 20261202 014"' in expression and '"manager session 351"' in expression
+    assert '"near"' in expression and "NEAR(" not in expression
+    add(db, "wf:first", "DR-20261202-014 appears here.", level=3)
+    add(db, "wf:second", "DR-20261202-015 is elsewhere.", level=3)
+    answer = search.search(db, search.Query("DR-20261202-014", levels=[3], now_ms=NOW))
+    assert [h["doc"] for h in answer.levels["3"]] == ["wf:first"]
+
+
+def test_rrf_protects_each_list_winner(db, monkeypatch):
+    first = add(db, "h:first#turn", "A rare exact keyword in this paragraph.", age=100)
+    semantic = add(db, "h:meaning#turn", "Completely different words.", age=0)
+    monkeypatch.setattr(search.vectors, "source", lambda *a, **k: {
+        "lists": {1: [[(semantic["chunk_id"], 0.99), (first["chunk_id"], 0.8)]]},
+        "model": "fixture", "mode": "contextual"})
+    answer = search.search(db, search.Query("rare exact keyword", levels=[1], top=2, now_ms=NOW))
+    assert {h["doc"] for h in answer.levels["1"]} == {"h:first#turn", "h:meaning#turn"}
+    assert next(h for h in answer.levels["1"] if h["doc"] == "h:first#turn")["ranks"]["keyword"] == 1
+    assert answer.footer["meaning"]
+
+
+def test_time_floor_history_and_copy_collapse(db):
+    add(db, "h:early#turn", "These exact words appear in both places.", age=200)
+    add(db, "h:later#turn", "These exact words appear in both places.", age=1)
+    edges.copy_of(db)
+    answer = search.search(db, search.Query("exact words", levels=[1], now_ms=NOW))
+    assert len(answer.levels["1"]) == 1
+    assert answer.levels["1"][0]["doc"] == "h:early#turn"
+    assert answer.levels["1"][0]["copies"] == 2
+    assert answer.levels["1"][0]["time_weight"] == 0.35
+    history = search.search(db, search.Query("exact words", levels=[1], history=True, now_ms=NOW))
+    assert history.levels["1"][0]["time_weight"] == 1
+
+
+def test_climb_and_carried_into_and_labelled_json(db):
+    original = add(db, "h:original#turn", "No shadow. Just bring it live.", session="Manager-Session-351")
+    manager = add(db, "wf:manager", "Dan said there should be no shadow.", level=2,
+                  meta={"quotes": {"spans": 1, "verified": 1}})
+    db.add_edges([{"src": manager["ref"], "rel": "quotes", "dst": original["ref"],
+                   "src_level": 2, "dst_level": 1, "how": "verified"}])
+    answer = search.search(db, search.Query("shadow", levels=[1, 2], no_vectors=True, now_ms=NOW))
+    one, two = answer.levels["1"][0], answer.levels["2"][0]
+    assert one["carried_into"][0]["ref"] == manager["ref"]
+    assert two["climbs_to"][0]["ref"] == original["ref"] and two["effective_level"] == 1
+    wire = json.loads(search.render_json(answer))
+    for block in wire["levels"].values():
+        for hit in block:
+            assert hit["label"].startswith("L") and hit["ref"] and hit["date"] and "age_days" in hit
+    text = search.render_text(answer)
+    assert "[L1·said]" in text and "EST" in text and "ref h:original#turn¶0" in text
+    assert "meaning ✗ keyword only" in text and "disabled by --no-vectors" in text
+
+
+def test_claim_states_bar_and_ruling_age(db):
+    add(db, "claim:active", "Build the shadow feature.", level=4, state="active",
+        meta={"kind": "rule", "scope": "standing"})
+    add(db, "claim:stale", "Build the shadow feature.", level=4, state="active",
+        meta={"holds_until": "2020-01-01T00:00:00Z"})
+    add(db, "claim:revoked", "Build the shadow feature.", level=4, state="revoked")
+    add(db, "ruling:old", "Shadow ruling.", level=5, age=31, state="active")
+    add(db, "ruling:wiped", "Shadow ruling.", level=5, state="wiped")
+    answer = search.search(db, search.Query("shadow", levels=[4, 5], bar=[1], now_ms=NOW))
+    assert [h["doc"] for h in answer.levels["4"]] == ["claim:active", "claim:stale"]
+    assert answer.levels["4"][1]["stale"] and not answer.bar["met"]
+    assert answer.levels["5"] == []
+    history = search.search(db, search.Query("shadow", for_="precedent", now_ms=NOW))
+    assert [h["doc"] for h in history.levels["5"]] == ["ruling:old"]
+
+
+def test_program_session_dates_and_exact(db):
+    add(db, "h:a#turn", "Put this live right now.", session="Manager-Session-351")
+    add(db, "h:b#turn", "Put this live tomorrow.", session="Manager-Session-350")
+    answer = search.search(db, search.Query("live", levels=[1], session="351",
+        exact=["live right now"], since="1d", now_ms=NOW))
+    assert [h["doc"] for h in answer.levels["1"]] == ["h:a#turn"]
+    assert search.keyword_query('"hello world" OR foo', exact=["exact phrase"]).endswith('AND "exact phrase"')
+
+
+def test_show_and_walk(db, capsys):
+    one = add(db, "h:root#turn", "His own complete words are here.")
+    two = add(db, "wf:manager", "A Manager quotation is here.", level=2)
+    db.add_edges([{"src": two["ref"], "rel": "quotes", "dst": one["ref"], "how": "verified"}])
+    args = SimpleNamespace(store=db, ref=two["ref"], around=2, json=True)
+    assert oc_mem.cmd_show(args, {}) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["hit"]["label"].startswith("L2·manager") and shown["chunks"][0]["ref"] == two["ref"]
+    reached = oc_mem.walk_data(db, two["ref"], to_level=1, depth=2)
+    assert reached[0]["hit"]["ref"] == one["ref"] and reached[0]["hit"]["level"] == 1
+
+
+def test_kind_table_and_chunking():
+    assert labels.kind_of_title("⚖️ RESULT", tags=["prog-result"]) == "decision"
+    assert labels.kind_of_title("A result", tags=["prog-result"]) == "result"
+    assert labels.kind_of_title("Anything", path="CARD.md") == "card"
+    chunks = chunking.paragraphs("# A heading\nShort words.\n\n" + "Long words. " * 130 +
+                                  "\n\n## Different heading\n> quoted words\n\nMy own words.",
+                                  classify=lambda t: "pasted" if t.startswith(">") else "said")
+    assert chunks[0]["heading"] == "A heading"
+    assert max(len(c["text"]) for c in chunks) <= 1200
+    assert chunks[-2]["class"] == "pasted" and chunks[-1]["class"] == "said"
+    fenced = "```python\n" + ("code\n" * 1000) + "```"
+    assert chunking.paragraphs(fenced)[0]["text"] == fenced
+
+
+def test_every_command_parses_and_missing_lazy_name(capsys):
+    parser = oc_mem.build_parser()
+    for argv in (["search", "words"], ["show", "wf:test¶1"], ["walk", "wf:test", "--in"],
+                 ["verify", "one two three four"], ["status"], ["ingest", "--levels", "1", "--full"],
+                 ["embed", "--probe"], ["selftest", "--l1-day", "2026-12-01"],
+                 ["claims", "run", "--no-wait"], ["claims", "list"], ["claims", "horizon"],
+                 ["claims", "finish", "--run", "CW-test"], ["claim", "add", "--file", "test.yaml"],
+                 ["claim", "revoke", "CLM-test", "--reason", "Dan changed his words"],
+                 ["claim", "confirm", "CLM-test", "--by-turn", "h:test#turn¶2"],
+                 ["timers", "--install", "--dry-run"]):
+        assert parser.parse_args(argv).command == argv[0]
+    assert oc_mem.lazy("nonexistent_piece", "absent") is None
+
+
+def test_ingest_partial_build_and_busy_lock(db, tmp_path, monkeypatch, capsys):
+    import fcntl
+    from memory import l1_history
+    state = tmp_path / "state"
+    cfg = {**CFG, "state_dir": str(state)}
+    monkeypatch.setattr(l1_history, "ingest", lambda args, cfg: {"kept": 1})
+    monkeypatch.setattr(oc_mem, "lazy", lambda *args: None)
+    args = SimpleNamespace(store=db, levels=None, l6_dock=[], no_embed=False)
+    assert oc_mem.cmd_ingest(args, cfg) == 0
+    output = capsys.readouterr().out
+    assert "embed: not built yet (piece B) · keyword only" in output
+    record = json.loads((state / "ingest.log").read_text().splitlines()[0])
+    assert record["levels"]["1"]["kept"] == 1 and record["missing_levels"] == [2, 3, 4, 5]
+    with (state / "ingest.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert oc_mem.cmd_ingest(args, cfg) == 0
+    assert "another run is already going" in capsys.readouterr().out
+
+
+def test_vectors_fail_open_without_provider_details(db, monkeypatch):
+    add(db, "h:original#turn", "Searchable original words.")
+    def fail(*args, **kwargs):
+        raise RuntimeError("sensitive provider details must not be printed")
+    monkeypatch.setattr(search.vectors, "source", fail)
+    answer = search.search(db, search.Query("Searchable", levels=[1], now_ms=NOW))
+    assert answer.levels["1"]
+    assert answer.footer["meaning_reason"] == "query embedding failed: RuntimeError"
+
+
+def test_claim_quote_row_climbs_in_two_steps_and_relay_needs_original(db):
+    original = add(db, "h:original#turn", "These original words settle the shadow question.")
+    claim = {"key": "claim:CLM-20261202-001", "level": 4, "author": "claim-writer", "kind": "claim",
+             "state": "active", "event_ts": NOW, "meta_json": {"kind": "rule", "scope": "standing"}}
+    db.upsert_doc(claim, [{"text": "The shadow question is settled.", "class": "claim"},
+                         {"text": original["text"], "class": "claim"}],
+                  [{"src": claim["key"] + "¶1", "rel": "quotes", "dst": original["ref"], "how": "verified"}])
+    ruling = add(db, "ruling:DR-20261202-001", "A shadow ruling.", level=5, state="active")
+    db.add_edges([{"src": ruling["doc_key"], "rel": "rests_on", "dst": claim["key"], "how": "declared"}])
+    answer = search.search(db, search.Query("shadow", levels=[4, 5], now_ms=NOW))
+    assert answer.levels["4"][0]["effective_level"] == 1
+    assert answer.levels["5"][0]["climbs_to"][0]["ref"] == original["ref"]
+    assert answer.levels["5"][0]["effective_level"] == 5
+    add(db, "h:relay#turn", "These unverified relayed words are not an original.", cls="relayed")
+    answer = search.search(db, search.Query("unverified relayed", levels=[1], bar=[1], now_ms=NOW))
+    assert not answer.bar["met"] and answer.levels["1"][0]["effective_level"] == 3
+
+
+def test_transient_keyword_phrases_and_stream_age():
+    assert search.live_keyword_score("DR-20261202-014 is named here.", ["DR-20261202-014"]) == 1
+    assert search.live_keyword_score("DR-20261202-015 is named here.", ["DR-20261202-014"]) == 0
+    assert not search.live_keyword_score("These words are out of order.", ["words"], exact=["order words"])
+    header = labels.hit_header({"level": 3, "kind": "residue", "event_ts": NOW,
+                                "modified_ts": NOW, "text": "a line"}, now_ms=NOW)
+    assert "0 d ago" in header and "no date per line" in header
