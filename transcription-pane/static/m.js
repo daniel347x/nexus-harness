@@ -121,8 +121,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     present:phonePresent,targetOwner:{choose:phoneChoose}});
   // Several drafts (drafts.js): the box shows the active one, each Refine and Send keeps the draft it started on. null on
   // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
+  const composerProblems=new Map();
   let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page,
-    recoverOriginals:handOriginals,onStorageError:error=>notice('Draft recovery: '+error.message,true)}) : null;
+    recoverOriginals:handOriginals,onStorageError:error=>composerProblem('Draft recovery: '+error.message,null,'storage')}) : null;
   let shownDraft=null, legacyOriginal='';
   // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
   const replySends=new Set(), replySendWaiters=new Set();
@@ -146,6 +147,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // The per-attempt reason, not a read of the shared status line.
   function sendStopped(reason, error=true) {
+    if (error) composerProblem(reason);
     notice(reason,error);
     return { reason };
   }
@@ -186,17 +188,49 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setItem: (key, value) => { if (!saveSetting(key, value)) throw new Error('browser storage failed'); },
     removeItem: (key) => { state.config.delete(key); try { localStorage.removeItem(key); } catch (_) {} },
   };
+  // @beacon[
+  //   id=opc-pane@phoneSaveDraft,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Verified phone draft mirror with its exact draft identity revision and write time. A later reload can distinguish a newer same-draft mirror from an older durable edit version; target and selection ownership are unchanged.,
+  // ]
   function saveDraft(text=$('draft').value) {
     // The saved draft belongs to the selected target: a Claude executionId (never an OpenCode ses_ id here), and the
     // backend-qualified selection key separately for the OpenCode journal's exact-target checks.
     write(KEYS.draft,JSON.stringify({schemaVersion:1,target:state.selected,
       executionId:OC_SID.test(state.selected || '') ? null : (state.selected || null),text,
       owner:state.selected || null,selectionToken:selectionToken(state.selected),draftRevision:state.draftRevision,selectionEpoch:state.selectionEpoch,
-      writer:state.page,revisionToken:crypto.randomUUID()}));
+      writer:state.page,revisionToken:crypto.randomUUID(),
+      ...(drafts ? {draftId:drafts.activeId(),draftRev:draftRev(drafts.activeId()),updatedAt:Date.now()} : {})}));
   }
+  // @beacon[
+  //   id=opc-pane@phoneComposerProblem,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One persistent inline composer problem per draft with a storage or operation cause. It only paints existing failures: no hold target timer poll storage confirmation or transport. Routine progress cannot hide a failure; a verified save or successful retry clears its own cause.,
+  // ]
+  function composerProblem(message,id=drafts ? drafts.activeId() : null,kind='operation') {
+    if (message) composerProblems.set(id,{message:String(message),kind});
+    else if (!kind || composerProblems.get(id)?.kind === kind) composerProblems.delete(id);
+    const node=$('composer-problem'); if (!node) return;
+    const active=drafts ? drafts.activeId() : null, problem=composerProblems.get(active) || composerProblems.get(null);
+    node.textContent=problem?.message || ''; node.hidden=!problem;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneChangedDraft,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Apply the existing input revision then independently attempt the draft version and verified mirror. A version failure no longer skips the mirror or its quota recovery. Failed persistence stays visible inline and in Status without blocking editing.,
+  // ]
   function changedDraft() {
     state.draftRevision++;
-    try { drafts?.setText(drafts.activeId(),$('draft').value); saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+    const errors=[];
+    try { drafts?.setText(drafts.activeId(),$('draft').value); } catch (e) { errors.push(e.message); }
+    try { saveDraft(); } catch (e) { errors.push(e.message); }
+    if (errors.length) {
+      const problem='Draft is visible but not fully saved. Copy it before reloading. '+[...new Set(errors)].join(' ');
+      composerProblem(problem,undefined,'storage'); notice(problem,true);
+    } else composerProblem(null,undefined,'storage');
     fitDraft(); renderOlder();
   }
   // @beacon[
@@ -380,6 +414,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     box.style.setProperty('--dr-box',drafts.colorOf(d.id)); box.dataset.draftColor=drafts.nameOf(d.id);
     box.dataset.draftRefining=String(jobs.has(d.id));
     $('original').value=d.alt?.kind === 'original' ? d.alt.text : d.alt ? '' : legacyOriginal;
+    composerProblem(null,d.id,'paint');
   }
   // The Refine controls show the active draft's own Refine: Refine… (the row's one Refine button, Leg 11) reads Cancel
   // while any Refine runs on that draft; inside its menu, Refine or After --- reads Cancel where that one runs.
@@ -3531,7 +3566,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Ordinary phone Send keeps its existing waits authority checks and one journaled POST. Both wait and native journal witnesses name this Send destination even while another Manager is selected. OpenCode retains its adapter and receipts release and draft clearing retain their existing owners. Return stops or unconfirmed delivery to the staged Reply.,
+  //   comment=Ordinary phone Send keeps its existing waits authority checks and one journaled POST. Both wait and native journal witnesses name this Send destination even while another Manager is selected. OpenCode retains its adapter and receipts release and draft clearing retain their existing owners. Existing stops also paint the inline composer problem; no dispatch rule changes.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false, origin=null, replyCurrent=null) {
     // An origin (RA&S's Refine, Reply's chain at → Send) binds this Send to the Manager its job began on: a later selection
@@ -3560,7 +3595,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           // No new poll or elapsed cutoff: the existing Send finally/receipt render wakes us, even with Reply closed.
           await new Promise(wake=>replySendWaiters.add(wake));
         }
-      } catch (e) { const refused=automatic || replyCurrent ? 'Reply not sent: ' : 'Refine & Send: not sent: '; drafts?.mark(id,'failed',refused+e.message); notice(draftWho(id)+refused+e.message,true); return { reason: e.message }; }
+      } catch (e) { const refused=automatic || replyCurrent ? 'Reply not sent: ' : 'Refine & Send: not sent: '; drafts?.mark(id,'failed',refused+e.message); composerProblem(refused+e.message,id); notice(draftWho(id)+refused+e.message,true); return { reason: e.message }; }
     }
     // The selected Manager (state.target), or a bound Send's own: a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
@@ -3579,6 +3614,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     restoreJournals();
     const prior=pending(t);
     if (prior) { const reason='Earlier Send '+prior.messageUuid.slice(0,8)+' was unresolved; check its receipt before sending again.';
+      composerProblem(reason,id);
       notice(draftWho(id)+reason,true); if (chained) drafts?.mark(id,'failed',reason); await pollReceipts(); return { reason }; }
     const witness=frozenIntent(id,bound,mid(t)); let op, posted=false;
     state.sending=true; renderState();
@@ -3620,6 +3656,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       // An uncertain reply stays → (its receipt decides); anything else is a stop on this draft.
       if (op?.state !== 'uncertain') drafts?.mark(id,'failed',op?.note || 'Not sent: '+e.message);
       notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
+      composerProblem((op?.note || 'Not sent: '+e.message)+' · draft kept',id);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
       return { reason: e.message, uncertain: posted && !REFUSED.has(e.status) };
     } finally { state.sending=false; wakeSendWaiters(); renderState(); }
@@ -3875,7 +3912,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine remains one job per draft with its existing pin target exact-passage apply edit parking composition caret Undo and no-context rules. Ordinary jobs bind at start; a chunk arriving after Finish-and-send uses that finish captured Manager. RA&S still sends only after unchanged applied output and the unapplied-chunk downgrade is unchanged. Chunk ordering doubtedWords provider settings and quiet status retain their owners.,
+  //   comment=Phone Refine remains one job per draft with its existing pin target exact-passage apply edit parking composition caret Undo and no-context rules. Finish bindings and the unapplied-chunk downgrade stay unchanged. Its existing stops and persistence failures also paint the inline composer problem; a successful applied retry clears it.,
   // ]
   async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null, origin=null) {
     // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
@@ -3892,7 +3929,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Its progress and success notes are quiet (Status messages, no toast: the box's ring already pulses while it refines);
     // a backup warning riding on one makes it toast, as do a cancel and every stop.
     const say=(text,error=false,quiet=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error,'status',quiet);
-    const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
+    const stop=(text,error=false)=>{ composerProblem(text,id); notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained); };
     const box=$('draft'), passage=forDraft ? opcRefineCore.passage(forDraft.value,forDraft.start,forDraft.end)
       : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=origin || state.target, selection=state.selectionRevision,
       rev=draftRev(id), omit=noContext(), doubt=doubtedWords(transcription,doubted);
@@ -3982,7 +4019,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           box.setSelectionRange(map(selectionStart),map(selectionEnd),selectionDirection);
         } else box.value=next;
         state.draftRevision++;
-        try { saveDraft(next); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+        try { saveDraft(next); } catch (e) { composerProblem('Draft is visible but not saved: '+e.message,id,'storage'); notice('Draft is visible but not saved: '+e.message,true); }
         fitDraft();
         // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
         if (changed) { box.scrollTop=scrollTop; box.scrollLeft=scrollLeft; }
@@ -3992,6 +4029,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
       }
       if (drafts) { drafts.transition(id,{text:next,alt:{text:before,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
+      composerProblem(null,id,'operation');
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
       say(stated((passage.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' : usingSelection ? 'Refined selection.' : 'Refined.')+(changed ? ' The result landed; your later edits were kept.' : '')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
@@ -6647,7 +6685,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Start the phone owners and restore drafts controls and journals. Dictation captures its composer target at Finish-and-send and carries that opaque binding through late chunks structure and ordinary Send. Existing selection conversation Rounds notes Reply composition gestures keyboard view and Running visibility owners remain unchanged; the draft strip keeps its labelled recovery controls and diagnostics.,
+  //   comment=Restore phone drafts journals and controls. Loaded own histories recover through the existing originals holder before retirement; a newer witnessed same-draft mirror recovers failed version writes. An index failure leaves the strip usable and reports inline. Dictated target binding and existing selection conversation gestures and view owners stay unchanged.,
   // ]
   async function phoneStart() {
     $('draft').addEventListener('compositionstart',()=>{ state.draftComposing=true; });
@@ -6657,6 +6695,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.selectionEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0);
       state.selectionMarker=read(KEYS.selectionMarker);
       const saved=JSON.parse(read(KEYS.draft) || 'null');
+      state.bootMirror=saved;
       if (saved && typeof saved.text === 'string') {
         $('draft').value=saved.text;
         state.draftRevision=Number.isSafeInteger(saved.draftRevision) ? saved.draftRevision : 0;
@@ -6671,6 +6710,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (drafts) {
       try {
         const d=drafts.load($('draft').value); shownDraft=d.id;
+        const mirror=state.bootMirror;
+        if (mirror?.draftId === d.id && typeof mirror.text === 'string' && mirror.text !== d.text &&
+            mirror.writer === d.writer && Number.isFinite(mirror.updatedAt) && mirror.updatedAt > d.updatedAt) {
+          try { drafts.setText(d.id,mirror.text); }
+          catch (error) { composerProblem('Recovered draft is visible but not saved: '+error.message,d.id,'storage'); }
+        }
         if ($('draft').value !== d.text) $('draft').value=d.text;
         opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id),
           menuAfter:$('chips-row') || $('drafts'),activeActions:true});
@@ -6722,7 +6767,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       show:pending=>{ const x=$('send-cancel'); if (x) x.hidden=!pending; }}) : null;
     $('send-cancel')?.addEventListener('pointerdown',event=>event.preventDefault());  // the draft keeps its focus
     $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
-    if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>notice(text,error,'status',!error),
+    if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>{ if (error) composerProblem(text); notice(text,error,'status',!error); },
       deliver:deliverDictated,send:sendDictated,finished:finishDictated,captureSend:captureDictatedTarget,pending:dictationPending,draftId:()=>drafts ? drafts.activeId() : null,awake:holdScreenAwake,
       targetId:()=>state.selected,  // passive diagnostic identity only; dictation never chooses or validates a target
       targetLifecycle:()=>state.target?.lifecycle ?? null,

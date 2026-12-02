@@ -1056,3 +1056,11 @@ body.m-tune-open { overflow: hidden; }
 #m-tune-oc-variants-empty { margin: 0 2px; }
 #m-tune-oc-variants-empty:empty { display: none; }
 #m-extras label.m-check { display: flex; align-items: center; gap: 8px; }
+#m-composer-problem {
+  color: #ffb0a8;
+  border-left: 3px solid #ff776d;
+  padding: 4px 7px;
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
