@@ -1070,6 +1070,57 @@ test('U41 P1 · an uninterrupted startup still adopts a restored OpenCode launch
     message.data.sessionId === L.sessionId).length, 1);
 });
 
+test('U41 P1 · an OpenCode launch begun during startup keeps its own fence', async t => {
+  for (const settlement of ['withdrawn', 'published']) {
+    await t.test('U41 P1 · OpenCode launch during startup after B ' + settlement, async child => {
+      const A = U41.manager('A', 410), B = U41.manager('B', 411);
+      const C = {backend:'opencode', sessionId:'ses_' + 'c'.repeat(12) + 'Y'.repeat(14),
+        witness:'c'.repeat(64), title:'Manager-Session-413'};
+      const f = U41.editor(child, {records:[A, B, C]});
+      f.storage.set(f.api.K.backend, 'claude');
+      f.storage.set(f.api.K.claudeTarget, JSON.stringify(A));
+      f.box.value = '  Keep this unrelated startup draft 雪.  ';
+      const saved = f.hold(request => request.path === '/api/claude/target' &&
+        request.query.targetRef === A.targetRef);
+      const initializing = f.api.initializeTargetState();
+      await saved.entered;
+      assert.equal(f.intent(B, 2), true);
+      if (settlement === 'published') await f.receive(f.targetMessage(B));
+      else assert.equal(f.intent(null, 2), true);
+      const before = u41PublishedState(f);
+      f.el('manager-new-runtime').value = 'opencode';
+      f.el('opencode-new-model').value = 'openai/fixture-model';
+      f.el('opencode-new-agent').value = 'manager';
+      let intent;
+      u45AnswerOnce(f, request => request.path === '/api/opencode/intent' &&
+        request.body.kind === 'launch', request => {
+        intent = U41.copy(request.body);
+        return {schemaVersion:1, backend:'opencode', operationId:intent.operationId,
+          kind:'launch', nativeId:C.sessionId, intent, state:'prepared', acknowledged:false};
+      });
+      u45AnswerOnce(f, request => request.path === '/api/opencode/launch-manager', request => ({
+        schemaVersion:1, backend:'opencode', operationId:request.body.operationId,
+        kind:'launch', nativeId:C.sessionId, intent, state:'created', acknowledged:true,
+      }));
+      await f.api.launchNewManager({name:C.title, opening:''});
+      await U41.drain();
+      saved.release();
+      await initializing;
+      await f.api.adoptOpenCodeLaunch();
+      const after = u41PublishedState(f), record = f.api.openCodeManagerApi().entries('launch')[0];
+      const browses = f.messages.map(message => message.data)
+        .filter(message => message.type === 'browse-opencode' && message.sessionId === C.sessionId);
+      child.diagnostic(JSON.stringify({settlement, before, after, browses, launch:U41.copy(record)}));
+      assert.deepEqual(after.authority, U41.intentOf(C));
+      assert.equal(after.revision, before.revision + 1);
+      assert.equal(after.words, before.words);
+      assert.equal(record.adopted, true);
+      assert.ok(!record.notSelected);
+      assert.equal(browses.length, 1);
+    });
+  }
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});

@@ -956,6 +956,98 @@ test('U41 P1 · an uninterrupted startup still adopts a restored Claude launch',
     message.data.uuid === L.uuid).length, 1);
 });
 
+// T46 uses the page's startup and launch entries, with only inert transport supplied.
+async function u46NativeStartupLaunch(t, settlement, finishStartupFirst = false, opening = null) {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411), L = U41.manager('L', 409);
+  const f = U41.editor(t, {records:[A, B, L]});
+  f.storage.set(f.api.K.backend, 'claude');
+  f.storage.set(f.api.K.claudeTarget, JSON.stringify(A));
+  if (opening !== null) f.storage.set(f.api.K.claudeLaunch, JSON.stringify({
+    uuid:L.uuid, name:L.title, phase:'waiting', started:Date.now(), opening,
+  }));
+  f.box.value = '  Keep this unrelated startup draft 雪.  ';
+  const saved = f.hold(request => u41TargetRead(request, A));
+  const initializing = f.api.initializeTargetState();
+  const savedRequest = await saved.entered;
+  if (settlement) {
+    assert.equal(f.intent(B, 2), true);
+    if (settlement === 'published') await f.receive(f.targetMessage(B));
+    else assert.equal(f.intent(null, 2), true);
+  }
+  const before = u41PublishedState(f);
+  if (finishStartupFirst) { saved.release(); await initializing; }
+  f.el('manager-new-runtime').value = 'claude';
+  const response = f.hold(request => request.path === '/api/claude/launch-manager');
+  const launching = f.api.launchNewManager({name:'Manager-Session-413', opening:''});
+  const request = await response.entered;
+  const C = {...U41.manager('C', 413), uuid:request.body.nativeUuid,
+    executionId:'cc-' + request.body.nativeUuid};
+  f.register({...C, state:'initializing', lifecycle:'pending',
+    capabilities:{history:true, nativeInput:false, controls:false, reconnect:true}});
+  response.release(U41.response({...C, hostStarted:false}));
+  await launching;
+  await U41.drain();
+  const savedReadAbortedBeforeRelease = savedRequest.signal.aborted;
+  if (!finishStartupFirst) { saved.release(); await initializing; }
+  f.register(C);
+  u45AnswerOnce(f, request => request.path === '/api/claude/target' &&
+    request.query.sessionRef === C.sessionRef, () => U41.authority(C));
+  await f.api.pollClaudeManager();
+  await U41.drain();
+  const after = u41PublishedState(f);
+  const browses = f.messages.map(message => message.data)
+    .filter(message => message.type === 'browse-session' && message.uuid === C.uuid);
+  t.diagnostic(JSON.stringify({settlement, finishStartupFirst, before, after, browses,
+    savedReadAbortedBeforeRelease, launchCleared:f.api.state.claudeLaunch === null,
+    savedLaunchCleared:!f.storage.has(f.api.K.claudeLaunch),
+    returnedOpening:f.el('claude-new-sub-text').value}));
+  return {f, C, L, before, after, browses};
+}
+
+test('U41 P1 · a Claude launch begun during startup keeps its own fence', async t => {
+  for (const settlement of ['withdrawn', 'published']) {
+    await t.test('U41 P1 · Claude launch during startup after B ' + settlement, async child => {
+      const {f, C, before, after, browses} = await u46NativeStartupLaunch(child, settlement);
+      assert.deepEqual(after.authority, U41.intentOf(C),
+        'No choice followed the new launch, so startup must not cancel its adoption');
+      assert.equal(after.revision, before.revision + 1);
+      assert.equal(after.words, before.words);
+      assert.equal(browses.length, 1);
+      assert.equal(f.api.state.claudeLaunch, null);
+      assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+    });
+  }
+});
+
+test('U41 P1 · a Claude launch begun after startup completes is adopted', async t => {
+  for (const settlement of ['withdrawn', 'published']) {
+    await t.test('U41 P1 · Claude launch after startup and B ' + settlement, async child => {
+      const {f, C, before, after, browses} = await u46NativeStartupLaunch(child, settlement, true);
+      assert.deepEqual(after.authority, U41.intentOf(C));
+      assert.equal(after.revision, before.revision + 1);
+      assert.equal(after.words, before.words);
+      assert.equal(browses.length, 1);
+      assert.equal(f.api.state.claudeLaunch, null);
+      assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+    });
+  }
+});
+
+test("U41 P1 · a launch during startup hands back the earlier page's opening", async t => {
+  const opening = '  The earlier page’s opening 雪\nKeep every word and space.  ';
+  const {f, C, L, before, after, browses} = await u46NativeStartupLaunch(t, null, false, opening);
+  assert.equal(f.el('claude-new-sub-text').value, opening,
+    'Starting a replacement launch must hand back the earlier page’s opening');
+  assert.deepEqual(after.authority, U41.intentOf(C));
+  assert.equal(after.revision, 1);
+  assert.equal(after.words, before.words);
+  assert.equal(browses.length, 1);
+  assert.equal(f.messages.filter(message => message.data.type === 'browse-session' &&
+    message.data.uuid === L.uuid).length, 0);
+  assert.equal(f.api.state.claudeLaunch, null);
+  assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+});
+
 test('U41 P2 · a failed target-message choice cannot revive a launch begun before it', async t => {
   for (const backend of ['claude', 'opencode']) {
     await t.test('U41 P2 · ' + (backend === 'claude' ? 'Claude' : 'OpenCode') +
