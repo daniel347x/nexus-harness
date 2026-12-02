@@ -1,0 +1,442 @@
+"""Perplexity contextual embeddings through OpenRouter, spec rev 1 §2.7.
+
+The launcher's Python needs only the standard library plus lazily imported numpy.
+HTTP workers never touch SQLite. Each completed request commits its vectors and
+receipt before the next one is collected, so an interrupted fill is resumable.
+Provider response bodies, credentials and exception messages never enter results.
+"""
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import re
+import sys
+import time
+from urllib import error, request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from memory.store import get_meta, set_meta
+
+URL = "https://openrouter.ai/api/v1/embeddings"
+MODEL = "perplexity/pplx-embed-v2-context-9b"
+LOCAL_MODEL = "perplexity-ai/pplx-embed-v2-context-0.6b"
+SPACE = "pplx-ctx-1024"
+DIMENSIONS = 1024
+RETRY_SECONDS = (5, 20, 60)
+# An estimate, not a budget: §12's 6.5 M tokens for approximately $0.80.
+ESTIMATED_DOLLARS_PER_MILLION_TOKENS = 0.12
+
+
+class EmbeddingError(Exception):
+    """Only fixed descriptions, HTTP status codes and type names are retained."""
+
+    def __init__(self, reason: str, *, status=None, input_rejected=False):
+        super().__init__(reason)
+        self.status = status
+        self.input_rejected = input_rejected
+
+
+def numpy_module():
+    try:
+        import numpy
+        return numpy
+    except ImportError:
+        raise EmbeddingError("numpy is not installed") from None
+
+
+def estimated_tokens(text: str) -> int:
+    return math.ceil(len(text) / 3.6)
+
+
+def failure_name(exc: Exception) -> str:
+    return str(exc) if isinstance(exc, EmbeddingError) else type(exc).__name__
+
+
+def usage_counts(response: dict, texts: list[str]) -> dict:
+    usage = response.get("usage") or {}
+    tokens = usage.get("prompt_tokens", usage.get("total_tokens"))
+    supplied_tokens = isinstance(tokens, (int, float)) and math.isfinite(tokens) and tokens >= 0
+    if not supplied_tokens:
+        tokens = sum(estimated_tokens(text) for text in texts)
+    dollars = usage.get("cost")
+    supplied_cost = isinstance(dollars, (int, float)) and math.isfinite(dollars) and dollars >= 0
+    if not supplied_cost:
+        dollars = tokens * ESTIMATED_DOLLARS_PER_MILLION_TOKENS / 1_000_000
+    return {"tokens": int(tokens), "dollars": float(dollars),
+            "tokens_estimated": not supplied_tokens, "dollars_estimated": not supplied_cost}
+
+
+def parse_vectors(response: dict, lengths: list[int]):
+    """Place either answer shape, truncate, normalize, then encode little endian f16."""
+    np = numpy_module()
+    data = response.get("data")
+    if not isinstance(data, list) or len(data) != sum(lengths):
+        raise EmbeddingError("response vector count mismatch")
+    offsets, total = [], 0
+    for size in lengths:
+        offsets.append(total)
+        total += size
+    placed = [None] * total
+    for flat, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise EmbeddingError("invalid embedding response")
+        if "document_index" in item or "chunk_index" in item:
+            d, c = item.get("document_index"), item.get("chunk_index")
+            if not isinstance(d, int) or not isinstance(c, int) or not (
+                    0 <= d < len(lengths) and 0 <= c < lengths[d]):
+                raise EmbeddingError("invalid embedding indices")
+            pos = offsets[d] + c
+        else:
+            pos = flat
+        if placed[pos] is not None:
+            raise EmbeddingError("duplicate embedding indices")
+        try:
+            vector = np.asarray(item["embedding"][:DIMENSIONS], dtype=np.float32)
+            norm = np.linalg.norm(vector)
+            if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all() or not norm > 0:
+                raise ValueError
+            placed[pos] = (vector / norm).astype("<f2")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise EmbeddingError("invalid embedding values") from None
+    if any(vector is None for vector in placed):
+        raise EmbeddingError("response vector count mismatch")
+    return np.stack(placed) if placed else np.empty((0, DIMENSIONS), dtype="<f2")
+
+
+class HostedClient:
+    """Saved OpenCode credential stays in this object's memory, never its repr."""
+
+    def __init__(self, cfg: dict, *, key_getter=None, opener=None, sleep=None):
+        from oc_usage_api import active_api_key
+        self.model = cfg.get("embed", {}).get("model", MODEL)
+        self.opener, self.sleep = opener or request.urlopen, sleep or time.sleep
+        try:
+            self._key, account = (key_getter or active_api_key)("openrouter")
+        except Exception as exc:
+            raise EmbeddingError("OpenRouter credential unavailable: " + type(exc).__name__) from None
+        self.binding = str(account.get("binding") or "OpenCode saved credential").replace(
+            self._key, "[redacted]")
+
+    def _once(self, payload):
+        try:
+            req = request.Request(URL, data=json.dumps(payload).encode("utf-8"), method="POST",
+                headers={"Authorization": "Bearer " + self._key, "Content-Type": "application/json"})
+            with self.opener(req, timeout=60) as response:
+                result = json.loads(response.read())
+            if not isinstance(result, dict):
+                raise EmbeddingError("invalid embedding response")
+            if result.get("error"):
+                # Some routes return an error envelope with HTTP 200.
+                code = result["error"].get("code") if isinstance(result["error"], dict) else None
+                code = code if isinstance(code, int) else None
+                raise EmbeddingError(str(code) if code else "provider error", status=code)
+            return result
+        except error.HTTPError as exc:
+            code = exc.code
+            rejected = False
+            if code == 400:
+                try:
+                    rejected = "input" in exc.read().decode("utf-8", errors="replace").lower()
+                except Exception:
+                    pass
+            raise EmbeddingError(str(code), status=code, input_rejected=rejected) from None
+        except EmbeddingError:
+            raise
+        except Exception as exc:
+            raise EmbeddingError(type(exc).__name__) from None
+
+    def embed(self, pages: list[list[str]], *, input_type="document", mode="contextual"):
+        flat = [text for page in pages for text in page]
+        nested = input_type == "document" and mode == "contextual"
+        payload = {"model": self.model, "input_type": input_type, "dimensions": DIMENSIONS,
+                   "input": pages if nested else flat}
+        for attempt in range(len(RETRY_SECONDS) + 1):
+            try:
+                response = self._once(payload)
+                matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)])
+                return matrix, usage_counts(response, flat)
+            except EmbeddingError as exc:
+                if attempt == len(RETRY_SECONDS) or not (
+                        exc.status == 429 or isinstance(exc.status, int) and 500 <= exc.status < 600):
+                    raise
+                self.sleep(RETRY_SECONDS[attempt])
+
+    def close(self):
+        pass
+
+
+@dataclass(frozen=True)
+class Target:
+    chunk_id: int
+    key: str
+    page_sha: str
+    norm_sha: str
+
+
+@dataclass
+class Page:
+    texts: list[str] = field(default_factory=list)
+    targets: list[Target | None] = field(default_factory=list)
+    weights: list[int] = field(default_factory=list)
+
+    @property
+    def tokens(self):
+        return sum(estimated_tokens(text) for text in self.texts)
+
+    def add(self, text, target=None, weight=None):
+        self.texts.append(text)
+        self.targets.append(target)
+        self.weights.append(weight if weight is not None else max(1, len(text)))
+
+
+def pending_documents(db, args):
+    """Newest documents first; limit counts pending retrievable source chunks."""
+    terms, values = ["c.retrievable=1", "v.chunk_id IS NULL"], [SPACE]
+    for column, selected in (("level", getattr(args, "levels", None)),
+                             ("kind", getattr(args, "kinds", None))):
+        if selected:
+            terms.append(f"d.{column} IN ({','.join('?' for _ in selected)})")
+            values.extend(selected)
+    sql = """SELECT c.chunk_id,c.doc_id FROM chunks c JOIN docs d USING(doc_id)
+        LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? WHERE """ + " AND ".join(terms)
+    sql += " ORDER BY d.event_ts DESC,d.doc_id DESC,c.seq"
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        sql += " LIMIT ?"
+        values.append(max(0, limit))
+    documents = {}
+    for row in db.execute(sql, values):
+        documents.setdefault(row["doc_id"], set()).add(row["chunk_id"])
+    return documents
+
+
+def document_pages(db, doc_id, wanted, settings, mode):
+    """Send ordered full pages; repeat opening context at each page cut.
+
+    A stored fenced block stays one source chunk. Its wire pieces are at most
+    4,000 characters and their length-weighted mean becomes that chunk's vector.
+    """
+    doc = db.execute("SELECT key,page_sha FROM docs WHERE doc_id=?", (doc_id,)).fetchone()
+    rows = [dict(row) for row in db.execute("SELECT * FROM chunks WHERE doc_id=? ORDER BY seq", (doc_id,))]
+    if not settings.get("context_rows", True):
+        rows = [row for row in rows if row["class"] != "context"]
+    if not rows:
+        return
+    opening = rows[0]["text"] if rows[0]["class"] == "context" else ""
+    max_tokens = min(settings.get("max_page_tokens", 24000), 24000,
+                     settings.get("max_request_tokens", 60000))
+    # Ordinary source chunks are <= 1,200 chars; this also handles imported long text.
+    wire_chars = max(1, int(max_tokens * 3.6) - len(opening) - 302)
+    page, previous = Page(), ""
+    for row in rows:
+        target = (Target(row["chunk_id"], doc["key"], doc["page_sha"], row["norm_sha"])
+                  if row["chunk_id"] in wanted else None)
+        text = row["text"]
+        cut = min(4000, wire_chars) if re.match(r"^\s*(```|~~~)", text) else wire_chars
+        parts = [text[i:i + cut] for i in range(0, len(text), cut)] or [""]
+        if mode == "flat":
+            if row["retrievable"]:
+                for part in parts:
+                    prefix = "\n".join(value for value in (opening, previous[-300:]) if value)
+                    item = prefix + "\n" + part if prefix else part
+                    if page.texts and page.tokens + estimated_tokens(item) > max_tokens:
+                        yield page
+                        page = Page()
+                    page.add(item, target, len(part))
+            previous = text
+            continue
+        for part in parts:
+            if page.texts and page.tokens + estimated_tokens(part) > max_tokens:
+                yield page
+                page = Page()
+                if opening:
+                    page.add(opening)
+            page.add(part, target, len(part))
+        previous = text
+    if page.texts:
+        yield page
+
+
+def batches(db, documents, settings, mode):
+    token_limit = min(settings.get("max_request_tokens", 60000), 60000)
+    page_limit = min(settings.get("max_request_pages", 200), 200)
+    batch, tokens, chunks = [], 0, 0
+    for doc_id, wanted in documents.items():
+        for page in document_pages(db, doc_id, wanted, settings, mode):
+            if batch and (tokens + page.tokens > token_limit or len(batch) >= page_limit
+                          or chunks + len(page.texts) > 16000):
+                yield batch
+                batch, tokens, chunks = [], 0, 0
+            batch.append(page)
+            tokens += page.tokens
+            chunks += len(page.texts)
+    if batch:
+        yield batch
+
+
+def probe_client(db, client):
+    """Each embed run probes synthetic two-by-two input; input-specific 400 means flat."""
+    pages = [["A synthetic page about gardens.", "Roses bloom in spring."],
+             ["A synthetic page about music.", "A piano has black and white keys."]]
+    fallback = None
+    try:
+        vectors, usage = client.embed(pages, mode="contextual")
+        mode = "contextual"
+    except EmbeddingError as exc:
+        if exc.status != 400 or not exc.input_rejected:
+            raise
+        fallback = "nested input refused: 400; using flat items with page context"
+        vectors, usage = client.embed(pages, mode="flat")
+        mode = "flat"
+    set_meta(db, "embed_mode", mode)
+    db.commit()
+    return {"mode": mode, "dimensions": vectors.shape[1], "reason": fallback, **usage}
+
+
+def make_client(cfg, provider=None):
+    provider = provider or cfg.get("embed", {}).get("provider", "openrouter")
+    if provider == "local":
+        # Added with B2; leaving the hosted path independent is intentional.
+        client_type = globals().get("LocalClient")
+        if client_type is None:
+            raise EmbeddingError("local embedder is not installed")
+        return client_type(cfg)
+    return HostedClient(cfg)
+
+
+def save_vectors(db, batch, matrix, model):
+    """One SQLite writer, a page witness, one durable commit for each HTTP request."""
+    np = numpy_module()
+    grouped = {}
+    for target, weight, vector in zip(
+            [target for page in batch for target in page.targets],
+            [weight for page in batch for weight in page.weights], matrix):
+        if target is not None:
+            grouped.setdefault(target, []).append((weight, vector))
+    saved = 0
+    try:
+        for target, parts in grouped.items():
+            vector = sum(weight * value.astype(np.float32) for weight, value in parts)
+            vector /= np.linalg.norm(vector)
+            blob = vector.astype("<f2").tobytes()
+            cur = db.execute("""INSERT OR REPLACE INTO vec(chunk_id,space,model,v)
+                SELECT c.chunk_id,?,?,? FROM chunks c JOIN docs d USING(doc_id)
+                WHERE c.chunk_id=? AND c.retrievable=1 AND d.key=? AND d.page_sha=? AND c.norm_sha=?""",
+                (SPACE, model, blob, target.chunk_id, target.key, target.page_sha, target.norm_sha))
+            saved += cur.rowcount
+        if saved:
+            set_meta(db, "vec_generation", int(get_meta(db, "vec_generation", 0)) + 1)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return saved
+
+
+def add_usage(record, usage):
+    for key in ("tokens", "dollars"):
+        record[key] += usage[key]
+    for key in ("tokens_estimated", "dollars_estimated"):
+        record[key] = record.get(key, False) or usage[key]
+
+
+def finish_record(db, record, started, *, quiet=False):
+    record["seconds"] = round(time.monotonic() - started, 3)
+    record["dollars"] = round(record["dollars"], 9)
+    set_meta(db, "last_embed", json.dumps(record, ensure_ascii=False))
+    db.commit()
+    if not quiet:
+        print(f"embed: {record.get('chunks', 0)} chunks · {record['tokens']} tokens · "
+              f"${record['dollars']:.6f}" + (" estimated" if record.get("dollars_estimated") else "") +
+              f" · {record['seconds']:.3f} s · {record.get('mode', 'unavailable')}" +
+              (f" · {record['reason']}" if record.get("reason") else ""))
+    return record
+
+
+def probe(args, cfg) -> dict:
+    """CLI fn(args, cfg); prove account binding and shape without exposing the key."""
+    started, db, client = time.monotonic(), args.store, None
+    record = {"at": int(time.time() * 1000), "command": "probe", "chunks": 0,
+              "tokens": 0, "dollars": 0, "exit_code": 0}
+    try:
+        numpy_module()
+        client = make_client(cfg, getattr(args, "provider", None))
+        result = probe_client(db, client)
+        record.update(result, model=client.model, account=client.binding)
+        if not getattr(args, "json", False):
+            print(f"probe: {result['mode']} · {result['dimensions']} values · {client.binding}")
+    except Exception as exc:
+        record.update(reason="embedding probe failed: " + failure_name(exc), exit_code=1)
+    finally:
+        if client is not None:
+            client.close()
+    return finish_record(db, record, started, quiet=getattr(args, "json", False))
+
+
+# @beacon[
+#   id=opc-memory@embed_pending,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Probes Perplexity contextual input, batches newest pending pages within request limits, embeds with four HTTP workers and commits each request from one SQLite writer; failures stay pending and credentials never enter receipts.,
+# ]
+def embed_pending(args, cfg) -> dict:
+    """CLI fn(args, cfg); counts, spend, seconds and safe reasons in last_embed."""
+    started, db, client = time.monotonic(), args.store, None
+    record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
+              "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
+              "order": "newest documents first"}
+    try:
+        numpy_module()
+        documents = pending_documents(db, args)
+        record["selected"] = sum(map(len, documents.values()))
+        if not documents:
+            record.update(mode=get_meta(db, "embed_mode", "contextual"), reason="no pending chunks")
+        else:
+            client = make_client(cfg, getattr(args, "provider", None))
+            result = probe_client(db, client)
+            add_usage(record, result)
+            record.update(mode=result["mode"], model=client.model, account=client.binding,
+                          reason=result["reason"])
+            iterator = iter(batches(db, documents, cfg.get("embed", {}), result["mode"]))
+            concurrency = min(4, cfg.get("embed", {}).get("concurrency", 4))
+            # LocalClient serializes its persistent model subprocess.
+            if getattr(args, "provider", None) == "local" or isinstance(client, globals().get("LocalClient", ())):
+                concurrency = 1
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                active = {}
+                def submit():
+                    batch = next(iterator, None)
+                    if batch is None:
+                        return False
+                    active[pool.submit(client.embed, [p.texts for p in batch], mode=result["mode"])] = batch
+                    return True
+                for _ in range(concurrency):
+                    if not submit():
+                        break
+                while active:
+                    ready, _ = wait(active, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        batch = active.pop(future)
+                        record["requests"] += 1
+                        try:
+                            matrix, usage = future.result()
+                            add_usage(record, usage)
+                            record["chunks"] += save_vectors(db, batch, matrix, client.model)
+                        except Exception as exc:
+                            record["failed_requests"] += 1
+                            record.update(reason="embedding request failed: " + failure_name(exc), exit_code=1)
+                        # Durable progress, even if the process dies during the next request.
+                        finish_record(db, record, started, quiet=True)
+                        submit()
+            record["remaining_selected"] = sum(1 for ids in documents.values() for cid in ids
+                if not db.execute("SELECT 1 FROM vec WHERE chunk_id=? AND space=?", (cid, SPACE)).fetchone())
+    except Exception as exc:
+        record.update(reason="embedding failed: " + failure_name(exc), exit_code=1)
+    finally:
+        if client is not None:
+            client.close()
+    return finish_record(db, record, started, quiet=getattr(args, "json", False))
