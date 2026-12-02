@@ -1791,10 +1791,12 @@ function structureApplied(id, info) {
   structureBar('🧱 ' + info.summary, { undo: true });
 }
 // Send (its button and keys) waits for a pass running on its draft, then sends THAT draft by id (a draft switched to during
-// the wait is not the one sent); a second Send of it meanwhile is Send now.
+// the wait is not the one sent); its Manager is fixed here at the press with its draft. A second Send meanwhile is Send now.
 function sendWithStructure() {
   const id = drafts ? drafts.activeId() : null;
-  return sendGate ? sendGate.send(id, () => send(id ?? undefined)) : send();
+  if (!sendGate) return send();
+  const press = pressBinding();
+  return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, press));
 }
 
 // The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
@@ -3683,39 +3685,57 @@ async function controlClaude(operation,value) {
 }
 
 // ---------------------------------------------------------------- Send (OpenCode path preserved)
-// A Send under the pending Manager choice binds to that choice: it waits on the existing renderTarget waiters until
-// the choice validates (then the Send continues to it) or fails (then it stops with the words kept). It returns the
-// stop's reason without writing it, so send() speaks last: the validation's own 'Ready' line can never outlive it.
-async function awaitPendingChoice(draftId, choice) {
-  const full = draftText(draftId);
-  const stop = reason => ({reason});
-  if (choice.failed) return stop('Not sent: the selected Manager is not confirmed (' + choice.failed + ') · draft retained');
-  status('Waiting for the selected Manager to be confirmed; this Send goes there · draft retained', 'info');
-  while (state.pendingTarget === choice && !choice.failed) await new Promise(wake => replySendWaiters.add(wake));
-  if (choice.failed) return stop('Not sent: the selected Manager is not confirmed (' + choice.failed + ') · draft retained');
-  if ((state.pendingTarget && state.pendingTarget !== choice) || !sameIntent(authorityIntent(), choice.target))
-    return stop('The Manager choice changed; check it and Send again · draft retained');
-  if (draftText(draftId) !== full) return stop('The draft changed while the Manager was being confirmed; Send again · draft retained');
+// One destination per Send, captured before an entry's own wait. A failed pending choice stays failed for this press,
+// even if an automatic retry later validates that Manager; a same-Manager reselect may finish the existing wait.
+function pressBinding() {
+  const choice = state.pendingTarget, press = {target: choice ? choice.target : authorityIntent(), failed: null, watching: null};
+  if (choice) void watchPress(press);
+  return press;
+}
+function watchPress(press) {
+  return press.watching ||= (async () => {
+    for (let choice; !press.failed && (choice = state.pendingTarget) && sameIntent(choice.target, press.target); ) {
+      if (!choice.failed) await new Promise(wake => replySendWaiters.add(wake));
+      if (choice.failed) press.failed = choice.failed;
+    }
+  })().finally(() => { press.watching = null; });
+}
+function pressStop(press) {
+  if (press.failed) return {reason: 'Not sent: the selected Manager is not confirmed (' + press.failed + ') · draft retained'};
+  const now = authorityIntent();
+  if (state.pendingTarget || (press.target ? !sameIntent(now, press.target) : !!now))
+    return {reason: 'The Manager choice changed; check it and Send again · draft retained'};
+  return null;
+}
+// Return stops without writing them, so send() speaks after validation's own Ready line.
+async function awaitPendingChoice(draftId, press) {
+  const full = draftText(draftId), choice = state.pendingTarget;
+  if (!press.failed && sameIntent(choice.target, press.target)) {
+    if (!choice.failed) status('Waiting for the selected Manager to be confirmed; this Send goes there · draft retained', 'info');
+    await watchPress(press);
+  }
+  const stop = pressStop(press);
+  if (stop) return stop;
+  if (draftText(draftId) !== full) return {reason: 'The draft changed while the Manager was being confirmed; Send again · draft retained'};
   return null;
 }
 // @beacon[
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. A Send pressed while a Manager choice is pending binds to that choice: it waits on the existing target waiters for the choice's validation, then continues to it or stops with the words kept and the stop written last. Bound Sends and automatic Replies keep their existing waits and target and draft guards. Return a stop or unconfirmed result to Reply without changing journal, receipts or legacy focus return.,
+//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Its Manager is fixed at the press with its draft (sendWithStructure takes the press before the structure gate's wait, else this call does); another Manager choice or a failure of its choice since that press stops it with the words kept. It waits on the existing target waiters for a pending choice's validation and writes any stop last. Bound Sends and automatic Replies keep their own binding and guards; journals, receipts and legacy focus return are unchanged.,
 // ]
-async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null) {
+async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
   const chained = chainFocus !== undefined;
   let focused = chained ? chainFocus : document.activeElement;
   // An origin (RA&S's Refine witness, Reply's chain at → Send) binds this Send to the conversation its job began on: a later
   // selection never retargets or stops it, and it waits for a Send in flight or unresolved there as Reply's automatic Send does.
   const bound = !!(origin && drafts), waits = automatic || bound;
-  // A Send pressed while a Manager choice is pending binds to that choice and waits for its validation (E2).
-  const choosing = !waits && state.pendingTarget ? state.pendingTarget : null;
   if (waits && (!drafts || !drafts.get(which))) return { reason: 'the staged draft no longer exists' }; // never fall back to the main box
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
   if (replySends.has(draftId)) return;
+  const press = waits ? null : pressed || (state.pendingTarget ? pressBinding() : null), choosing = !!press && !!state.pendingTarget;
   if (waits) replySends.add(draftId);
   if (choosing) replySends.add(draftId);
   try {
@@ -3748,7 +3768,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
       }
     } catch (e) { drafts.mark(draftId,'failed',refused+e.message); status(draftWho(draftId)+refused+e.message,'err'); return { reason: e.message }; }
   }
-  if (choosing) { const stop = await awaitPendingChoice(draftId, choosing); if (stop) return sendStopped(stop.reason, 'info'); }
+  if (press) { const stop = choosing ? await awaitPendingChoice(draftId, press) : pressStop(press); if (stop) return sendStopped(stop.reason, 'info'); }
   if (state.sending) {
     const reason = 'another Send was in flight; wait for it to settle';
     if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId)+'Not sent: '+reason,'err');
