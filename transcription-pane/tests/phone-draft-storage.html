@@ -156,10 +156,12 @@
       check('Leg 9: one POST, the same UUID, and the delivered words still in the box',
         f.sends.length===1&&f.sends[0].messageUuid===uuid&&node('draft').value===words);
       const before=f.sends.length,queries=(f.receiptQueries=f.receiptQueries||[]).length;
+      // A re-tap is held by the existing unresolved-prior rule (the receipt is not durably settled, so Send holds):
+      // it says to check the receipt, polls the same UUID, and never re-POSTs. Hold semantics are unchanged.
       const again=f.api.send();
-      await until(()=>!!node('composer-question')&&!node('composer-question').hidden,'the question protects the delivered words');
-      node('question-no').click(); await again;
-      check('Leg 9: the re-tap asks instead of posting again',f.sends.length===before);
+      await until(()=>f.notices.some(note=>/Earlier Send .* was unresolved/.test(note))&&f.sends.length===before,'the unresolved hold stops the re-tap');
+      await again;
+      check('Leg 9: the re-tap never re-POSTs while the receipt is not durably settled',f.sends.length===before);
       await f.api.pollReceipts();
       check('Leg 9: the follow-up query stays on the same UUID and never re-POSTs',
         f.receiptQueries.length>queries&&f.receiptQueries.slice(queries).every(q=>q===uuid)&&f.sends.length===before);

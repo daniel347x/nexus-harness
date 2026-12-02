@@ -6154,7 +6154,14 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   the same Manager; exact delivered text restored after a reload can clear too. The button stays
   disabled from the press until that Send is settled (its exact ACK, a busy Manager's steer
   delivered, a refusal, or a failure before the POST), so a second tap can never send it twice; a
-  reload restores a genuinely unresolved hold from the journal. A proven local pre-transport failure
+  reload restores a genuinely unresolved hold from the journal. If the ACK lands but this phone
+   cannot clear the draft locally, the message is shown delivered, to which Manager, with the reason
+   it could not be cleared — never as retained text; the failure stays inline above the box, and a
+   later Send of exactly those unchanged words asks once, plainly (already delivered, when and to
+   which Manager): only an explicit Yes re-sends, as a new message; No, or dismissing the question,
+   sends nothing. The clear is retried on the next successful draft save or reload; edited words or
+   another draft send normally with no question. An ACK whose local receipt save fails is likewise
+   shown delivered with that save failure, never uncertain, and its UUID keeps being queried. A proven local pre-transport failure
   records **not sent** with its reason, preserves the current draft and exact original, and restores
   no hold. While held, **Release held Send…** is immediately available as a thumb-sized button just
   below the action row. It opens the exact identity/reason and explains the consequence, then offers
@@ -6162,8 +6169,9 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
 disposition, preserving the original and receipts without cancelling host work or making a POST; any
 OpenCode Send/RA&S in-flight hold for that operation ends immediately, even if its HTTP reply still
 waits. A later Send keeps its own hold when the released request finishes. Another tab's native
-same-UUID release also survives late evidence without clearing the released draft. Any
-later press of Send is a genuinely new message. Unreadable journal records are shown as
+same-UUID release also survives late evidence without clearing the released draft. A later press
+of Send is a genuinely new message; only exactly delivered words this phone could not clear ask
+first. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **RA&S** (Refine or After ---, then Send) is for when you will send as soon as Refine returns: tap it,
   pick one of its two choices in the small menu that opens above the row (like ⋯'s; a tap elsewhere
