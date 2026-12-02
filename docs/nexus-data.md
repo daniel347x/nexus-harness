@@ -6,6 +6,11 @@ back in time; it is not a restore (the JSON archives in the Manager Library rest
 contract: program [ap:EU5RD2], Leg 5 [ap:UGRFST] (`plan.html` §4); the Engine Room page is *NEXUS DATA · Workflowy
 and artifacts in Git* in 🧩 shared tooling.
 
+Dan's memory is the second writer: `oc.sh mem` and `oc.sh desk` keep claims in `memory/claims/`, rulings and
+their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/desk-modes.yaml`.
+`scripts/memory/gitwriter.py` commits exact paths through `MemoryWriter` under the export's same
+`.git/nexus-export/writer.lock`; the export leaves `memory/` alone. See [memory.md](memory.md).
+
 ## Where
 
 - **Repository:** `nexus-data` under the repositories folder the daily Git backup reads (`config/backup.json`
